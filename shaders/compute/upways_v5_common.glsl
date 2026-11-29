@@ -492,12 +492,12 @@ void demodulateAndFoldV5(
     if (isDiel) {
         vec3 dContrib = any(greaterThan(aDiff, vec3(1e-4))) ? (aDiff * rawDiff) : irrD;
         vec3 sContrib = any(greaterThan(aSpec, vec3(1e-4))) ? (aSpec * rawSpec) : irrS;
-        vec3 dielRad  = clampFp16Rgb(dContrib + sContrib + sanitizeRgb(skipRad));
+        vec3 dielRad  = clampFp16Rgb(dContrib + sContrib);
         rawDiff  = vec3(0.0);
         rawSpec  = dielRad;
         aDiffEff = vec3(0.0);
         aSpecEff = vec3(1.0);
-        skipEff  = vec3(0.0);
+        skipEff  = sanitizeRgb(skipRad);
     } else {
         aDiffEff = aDiff;
         aSpecEff = aSpec;

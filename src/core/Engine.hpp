@@ -429,8 +429,11 @@ private:
     double m_lastTonemapMs = 0.0;
     double m_lastUpwaysMs = 0.0;
     std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotSkippedRayTracing = {false, false};
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotWasBandParallel = {false, false};
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotWasReblurBandParallel = {false, false};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotWasUpwaysBandParallel = {false, false};
     bool m_lastFrameWasUpwaysBandParallel = false;
+    bool m_lastFrameWasReblurBandParallel = false;
     UpwaysBandSplit m_lastUpwaysBandSplit{};
     uint32_t m_lastUpwaysBandSlot = 0u;
     size_t m_lastUpwaysBandBytes = 0u;

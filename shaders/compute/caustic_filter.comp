@@ -157,8 +157,16 @@ void main() {
                 dot(prevNorm, centerNorm) > 0.80) {
                 vec3 prevIrr = imageLoad(uPrevCausticImage, prevI).rgb;
 
-                // Temporal blend: 15% new sample, 85% history for smooth temporal integration
-                float alpha = (accumHist == 2u) ? (1.0 / float(pc.frameIndex + 1u)) : 0.15;
+                float alpha;
+                if (accumHist == 2u) {
+                    alpha = 1.0 / float(pc.frameIndex + 1u);
+                } else {
+                    // Luminance-discrepancy antilag: smooth static caustics, responsive zero-ghost moving caustics
+                    float currL = dot(spatialFiltered, vec3(0.2126, 0.7152, 0.0722));
+                    float prevL = dot(prevIrr, vec3(0.2126, 0.7152, 0.0722));
+                    float relDiff = abs(currL - prevL) / max(max(currL, prevL), 0.1);
+                    alpha = mix(0.20, 0.65, smoothstep(0.35, 1.25, relDiff));
+                }
                 finalIrr = mix(prevIrr, spatialFiltered, alpha);
             }
         }

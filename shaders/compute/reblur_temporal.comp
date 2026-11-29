@@ -42,8 +42,8 @@ layout(push_constant) uniform PushConstants {
     uint  upscalerCoupled;
     float maxDiffHistory; // 32.0
     float maxSpecHistory; // 16.0
-    float pad0;
-    float pad1;
+    uint  bandY0;         // Full-frame Y offset of band row 0 (0 in full-frame mode)
+    uint  fullHeight;     // Full-frame height (height in full-frame mode)
 } pc;
 
 // 18x18 compact FP16-packed LDS (4 * 342 * 8 = 10,944 B < 11 KB)
@@ -303,8 +303,12 @@ void main() {
         return;
     }
 
-    vec2 res = vec2(float(pc.width), float(pc.height));
-    float invCurrZ = 1.0 / max(currZ, 0.05);
+    vec2  res       = vec2(float(pc.width), float(pc.height));
+    uint  fullHU    = max(pc.fullHeight, pc.height);
+    vec2  fullRes   = vec2(float(pc.width), float(fullHU));
+    int   bandY0    = int(pc.bandY0);
+    bool  isBanded  = (pc.bandY0 != 0u) || (fullHU != pc.height);
+    float invCurrZ  = 1.0 / max(currZ, 0.05);
 
     // 2. Hot 3x3 LDS pass with 2-FMA linear tangent-plane depth (zero per-tap unprojection!)
     float diffHitAcc = 0.0, diffHitW = 0.0;
@@ -321,17 +325,17 @@ void main() {
         vec3 nVkView = reblurWorldNormalToVkView(currWorldN, uCam.viewToWorld);
         float kx = uCam.aspectRatio * uCam.tanHalfFovY * nVkView.x;
         float ky = uCam.tanHalfFovY * nVkView.y;
-        float scaleX = (2.0 * kx) / res.x;
-        float scaleY = (2.0 * ky) / res.y;
+        float scaleX = (2.0 * kx) / fullRes.x;
+        float scaleY = (2.0 * ky) / fullRes.y;
         float bias   = nVkView.z - kx - ky;
-        float centerPlaneDot = currZ * ((float(coord.x) + 0.5) * scaleX + (float(coord.y) + 0.5) * scaleY + bias);
-        float pixelFootprint = 2.0 * currZ * uCam.tanHalfFovY / max(res.y, 1.0);
+        float centerPlaneDot = currZ * ((float(coord.x) + 0.5) * scaleX + (float(coord.y + bandY0) + 0.5) * scaleY + bias);
+        float pixelFootprint = 2.0 * currZ * uCam.tanHalfFovY / max(fullRes.y, 1.0);
         float invDepthTol    = 1.0 / max(2.5 * pixelFootprint, max(currZ * 0.0009765625, 1e-4));
 
         [[dont_unroll]]
         for (int dy = -1; dy <= 1; ++dy) {
             int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
-            float planeY = (float(tapY) + 0.5) * scaleY + bias;
+            float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 int nx = clx + dx;
@@ -489,15 +493,15 @@ void main() {
     }
 
     // 4. Exact jittered-grid surface reprojection & affine expectedPrevZ + dynamic check
-    vec2 currUV      = (vec2(coord) + 0.5) / res;
+    vec2 currFullUV  = (vec2(float(coord.x), float(coord.y + bandY0)) + 0.5) / fullRes;
     vec2 mvSurface   = reblurSanitizeVec2(unpackHalf2x16(imageLoad(uMlSurfaceMv, coord).x));
     vec2 jitterDelta = uCam.currJitterUv - uCam.prevJitterUv;
-    vec2 prevUV      = currUV - mvSurface + jitterDelta;
+    vec2 prevFullUV  = currFullUV - mvSurface + jitterDelta;
 
     float expectedPrevZ;
     bool  isDynamic;
     {
-        vec2 currUnjitUV = currUV + uCam.currJitterUv;
+        vec2 currUnjitUV = currFullUV + uCam.currJitterUv;
         vec3 currViewPos = reblurUnprojectUvToView(currUnjitUV, currZ, uCam.tanHalfFovY, uCam.aspectRatio);
         vec4 prevViewPos = uCam.currViewToPrevView * vec4(currViewPos, 1.0);
         float prevAspect = (uCam.prevAspectRatio > 1e-4) ? uCam.prevAspectRatio : uCam.aspectRatio;
@@ -506,10 +510,10 @@ void main() {
         vec2 expectedPrevNDC     = prevViewPos.xy / (vec2(prevAspect, 1.0) * prevTanFov * expectedPrevZ);
         vec2 expectedPrevUnjitUV = expectedPrevNDC * 0.5 + 0.5;
         vec2 actualPrevUnjitUV   = currUnjitUV - mvSurface;
-        isDynamic = (length((actualPrevUnjitUV - expectedPrevUnjitUV) * res) > 2.0);
+        isDynamic = (length((actualPrevUnjitUV - expectedPrevUnjitUV) * fullRes) > 2.0);
     }
 
-    float motionPx        = length(mvSurface * res);
+    float motionPx        = length(mvSurface * fullRes);
     float fastPanBlend    = smoothstep(6.0, 28.0, motionPx);
     float currViewNZ      = dot(vec3(uCam.viewToWorld[2].xyz), currWorldN);
     float grazingFactor   = 1.0 + 3.0 * (1.0 - clamp(abs(currViewNZ), 0.0, 1.0));
@@ -526,12 +530,19 @@ void main() {
     float surfPrevSpecHitT = 0.0;
     bool  surfSpecHitOk    = true;
 
-    vec2 shiftPx   = (prevUV - currUV) * res;
+    bool hasTopBandBorder = (pc.bandY0 > 0u);
+    bool hasBotBandBorder = (pc.bandY0 + pc.height < fullHU);
+    vec2 prevLocPx        = vec2(prevFullUV.x * fullRes.x, prevFullUV.y * fullRes.y - float(bandY0));
+    vec2 prevLocUV        = isBanded ? vec2(prevFullUV.x, prevLocPx.y / res.y) : prevFullUV;
+    bool inBandYSurf      = isBanded ? (prevLocPx.y >= 0.0 && prevLocPx.y < res.y) : true;
+
+    vec2 shiftPx   = (prevFullUV - currFullUV) * fullRes;
     bool zeroShift = (dot(shiftPx, shiftPx) <= 1e-4);
 
     if (pc.resetHistory == 0u &&
-        prevUV.x >= 0.0 && prevUV.x <= 1.0 &&
-        prevUV.y >= 0.0 && prevUV.y <= 1.0)
+        prevFullUV.x >= 0.0 && prevFullUV.x <= 1.0 &&
+        prevFullUV.y >= 0.0 && prevFullUV.y <= 1.0 &&
+        inBandYSurf)
     {
         if (zeroShift) {
             float dh;
@@ -551,28 +562,31 @@ void main() {
                 }
             }
         } else {
-            vec2  prevSub = prevUV * res - 0.5;
+            vec2  prevSub = prevLocPx - 0.5;
             ivec2 p00     = ivec2(floor(prevSub));
             vec2  f       = prevSub - vec2(p00);
 
+            bool topRowOk = !(hasTopBandBorder && p00.y < 0);
+            bool botRowOk = !(hasBotBandBorder && (p00.y + 1) > imgMax.y);
+
             float dh00, dh10, dh01, dh11;
-            bool ok00 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00, ivec2(0), imgMax)).xy, dh00);
-            bool ok10 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(1, 0), ivec2(0), imgMax)).xy, dh10);
-            bool ok01 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(0, 1), ivec2(0), imgMax)).xy, dh01);
-            bool ok11 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(1, 1), ivec2(0), imgMax)).xy, dh11);
+            bool ok00 = topRowOk && validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00, ivec2(0), imgMax)).xy, dh00);
+            bool ok10 = topRowOk && validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(1, 0), ivec2(0), imgMax)).xy, dh10);
+            bool ok01 = botRowOk && validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(0, 1), ivec2(0), imgMax)).xy, dh01);
+            bool ok11 = botRowOk && validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(1, 1), ivec2(0), imgMax)).xy, dh11);
 
             if (ok00 && ok10 && ok01 && ok11) {
                 validSurf    = true;
-                vec4 pD      = textureLod(uPrevHistDiff, prevUV, 0.0);
-                vec4 pS      = textureLod(uPrevHistSpec, prevUV, 0.0);
+                vec4 pD      = textureLod(uPrevHistDiff, prevLocUV, 0.0);
+                vec4 pS      = textureLod(uPrevHistSpec, prevLocUV, 0.0);
                 surfPrevDiff = reblurSanitizeRgb(pD.rgb);
                 surfPrevVarD = max(reblurSanitizeScalar(pD.a, spatialVarDiff), 0.0);
                 surfPrevSpec = reblurSanitizeRgb(pS.rgb);
                 surfPrevVarS = max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0);
-                surfPrevMeta = reblurUnpackMeta(textureLod(uPrevHistMeta, prevUV, 0.0));
+                surfPrevMeta = reblurUnpackMeta(textureLod(uPrevHistMeta, prevLocUV, 0.0));
                 surfPrevDiffHitT = mix(mix(dh00, dh10, f.x), mix(dh01, dh11, f.x), f.y);
                 if (needPrevSpecHit) {
-                    ivec2 nearCoord  = clamp(ivec2(floor(prevUV * res)), ivec2(0), imgMax);
+                    ivec2 nearCoord  = clamp(ivec2(floor(prevLocPx)), ivec2(0), imgMax);
                     surfPrevSpecHitT = abs(reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, nearCoord).r, 0.0));
                 }
             } else {
@@ -625,7 +639,7 @@ void main() {
                     surfPrevDiffHitT = dhAcc * invW;
                     surfPrevSpecHitT = shAcc * invW;
                 } else {
-                    ivec2 nearCoord = clamp(ivec2(floor(prevUV * res)), ivec2(0), imgMax);
+                    ivec2 nearCoord = clamp(ivec2(floor(prevLocPx)), ivec2(0), imgMax);
                     float dhN;
                     if (validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic,
                                               imageLoad(uPrevPackedGeom, nearCoord).xy, dhN)) {
@@ -740,7 +754,7 @@ void main() {
         float specReflDist = max(vmvDist, currSpecHit);
         if (specReflDist > 1e-4) {
             vmvTrust    = 1.0 - smoothstep(0.12, 0.35, currRough);
-            separateVmv = (vmvTrust > 0.01) && (length((vSpec - mvSurface) * res) > 0.05);
+            separateVmv = (vmvTrust > 0.01) && (length((vSpec - mvSurface) * fullRes) > 0.05);
         }
     }
 
@@ -752,13 +766,20 @@ void main() {
     float vmvPrevHitT  = 0.0;
 
     if (pc.resetHistory == 0u && !subgroupAll(!separateVmv) && separateVmv) {
-        vec2 prevUVSpec = currUV - vSpec + jitterDelta;
-        if (prevUVSpec.x >= 0.0 && prevUVSpec.x <= 1.0 &&
-            prevUVSpec.y >= 0.0 && prevUVSpec.y <= 1.0)
+        vec2 prevFullUVSpec = currFullUV - vSpec + jitterDelta;
+        vec2 prevLocPxSpec  = vec2(prevFullUVSpec.x * fullRes.x, prevFullUVSpec.y * fullRes.y - float(bandY0));
+        bool inBandYSpec    = isBanded ? (prevLocPxSpec.y >= 0.0 && prevLocPxSpec.y < res.y) : true;
+        if (prevFullUVSpec.x >= 0.0 && prevFullUVSpec.x <= 1.0 &&
+            prevFullUVSpec.y >= 0.0 && prevFullUVSpec.y <= 1.0 &&
+            inBandYSpec)
         {
-            vec2  prevSub = prevUVSpec * res - 0.5;
+            vec2  prevLocUVSpec = isBanded ? vec2(prevFullUVSpec.x, prevLocPxSpec.y / res.y) : prevFullUVSpec;
+            vec2  prevSub = prevLocPxSpec - 0.5;
             ivec2 p00     = ivec2(floor(prevSub));
             vec2  f       = prevSub - vec2(p00);
+
+            bool topRowOk = !(hasTopBandBorder && p00.y < 0);
+            bool botRowOk = !(hasBotBandBorder && (p00.y + 1) > imgMax.y);
 
             ivec2 tc00 = clamp(p00, ivec2(0), imgMax);
             ivec2 tc10 = clamp(p00 + ivec2(1, 0), ivec2(0), imgMax);
@@ -768,17 +789,17 @@ void main() {
             float qH10 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc10).r, 0.0);
             float qH01 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc01).r, 0.0);
             float qH11 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc11).r, 0.0);
-            bool ok00 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc00).xy, qH00);
-            bool ok10 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc10).xy, qH10);
-            bool ok01 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc01).xy, qH01);
-            bool ok11 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc11).xy, qH11);
+            bool ok00 = topRowOk && validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc00).xy, qH00);
+            bool ok10 = topRowOk && validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc10).xy, qH10);
+            bool ok01 = botRowOk && validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc01).xy, qH01);
+            bool ok11 = botRowOk && validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc11).xy, qH11);
 
             if (ok00 && ok10 && ok01 && ok11) {
                 validVmv     = true;
-                vec4 pS      = textureLod(uPrevHistSpec, prevUVSpec, 0.0);
+                vec4 pS      = textureLod(uPrevHistSpec, prevLocUVSpec, 0.0);
                 vmvPrevSpec  = reblurSanitizeRgb(pS.rgb);
                 vmvPrevVarS  = max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0);
-                vec4 qMeta   = reblurUnpackMeta(textureLod(uPrevHistMeta, prevUVSpec, 0.0));
+                vec4 qMeta   = reblurUnpackMeta(textureLod(uPrevHistMeta, prevLocUVSpec, 0.0));
                 vmvPrevNSpec = max(reblurSanitizeScalar(qMeta.g, 1.0), 1.0);
                 vmvPrevFast  = max(reblurSanitizeScalar(qMeta.a, currSpecLum), 0.0);
                 vmvPrevHitT  = mix(mix(abs(qH00), abs(qH10), f.x), mix(abs(qH01), abs(qH11), f.x), f.y);

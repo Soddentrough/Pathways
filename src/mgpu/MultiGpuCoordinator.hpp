@@ -44,6 +44,8 @@ struct MultiGpuFramePlan {
     bool isSampleBlendFsr3 = false;
     bool isCheckerboard = false;
     bool isUpwaysBandParallel = false;
+    bool isReblurBandParallel = false;
+    bool isBandParallel = false;
     UpwaysBandSplit upwaysBand{};
     CameraUniform uboPrim{};
     CameraUniform uboSec{};
@@ -81,6 +83,7 @@ struct MultiGpuPlanParams {
     uint32_t accumulatedSamples = 1;
     WavefrontSortMode effectiveWavefrontSortMode = WavefrontSortMode::None;
     bool envNeeEnabled = false;
+    ReblurDenoiserPipeline::CameraMatrices reblurCameraMatrices{};
 };
 
 class MultiGpuCoordinator {

@@ -162,6 +162,12 @@ Pathways provides unlinked multi-GPU scaling across dual discrete GPUs (e.g. 2x 
 ### 4.3 Fine-Grained 2D Checkerboard Tiling
 Screen space is subdivided into $64\times 64$ alternating tiles (2,040 tiles at 4K). Dual GPUs execute balanced spatial and shading workloads across alternating tiles, scaling framerates by **$1.72\times$ to $1.93\times$** over single-GPU performance.
 
+### 4.4 Horizontal Band-Parallel Multi-GPU (Upways & ReBLUR v2)
+When `--mgpu` runs with **Upways** (4.0 / 5.0) or **ReBLUR v2**, the coordinator switches from checkerboard tiling to **Horizontal Band-Parallel** execution across GPU 0 (top band) and GPU 1 (bottom band) with a shared-border halo overlap (default `24` LR rows for Upways, `16` rows for ReBLUR v2) and dynamic load balancing (`topFraction`):
+- Both GPUs execute Wavefront RT and full spatiotemporal denoising concurrently over their respective bands without cross-GPU tile seams.
+- GPU 1 performs a **fused `RGB9E5` pack** (`4 B/px`) directly inside the final resolve shader (`upways_v5_affinity.comp` / `upways_v5_resolve.comp` / `reblur_atrous_resolve.comp`), transferring ~16.6 MB/frame at 4K over P2P DMA-BUF or pinned host memory (10× less PCIe traffic than raw 41 B/px compact G-buffers).
+- GPU 0 performs a **fused tonemap stitch** directly inside `tonemap_aces.comp`, eliminating standalone pack and stitch dispatches.
+
 ---
 
 ## 5. Denoising, Super-Resolution & FidelityFX SDK Integration
@@ -172,11 +178,11 @@ Pathways exposes a clean, lazily-allocated reconstruction lineup (`0 MB` idle VR
    - Unbiased progressive accumulation (`accum_running_avg.comp` / `accum_tonemap_fused.comp`) in `RGBA16F`, `RGBA32F`, or `R11G11B10_UFLOAT` (with exact bitwise stochastic rounding).
 2. **AMD FidelityFX Super Resolution 3.1.6 (`--upscaler fsr3` / `--scaler fsr3 <preset>`, `src/rt/Fsr3Upscaler.cpp`)**:
    - Compiled natively from the open-source C++ & SPIR-V AMD FidelityFX SDK v2.4.0 Vulkan backend (`libamd_fidelityfx_upscaler_vk.so`).
-3. **E-SVGF Spatio-Temporal Wavelet Denoiser (`--denoiser svgf`, `src/rt/DenoiserPipeline.cpp`)**:
-   - In-house variance-guided spatio-temporal À-Trous filter (`denoise_fused_temporal.comp` $\to$ `denoise_atrous_step1.comp` $\to$ `denoise_atrous_coarse_remodulate.comp`) over demodulated diffuse and specular streams.
-4. **Upways 3.0 Neural Spatiotemporal Reconstructor & Continuous Subpixel Upscaler (`--denoiser upways` / `--upscaler upways`, `src/rt/UpwaysPipeline.cpp`, In Development)**:
-   - 3-pass co-designed diffuse + metallic-Fresnel specular demodulation (`upways_temporal.comp`), 6-stage 3-scale RDNA 4 FP8 E4M3 Wave32 WMMA spatiotemporal backbone (`upways_neural_guide.comp`), and continuous subpixel ray-locus gather + Catmull-Rom resolve (`upways_upscale_resolve.comp`, `71,606` parameters = `87,232 B` FP8+FP32 weights). See [`docs/UPWAYS_INTEGRATION.md`](UPWAYS_INTEGRATION.md).
-5. **Native Vulkan Provider Stub Slots (`src/rt/FfxSdkRuntime.cpp`)**:
+3. **ReBLUR v2 Real-Time Spatio-Temporal Denoiser (`--denoiser reblur`, `src/rt/ReblurDenoiserPipeline.cpp`)**:
+   - 3-dispatch compact `41 B/px` zero-smear denoiser (`reblur_temporal.comp` $\to$ `reblur_history_fix.comp` $\to$ `reblur_atrous_resolve.comp`) operating over demodulated diffuse and specular streams with dedicated `uMlSkipCompact` bypass (keeping emissives and photon-mapped caustics razor-sharp) and native Horizontal Band-Parallel mGPU scaling.
+4. **Upways 4.0 & 5.0 Pure-ML Neural Reconstructor & Upscaler (`--denoiser upways` / `--upscaler upways` / `--scaler upways <preset>`, `src/rt/UpwaysPipeline.cpp` / `src/rt/UpwaysV5Engine.cpp`)**:
+   - Wave32 `VK_KHR_cooperative_matrix` WMMA neural denoiser and super-resolver (`17,392` params in Upways 4.0; `158,400` params in Upways 5.0 Pure-ML) supporting `FP8` / `INT8` / `FP16` WMMA tiers, crisp unjittered 1× zero-smear denoising, continuous DRS super-resolution, and Horizontal Band-Parallel mGPU. See [`docs/UPWAYS_INTEGRATION.md`](UPWAYS_INTEGRATION.md).
+5. **Native Vulkan FFX Stubs (`src/rt/FfxSdkRuntime.cpp` / `src/rt/DenoiserPipeline.cpp`)**:
    - Clean `dlopen`/`LoadLibrary` stub slots are retained for **AMD FSR 4.1.2 ML**, **FSR Ray Regeneration 1.2.1**, and **FSR Radiance Caching 0.9.0**. Because AMD FidelityFX SDK v2.4.0 currently ships FSR 4, Ray Regeneration, and Radiance Caching exclusively as closed-source Windows DirectX 12 / prebuilt DLLs with no official Linux Vulkan provider, these slots honestly report unavailable/stub status on Linux Vulkan until native Vulkan providers ship.
 
 ## 6. Reservoir Spatiotemporal Importance Sampling (ReSTIR PT)

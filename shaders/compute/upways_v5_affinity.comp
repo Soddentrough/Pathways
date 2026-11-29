@@ -262,7 +262,7 @@ void readCompactDemodFoldedEx(
     remodDiffLum = min(upwaysLuma(aDiffEff * rawDiff), 65000.0);
     remodSpecLum = min(upwaysLuma(aSpecEff * rawSpec), 65000.0);
     isEmissive   = isSky
-                || (upwaysLuma(skipEff) > 1e-3)
+                || (matClass > 0.85)
                 || (dot(aDiffEff, aDiffEff) <= 1e-5 && dot(aSpecEff, aSpecEff) <= 1e-5);
 }
 

@@ -644,15 +644,10 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
         if (resetHistory) {
             camera->resetPrevViewProj();
         }
-        const bool upwaysV5Standalone1x =
-            !isSuperRes &&
-            !coupledWithExternalUpscaler &&
-            !config.upways_heuristic_fallback &&
-            (m_upwaysPipeline->getVersion() == UpwaysRuntimeVersion::V5);
-        const bool enableJitter = isSuperRes || coupledWithExternalUpscaler || upwaysV5Standalone1x;
+        const bool enableJitter = isSuperRes || coupledWithExternalUpscaler;
         const uint32_t jitterSeqLen = coupledWithExternalUpscaler
             ? getFsrJitterPhaseCount(fullInW, config.width)
-            : (upwaysV5Standalone1x ? 16u : 32u);
+            : 32u;
         CameraUniform ubo = camera->getUniformData(
             frameIndex, 1, config.max_bounces, 0,
             enableJitter, fullInW, fullInH, 0, false, jitterSeqLen

@@ -20,6 +20,15 @@ namespace pathways {
 
 class PostProcessPipeline;
 
+struct ReblurBandParams {
+    uint32_t bandY0 = 0;        // Full-frame Y offset of band row 0 (0 in full-frame mode)
+    uint32_t fullHeight = 0;    // Full-frame height (0 -> defaults to m_height)
+    uint32_t keepYStart = 0;    // Band-local first row to pack into RGB9E5 BandPackOut
+    uint32_t keepYEnd = 0;      // Band-local exclusive end row to pack (0 = disabled)
+    bool     fusedBandPack = false;
+    uint32_t bandPackSlot = 0;  // Double-buffered pack slot (0 or 1)
+};
+
 /**
  * ReBLUR v2 Compact 3-Dispatch Zero-Smear Analytical Spatiotemporal Denoiser:
  *   Dispatch 1: reblur_temporal.comp       -> fused compact 41 B/px ML unpack + preblur (demod, AREA_3X3 HitT,
@@ -69,6 +78,8 @@ public:
     static_assert(offsetof(CameraUboData, currJitterUv) == 192, "currJitterUv offset mismatch");
     static_assert(offsetof(CameraUboData, tanHalfFovY) == 208, "tanHalfFovY offset mismatch");
 
+    using ReblurBandParams = pathways::ReblurBandParams;
+
     struct TemporalPushConstants {
         uint32_t width;
         uint32_t height;
@@ -76,16 +87,16 @@ public:
         uint32_t upscalerCoupled;
         float maxDiffHistory;
         float maxSpecHistory;
-        float pad0;
-        float pad1;
+        uint32_t bandY0;
+        uint32_t fullHeight;
     };
     static_assert(sizeof(TemporalPushConstants) == 32, "TemporalPushConstants must be 32 bytes");
 
     struct HistoryFixPushConstants {
         uint32_t width;
         uint32_t height;
-        uint32_t pad0;
-        uint32_t pad1;
+        uint32_t bandY0;
+        uint32_t fullHeight;
     };
     static_assert(sizeof(HistoryFixPushConstants) == 16, "HistoryFixPushConstants must be 16 bytes");
 
@@ -98,8 +109,12 @@ public:
         float phiPlaneDepth;
         float phiLumDiff;
         float phiLumSpec;
+        uint32_t bandY0;
+        uint32_t fullHeight;
+        uint32_t keepYStart;
+        uint32_t keepYEnd;
     };
-    static_assert(sizeof(AtrousPushConstants) == 32, "AtrousPushConstants must be 32 bytes");
+    static_assert(sizeof(AtrousPushConstants) == 48, "AtrousPushConstants must be 48 bytes");
 
     using ShaderLoader = std::function<std::vector<char>(const std::string&)>;
 
@@ -117,8 +132,10 @@ public:
     ReblurDenoiserPipeline(const ReblurDenoiserPipeline&) = delete;
     ReblurDenoiserPipeline& operator=(const ReblurDenoiserPipeline&) = delete;
 
-    void resize(uint32_t width, uint32_t height, AccumFormat accumFormat, VkCommandBuffer cmd = VK_NULL_HANDLE);
+    void resize(uint32_t width, uint32_t height, AccumFormat accumFormat, VkCommandBuffer cmd = VK_NULL_HANDLE, uint32_t outputFullHeight = 0);
+    void setBandPackTargets(VkBuffer slot0Buf, VkDeviceSize slot0Size, VkBuffer slot1Buf = VK_NULL_HANDLE, VkDeviceSize slot1Size = 0);
     void initTonemapDescriptors(PostProcessPipeline* postProcess, Image* outputImage);
+    void updateTonemapBandDescriptor(uint32_t frameSlot, PostProcessPipeline* postProcess, Image* outputImage, VkBuffer stitchBuffer, VkDeviceSize stitchSize);
     void invalidateDescriptors();
 
     void recordDenoise(
@@ -131,13 +148,16 @@ public:
         Image* mlDiffHitDist,     // R8_UNORM
         Image* mlSpecVmv,         // RG32UI
         Image* mlSkipCompact,     // R32UI
-        const CameraMatrices& cameraMatrices
+        const CameraMatrices& cameraMatrices,
+        const ReblurBandParams& band = {}
     );
 
     void collectQueryResults();
     [[nodiscard]] const std::array<double, NUM_PASSES>& getPassTimingsMs() const { return m_lastPassTimingsMs; }
     [[nodiscard]] Image* getDenoisedImage() const { return m_denoisedImage.get(); }
-    [[nodiscard]] VkDescriptorSet getTonemapDescSet() const { return m_tonemapDescSet; }
+    [[nodiscard]] VkDescriptorSet getTonemapDescSet(uint32_t frameSlot = 0) const {
+        return m_tonemapDescSets[frameSlot % MAX_FRAMES_IN_FLIGHT];
+    }
     [[nodiscard]] bool isInitialized() const {
         return m_denoisedImage != nullptr &&
                m_temporalPipeline != VK_NULL_HANDLE &&
@@ -146,6 +166,7 @@ public:
     }
     [[nodiscard]] uint32_t getWidth() const { return m_width; }
     [[nodiscard]] uint32_t getHeight() const { return m_height; }
+    [[nodiscard]] uint32_t getOutputFullHeight() const { return m_outputFullHeight; }
 
 private:
     static constexpr uint32_t NUM_DESC_VARIANTS = MAX_FRAMES_IN_FLIGHT * 2; // frameSlot * 2 + historyParity
@@ -171,6 +192,7 @@ private:
 
     uint32_t m_width = 0;
     uint32_t m_height = 0;
+    uint32_t m_outputFullHeight = 0;
     AccumFormat m_accumFormat = AccumFormat::RGBA16_SFLOAT;
 
     bool m_historyValid = false;
@@ -186,8 +208,17 @@ private:
 
     std::array<VkDescriptorSet, NUM_DESC_VARIANTS> m_temporalDescSets{};
     std::array<VkDescriptorSet, NUM_DESC_VARIANTS> m_historyFixDescSets{};
-    std::array<VkDescriptorSet, NUM_DESC_VARIANTS> m_atrousResolveDescSets{};
-    VkDescriptorSet m_tonemapDescSet = VK_NULL_HANDLE;
+    std::array<std::array<VkDescriptorSet, 2>, NUM_DESC_VARIANTS> m_atrousResolveDescSets{};
+    std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> m_tonemapDescSets{};
+    std::array<VkImageView, MAX_FRAMES_IN_FLIGHT> m_tonemapBoundInView{};
+    std::array<VkImageView, MAX_FRAMES_IN_FLIGHT> m_tonemapBoundOutView{};
+    std::array<VkBuffer, MAX_FRAMES_IN_FLIGHT> m_tonemapBoundStitchBuf{};
+    std::array<VkDeviceSize, MAX_FRAMES_IN_FLIGHT> m_tonemapBoundStitchSize{};
+
+    // Fused RGB9E5 BandPackOut SSBO targets (binding 8 of reblur_atrous_resolve.comp)
+    std::unique_ptr<Buffer> m_dummyBandPackBuffer;
+    std::array<VkBuffer, 2> m_bandPackBuf = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    std::array<VkDeviceSize, 2> m_bandPackSize = { 0, 0 };
 
     VkPipelineLayout m_temporalPipelineLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_historyFixPipelineLayout = VK_NULL_HANDLE;

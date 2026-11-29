@@ -54,6 +54,30 @@ bool isUpwaysBandParallelConfig(const Config& cfg, MultiGpuMode mode) {
            (renderH > 128u);
 }
 
+bool isReblurBandParallelConfig(const Config& cfg, MultiGpuMode mode) {
+    const bool isUpwaysActive = (cfg.denoiser_mode == DenoiserMode::Upways ||
+                                 cfg.upscaler_mode == UpscalerMode::Upways ||
+                                 cfg.upways_superres);
+    const bool isReblurActive = (cfg.denoiser_mode == DenoiserMode::Reblur);
+    MultiGpuMode effMode = (cfg.mgpu_mode != MultiGpuMode::Off) ? cfg.mgpu_mode : mode;
+    if (effMode == MultiGpuMode::Auto) {
+        effMode = (cfg.spp > 1) ? MultiGpuMode::SampleParallel : MultiGpuMode::CheckerboardTile;
+    }
+    const uint32_t renderH = (cfg.upscaler_mode != UpscalerMode::None && cfg.render_scale < 1.0f)
+        ? cfg.getRenderHeight() : cfg.height;
+    return (effMode == MultiGpuMode::CheckerboardTile) &&
+           isReblurActive &&
+           !isUpwaysActive &&
+           isUpwaysCompactLiveConfig(cfg) &&
+           (cfg.upscaler_mode != UpscalerMode::FSR) &&
+           !cfg.enable_caustics &&
+           (renderH > 128u);
+}
+
+bool isAnyBandParallelConfig(const Config& cfg, MultiGpuMode mode) {
+    return isUpwaysBandParallelConfig(cfg, mode) || isReblurBandParallelConfig(cfg, mode);
+}
+
 } // namespace
 
 static inline void closeFileDescriptor(int fd) {
@@ -451,6 +475,7 @@ GpuDeviceNode::~GpuDeviceNode() {
     vkDeviceWaitIdle(device);
 
     upwaysPipeline.reset();
+    reblurDenoiser.reset();
     mlIrradianceImage.reset();
     mlPrimaryGuideImage.reset();
     mlSurfaceMvImage.reset();
@@ -715,6 +740,10 @@ void MultiGpuManager::destroySharedP2PBuffer() {
                         }
                         d->upwaysBoundPackBuf.fill(VK_NULL_HANDLE);
                         d->upwaysBoundPackSize = 0;
+                        if (d->reblurDenoiser) {
+                            d->reblurDenoiser->setBandPackTargets(VK_NULL_HANDLE, 0);
+                        }
+                        d->resetReblurBindingCache();
                     }
                 }
             }
@@ -986,6 +1015,10 @@ void MultiGpuManager::destroySharedHostBuffer() {
                         }
                         d->upwaysBoundPackBuf.fill(VK_NULL_HANDLE);
                         d->upwaysBoundPackSize = 0;
+                        if (d->reblurDenoiser) {
+                            d->reblurDenoiser->setBandPackTargets(VK_NULL_HANDLE, 0);
+                        }
+                        d->resetReblurBindingCache();
                     }
                 }
             }
@@ -1316,14 +1349,21 @@ VkDeviceSize MultiGpuManager::calculateSharedBufferSize(uint32_t width, uint32_t
     const bool isUpwaysActive = (m_config.denoiser_mode == DenoiserMode::Upways ||
                                  m_config.upscaler_mode == UpscalerMode::Upways ||
                                  m_config.upways_superres);
+    const bool isReblurActive = (m_config.denoiser_mode == DenoiserMode::Reblur) && !isUpwaysActive;
     const bool compactLive = isUpwaysCompactLiveConfig(m_config);
-    const bool bandParallelCapable = isUpwaysActive && compactLive && (m_config.upscaler_mode != UpscalerMode::FSR) && (renderH > 128u);
-    const uint32_t haloLr = (m_config.upways_band_halo > 0u)
-        ? std::clamp((m_config.upways_band_halo + 2u) & ~3u, 8u, 64u)
-        : UPWAYS_DEFAULT_BAND_HALO_LR;
-    const UpwaysBandSplit maxBotSplit = computeUpwaysBandSplit(renderH, height, haloLr, 0.25f);
-    const VkDeviceSize bandBytes = align64k(static_cast<VkDeviceSize>(width) * (height - maxBotSplit.splitHrY) * 4ull);
-    const VkDeviceSize bandMinBytes = std::max(bandBytes, align64k(static_cast<VkDeviceSize>(width) * ((height * 3u + 3u) / 4u) * 4ull));
+    const bool upwaysBandCapable = isUpwaysActive && compactLive && (m_config.upscaler_mode != UpscalerMode::FSR) && (renderH > 128u);
+    const bool reblurBandCapable = isReblurActive && compactLive && (m_config.upscaler_mode != UpscalerMode::FSR) && !m_config.enable_caustics && (renderH > 128u);
+    const bool bandParallelCapable = upwaysBandCapable || reblurBandCapable;
+    const uint32_t haloLr = reblurBandCapable
+        ? REBLUR_DEFAULT_BAND_HALO_LR
+        : ((m_config.upways_band_halo > 0u)
+            ? std::clamp((m_config.upways_band_halo + 2u) & ~3u, 8u, 64u)
+            : UPWAYS_DEFAULT_BAND_HALO_LR);
+    const uint32_t bandOutW = reblurBandCapable ? renderW : width;
+    const uint32_t bandOutH = reblurBandCapable ? renderH : height;
+    const UpwaysBandSplit maxBotSplit = computeUpwaysBandSplit(renderH, bandOutH, haloLr, 0.25f);
+    const VkDeviceSize bandBytes = align64k(static_cast<VkDeviceSize>(bandOutW) * (bandOutH - maxBotSplit.splitHrY) * 4ull);
+    const VkDeviceSize bandMinBytes = std::max(bandBytes, align64k(static_cast<VkDeviceSize>(bandOutW) * ((bandOutH * 3u + 3u) / 4u) * 4ull));
 
     VkDeviceSize cbTotalSize = 0;
     if (bandParallelCapable) {
@@ -1589,7 +1629,7 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
         initEffectiveMode = (config.spp > 1) ? MultiGpuMode::SampleParallel : MultiGpuMode::CheckerboardTile;
     }
     bool initIsCheckerboard = (initEffectiveMode == MultiGpuMode::CheckerboardTile || initEffectiveMode == MultiGpuMode::Off);
-    bool initIsBandParallel = isUpwaysBandParallelConfig(config, m_mode);
+    bool initIsBandParallel = isAnyBandParallelConfig(config, m_mode);
     uint32_t secWidth = (initIsCheckerboard && !initIsBandParallel) ? (initMaxTilesPerGpuX * initTileSize) : std::max(initRenderW, initMaxTilesPerGpuX * initTileSize);
     uint32_t secHeight = initRenderH;
     VkFormat accumFormat = (config.accum_format == AccumFormat::RGBA16_SFLOAT) ? VK_FORMAT_R16G16B16A16_SFLOAT :
@@ -2068,6 +2108,8 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
             secNode->mlSkipCompactImage.reset();
             secNode->upwaysPipeline.reset();
             secNode->resetUpwaysBindingCache();
+            secNode->reblurDenoiser.reset();
+            secNode->resetReblurBindingCache();
             syncNrcAndWavefront();
         }
         return;
@@ -2116,6 +2158,9 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
                 secDevice, secAlloc, secW, secH, VK_FORMAT_R32_UINT, compactUsage
             );
             secNode->resetUpwaysBindingCache();
+            if (secNode->reblurDenoiser) {
+                secNode->reblurDenoiser->invalidateDescriptors();
+            }
 
             VkCommandBufferAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
             allocInfo.commandPool = secNode->commandPool;
@@ -2185,6 +2230,8 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
     secNode->mlSkipCompactImage.reset();
     secNode->upwaysPipeline.reset();
     secNode->resetUpwaysBindingCache();
+    secNode->reblurDenoiser.reset();
+    secNode->resetReblurBindingCache();
     constexpr VkImageUsageFlags mlUsage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -2710,7 +2757,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
     uint32_t dispatchWidth = packet.tileWidth;
     uint32_t dispatchHeight = packet.tileHeight;
 
-    if (packet.isUpwaysBandParallel) {
+    if (packet.isBandParallel) {
         dispatchWidth = packet.renderWidth;
         dispatchHeight = packet.upwaysBand.botLrH;
     } else if (packet.tileOffsetY == 0u) {
@@ -2733,7 +2780,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
     node->currentFrameIndex = packet.frameIndex;
     node->currentCameraMoved = packet.cameraMoved;
     node->currentFullScreenWidth = packet.tileWidth;
-    node->currentCbTileSize = (!packet.isUpwaysBandParallel && packet.tileOffsetX == 2u && packet.tileOffsetY > 0u) ? packet.tileOffsetY : 0u;
+    node->currentCbTileSize = (!packet.isBandParallel && packet.tileOffsetX == 2u && packet.tileOffsetY > 0u) ? packet.tileOffsetY : 0u;
     node->currentNumLights = packet.numLights;
 
     bool needNormals = (needMl ||
@@ -3076,6 +3123,116 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
 
         VkDependencyInfo packFlushDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
         packFlushDep.memoryBarrierCount = 1;
+        packFlushDep.pMemoryBarriers = &packFlushBarrier;
+        vkCmdPipelineBarrier2(cmd, &packFlushDep);
+
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, node->queryPools[slot], 3);
+    } else if (packet.isReblurBandParallel && needCompactMl) {
+        const VkFormat expectedReblurOutFmt = (m_config.accum_format == AccumFormat::RGBA32_SFLOAT)
+            ? VK_FORMAT_R32G32B32A32_SFLOAT
+            : VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (!node->reblurDenoiser) {
+            node->reblurDenoiser = std::make_unique<ReblurDenoiserPipeline>(
+                device,
+                node->context->getPhysicalDevice(),
+                node->context->getAllocator(),
+                queue,
+                [this](const std::string& name) { return loadShaderSPIRV(name); },
+                node->context->hasSubgroupSizeControl(),
+                node->context->getPipelineCache()
+            );
+            node->context->savePipelineCache();
+            node->reblurDenoiser->resize(
+                packet.renderWidth,
+                packet.upwaysBand.botLrH,
+                m_config.accum_format,
+                VK_NULL_HANDLE,
+                packet.upwaysBand.botLrH
+            );
+            node->resetReblurBindingCache();
+        } else if (node->reblurDenoiser->getWidth() != packet.renderWidth ||
+                   node->reblurDenoiser->getHeight() != packet.upwaysBand.botLrH ||
+                   node->reblurDenoiser->getOutputFullHeight() != packet.upwaysBand.botLrH ||
+                   !node->reblurDenoiser->getDenoisedImage() ||
+                   node->reblurDenoiser->getDenoisedImage()->getFormat() != expectedReblurOutFmt) {
+            vkDeviceWaitIdle(device);
+            node->reblurDenoiser->resize(
+                packet.renderWidth,
+                packet.upwaysBand.botLrH,
+                m_config.accum_format,
+                VK_NULL_HANDLE,
+                packet.upwaysBand.botLrH
+            );
+            node->resetReblurBindingCache();
+        }
+
+        const uint32_t sharedSlot = m_config.double_buffered_shared_mem ? slot : 0u;
+        auto resolveSecBuf = [&](uint32_t sIdx) -> VkBuffer {
+            return (m_transferMode == InterGpuTransferMode::P2P_Direct_BAR)
+                ? m_p2pBufferSecondary[sIdx]
+                : m_sharedBufferSecondary[sIdx];
+        };
+        VkBuffer secBuf0 = resolveSecBuf(0u);
+        VkBuffer secBuf1 = m_config.double_buffered_shared_mem ? resolveSecBuf(1u) : secBuf0;
+        if (secBuf1 == VK_NULL_HANDLE) {
+            secBuf1 = secBuf0;
+        }
+        if (node->reblurBoundPackBuf[0] != secBuf0 ||
+            node->reblurBoundPackBuf[1] != secBuf1 ||
+            node->reblurBoundPackSize != m_sharedBufferSize) {
+            node->reblurDenoiser->setBandPackTargets(secBuf0, m_sharedBufferSize, secBuf1, m_sharedBufferSize);
+            node->reblurBoundPackBuf[0] = secBuf0;
+            node->reblurBoundPackBuf[1] = secBuf1;
+            node->reblurBoundPackSize = m_sharedBufferSize;
+        }
+
+        // Sync Wavefront/NRC compact image writes before secondary ReBLUR v2 compute
+        VkMemoryBarrier2 rtToReblurBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        rtToReblurBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        rtToReblurBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        rtToReblurBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        rtToReblurBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        VkDependencyInfo rtToReblurDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        rtToReblurDep.memoryBarrierCount = 1u;
+        rtToReblurDep.pMemoryBarriers = &rtToReblurBarrier;
+        vkCmdPipelineBarrier2(cmd, &rtToReblurDep);
+
+        ReblurDenoiserPipeline::ReblurBandParams botBand{};
+        botBand.bandY0 = packet.upwaysBand.botLrY0;
+        botBand.fullHeight = packet.upwaysBand.fullLrH;
+        botBand.keepYStart = packet.upwaysBand.splitLrY - packet.upwaysBand.botLrY0;
+        botBand.keepYEnd = packet.upwaysBand.botLrH;
+        botBand.fusedBandPack = true;
+        botBand.bandPackSlot = sharedSlot;
+
+        node->reblurDenoiser->recordDenoise(
+            cmd,
+            slot,
+            packet.upwaysResetHistory,
+            node->mlIrradianceImage.get(),
+            node->mlPrimaryGuideImage.get(),
+            node->mlSurfaceMvImage.get(),
+            node->mlDiffHitDistImage.get(),
+            node->mlSpecVmvImage.get(),
+            node->mlSkipCompactImage.get(),
+            packet.reblurCameraMatrices,
+            botBand
+        );
+
+        // Timestamp 1: Bottom-Band RT + Bottom-Band ReBLUR v2 (with Fused RGB9E5 Pack) End
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, node->queryPools[slot], 1);
+
+        // Timestamp 2..3: Cross-GPU visibility flush for fused RGB9E5 buffer (0 standalone pack dispatch)
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, node->queryPools[slot], 2);
+
+        VkMemoryBarrier2 packFlushBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        packFlushBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        packFlushBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        packFlushBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+        packFlushBarrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+
+        VkDependencyInfo packFlushDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        packFlushDep.memoryBarrierCount = 1u;
         packFlushDep.pMemoryBarriers = &packFlushBarrier;
         vkCmdPipelineBarrier2(cmd, &packFlushDep);
 
@@ -3639,7 +3796,9 @@ void MultiGpuManager::launchSecondaryWork(const CameraUniform& cameraUniform,
                                          bool isUpwaysBandParallel,
                                          UpwaysBandSplit upwaysBand,
                                          bool upwaysResetHistory,
-                                         float upwaysExposureScale) {
+                                         float upwaysExposureScale,
+                                         bool isReblurBandParallel,
+                                         const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices) {
     if (!m_active || m_devices.empty()) return;
 
     {
@@ -3678,9 +3837,12 @@ void MultiGpuManager::launchSecondaryWork(const CameraUniform& cameraUniform,
         m_pendingWork.totalSamples = totalSamples;
         m_pendingWork.sortMode = sortMode;
         m_pendingWork.isUpwaysBandParallel = isUpwaysBandParallel;
+        m_pendingWork.isReblurBandParallel = isReblurBandParallel;
+        m_pendingWork.isBandParallel = isUpwaysBandParallel || isReblurBandParallel;
         m_pendingWork.upwaysBand = upwaysBand;
         m_pendingWork.upwaysResetHistory = upwaysResetHistory;
         m_pendingWork.upwaysExposureScale = upwaysExposureScale;
+        m_pendingWork.reblurCameraMatrices = reblurCameraMatrices;
         m_pendingWork.timelineValue = ++m_currentTimelineValue;
         m_pendingWork.valid = true;
         uint32_t slot = bufferSlot % GpuDeviceNode::NUM_IN_FLIGHT;
@@ -3754,7 +3916,7 @@ void MultiGpuManager::resize(uint32_t width, uint32_t height) {
             effectiveMode = (m_config.spp > 1) ? MultiGpuMode::SampleParallel : MultiGpuMode::CheckerboardTile;
         }
         bool isCheckerboard = (effectiveMode == MultiGpuMode::CheckerboardTile || effectiveMode == MultiGpuMode::Off);
-        bool isBandParallel = isUpwaysBandParallelConfig(m_config, m_mode);
+        bool isBandParallel = isAnyBandParallelConfig(m_config, m_mode);
         uint32_t secWidth = (isCheckerboard && !isBandParallel) ? (maxTilesPerGpuX * tileSize) : std::max(renderW, maxTilesPerGpuX * tileSize);
         uint32_t secHeight = renderH;
         for (uint32_t i = 0; i < GpuDeviceNode::NUM_IN_FLIGHT; ++i) {
@@ -3880,6 +4042,13 @@ void MultiGpuManager::resize(uint32_t width, uint32_t height) {
             node->mlSpecVmvImage.reset();
             node->mlSkipCompactImage.reset();
             node->resetUpwaysBindingCache();
+            if (node->reblurDenoiser) {
+                node->reblurDenoiser->invalidateDescriptors();
+            }
+        }
+        if (node->reblurDenoiser && !isReblurBandParallelConfig(m_config, m_mode)) {
+            node->reblurDenoiser.reset();
+            node->resetReblurBindingCache();
         }
 
         for (uint32_t slot = 0; slot < GpuDeviceNode::NUM_IN_FLIGHT; ++slot) {
@@ -3949,6 +4118,7 @@ void MultiGpuManager::setConfig(const Config& config) {
                                (config.denoiser_mode != m_config.denoiser_mode) ||
                                (config.upways_superres != m_config.upways_superres) ||
                                (config.capture_training_data_dir != m_config.capture_training_data_dir) ||
+                               (config.enable_caustics != m_config.enable_caustics) ||
                                (config.mgpu_mode != m_config.mgpu_mode) ||
                                (config.tile_size != m_config.tile_size) ||
                                (config.spp != m_config.spp && m_mode == MultiGpuMode::Auto);
@@ -3968,7 +4138,7 @@ void MultiGpuManager::setConfig(const Config& config) {
                 effectiveMode = (m_config.spp > 1) ? MultiGpuMode::SampleParallel : MultiGpuMode::CheckerboardTile;
             }
             bool isCheckerboard = (effectiveMode == MultiGpuMode::CheckerboardTile || effectiveMode == MultiGpuMode::Off);
-            bool isBandParallel = isUpwaysBandParallelConfig(m_config, m_mode);
+            bool isBandParallel = isAnyBandParallelConfig(m_config, m_mode);
             uint32_t secWidth = (isCheckerboard && !isBandParallel) ? (maxTilesPerGpuX * tileSize) : std::max(renderW, maxTilesPerGpuX * tileSize);
             uint32_t secHeight = renderH;
             if (formatChanged ||

@@ -429,6 +429,176 @@ int main() {
         std::cout << "  -> Dynamic Band-Parallel load balancer EMA/deadband/hysteresis/cooldown verified." << std::endl;
     }
 
+    // -------------------------------------------------------------------------
+    // 5. ReBLUR v2 Band-Parallel Activation Gate & 16-Row Halo Split Geometry
+    // -------------------------------------------------------------------------
+    std::cout << "[TEST 5] ReBLUR v2 Band-Parallel Activation Gate & Split Geometry..." << std::endl;
+    {
+        auto makePlan = [](Config& cfg, uint32_t renderW, uint32_t renderH, uint32_t activeSpp = 1u) {
+            MultiGpuCoordinator coord;
+            CameraUniform ubo{};
+            MultiGpuPlanParams params{
+                cfg,
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                ubo,
+                0u, 0u, activeSpp, 4u, 0.0f, 0u,
+                false, false, false, false, true,
+                renderW, renderH
+            };
+            uint32_t accumSamples = 1u;
+            bool accumReset = false;
+            return coord.planAndLaunchSecondary(params, accumSamples, accumReset);
+        };
+
+        // 5a. Compact ReBLUR v2 in CheckerboardTile (or Auto @ 1 spp) -> Band-Parallel ACTIVE
+        {
+            Config cfg;
+            cfg.width = 3840u;
+            cfg.height = 2160u;
+            cfg.spp = 1u;
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            cfg.upscaler_mode = UpscalerMode::None;
+            cfg.enable_caustics = false;
+            cfg.capture_training_data_dir.clear();
+
+            MultiGpuFramePlan plan = makePlan(cfg, 3840u, 2160u, 1u);
+            check_true(plan.isReblurBandParallel, "Compact ReBLUR v2 in CheckerboardTile must enable isReblurBandParallel");
+            check_true(!plan.isUpwaysBandParallel, "ReBLUR Band-Parallel must not set isUpwaysBandParallel");
+            check_true(plan.isBandParallel, "ReBLUR Band-Parallel must set unified isBandParallel");
+            check_true(plan.tileOffsetX_prim == 3u && plan.tileOffsetY_prim == 0u,
+                       "Primary GPU must use Band-Parallel Wavefront mode (tileOffsetX == 3, bandY0 == 0)");
+            check_true(plan.tileOffsetX_sec == 3u && plan.tileOffsetY_sec == plan.upwaysBand.botLrY0,
+                       "Secondary GPU must use Band-Parallel Wavefront mode (tileOffsetX == 3, bandY0 == botLrY0)");
+            check_true(plan.dispatchWidth == 3840u && plan.dispatchHeight == plan.upwaysBand.topLrH,
+                       "Primary dispatch covers full width x topLrH");
+            check_true(plan.upwaysBand.haloLr == REBLUR_DEFAULT_BAND_HALO_LR && plan.upwaysBand.haloLr == 16u,
+                       "ReBLUR Band-Parallel must use 16-row halo");
+            check_true(plan.upwaysBand.fullLrH == 2160u && plan.upwaysBand.fullHrH == 2160u,
+                       "ReBLUR Band-Parallel operates at 1:1 full render resolution");
+            check_true(plan.upwaysBand.splitLrY == plan.upwaysBand.splitHrY,
+                       "ReBLUR Band-Parallel splitLrY must equal splitHrY");
+            check_true(plan.upwaysBand.topLrH == plan.upwaysBand.splitLrY + 16u,
+                       "GPU 0 top band height must equal splitLrY + 16-row halo");
+            check_true(plan.upwaysBand.botLrY0 == plan.upwaysBand.splitLrY - 16u,
+                       "GPU 1 bottom band start must equal splitLrY - 16-row halo");
+            check_true(plan.upwaysBand.botLrY0 + plan.upwaysBand.botLrH == 2160u,
+                       "GPU 1 bottom band must reach bottom of frame exactly");
+            const uint32_t gpu0OwnedRows = plan.upwaysBand.splitLrY;
+            const uint32_t gpu1KeepStart = plan.upwaysBand.splitLrY - plan.upwaysBand.botLrY0;
+            const uint32_t gpu1OwnedRows = plan.upwaysBand.botLrH - gpu1KeepStart;
+            check_true(gpu1KeepStart == 16u, "GPU 1 keepYStart skips exactly the 16-row top halo");
+            check_true(gpu0OwnedRows + gpu1OwnedRows == 2160u,
+                       "GPU 0 + GPU 1 owned rows must cover the full frame with zero gaps or overlap");
+            const size_t expectedPackBytes = static_cast<size_t>(3840u) * gpu1OwnedRows * 4ull;
+            check_true(plan.frameBytes == expectedPackBytes,
+                       "ReBLUR Band-Parallel transfer must be 4 B/px RGB9E5 for GPU 1 owned rows only");
+        }
+
+        // 5b. Gated OFF when upscaler_mode == FSR
+        {
+            Config cfg;
+            cfg.width = 3840u;
+            cfg.height = 2160u;
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            cfg.upscaler_mode = UpscalerMode::FSR;
+            MultiGpuFramePlan plan = makePlan(cfg, 1920u, 1080u, 1u);
+            check_true(!plan.isReblurBandParallel && !plan.isBandParallel,
+                       "ReBLUR Band-Parallel must be gated OFF when FSR upscaler is active");
+        }
+
+        // 5c. Gated OFF when enable_caustics == true
+        {
+            Config cfg;
+            cfg.width = 3840u;
+            cfg.height = 2160u;
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            cfg.upscaler_mode = UpscalerMode::None;
+            cfg.enable_caustics = true;
+            MultiGpuFramePlan plan = makePlan(cfg, 3840u, 2160u, 1u);
+            check_true(!plan.isReblurBandParallel && !plan.isBandParallel,
+                       "ReBLUR Band-Parallel must be gated OFF when caustics are enabled");
+        }
+
+        // 5d. Gated OFF when non-compact (training capture active)
+        {
+            Config cfg;
+            cfg.width = 3840u;
+            cfg.height = 2160u;
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            cfg.capture_training_data_dir = "tmp_cap";
+            MultiGpuFramePlan plan = makePlan(cfg, 3840u, 2160u, 1u);
+            check_true(!plan.isReblurBandParallel && !plan.isBandParallel,
+                       "ReBLUR Band-Parallel must be gated OFF in non-compact training capture mode");
+        }
+
+        // 5e. Gated OFF when renderH <= 128
+        {
+            Config cfg;
+            cfg.width = 256u;
+            cfg.height = 128u;
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            MultiGpuFramePlan plan128 = makePlan(cfg, 256u, 128u, 1u);
+            check_true(!plan128.isReblurBandParallel && !plan128.isBandParallel,
+                       "ReBLUR Band-Parallel must be gated OFF when renderH == 128");
+            cfg.height = 64u;
+            MultiGpuFramePlan plan64 = makePlan(cfg, 256u, 64u, 1u);
+            check_true(!plan64.isReblurBandParallel && !plan64.isBandParallel,
+                       "ReBLUR Band-Parallel must be gated OFF when renderH < 128");
+        }
+
+        // 5f. Gated OFF in SampleParallel mode (or Auto @ spp > 1)
+        {
+            Config cfg;
+            cfg.width = 3840u;
+            cfg.height = 2160u;
+            cfg.spp = 2u;
+            cfg.mgpu_mode = MultiGpuMode::Auto;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            MultiGpuFramePlan plan = makePlan(cfg, 3840u, 2160u, 2u);
+            check_true(!plan.isReblurBandParallel && !plan.isBandParallel,
+                       "ReBLUR Band-Parallel must be gated OFF in SampleParallel mode");
+        }
+
+        // 5g. Mutually exclusive with Upways (Upways takes precedence if upscaler_mode == Upways)
+        {
+            Config cfg;
+            cfg.width = 3840u;
+            cfg.height = 2160u;
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.denoiser_mode = DenoiserMode::Reblur;
+            cfg.upscaler_mode = UpscalerMode::Upways;
+            MultiGpuFramePlan plan = makePlan(cfg, 1920u, 1080u, 1u);
+            check_true(!plan.isReblurBandParallel && plan.isUpwaysBandParallel && plan.isBandParallel,
+                       "Upways Band-Parallel and ReBLUR Band-Parallel must be mutually exclusive");
+        }
+
+        // 5h. Band split geometry sweep (halo = 16) across resolutions & dynamic topFractions
+        const uint32_t testHeights[] = { 720u, 1080u, 1440u, 2160u };
+        const float testFracs[] = { 0.30f, 0.50f, 0.70f };
+        for (uint32_t h : testHeights) {
+            for (float frac : testFracs) {
+                const UpwaysBandSplit s = computeUpwaysBandSplit(h, h, REBLUR_DEFAULT_BAND_HALO_LR, frac);
+                check_true(s.haloLr == 16u, "ReBLUR band split halo must remain 16 rows");
+                check_true(s.splitLrY == s.splitHrY && (s.splitLrY % 16u) == 0u,
+                           "ReBLUR splitY must be 16-row aligned and identical in LR/HR");
+                check_true(s.topLrH == s.splitLrY + 16u && s.topLrH <= h,
+                           "GPU 0 band height must equal splitY + 16 halo within frame bounds");
+                check_true(s.botLrY0 == s.splitLrY - 16u && s.botLrY0 + s.botLrH == h,
+                           "GPU 1 band must start at splitY - 16 and end at frame height");
+                const uint32_t owned0 = s.splitLrY;
+                const uint32_t owned1 = s.botLrH - (s.splitLrY - s.botLrY0);
+                check_true(owned0 + owned1 == h && owned0 > 0u && owned1 > 0u,
+                           "GPU 0 + GPU 1 owned rows must partition frame height exactly");
+            }
+        }
+        std::cout << "  -> ReBLUR v2 Band-Parallel activation gate & 16-row halo split geometry verified." << std::endl;
+    }
+
     std::cout << "==========================================================" << std::endl;
     std::cout << "  ALL MULTI-GPU FRAME PACING TESTS PASSED!" << std::endl;
     std::cout << "==========================================================" << std::endl;

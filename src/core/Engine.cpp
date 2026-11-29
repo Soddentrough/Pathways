@@ -859,6 +859,7 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
     }
     m_frameTimesMs.clear();
     m_lastFrameWasUpwaysBandParallel = false;
+    m_lastFrameWasReblurBandParallel = false;
     if (m_mgpuCoordinator) {
         m_mgpuCoordinator->resetUpwaysBandBalance();
     }
@@ -1307,7 +1308,7 @@ void Engine::initPipelines() {
                     m_normalDepthImage,
                     m_camera ? m_camera->getFov() : 45.0f,
                     m_frameIndex,
-                    m_config.progressive_accumulation,
+                    m_config.progressive_accumulation && (m_config.denoiser_mode == DenoiserMode::None) && (m_config.upscaler_mode != UpscalerMode::Upways),
                     m_cameraMovedLastFrame,
                     m_sceneData.hasDielectrics,
                     m_sceneData.dielectricBoundsMin,
@@ -1885,7 +1886,7 @@ void Engine::renderFrame() {
         }
         double totalGpuMs = 0.0;
         if (m_mgpu && m_mgpu->isMultiGpuActive()) {
-            if (m_slotWasUpwaysBandParallel[m_currentFrame]) {
+            if (m_slotWasBandParallel[m_currentFrame]) {
                 totalGpuMs = m_config.double_buffered_shared_mem
                     ? std::max(gpuRtMs + gpuUpwaysMs + gpuTonemapMs, secGpuMs + secTransferMs)
                     : (std::max(gpuRtMs, secGpuMs + secTransferMs) + gpuTonemapMs + gpuUpwaysMs);
@@ -1910,15 +1911,18 @@ void Engine::renderFrame() {
         if (!completedSlotSkipped) {
             m_lastGpuRtMs = gpuRtMs;
             m_lastSecGpuMs = secGpuMs;
-            if (isMgpuActive && m_slotWasUpwaysBandParallel[m_currentFrame] && m_mgpuCoordinator) {
+            if (isMgpuActive && m_slotWasBandParallel[m_currentFrame] && m_mgpuCoordinator) {
                 const double primBandMs = m_config.double_buffered_shared_mem
                     ? (gpuRtMs + gpuUpwaysMs + gpuTonemapMs)
                     : gpuRtMs;
                 const double secBandMs = secGpuMs + secTransferMs;
+                const bool slotWasReblur = m_slotWasReblurBandParallel[m_currentFrame];
+                const uint32_t effHalo = slotWasReblur ? REBLUR_DEFAULT_BAND_HALO_LR : m_config.upways_band_halo;
+                const uint32_t fullHrH = slotWasReblur ? m_config.getRenderHeight() : m_config.height;
                 m_mgpuCoordinator->updateUpwaysBandBalance(
                     primBandMs, secBandMs,
-                    m_config.getRenderHeight(), m_config.height,
-                    m_config.upways_band_halo, m_config.upways_dynamic_band_balance
+                    m_config.getRenderHeight(), fullHrH,
+                    effHalo, m_config.upways_dynamic_band_balance
                 );
             }
 
@@ -2230,6 +2234,7 @@ void Engine::renderFrame() {
                 m_mgpuCoordinator->resetUpwaysBandBalance();
             }
             m_lastFrameWasUpwaysBandParallel = false;
+            m_lastFrameWasReblurBandParallel = false;
             m_resetAccumulation = true;
 
             VkCommandBufferBeginInfo clearBegin{};
@@ -2679,29 +2684,11 @@ void Engine::renderFrame() {
     bool fsrJitterActive = (m_config.upscaler_mode == UpscalerMode::FSR) &&
                            !(m_config.fsr_version == FsrVersion::Fsr4 && (!m_context || !m_context->supportsFsr4()));
     bool upwaysSuperResActive = m_config.isUpwaysSuperResActive();
-    const bool upwaysStandalone1x =
-        (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) &&
-        !upwaysSuperResActive &&
-        m_config.upscaler_mode != UpscalerMode::FSR &&
-        !m_config.upways_heuristic_fallback;
-    bool upwaysV5JitterActive = false;
-    if (upwaysStandalone1x) {
-        if (m_config.upways_version == UpwaysVersion::V5) {
-            upwaysV5JitterActive = true;
-        } else if (m_config.upways_version == UpwaysVersion::V4) {
-            upwaysV5JitterActive = false;
-        } else if (m_superResolution && m_superResolution->getUpwaysPipeline()) {
-            upwaysV5JitterActive = (m_superResolution->getUpwaysPipeline()->getVersion() == UpwaysRuntimeVersion::V5);
-        } else {
-            upwaysV5JitterActive =
-                (UpwaysPipeline::resolveVersion(m_config.upways_version, m_config.upways_weights_path) == UpwaysRuntimeVersion::V5);
-        }
-    }
     bool analyticalJitterActive = (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
-    bool enableJitter = !isStationaryAccum && (fsrJitterActive || upwaysSuperResActive || upwaysV5JitterActive || analyticalJitterActive);
+    bool enableJitter = !isStationaryAccum && (fsrJitterActive || upwaysSuperResActive || analyticalJitterActive);
     uint32_t jitterSeqLen = (m_config.upscaler_mode == UpscalerMode::FSR)
         ? getFsrJitterPhaseCount(renderW, m_config.width)
-        : ((analyticalJitterActive || upwaysV5JitterActive) ? 16u : 32u);
+        : (analyticalJitterActive ? 16u : 32u);
 
     if (hardReset && m_camera) {
         m_camera->resetPrevViewProj();
@@ -2757,8 +2744,21 @@ void Engine::renderFrame() {
 
     if (!isMgpu) {
         // --- Single GPU Execution Path ---
+        m_slotWasBandParallel[m_currentFrame] = false;
+        m_slotWasReblurBandParallel[m_currentFrame] = false;
         m_slotWasUpwaysBandParallel[m_currentFrame] = false;
         m_lastFrameWasUpwaysBandParallel = false;
+        m_lastFrameWasReblurBandParallel = false;
+        if (m_config.denoiser_mode == DenoiserMode::Reblur &&
+            m_config.upscaler_mode != UpscalerMode::Upways &&
+            m_reblurDenoiser &&
+            (m_reblurDenoiser->getWidth() != renderW ||
+             m_reblurDenoiser->getHeight() != renderH ||
+             m_reblurDenoiser->getOutputFullHeight() != renderH)) {
+            vkDeviceWaitIdle(device);
+            m_reblurDenoiser->resize(renderW, renderH, m_config.accum_format, VK_NULL_HANDLE, renderH);
+            m_reblurDenoiser->initTonemapDescriptors(m_postProcess.get(), m_outputImage);
+        }
         vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo beginInfo{};
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -3009,7 +3009,7 @@ void Engine::renderFrame() {
                 tmSet = m_denoiser->getTonemapDescSet();
                 tonemapConstants.totalSamples = 1u;
             } else if (reblurRun) {
-                tmSet = m_reblurDenoiser->getTonemapDescSet();
+                tmSet = m_reblurDenoiser->getTonemapDescSet(m_currentFrame);
                 tonemapConstants.totalSamples = 1u;
             } else if (m_superResolution && m_config.upscaler_mode == UpscalerMode::FSR && m_superResolution->getFsrUpscaler()) {
                 tmSet = m_superResolution->getTonemapFsrDescSet();
@@ -3031,6 +3031,13 @@ void Engine::renderFrame() {
         bool resetTemporal = hardReset || m_temporalResetRequested;
         m_temporalResetRequested = false;
         bool bandPrimaryUpwaysOk = false;
+        bool bandPrimaryReblurOk = false;
+
+        const bool reblurCoupledWithFsr = (m_config.upscaler_mode == UpscalerMode::FSR);
+        const ReblurDenoiserPipeline::CameraMatrices reblurCamMats =
+            (m_config.denoiser_mode == DenoiserMode::Reblur && m_config.upscaler_mode != UpscalerMode::Upways)
+                ? buildReblurCameraMatrices(renderW, renderH, reblurCoupledWithFsr)
+                : ReblurDenoiserPipeline::CameraMatrices{};
 
         MultiGpuPlanParams planParams{
             m_config,
@@ -3062,7 +3069,8 @@ void Engine::renderFrame() {
             resetTemporal,
             m_accumulatedSamples,
             getEffectiveWavefrontSortMode(),
-            m_envNeeEnabled
+            m_envNeeEnabled,
+            reblurCamMats
         };
 
         const bool useDenoiserPipeline = (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration) &&
@@ -3107,11 +3115,27 @@ void Engine::renderFrame() {
                 ? m_mgpu->getPrimarySharedBuffer(0)
                 : VK_NULL_HANDLE;
             mgpuPlan = m_mgpuCoordinator->planAndLaunchSecondary(planParams, m_accumulatedSamples, accumReset);
-            m_slotWasUpwaysBandParallel[m_currentFrame] = mgpuPlan.isUpwaysBandParallel;
+            m_slotWasBandParallel[m_currentFrame] = mgpuPlan.isBandParallel;
+            m_slotWasReblurBandParallel[m_currentFrame] = mgpuPlan.isReblurBandParallel;
+            m_slotWasUpwaysBandParallel[m_currentFrame] = mgpuPlan.isBandParallel;
             if (m_mgpu && m_mgpu->isSecondaryInitialized() &&
                 (m_mgpu->getPrimarySharedBuffer(0) != prevSharedBuf0 ||
                  m_mgpu->getSharedBufferGeneration() != m_lastMergedSharedGen)) {
                 updateMergeDescriptors();
+                if (m_reblurDenoiser && m_postProcess && m_outputImage) {
+                    m_reblurDenoiser->initTonemapDescriptors(m_postProcess.get(), m_outputImage);
+                }
+            }
+
+            if (useReblurPipeline && m_reblurDenoiser) {
+                const uint32_t targetReblurH = mgpuPlan.isReblurBandParallel ? mgpuPlan.upwaysBand.topLrH : renderH;
+                if (m_reblurDenoiser->getWidth() != renderW ||
+                    m_reblurDenoiser->getHeight() != targetReblurH ||
+                    m_reblurDenoiser->getOutputFullHeight() != renderH) {
+                    vkDeviceWaitIdle(device);
+                    m_reblurDenoiser->resize(renderW, targetReblurH, m_config.accum_format, VK_NULL_HANDLE, renderH);
+                    m_reblurDenoiser->initTonemapDescriptors(m_postProcess.get(), m_outputImage);
+                }
             }
 
             auto onPreRecord = [this](VkCommandBuffer c) {
@@ -3149,6 +3173,35 @@ void Engine::renderFrame() {
                         &mgpuPlan.upwaysBand
                     );
                 };
+            } else if (mgpuPlan.isReblurBandParallel && !skipRayTracing && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
+                onPostRecord = [&](VkCommandBuffer c) {
+                    VkMemoryBarrier2 rtToReblurBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                    rtToReblurBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    rtToReblurBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    rtToReblurBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    rtToReblurBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    VkDependencyInfo rtToReblurDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                    rtToReblurDep.memoryBarrierCount = 1u;
+                    rtToReblurDep.pMemoryBarriers = &rtToReblurBarrier;
+                    vkCmdPipelineBarrier2(c, &rtToReblurDep);
+
+                    ReblurDenoiserPipeline::ReblurBandParams topBand{};
+                    topBand.bandY0 = 0u;
+                    topBand.fullHeight = renderH;
+                    topBand.keepYStart = 0u;
+                    topBand.keepYEnd = 0u;
+                    topBand.fusedBandPack = false;
+                    topBand.bandPackSlot = 0u;
+
+                    m_reblurDenoiser->recordDenoise(
+                        c, m_currentFrame, resetTemporal,
+                        m_mlIrradianceImage, m_mlPrimaryGuideImage, m_mlSurfaceMvImage,
+                        m_mlDiffHitDistImage, m_mlSpecVmvImage, m_mlSkipCompactImage,
+                        reblurCamMats,
+                        topBand
+                    );
+                    bandPrimaryReblurOk = true;
+                };
             }
 
             m_mgpuCoordinator->recordPrimaryRayTracing(
@@ -3181,7 +3234,7 @@ void Engine::renderFrame() {
                 onPostRecord
             );
 
-            if (m_context->hasDedicatedAsyncCompute() && !skipRayTracing && !mgpuPlan.isSampleBlendFsr3 && !mgpuPlan.isUpwaysBandParallel) {
+            if (m_context->hasDedicatedAsyncCompute() && !skipRayTracing && !mgpuPlan.isSampleBlendFsr3 && !mgpuPlan.isBandParallel) {
                 useAsyncComputeMerge = m_mgpuCoordinator->executeAsyncMerge(
                     m_context->getAsyncComputeQueue(),
                     mgpuPlan, planParams,
@@ -3236,24 +3289,25 @@ void Engine::renderFrame() {
                 buildDenoiserCameraMatrices(renderW, renderH)
             );
             ffxRrRun = true;
-        } else if (useReblurPipeline && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
-            const bool coupledWithFsr = (m_config.upscaler_mode == UpscalerMode::FSR);
+        } else if (useReblurPipeline && !mgpuPlan.isReblurBandParallel && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
             m_reblurDenoiser->recordDenoise(
                 activeCmd, m_currentFrame, resetTemporal,
                 m_mlIrradianceImage, m_mlPrimaryGuideImage, m_mlSurfaceMvImage,
                 m_mlDiffHitDistImage, m_mlSpecVmvImage, m_mlSkipCompactImage,
-                buildReblurCameraMatrices(renderW, renderH, coupledWithFsr)
+                reblurCamMats
             );
             reblurRun = true;
         }
 
         bool upwaysRun = false;
         bool fusedBandStitchActive = false;
+        bool fusedBandStitchReblur = false;
         VkBuffer fusedStitchBuf = VK_NULL_HANDLE;
         VkDeviceSize fusedStitchSize = 0;
         uint32_t fusedStitchYStart = 0;
         uint32_t fusedStitchRowCount = 0;
         if (mgpuPlan.isUpwaysBandParallel) {
+            m_lastFrameWasReblurBandParallel = false;
             if (!skipRayTracing && m_superResolution && m_mgpu) {
                 VkBuffer stitchBuf = m_mgpu->getPrimarySharedBuffer(mgpuPlan.slot);
                 if (stitchBuf == VK_NULL_HANDLE && m_secTransferBuffer) {
@@ -3290,8 +3344,51 @@ void Engine::renderFrame() {
                 m_lastFrameWasUpwaysBandParallel = false;
             }
             upwaysRun = bandPrimaryUpwaysOk || (m_superResolution && m_superResolution->getUpwaysPipeline() != nullptr);
+        } else if (mgpuPlan.isReblurBandParallel) {
+            m_lastFrameWasUpwaysBandParallel = false;
+            if (!skipRayTracing && m_reblurDenoiser && m_mgpu) {
+                VkBuffer stitchBuf = m_mgpu->getPrimarySharedBuffer(mgpuPlan.slot);
+                if (stitchBuf == VK_NULL_HANDLE && m_secTransferBuffer) {
+                    stitchBuf = m_secTransferBuffer->getBuffer();
+                }
+                const uint32_t rowCount = (m_config.height > mgpuPlan.upwaysBand.splitHrY)
+                    ? (m_config.height - mgpuPlan.upwaysBand.splitHrY)
+                    : 0u;
+                if (stitchBuf != VK_NULL_HANDLE && rowCount > 0u) {
+                    fusedBandStitchActive = true;
+                    fusedBandStitchReblur = true;
+                    fusedStitchBuf = stitchBuf;
+                    fusedStitchSize = std::max<VkDeviceSize>(mgpuPlan.frameBytes, m_mgpu->getSharedBufferSize());
+                    fusedStitchYStart = mgpuPlan.upwaysBand.splitHrY;
+                    fusedStitchRowCount = rowCount;
+                    m_lastUpwaysBandSplit = mgpuPlan.upwaysBand;
+                    m_lastUpwaysBandSlot = mgpuPlan.slot;
+                    m_lastUpwaysBandBytes = mgpuPlan.frameBytes;
+                    m_lastFrameWasReblurBandParallel = true;
+                }
+            } else if (skipRayTracing && m_lastFrameWasReblurBandParallel && m_reblurDenoiser && m_mgpu) {
+                VkBuffer stitchBuf = m_mgpu->getPrimarySharedBuffer(m_lastUpwaysBandSlot);
+                if (stitchBuf == VK_NULL_HANDLE && m_secTransferBuffer) {
+                    stitchBuf = m_secTransferBuffer->getBuffer();
+                }
+                const uint32_t rowCount = (m_config.height > m_lastUpwaysBandSplit.splitHrY)
+                    ? (m_config.height - m_lastUpwaysBandSplit.splitHrY)
+                    : 0u;
+                if (stitchBuf != VK_NULL_HANDLE && rowCount > 0u) {
+                    fusedBandStitchActive = true;
+                    fusedBandStitchReblur = true;
+                    fusedStitchBuf = stitchBuf;
+                    fusedStitchSize = std::max<VkDeviceSize>(m_lastUpwaysBandBytes, m_mgpu->getSharedBufferSize());
+                    fusedStitchYStart = m_lastUpwaysBandSplit.splitHrY;
+                    fusedStitchRowCount = rowCount;
+                }
+            } else {
+                m_lastFrameWasReblurBandParallel = false;
+            }
+            reblurRun = bandPrimaryReblurOk || (m_reblurDenoiser && m_reblurDenoiser->isInitialized());
         } else {
             m_lastFrameWasUpwaysBandParallel = false;
+            m_lastFrameWasReblurBandParallel = false;
             if (!ffxRrRun && !reblurRun && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways)) {
                 if (m_superResolution) {
                     upwaysRun = m_superResolution->dispatchUpways(
@@ -3350,7 +3447,7 @@ void Engine::renderFrame() {
             tmSet = m_denoiser->getTonemapDescSet();
             tonemapConstants.totalSamples = 1u;
         } else if (reblurRun) {
-            tmSet = m_reblurDenoiser->getTonemapDescSet();
+            tmSet = m_reblurDenoiser->getTonemapDescSet(m_currentFrame);
             tonemapConstants.totalSamples = 1u;
         } else if (m_superResolution && m_config.upscaler_mode == UpscalerMode::FSR && m_superResolution->getFsrUpscaler()) {
             tmSet = m_superResolution->getTonemapFsrDescSet();
@@ -3379,11 +3476,19 @@ void Engine::renderFrame() {
         const bool useFusedMgpuTonemap = !useAsyncComputeMerge && !needDecoupledMgpuPost && !skipRayTracing && !mgpuPlan.isSampleBlendFsr3 &&
                                          !m_config.visualize_mgpu_split && (mgpuPlan.slot == m_currentFrame) &&
                                          m_postProcess && m_postProcess->hasFusedPipeline();
-        if (fusedBandStitchActive && !useFusedMgpuTonemap && m_superResolution && m_postProcess) {
-            m_superResolution->updateTonemapUpwaysBandDescriptor(
-                m_currentFrame, m_postProcess.get(), m_outputImage, fusedStitchBuf, fusedStitchSize
-            );
-            tmSet = m_superResolution->getTonemapUpwaysDescSet(m_currentFrame);
+        if (fusedBandStitchActive && !useFusedMgpuTonemap && m_postProcess &&
+            (fusedBandStitchReblur ? (m_reblurDenoiser != nullptr) : (m_superResolution != nullptr))) {
+            if (fusedBandStitchReblur) {
+                m_reblurDenoiser->updateTonemapBandDescriptor(
+                    m_currentFrame, m_postProcess.get(), m_outputImage, fusedStitchBuf, fusedStitchSize
+                );
+                tmSet = m_reblurDenoiser->getTonemapDescSet(m_currentFrame);
+            } else {
+                m_superResolution->updateTonemapUpwaysBandDescriptor(
+                    m_currentFrame, m_postProcess.get(), m_outputImage, fusedStitchBuf, fusedStitchSize
+                );
+                tmSet = m_superResolution->getTonemapUpwaysDescSet(m_currentFrame);
+            }
             tonemapConstants.totalSamples = 1u;
             tonemapConstants.stitchYStart = fusedStitchYStart;
             tonemapConstants.stitchRowCount = fusedStitchRowCount;
@@ -3627,7 +3732,7 @@ void Engine::renderFrame() {
         double gpuTonemapMs = m_lastTonemapMs;
         double gpuUpwaysMs = m_lastUpwaysMs;
         const uint32_t lastSlot = (m_currentFrame + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
-        const bool isBandParallel = m_mgpu && m_mgpu->isMultiGpuActive() && m_slotWasUpwaysBandParallel[lastSlot];
+        const bool isBandParallel = m_mgpu && m_mgpu->isMultiGpuActive() && m_slotWasBandParallel[lastSlot];
         double secTransferMs = isBandParallel ? m_mgpu->getSecondaryTransferTimeMs() : 0.0;
         double totalGpuMs = 0.0;
         if (m_mgpu && m_mgpu->isMultiGpuActive()) {

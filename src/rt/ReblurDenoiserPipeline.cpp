@@ -59,6 +59,15 @@ ReblurDenoiserPipeline::ReblurDenoiserPipeline(
         );
     }
 
+    // 256-byte dummy SSBO so binding 8 (BandPackOut) of reblur_atrous_resolve.comp is always valid (0 VVL)
+    m_dummyBandPackBuffer = std::make_unique<Buffer>(
+        m_allocator,
+        256,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        0
+    );
+
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(m_physDevice, &props);
     m_timestampPeriodNs = props.limits.timestampPeriod;
@@ -166,12 +175,13 @@ void ReblurDenoiserPipeline::createDescriptorSetLayouts() {
         createLayout(b, m_historyFixDescLayout, "reblur_history_fix");
     }
 
-    // Dispatch 3 (reblur_atrous_resolve.comp): 0 UBO + 1..7 STORAGE_IMAGE
+    // Dispatch 3 (reblur_atrous_resolve.comp): 0 UBO + 1..7 STORAGE_IMAGE + 8 STORAGE_BUFFER (BandPackOut)
     {
         std::vector<VkDescriptorSetLayoutBinding> b;
-        b.reserve(8);
+        b.reserve(9);
         b.push_back(makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
         for (uint32_t i = 1; i <= 7; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+        b.push_back(makeBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
         createLayout(b, m_atrousResolveDescLayout, "reblur_atrous_resolve");
     }
 
@@ -179,7 +189,7 @@ void ReblurDenoiserPipeline::createDescriptorSetLayouts() {
         VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32 },
         VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256 },
         VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 },
-        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 },
+        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
     };
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
@@ -205,9 +215,11 @@ void ReblurDenoiserPipeline::allocateDescriptorSets() {
     };
 
     for (uint32_t v = 0; v < NUM_DESC_VARIANTS; ++v) {
-        allocOne(m_temporalDescLayout,      m_temporalDescSets[v],      "temporal");
-        allocOne(m_historyFixDescLayout,    m_historyFixDescSets[v],    "history_fix");
-        allocOne(m_atrousResolveDescLayout, m_atrousResolveDescSets[v], "atrous_resolve");
+        allocOne(m_temporalDescLayout,   m_temporalDescSets[v],   "temporal");
+        allocOne(m_historyFixDescLayout, m_historyFixDescSets[v], "history_fix");
+        for (uint32_t p = 0; p < 2u; ++p) {
+            allocOne(m_atrousResolveDescLayout, m_atrousResolveDescSets[v][p], "atrous_resolve");
+        }
     }
 }
 
@@ -266,17 +278,33 @@ void ReblurDenoiserPipeline::initPipelines() {
                   m_atrousResolvePipelineLayout,    m_atrousResolvePipeline);
 }
 
-void ReblurDenoiserPipeline::resize(uint32_t width, uint32_t height, AccumFormat accumFormat, VkCommandBuffer cmd) {
+void ReblurDenoiserPipeline::resize(
+    uint32_t width,
+    uint32_t height,
+    AccumFormat accumFormat,
+    VkCommandBuffer cmd,
+    uint32_t outputFullHeight
+) {
     (void)cmd;
     if (width == 0 || height == 0) {
         return;
     }
-    if (m_width == width && m_height == height && m_accumFormat == accumFormat && m_denoisedImage) {
+    const uint32_t targetOutFullH = (outputFullHeight > 0u) ? std::max(outputFullHeight, height) : height;
+    if (m_width == width && m_height == height && m_outputFullHeight == targetOutFullH &&
+        m_accumFormat == accumFormat && m_denoisedImage) {
         return;
     }
 
+    // Preserve full-frame m_denoisedImage across dynamic topFraction band resizes when width/outputFullHeight/format match
+    const bool preserveDenoisedImage =
+        (m_denoisedImage != nullptr) &&
+        (m_width == width) &&
+        (m_outputFullHeight == targetOutFullH) &&
+        (m_accumFormat == accumFormat);
+
     m_width = width;
     m_height = height;
+    m_outputFullHeight = targetOutFullH;
     m_accumFormat = accumFormat;
     m_historyValid = false;
     m_needsInitialClear = true;
@@ -308,10 +336,16 @@ void ReblurDenoiserPipeline::resize(uint32_t width, uint32_t height, AccumFormat
     m_spatialDiff = allocStorageImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
     m_spatialSpec = allocStorageImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
 
-    const VkFormat outFmt = (accumFormat == AccumFormat::RGBA32_SFLOAT)
-        ? VK_FORMAT_R32G32B32A32_SFLOAT
-        : VK_FORMAT_R16G16B16A16_SFLOAT;
-    m_denoisedImage = allocSampledImg(width, height, outFmt);
+    if (!preserveDenoisedImage) {
+        const VkFormat outFmt = (accumFormat == AccumFormat::RGBA32_SFLOAT)
+            ? VK_FORMAT_R32G32B32A32_SFLOAT
+            : VK_FORMAT_R16G16B16A16_SFLOAT;
+        m_denoisedImage = allocSampledImg(width, targetOutFullH, outFmt);
+        m_tonemapBoundInView.fill(VK_NULL_HANDLE);
+        m_tonemapBoundOutView.fill(VK_NULL_HANDLE);
+        m_tonemapBoundStitchBuf.fill(VK_NULL_HANDLE);
+        m_tonemapBoundStitchSize.fill(0);
+    }
 
     if (!m_fallbackRgba32ui1x1) {
         m_fallbackRgba32ui1x1 = allocStorageImg(1, 1, VK_FORMAT_R32G32B32A32_UINT);
@@ -321,25 +355,93 @@ void ReblurDenoiserPipeline::resize(uint32_t width, uint32_t height, AccumFormat
         m_fallbacksCleared    = false;
     }
 
-    Logger::info("ReblurDenoiserPipeline: allocated ReBLUR v2 compact 3-dispatch buffers ({}x{}, accumFormat={}).",
-                 width, height, static_cast<int>(accumFormat));
+    Logger::info("ReblurDenoiserPipeline: allocated ReBLUR v2 compact 3-dispatch buffers ({}x{}, outFullH={}, accumFormat={}).",
+                 width, height, targetOutFullH, static_cast<int>(accumFormat));
+}
+
+void ReblurDenoiserPipeline::setBandPackTargets(
+    VkBuffer slot0Buf,
+    VkDeviceSize slot0Size,
+    VkBuffer slot1Buf,
+    VkDeviceSize slot1Size
+) {
+    const VkBuffer nextBuf0 = slot0Buf;
+    const VkDeviceSize nextSize0 = (slot0Buf != VK_NULL_HANDLE) ? std::max<VkDeviceSize>(slot0Size, 256ull) : 0ull;
+    const VkBuffer nextBuf1 = (slot1Buf != VK_NULL_HANDLE) ? slot1Buf : slot0Buf;
+    const VkDeviceSize nextSize1 = (slot1Buf != VK_NULL_HANDLE)
+        ? std::max<VkDeviceSize>(slot1Size, 256ull)
+        : nextSize0;
+
+    if (m_bandPackBuf[0] == nextBuf0 && m_bandPackSize[0] == nextSize0 &&
+        m_bandPackBuf[1] == nextBuf1 && m_bandPackSize[1] == nextSize1) {
+        return;
+    }
+
+    m_bandPackBuf[0] = nextBuf0;
+    m_bandPackSize[0] = nextSize0;
+    m_bandPackBuf[1] = nextBuf1;
+    m_bandPackSize[1] = nextSize1;
+    invalidateDescriptors();
 }
 
 void ReblurDenoiserPipeline::initTonemapDescriptors(PostProcessPipeline* postProcess, Image* outputImage) {
     if (!postProcess || !m_denoisedImage || !outputImage) {
         return;
     }
-    if (m_tonemapDescSet == VK_NULL_HANDLE) {
+    VkDescriptorSetLayout tmLayout = postProcess->getTonemapDescLayout();
+    for (uint32_t s = 0; s < MAX_FRAMES_IN_FLIGHT; ++s) {
+        if (m_tonemapDescSets[s] == VK_NULL_HANDLE) {
+            VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            allocInfo.descriptorPool = m_descPool;
+            allocInfo.descriptorSetCount = 1;
+            allocInfo.pSetLayouts = &tmLayout;
+            if (vkAllocateDescriptorSets(m_device, &allocInfo, &m_tonemapDescSets[s]) != VK_SUCCESS) {
+                throw std::runtime_error("ReblurDenoiserPipeline: failed to allocate tonemap descriptor set");
+            }
+        }
+        postProcess->updateTonemapDescriptors(m_tonemapDescSets[s], m_denoisedImage.get(), outputImage);
+        m_tonemapBoundInView[s] = m_denoisedImage->getImageView();
+        m_tonemapBoundOutView[s] = outputImage->getImageView();
+        m_tonemapBoundStitchBuf[s] = VK_NULL_HANDLE;
+        m_tonemapBoundStitchSize[s] = 0;
+    }
+}
+
+void ReblurDenoiserPipeline::updateTonemapBandDescriptor(
+    uint32_t frameSlot,
+    PostProcessPipeline* postProcess,
+    Image* outputImage,
+    VkBuffer stitchBuffer,
+    VkDeviceSize stitchSize
+) {
+    if (!postProcess || !m_denoisedImage || !outputImage) {
+        return;
+    }
+    const uint32_t s = frameSlot % MAX_FRAMES_IN_FLIGHT;
+    if (m_tonemapDescSets[s] == VK_NULL_HANDLE) {
         VkDescriptorSetLayout tmLayout = postProcess->getTonemapDescLayout();
         VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
         allocInfo.descriptorPool = m_descPool;
         allocInfo.descriptorSetCount = 1;
         allocInfo.pSetLayouts = &tmLayout;
-        if (vkAllocateDescriptorSets(m_device, &allocInfo, &m_tonemapDescSet) != VK_SUCCESS) {
+        if (vkAllocateDescriptorSets(m_device, &allocInfo, &m_tonemapDescSets[s]) != VK_SUCCESS) {
             throw std::runtime_error("ReblurDenoiserPipeline: failed to allocate tonemap descriptor set");
         }
     }
-    postProcess->updateTonemapDescriptors(m_tonemapDescSet, m_denoisedImage.get(), outputImage);
+    const VkImageView inView = m_denoisedImage->getImageView();
+    const VkImageView outView = outputImage->getImageView();
+    const VkDeviceSize clampedSize = (stitchBuffer != VK_NULL_HANDLE) ? std::max<VkDeviceSize>(stitchSize, 256ull) : 0ull;
+    if (m_tonemapBoundInView[s] == inView &&
+        m_tonemapBoundOutView[s] == outView &&
+        m_tonemapBoundStitchBuf[s] == stitchBuffer &&
+        m_tonemapBoundStitchSize[s] == clampedSize) {
+        return;
+    }
+    postProcess->updateTonemapDescriptors(m_tonemapDescSets[s], m_denoisedImage.get(), outputImage, stitchBuffer, clampedSize);
+    m_tonemapBoundInView[s] = inView;
+    m_tonemapBoundOutView[s] = outView;
+    m_tonemapBoundStitchBuf[s] = stitchBuffer;
+    m_tonemapBoundStitchSize[s] = clampedSize;
 }
 
 void ReblurDenoiserPipeline::invalidateDescriptors() {
@@ -358,9 +460,9 @@ void ReblurDenoiserPipeline::updateVariantDescriptors(
     std::vector<VkDescriptorBufferInfo> bufInfos;
     std::vector<VkDescriptorImageInfo> imgInfos;
     std::vector<VkWriteDescriptorSet> writes;
-    bufInfos.reserve(4);
-    imgInfos.reserve(40);
-    writes.reserve(44);
+    bufInfos.reserve(16);
+    imgInfos.reserve(64);
+    writes.reserve(64);
 
     auto addUbo = [&](VkDescriptorSet dstSet, uint32_t binding) {
         bufInfos.push_back({ m_cameraUbos[frameSlot]->getBuffer(), 0, sizeof(CameraUboData) });
@@ -369,6 +471,17 @@ void ReblurDenoiserPipeline::updateVariantDescriptors(
         w.dstBinding = binding;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w.pBufferInfo = &bufInfos.back();
+        writes.push_back(w);
+    };
+
+    auto addSsbo = [&](VkDescriptorSet dstSet, uint32_t binding, VkBuffer buf, VkDeviceSize size) {
+        bufInfos.push_back({ buf, 0, size });
+        VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        w.dstSet = dstSet;
+        w.dstBinding = binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w.pBufferInfo = &bufInfos.back();
         writes.push_back(w);
     };
@@ -433,9 +546,16 @@ void ReblurDenoiserPipeline::updateVariantDescriptors(
         addImg(set, 7, m_spatialSpec->getImageView());
     }
 
-    // Dispatch 3: reblur_atrous_resolve.comp (20x20 LDS 3x3 s=2 + crisp resolve) -> m_denoisedImage
-    {
-        VkDescriptorSet set = m_atrousResolveDescSets[variantIdx];
+    // Dispatch 3: reblur_atrous_resolve.comp -> m_denoisedImage + double-buffered BandPackOut SSBO
+    for (uint32_t p = 0; p < 2u; ++p) {
+        VkDescriptorSet set = m_atrousResolveDescSets[variantIdx][p];
+        const VkBuffer packBuf = (m_bandPackBuf[p] != VK_NULL_HANDLE)
+            ? m_bandPackBuf[p]
+            : m_dummyBandPackBuffer->getBuffer();
+        const VkDeviceSize packSz = (m_bandPackBuf[p] != VK_NULL_HANDLE)
+            ? m_bandPackSize[p]
+            : static_cast<VkDeviceSize>(256);
+
         addUbo(set, 0);
         addImg(set, 1, m_spatialDiff->getImageView());
         addImg(set, 2, m_spatialSpec->getImageView());
@@ -444,6 +564,7 @@ void ReblurDenoiserPipeline::updateVariantDescriptors(
         addImg(set, 5, extViews[1]); // uMlPrimaryGuide (center pixel crisp albedo)
         addImg(set, 6, extViews[5]); // uMlSkipCompact (center pixel sky/emissive)
         addImg(set, 7, m_denoisedImage->getImageView());
+        addSsbo(set, 8, packBuf, packSz);
     }
 
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -606,7 +727,8 @@ void ReblurDenoiserPipeline::recordDenoise(
     Image* mlDiffHitDist,
     Image* mlSpecVmv,
     Image* mlSkipCompact,
-    const CameraMatrices& cameraMatrices
+    const CameraMatrices& cameraMatrices,
+    const ReblurBandParams& band
 ) {
     if (!isInitialized() || cmd == VK_NULL_HANDLE || m_width == 0 || m_height == 0) {
         return;
@@ -616,6 +738,15 @@ void ReblurDenoiserPipeline::recordDenoise(
     const uint32_t currParity = m_historyParity;
     const uint32_t variantIdx = frameSlot * 2u + currParity;
     const bool effectiveReset = resetHistory || !m_historyValid;
+
+    const uint32_t effBandY0 = band.bandY0;
+    const uint32_t effFullH  = (band.fullHeight >= m_height && band.fullHeight > 0u) ? band.fullHeight : m_height;
+    const uint32_t packSlot  = band.bandPackSlot & 1u;
+    const bool enablePack    = band.fusedBandPack &&
+                               (band.keepYEnd > band.keepYStart) &&
+                               (m_bandPackBuf[packSlot] != VK_NULL_HANDLE);
+    const uint32_t effKeepYStart = enablePack ? band.keepYStart : 0u;
+    const uint32_t effKeepYEnd   = enablePack ? std::min(band.keepYEnd, m_height) : 0u;
 
     // Lazy init format-exact 1x1 zero fallback images
     if (!m_fallbacksCleared) {
@@ -726,6 +857,8 @@ void ReblurDenoiserPipeline::recordDenoise(
         pc.upscalerCoupled = cameraMatrices.upscalerCoupled ? 1u : 0u;
         pc.maxDiffHistory = 32.0f;
         pc.maxSpecHistory = 16.0f;
+        pc.bandY0 = effBandY0;
+        pc.fullHeight = effFullH;
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_temporalPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_temporalPipelineLayout,
@@ -746,6 +879,8 @@ void ReblurDenoiserPipeline::recordDenoise(
         HistoryFixPushConstants pc{};
         pc.width = m_width;
         pc.height = m_height;
+        pc.bandY0 = effBandY0;
+        pc.fullHeight = effFullH;
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_historyFixPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_historyFixPipelineLayout,
@@ -761,7 +896,7 @@ void ReblurDenoiserPipeline::recordDenoise(
 
     // =========================================================================
     // Dispatch 3: Fused reblur_atrous_resolve.comp
-    //             (20x20 LDS isotropic 3x3 s=2 + axial s=4 + crisp albedo resolve) -> m_denoisedImage
+    //             (22x22 LDS isotropic 3x3 s=3 + crisp albedo resolve + optional RGB9E5 band pack)
     // =========================================================================
     {
         AtrousPushConstants pc{};
@@ -773,10 +908,14 @@ void ReblurDenoiserPipeline::recordDenoise(
         pc.phiPlaneDepth = 2.0f;
         pc.phiLumDiff = 4.2f;
         pc.phiLumSpec = 2.6f;
+        pc.bandY0 = effBandY0;
+        pc.fullHeight = effFullH;
+        pc.keepYStart = effKeepYStart;
+        pc.keepYEnd = effKeepYEnd;
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousResolvePipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousResolvePipelineLayout,
-                                0, 1, &m_atrousResolveDescSets[variantIdx], 0, nullptr);
+                                0, 1, &m_atrousResolveDescSets[variantIdx][packSlot], 0, nullptr);
         vkCmdPushConstants(cmd, m_atrousResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
         writeTs(4);

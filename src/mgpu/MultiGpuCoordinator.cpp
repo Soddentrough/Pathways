@@ -126,14 +126,28 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
                                 (params.config.upscaler_mode != UpscalerMode::FSR) &&
                                 (params.renderH > 128u);
 
-    if (plan.isUpwaysBandParallel) {
-        const uint32_t haloLr = (params.config.upways_band_halo > 0u)
-            ? std::clamp((params.config.upways_band_halo + 2u) & ~3u, 8u, 64u)
-            : UPWAYS_DEFAULT_BAND_HALO_LR;
+    plan.isReblurBandParallel = (plan.activeMode == MultiGpuMode::CheckerboardTile) &&
+                                isReblurActive &&
+                                !isUpwaysActive &&
+                                useCompactMlLive &&
+                                !plan.isSampleBlendFsr3 &&
+                                (params.config.upscaler_mode != UpscalerMode::FSR) &&
+                                !params.config.enable_caustics &&
+                                (params.renderH > 128u);
+
+    plan.isBandParallel = plan.isUpwaysBandParallel || plan.isReblurBandParallel;
+
+    if (plan.isBandParallel) {
+        const uint32_t haloLr = plan.isReblurBandParallel
+            ? REBLUR_DEFAULT_BAND_HALO_LR
+            : ((params.config.upways_band_halo > 0u)
+                ? std::clamp((params.config.upways_band_halo + 2u) & ~3u, 8u, 64u)
+                : UPWAYS_DEFAULT_BAND_HALO_LR);
         const float topFrac = params.config.upways_dynamic_band_balance
             ? m_upwaysBandBalance.topFraction
             : UPWAYS_DEFAULT_BAND_TOP_FRACTION;
-        plan.upwaysBand = computeUpwaysBandSplit(params.renderH, params.config.height, haloLr, topFrac);
+        const uint32_t bandHrH = plan.isReblurBandParallel ? params.renderH : params.config.height;
+        plan.upwaysBand = computeUpwaysBandSplit(params.renderH, bandHrH, haloLr, topFrac);
         plan.mergeMode = 1u;
         plan.tileOffsetX_prim = 3u;
         plan.tileOffsetY_prim = 0u;
@@ -227,8 +241,10 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
 
     if (plan.isSampleBlendFsr3) {
         plan.frameBytes = static_cast<size_t>(params.config.width) * params.config.height * 8;
-    } else if (plan.isUpwaysBandParallel) {
-        plan.frameBytes = static_cast<size_t>(params.config.width) * (params.config.height - plan.upwaysBand.splitHrY) * 4ull;
+    } else if (plan.isBandParallel) {
+        const uint32_t outW = plan.isReblurBandParallel ? params.renderW : params.config.width;
+        const uint32_t outH = plan.isReblurBandParallel ? params.renderH : params.config.height;
+        plan.frameBytes = static_cast<size_t>(outW) * (outH - plan.upwaysBand.splitHrY) * 4ull;
     } else if (plan.activeMode == MultiGpuMode::SampleParallel && useCompactMlLive) {
         plan.frameBytes = static_cast<size_t>(params.renderW) * params.renderH * 8ull;
     } else if (plan.tileOffsetX_sec == 2u && useCompactMlLive) {
@@ -294,7 +310,7 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
         const bool upwaysSuperRes = (params.config.upscaler_mode == UpscalerMode::Upways) &&
                                     (plan.mgpuBaseW < params.config.width || plan.mgpuBaseH < params.config.height || params.config.upways_superres);
         const bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
-        if (plan.isUpwaysBandParallel) {
+        if (plan.isBandParallel) {
             jitterSec = glm::vec2(params.ubo.jitterOffset.x, params.ubo.jitterOffset.y);
         } else if (!isStationaryAccum &&
             ((params.config.upscaler_mode == UpscalerMode::FSR) || upwaysSuperRes || analyticalJitterActive)) {
@@ -317,7 +333,8 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
                                          (params.config.progressive_accumulation && inOutAccumulatedSamples > 0) ? inOutAccumulatedSamples : 1u,
                                          static_cast<uint32_t>(params.effectiveWavefrontSortMode),
                                          plan.isUpwaysBandParallel, plan.upwaysBand,
-                                         (params.hardReset || params.temporalResetRequested), 1.0f);
+                                         (params.hardReset || params.temporalResetRequested), 1.0f,
+                                         plan.isReblurBandParallel, params.reblurCameraMatrices);
     }
 
     return plan;
@@ -583,7 +600,7 @@ void MultiGpuCoordinator::recordMergePass(
 ) {
     (void)frameImage;
     (void)mlDiffuseImage;
-    if (plan.isUpwaysBandParallel) {
+    if (plan.isBandParallel) {
         return;
     }
 
@@ -762,7 +779,7 @@ bool MultiGpuCoordinator::executeAsyncMerge(
     Image* normalDepthImage,
     Image* prevNormalDepthImage
 ) {
-    if (!m_hasDedicatedAsyncCompute || params.skipRayTracing || plan.isSampleBlendFsr3 || plan.isUpwaysBandParallel || !postProcess) {
+    if (!m_hasDedicatedAsyncCompute || params.skipRayTracing || plan.isSampleBlendFsr3 || plan.isBandParallel || !postProcess) {
         return false;
     }
 

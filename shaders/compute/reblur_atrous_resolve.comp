@@ -29,6 +29,9 @@ layout(set = 0, binding = 5, rgba32ui) readonly  uniform uimage2D uMlPrimaryGuid
 layout(set = 0, binding = 6, r32ui)    readonly  uniform uimage2D uMlSkipCompact;
 
 layout(set = 0, binding = 7)           writeonly uniform image2D  uOutDenoised;
+layout(std430, set = 0, binding = 8)   writeonly buffer BandPackOut {
+    uint rgb9e5[];
+} g_bandPackOut;
 
 layout(push_constant) uniform PushConstants {
     uint  width;
@@ -39,6 +42,10 @@ layout(push_constant) uniform PushConstants {
     float phiPlaneDepth; // 2.0
     float phiLumDiff;    // 4.2
     float phiLumSpec;    // 2.6
+    uint  bandY0;        // Full-frame Y offset of band row 0 (0 in full-frame mode)
+    uint  fullHeight;    // Full-frame height (height in full-frame mode)
+    uint  keepYStart;    // Band-local first row to pack into g_bandPackOut
+    uint  keepYEnd;      // Band-local exclusive end row to pack (0 = disabled)
 } pc;
 
 // 22x22 compact pre-unpacked LDS (16x16 WG + 3-px apron for s=3 3x3 = 14,168 B < 14 KB)
@@ -75,6 +82,17 @@ void loadApronTexel(ivec2 tileOrigin, ivec2 imgMax, uint idx) {
     s_rflags[ay][ax] = (pg.y >> 16u); // exact bits [16..31]: rough7[0..6] | zeroDiff[7] | trans[8] | diffHit7[9..15]
 }
 
+void storeDenoised(ivec2 coord, vec3 outHdr) {
+    imageStore(uOutDenoised, coord, vec4(outHdr, 1.0));
+    if (pc.keepYEnd > pc.keepYStart &&
+        uint(coord.y) >= pc.keepYStart &&
+        uint(coord.y) < pc.keepYEnd)
+    {
+        uint packRow = uint(coord.y) - pc.keepYStart;
+        g_bandPackOut.rgb9e5[packRow * pc.width + uint(coord.x)] = packRGB9E5(outHdr);
+    }
+}
+
 void resolveAndStore(
     ivec2 coord, ivec2 imgMax, int clx, int cly,
     bool isSky, vec4 cWND, float cRough, bool isTransmissive,
@@ -88,7 +106,7 @@ void resolveAndStore(
             isGlassPsrSky  = true;
             isTransmissive = true;
         } else {
-            imageStore(uOutDenoised, coord, vec4(clamp(skipRgb, 0.0, REBLUR_MAX_FP16), 1.0));
+            storeDenoised(coord, clamp(skipRgb, 0.0, REBLUR_MAX_FP16));
             return;
         }
     }
@@ -143,11 +161,11 @@ void resolveAndStore(
         }
         int minLit = (isTransmissive || cRough < 0.10) ? 1 : 3;
         if (nLit >= minLit && wFill > 1e-4) {
-            imageStore(uOutDenoised, coord, vec4(clamp(hdrFill / wFill, 0.0, REBLUR_MAX_FP16), 1.0));
+            storeDenoised(coord, clamp(hdrFill / wFill, 0.0, REBLUR_MAX_FP16));
             return;
         }
         if (isGlassPsrSky) {
-            imageStore(uOutDenoised, coord, vec4(0.0, 0.0, 0.0, 1.0));
+            storeDenoised(coord, vec3(0.0));
             return;
         }
     }
@@ -162,7 +180,7 @@ void resolveAndStore(
     vec3 effSpecAlb = reblurEffectiveAlbedo(rawSpecAlb, cWND.w);
 
     vec3 hdr = clamp(skipRgb + diffClean * effDiffAlb + specClean * effSpecAlb, 0.0, REBLUR_MAX_FP16);
-    imageStore(uOutDenoised, coord, vec4(hdr, 1.0));
+    storeDenoised(coord, hdr);
 }
 
 void main() {
@@ -224,18 +242,19 @@ void main() {
         return;
     }
 
+    int   bandY0 = int(pc.bandY0);
     float scaleX, scaleY, bias, centerPlaneDot;
-    vec2  res = vec2(float(pc.width), float(pc.height));
+    vec2  fullRes = vec2(float(pc.width), float(max(pc.fullHeight, pc.height)));
     {
         vec3  nVkView = reblurWorldNormalToVkView(cWND.xyz, uCam.viewToWorld);
         float kx = uCam.aspectRatio * uCam.tanHalfFovY * nVkView.x;
         float ky = uCam.tanHalfFovY * nVkView.y;
-        scaleX = (2.0 * kx) / res.x;
-        scaleY = (2.0 * ky) / res.y;
+        scaleX = (2.0 * kx) / fullRes.x;
+        scaleY = (2.0 * ky) / fullRes.y;
         bias   = nVkView.z - kx - ky;
-        centerPlaneDot = cWND.w * ((float(coord.x) + 0.5) * scaleX + (float(coord.y) + 0.5) * scaleY + bias);
+        centerPlaneDot = cWND.w * ((float(coord.x) + 0.5) * scaleX + (float(coord.y + bandY0) + 0.5) * scaleY + bias);
     }
-    float pixelFootprint = 2.0 * cWND.w * uCam.tanHalfFovY / max(res.y, 1.0);
+    float pixelFootprint = 2.0 * cWND.w * uCam.tanHalfFovY / max(fullRes.y, 1.0);
     float fp16Floor      = max(cWND.w * 0.0009765625, 1e-4);
 
     const float centerW = 0.140625; // (3/8)^2
@@ -270,7 +289,7 @@ void main() {
             float wKy    = REBLUR_ATROUS_1D[dy + 1];
             int   ly     = cly + dy * sD;
             int   tapY   = clamp(coord.y + dy * sD, 0, imgMax.y);
-            float planeY = (float(tapY) + 0.5) * scaleY + bias;
+            float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 int  lx   = clx + dx * sD;
@@ -349,7 +368,7 @@ void main() {
             float wKy    = REBLUR_ATROUS_1D[dy + 1];
             int   ly     = cly + dy * sS;
             int   tapY   = clamp(coord.y + dy * sS, 0, imgMax.y);
-            float planeY = (float(tapY) + 0.5) * scaleY + bias;
+            float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 int  lx   = clx + dx * sS;

@@ -14,6 +14,7 @@
 #include "rt/GpuTlasUpdatePipeline.hpp"
 #include "rt/CausticsPipeline.hpp"
 #include "rt/UpwaysPipeline.hpp"
+#include "rt/ReblurDenoiserPipeline.hpp"
 #include "vulkan/Texture.hpp"
 #include <memory>
 #include <vector>
@@ -26,6 +27,8 @@
 #include <atomic>
 
 namespace pathways {
+
+inline constexpr uint32_t REBLUR_DEFAULT_BAND_HALO_LR = 16u;
 
 struct GpuDeviceNode {
     uint32_t deviceIndex = 0;
@@ -128,6 +131,16 @@ struct GpuDeviceNode {
         upwaysBoundPackSize = 0;
     }
 
+    // Secondary GPU ReBLUR v2 Denoiser Pipeline & Fused Band-Parallel Pack Binding Cache
+    std::unique_ptr<ReblurDenoiserPipeline> reblurDenoiser;
+    std::array<VkBuffer, NUM_IN_FLIGHT> reblurBoundPackBuf = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDeviceSize reblurBoundPackSize = 0;
+
+    void resetReblurBindingCache() {
+        reblurBoundPackBuf.fill(VK_NULL_HANDLE);
+        reblurBoundPackSize = 0;
+    }
+
     // Secondary GPU Dynamic Scene & Caustics Subsystems
     std::unique_ptr<GpuTlasUpdatePipeline> tlasUpdatePipeline;
     std::unique_ptr<CausticsPipeline> causticsPipeline;
@@ -223,7 +236,9 @@ public:
                              bool isUpwaysBandParallel = false,
                              UpwaysBandSplit upwaysBand = {},
                              bool upwaysResetHistory = false,
-                             float upwaysExposureScale = 1.0f);
+                             float upwaysExposureScale = 1.0f,
+                             bool isReblurBandParallel = false,
+                             const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices = {});
 
     // Wait for secondary GPU completion and copy data to destination host buffer
     void syncAndTransfer(uint32_t slot = 0, void* dstHostPtr = nullptr, size_t byteSize = 0);
@@ -320,9 +335,12 @@ private:
         uint32_t totalSamples = 1u;
         uint32_t sortMode = 0;
         bool isUpwaysBandParallel = false;
+        bool isReblurBandParallel = false;
+        bool isBandParallel = false;
         UpwaysBandSplit upwaysBand{};
         bool upwaysResetHistory = false;
         float upwaysExposureScale = 1.0f;
+        ReblurDenoiserPipeline::CameraMatrices reblurCameraMatrices{};
         uint64_t timelineValue = 0;
         bool valid = false;
     };

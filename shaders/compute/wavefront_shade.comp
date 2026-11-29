@@ -467,7 +467,7 @@ void main() {
                             causticApplied = true;
                             if (pc.captureMlData != 0u) {
                                 if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
-                                    wfAddCompactMlIrradiance(pCoord, causticRad, vec3(0.0));
+                                    wfAddCompactMlSkip(pCoord, causticRad);
                                 } else {
                                     wfAddSplitIndirect(pCoord, causticRad, vec3(0.0), pc.captureMlData, seed);
                                     bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;

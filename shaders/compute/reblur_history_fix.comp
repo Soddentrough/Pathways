@@ -28,8 +28,8 @@ layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D  uOutSpec;
 layout(push_constant) uniform PushConstants {
     uint width;
     uint height;
-    uint pad0;
-    uint pad1;
+    uint bandY0;     // Full-frame Y offset of band row 0 (0 in full-frame mode)
+    uint fullHeight; // Full-frame height (height in full-frame mode)
 } pc;
 
 // 18x18 compact FP16 LDS (4 * 342 * 8 = 10,944 B < 11 KB)
@@ -91,7 +91,7 @@ void evalLdsStep1Diffuse(
     for (int dy = -1; dy <= 1; ++dy) {
         float wKy    = REBLUR_ATROUS_1D[dy + 1];
         int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
-        float planeY = (float(tapY) + 0.5) * scaleY + bias;
+        float planeY = (float(tapY + int(pc.bandY0)) + 0.5) * scaleY + bias;
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
             vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
@@ -191,18 +191,19 @@ void main() {
     float cVarS    = max(reblurSanitizeScalar(cSpec.a, 0.0), 0.0);
     vec3  cSpecRgb = reblurSanitizeRgb(cSpec.rgb);
 
+    int   bandY0 = int(pc.bandY0);
     float scaleX, scaleY, bias, centerPlaneDot;
-    vec2  res = vec2(float(pc.width), float(pc.height));
+    vec2  fullRes = vec2(float(pc.width), float(max(pc.fullHeight, pc.height)));
     {
         vec3  nVkView = reblurWorldNormalToVkView(cWND.xyz, uCam.viewToWorld);
         float kx = uCam.aspectRatio * uCam.tanHalfFovY * nVkView.x;
         float ky = uCam.tanHalfFovY * nVkView.y;
-        scaleX = (2.0 * kx) / res.x;
-        scaleY = (2.0 * ky) / res.y;
+        scaleX = (2.0 * kx) / fullRes.x;
+        scaleY = (2.0 * ky) / fullRes.y;
         bias   = nVkView.z - kx - ky;
-        centerPlaneDot = cWND.w * ((float(coord.x) + 0.5) * scaleX + (float(coord.y) + 0.5) * scaleY + bias);
+        centerPlaneDot = cWND.w * ((float(coord.x) + 0.5) * scaleX + (float(coord.y + bandY0) + 0.5) * scaleY + bias);
     }
-    float pixelFootprint = 2.0 * cWND.w * uCam.tanHalfFovY / max(res.y, 1.0);
+    float pixelFootprint = 2.0 * cWND.w * uCam.tanHalfFovY / max(fullRes.y, 1.0);
     float fp16Floor      = max(cWND.w * 0.0009765625, 1e-4);
     float invDepthTol    = 1.0 / max(2.0 * pixelFootprint, fp16Floor);
 
@@ -273,7 +274,7 @@ void main() {
             for (int dy = -1; dy <= 1; ++dy) {
                 float wKy    = REBLUR_ATROUS_1D[dy + 1];
                 int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
-                float planeY = (float(tapY) + 0.5) * scaleY + bias;
+                float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
                     vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
@@ -337,7 +338,7 @@ void main() {
             [[dont_unroll]]
             for (int dy = -1; dy <= 1; ++dy) {
                 int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
-                float planeY = (float(tapY) + 0.5) * scaleY + bias;
+                float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
                 [[dont_unroll]]
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
@@ -403,7 +404,7 @@ void main() {
                         if (reblurIsSky(tDepth) || tZeroDiff != cZeroDiff) continue;
                         float nDot = max(dot(cWND.xyz, tWorldN), 0.0);
                         if (nDot <= 0.35) continue;
-                        float depthArg = abs(tDepth * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
+                        float depthArg = abs(tDepth * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y + bandY0) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
                         if (depthArg >= 4.0) continue;
                         float tLum      = reblurLuminance(tDiff);
                         float lumArgD   = abs(refLumD - tLum) / (2.5 * refSigD);
@@ -443,7 +444,7 @@ void main() {
             [[dont_unroll]]
             for (int dy = -1; dy <= 1; ++dy) {
                 int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
-                float planeY = (float(tapY) + 0.5) * scaleY + bias;
+                float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
                 [[dont_unroll]]
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
@@ -512,7 +513,7 @@ void main() {
                         if (reblurIsSky(tDepth) || tIsTrans) continue;
                         float nDot = max(dot(cWND.xyz, tWorldN), 0.0);
                         if (nDot <= 0.35) continue;
-                        float depthArg = abs(tDepth * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
+                        float depthArg = abs(tDepth * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y + bandY0) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
                         if (depthArg >= 4.0) continue;
                         float tLum      = reblurLuminance(tSpec);
                         float lumArgS   = abs(refLumS - tLum) / (2.2 * refSigS);

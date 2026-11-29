@@ -1493,14 +1493,9 @@ void UpwaysV5Engine::recordFrame(
     const bool runSuperRes =
         (m_enableSuperRes || m_inputWidth != m_outputWidth || m_inputHeight != m_outputHeight) &&
         !coupledWithExternalUpscaler;
-    const bool liveCam = (cameraMotion.camMotionParams.y > 0.5f) && !zeroResidualMode;
-    const bool runStabilize =
-        !runSuperRes &&
-        !coupledWithExternalUpscaler &&
-        (m_inputWidth == m_outputWidth) &&
-        (m_inputHeight == m_outputHeight) &&
-        liveCam &&
-        (m_stabilizePipeline != VK_NULL_HANDLE);
+    // Standalone 1x V5 outputs crisp zero-smear remodulated radiance directly from
+    // upways_v5_affinity.comp without a post-remodulation TAA stabilize pass.
+    const bool runStabilize = false;
 
     UpwaysV5PushConstants pc{};
     pc.lrWidth = m_inputWidth;

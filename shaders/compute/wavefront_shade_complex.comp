@@ -709,9 +709,7 @@ void main() {
                         if (pc.captureMlData != 0u) {
                             if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                                 if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
-                                    wfAddCompactMlIrradiance(pCoord,
-                                                             routeAllToSpec ? vec3(0.0) : causticRad,
-                                                             routeAllToSpec ? causticRad : vec3(0.0));
+                                    wfAddCompactMlSkip(pCoord, causticRad);
                                 }
                             } else {
                                 wfAddSplitIndirect(pCoord,
