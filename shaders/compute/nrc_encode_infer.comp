@@ -363,7 +363,7 @@ void main() {
                                     imageStore(uMlIrradianceImage, pixelCoord, uvec4(cur, 0u, 0u));
                                 }
                             } else {
-                                if ((capMl & 1u) != 0u && (isV4 || !isSplit4)) {
+                                if ((capMl & 1u) != 0u) {
                                     if (!isSpec) {
                                         vec3 contribDiff = isV4
                                             ? demodulateMlSafe(radPos, imageLoad(uMlAlbedoRoughnessImage, pixelCoord).rgb)

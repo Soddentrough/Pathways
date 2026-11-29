@@ -1901,10 +1901,10 @@ void Engine::renderFrame() {
         m_lastTonemapMs = gpuTonemapMs;
         m_lastUpwaysMs = gpuUpwaysMs;
         if (m_denoiser && m_denoiser->isInitialized()) {
-            m_denoiser->collectQueryResults();
+            m_denoiser->collectQueryResultsForSlot(m_currentFrame);
         }
         if (m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
-            m_reblurDenoiser->collectQueryResults();
+            m_reblurDenoiser->collectQueryResultsForSlot(m_currentFrame);
         }
         bool isMgpuActive = m_mgpu && m_mgpu->isMultiGpuActive();
 
@@ -2322,7 +2322,6 @@ void Engine::renderFrame() {
                     m_postProcess.get(), m_commandBuffers[0],
                     m_config.fsr_version,
                     m_config.upways_precision,
-                    m_config.upways_version,
                     m_config.upways_weights_path
                 );
             }
@@ -3039,6 +3038,25 @@ void Engine::renderFrame() {
                 ? buildReblurCameraMatrices(renderW, renderH, reblurCoupledWithFsr)
                 : ReblurDenoiserPipeline::CameraMatrices{};
 
+        UpwaysCameraMotion upwaysCamMotion{};
+        if (m_camera) {
+            const glm::vec2 currJitPx(ubo.jitterOffset.x, ubo.jitterOffset.y);
+            const bool useReset = resetTemporal || !m_hasPrevReblurCamera ||
+                (m_superResolution && m_superResolution->getUpwaysPipeline() &&
+                 !m_superResolution->getUpwaysPipeline()->isHistoryValid());
+            const glm::vec2 prevJitPx = useReset
+                ? currJitPx
+                : glm::vec2(m_prevDenoiseJitterUv.x * static_cast<float>(renderW),
+                            m_prevDenoiseJitterUv.y * static_cast<float>(renderH));
+            const glm::mat4 currView = m_camera->getViewMatrix();
+            const glm::mat4 prevView = useReset ? currView : m_camera->getPrevViewMatrix();
+            const float tanHalfFovY = std::tan(0.5f * glm::radians(m_camera->getFov()));
+            const float aspectRatio = (m_camera->getAspect() > 1e-4f)
+                ? m_camera->getAspect()
+                : ((renderH > 0u) ? (static_cast<float>(renderW) / static_cast<float>(renderH)) : 1.0f);
+            upwaysCamMotion = makeUpwaysCameraMotion(currView, prevView, tanHalfFovY, aspectRatio, prevJitPx);
+        }
+
         MultiGpuPlanParams planParams{
             m_config,
             m_mgpu.get(),
@@ -3070,7 +3088,8 @@ void Engine::renderFrame() {
             m_accumulatedSamples,
             getEffectiveWavefrontSortMode(),
             m_envNeeEnabled,
-            reblurCamMats
+            reblurCamMats,
+            upwaysCamMotion
         };
 
         const bool useDenoiserPipeline = (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration) &&
@@ -3933,7 +3952,6 @@ void Engine::onResize(uint32_t newWidth, uint32_t newHeight, bool forceRecreate)
                 m_postProcess.get(), m_commandBuffers[0],
                 m_config.fsr_version,
                 m_config.upways_precision,
-                m_config.upways_version,
                 m_config.upways_weights_path
             );
         }

@@ -26,8 +26,14 @@ layout(set = 0, binding = 3) readonly  buffer InAct1Buf     { uvec2 act2[]; } g_
 layout(set = 0, binding = 4) writeonly buffer OutAct0Buf    { uvec2 act2[]; } g_out0;
 layout(set = 0, binding = 5) writeonly buffer OutAct1Buf    { uvec2 act2[]; } g_out1;
 
-// Max LDS: s_buf 5632 * 4 = 22,528 B + s_acc 2304 * 4 = 9,216 B = 31,744 B <= 32 KiB
+// Max LDS:
+// - FP8 / INT8: s_buf 5632 * 4 = 22,528 B + s_acc 2304 * 4 = 9,216 B = 31,744 B <= 32 KiB
+// - FP16:       s_buf 5120 * 4 = 20,480 B + s_acc 2304 * 4 = 9,216 B = 29,696 B <= 32 KiB (K-chunked, 5 tiles/chunk)
+#if UPWAYS_IS_FP16
+shared uint s_buf[5120];
+#else
 shared uint s_buf[5632];
+#endif
 #if UPWAYS_IS_INT8
 shared int  s_acc[2304];
 #else
@@ -292,6 +298,164 @@ void runPwToHalfRegs(
     }
 }
 
+#if UPWAYS_IS_FP16
+void runPwToHalfRegsFp16(
+    uint inCh, uint outCh,
+    uint wBaseU32, uint sOff4, uint bOff4,
+    bool applyLrelu,
+    bool addSkipFromIn0,
+    uint pxIdx, uint inBase2,
+    uint t, bool zeroOut,
+    uvec2 inRegs[44],
+    out uvec2 outRegs[44]
+) {
+    const uint K_CHUNK_TILES = 5u;
+    uint inTiles  = inCh >> 4u;
+    uint outTiles = outCh >> 4u;
+    uint skipW4   = outCh >> 2u;
+    uint sg       = gl_SubgroupID;
+    uint lane     = gl_SubgroupInvocationID;
+    float zAcc    = float(pc.lrWidth == 0xFFFFFFFFu);
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+
+    if (inTiles <= K_CHUNK_TILES) {
+        barrier();
+        uint aStride = inTiles * 8u;
+        uint cw4     = inTiles * 4u;
+        for (uint i = 0u; i < cw4; ++i) {
+            uvec2 p = zeroOut ? uvec2(0u) : inRegs[i];
+            s_buf[t * aStride + i * 2u + 0u] = p.x;
+            s_buf[t * aStride + i * 2u + 1u] = p.y;
+        }
+        barrier();
+
+        uint r0 = (sg * 32u) * aStride;
+        uint r1 = (sg * 32u + 16u) * aStride;
+        for (uint ob = 0u; ob < outTiles; ++ob) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+
+            for (uint ib = 0u; ib < inTiles; ++ib) {
+                coopMatLoad(matA0, s_buf, r0 + ib * 8u, aStride, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matA1, s_buf, r1 + ib * 8u, aStride, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB,  g_w8.w8, (wBaseU32 + (ob * inTiles + ib) * 64u) * 2u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                acc0 = coopMatMulAdd(matA0, matB, acc0);
+                acc1 = coopMatMulAdd(matA1, matB, acc1);
+            }
+
+            coopMatStore(acc0, s_acc, sg * 576u,        18u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc1, s_acc, sg * 576u + 288u, 18u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+
+            uint baseAcc = sg * 576u + lane * 18u;
+            vec4 a0 = vec4(s_acc[baseAcc + 0u],  s_acc[baseAcc + 1u],  s_acc[baseAcc + 2u],  s_acc[baseAcc + 3u]);
+            vec4 a1 = vec4(s_acc[baseAcc + 4u],  s_acc[baseAcc + 5u],  s_acc[baseAcc + 6u],  s_acc[baseAcc + 7u]);
+            vec4 a2 = vec4(s_acc[baseAcc + 8u],  s_acc[baseAcc + 9u],  s_acc[baseAcc + 10u], s_acc[baseAcc + 11u]);
+            vec4 a3 = vec4(s_acc[baseAcc + 12u], s_acc[baseAcc + 13u], s_acc[baseAcc + 14u], s_acc[baseAcc + 15u]);
+
+            uint cb = ob * 4u;
+            vec4 o0 = a0 * g_w32.w32v[sOff4 + cb + 0u] + g_w32.w32v[bOff4 + cb + 0u];
+            vec4 o1 = a1 * g_w32.w32v[sOff4 + cb + 1u] + g_w32.w32v[bOff4 + cb + 1u];
+            vec4 o2 = a2 * g_w32.w32v[sOff4 + cb + 2u] + g_w32.w32v[bOff4 + cb + 2u];
+            vec4 o3 = a3 * g_w32.w32v[sOff4 + cb + 3u] + g_w32.w32v[bOff4 + cb + 3u];
+
+            if (addSkipFromIn0) {
+                uint sBase = inBase2 + pxIdx * skipW4 + cb;
+                o0 = upwaysLrelu4(o0 + unpackHalf4(g_in0.act2[sBase + 0u]));
+                o1 = upwaysLrelu4(o1 + unpackHalf4(g_in0.act2[sBase + 1u]));
+                o2 = upwaysLrelu4(o2 + unpackHalf4(g_in0.act2[sBase + 2u]));
+                o3 = upwaysLrelu4(o3 + unpackHalf4(g_in0.act2[sBase + 3u]));
+            } else if (applyLrelu) {
+                o0 = upwaysLrelu4(o0);
+                o1 = upwaysLrelu4(o1);
+                o2 = upwaysLrelu4(o2);
+                o3 = upwaysLrelu4(o3);
+            }
+            outRegs[cb + 0u] = packHalf4(o0);
+            outRegs[cb + 1u] = packHalf4(o1);
+            outRegs[cb + 2u] = packHalf4(o2);
+            outRegs[cb + 3u] = packHalf4(o3);
+            subgroupBarrier();
+        }
+        barrier();
+        return;
+    }
+
+    for (uint ob = 0u; ob < outTiles; ++ob) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+
+        for (uint ib0 = 0u; ib0 < inTiles; ib0 += K_CHUNK_TILES) {
+            uint chunkTiles  = min(K_CHUNK_TILES, inTiles - ib0);
+            uint chunkStride = chunkTiles * 8u;
+            uint chunkW4     = chunkTiles * 4u;
+            uint inW4Off     = ib0 * 4u;
+            barrier();
+            for (uint i = 0u; i < chunkW4; ++i) {
+                uvec2 p = zeroOut ? uvec2(0u) : inRegs[inW4Off + i];
+                s_buf[t * chunkStride + i * 2u + 0u] = p.x;
+                s_buf[t * chunkStride + i * 2u + 1u] = p.y;
+            }
+            barrier();
+
+            uint r0 = (sg * 32u) * chunkStride;
+            uint r1 = (sg * 32u + 16u) * chunkStride;
+            for (uint ib = 0u; ib < chunkTiles; ++ib) {
+                coopMatLoad(matA0, s_buf, r0 + ib * 8u, chunkStride, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matA1, s_buf, r1 + ib * 8u, chunkStride, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(matB,  g_w8.w8, (wBaseU32 + (ob * inTiles + ib0 + ib) * 64u) * 2u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
+                acc0 = coopMatMulAdd(matA0, matB, acc0);
+                acc1 = coopMatMulAdd(matA1, matB, acc1);
+            }
+        }
+
+        coopMatStore(acc0, s_acc, sg * 576u,        18u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc1, s_acc, sg * 576u + 288u, 18u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        uint baseAcc = sg * 576u + lane * 18u;
+        vec4 a0 = vec4(s_acc[baseAcc + 0u],  s_acc[baseAcc + 1u],  s_acc[baseAcc + 2u],  s_acc[baseAcc + 3u]);
+        vec4 a1 = vec4(s_acc[baseAcc + 4u],  s_acc[baseAcc + 5u],  s_acc[baseAcc + 6u],  s_acc[baseAcc + 7u]);
+        vec4 a2 = vec4(s_acc[baseAcc + 8u],  s_acc[baseAcc + 9u],  s_acc[baseAcc + 10u], s_acc[baseAcc + 11u]);
+        vec4 a3 = vec4(s_acc[baseAcc + 12u], s_acc[baseAcc + 13u], s_acc[baseAcc + 14u], s_acc[baseAcc + 15u]);
+
+        uint cb = ob * 4u;
+        vec4 o0 = a0 * g_w32.w32v[sOff4 + cb + 0u] + g_w32.w32v[bOff4 + cb + 0u];
+        vec4 o1 = a1 * g_w32.w32v[sOff4 + cb + 1u] + g_w32.w32v[bOff4 + cb + 1u];
+        vec4 o2 = a2 * g_w32.w32v[sOff4 + cb + 2u] + g_w32.w32v[bOff4 + cb + 2u];
+        vec4 o3 = a3 * g_w32.w32v[sOff4 + cb + 3u] + g_w32.w32v[bOff4 + cb + 3u];
+
+        if (addSkipFromIn0) {
+            uint sBase = inBase2 + pxIdx * skipW4 + cb;
+            o0 = upwaysLrelu4(o0 + unpackHalf4(g_in0.act2[sBase + 0u]));
+            o1 = upwaysLrelu4(o1 + unpackHalf4(g_in0.act2[sBase + 1u]));
+            o2 = upwaysLrelu4(o2 + unpackHalf4(g_in0.act2[sBase + 2u]));
+            o3 = upwaysLrelu4(o3 + unpackHalf4(g_in0.act2[sBase + 3u]));
+        } else if (applyLrelu) {
+            o0 = upwaysLrelu4(o0);
+            o1 = upwaysLrelu4(o1);
+            o2 = upwaysLrelu4(o2);
+            o3 = upwaysLrelu4(o3);
+        }
+        outRegs[cb + 0u] = packHalf4(o0);
+        outRegs[cb + 1u] = packHalf4(o1);
+        outRegs[cb + 2u] = packHalf4(o2);
+        outRegs[cb + 3u] = packHalf4(o3);
+        subgroupBarrier();
+    }
+    barrier();
+}
+#endif
+
 void storeHalfRegsOut0(bool inImg, uint outPxIdx, uint cw4, uvec2 regs[44], bool zeroOut) {
     if (!inImg) {
         return;
@@ -333,7 +497,15 @@ void main() {
     float actScale = 1.0;
 
     if (SPEC_STAGE_ID == 0u) {
-        // ENC1_PW1: X1[128, static 8-bit] -> f1[48, FP16]
+        // ENC1_PW1: X1[128, static 8-bit/FP16] -> f1[48, FP16]
+#if UPWAYS_IS_FP16
+        uint gBase2 = inBase2 + pxIdx * 32u;
+        for (uint i = 0u; i < 32u; ++i) {
+            regsA[i] = inImg ? g_in0.act2[gBase2 + i] : uvec2(0u);
+        }
+        runPwToHalfRegsFp16(128u, 48u, U32_W5_ENC1_PW1, V4_S5_ENC1_PW1, V4_B5_OFFSET + V4_S5_ENC1_PW1, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+        storeHalfRegsOut0(inImg, pxIdx, 12u, regsB, false);
+#else
         uint gBase2 = inBase2 + pxIdx * 16u;
         for (uint i = 0u; i < 16u; ++i) {
             uvec2 p = inImg ? g_in0.act2[gBase2 + i] : uvec2(0u);
@@ -343,15 +515,20 @@ void main() {
         barrier();
         runPwToHalfRegs(128u, 48u, U32_W5_ENC1_PW1, V4_S5_ENC1_PW1, V4_B5_OFFSET + V4_S5_ENC1_PW1, 1.0, true, false, 0u, 0u, regsA);
         storeHalfRegsOut0(inImg, pxIdx, 12u, regsA, false);
+#endif
         return;
     }
 
     if (SPEC_STAGE_ID == 1u) {
         // ENC1_DW_PW2: DW1(f1) -> PW2(48->48) + f1 -> s1[48]
         runChunkedDw3x3(48u, 1, V4_DW5_ENC1_W, V4_DW5_ENC1_B, W, H, wgX, wgY, lx, ly, t, inBase2, regsA);
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(48u, 48u, U32_W5_ENC1_PW2, V4_S5_ENC1_PW2, V4_B5_OFFSET + V4_S5_ENC1_PW2, true, true, pxIdx, inBase2, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(12u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(48u, 48u, U32_W5_ENC1_PW2, V4_S5_ENC1_PW2, V4_B5_OFFSET + V4_S5_ENC1_PW2, actScale, true, true, pxIdx, inBase2, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 12u, regsB, false);
         return;
     }
@@ -361,9 +538,13 @@ void main() {
         if (inImg) {
             loadAvgPoolRegsIn0(int(pc.inW), int(pc.inH), gx, gy, inBase2, 12u, regsA);
         }
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(48u, 80u, U32_W5_ENC2_PW1, V4_S5_ENC2_PW1, V4_B5_OFFSET + V4_S5_ENC2_PW1, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(12u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(48u, 80u, U32_W5_ENC2_PW1, V4_S5_ENC2_PW1, V4_B5_OFFSET + V4_S5_ENC2_PW1, actScale, true, false, 0u, 0u, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 20u, regsB, false);
         return;
     }
@@ -371,9 +552,13 @@ void main() {
     if (SPEC_STAGE_ID == 3u) {
         // ENC2_DW_PW2: DW(f2) -> PW2(80->80) + f2 -> s2[80]
         runChunkedDw3x3(80u, 1, V4_DW5_ENC2_W, V4_DW5_ENC2_B, W, H, wgX, wgY, lx, ly, t, inBase2, regsA);
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(80u, 80u, U32_W5_ENC2_PW2, V4_S5_ENC2_PW2, V4_B5_OFFSET + V4_S5_ENC2_PW2, true, true, pxIdx, inBase2, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(20u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(80u, 80u, U32_W5_ENC2_PW2, V4_S5_ENC2_PW2, V4_B5_OFFSET + V4_S5_ENC2_PW2, actScale, true, true, pxIdx, inBase2, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 20u, regsB, false);
         return;
     }
@@ -383,9 +568,13 @@ void main() {
         if (inImg) {
             loadAvgPoolRegsIn0(int(pc.inW), int(pc.inH), gx, gy, inBase2, 20u, regsA);
         }
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(80u, 128u, U32_W5_BOT3_PW1, V4_S5_BOT3_PW1, V4_B5_OFFSET + V4_S5_BOT3_PW1, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(20u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(80u, 128u, U32_W5_BOT3_PW1, V4_S5_BOT3_PW1, V4_B5_OFFSET + V4_S5_BOT3_PW1, actScale, true, false, 0u, 0u, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 32u, regsB, false);
         return;
     }
@@ -393,9 +582,13 @@ void main() {
     if (SPEC_STAGE_ID == 5u) {
         // BOT3_DW1_PW2: DW1(b3_0) -> PW2(128->128) + b3_0 -> b3_1[128]
         runChunkedDw3x3(128u, 1, V4_DW5_BOT3_1_W, V4_DW5_BOT3_1_B, W, H, wgX, wgY, lx, ly, t, inBase2, regsA);
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(128u, 128u, U32_W5_BOT3_PW2, V4_S5_BOT3_PW2, V4_B5_OFFSET + V4_S5_BOT3_PW2, true, true, pxIdx, inBase2, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(32u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(128u, 128u, U32_W5_BOT3_PW2, V4_S5_BOT3_PW2, V4_B5_OFFSET + V4_S5_BOT3_PW2, actScale, true, true, pxIdx, inBase2, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 32u, regsB, false);
         return;
     }
@@ -403,9 +596,13 @@ void main() {
     if (SPEC_STAGE_ID == 6u) {
         // BOT3_DW2_PW3: DW2(d=2, b3_1) -> PW3(128->128) + b3_1 -> b3_2[128]
         runChunkedDw3x3(128u, 2, V4_DW5_BOT3_2_W, V4_DW5_BOT3_2_B, W, H, wgX, wgY, lx, ly, t, inBase2, regsA);
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(128u, 128u, U32_W5_BOT3_PW3, V4_S5_BOT3_PW3, V4_B5_OFFSET + V4_S5_BOT3_PW3, true, true, pxIdx, inBase2, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(32u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(128u, 128u, U32_W5_BOT3_PW3, V4_S5_BOT3_PW3, V4_B5_OFFSET + V4_S5_BOT3_PW3, actScale, true, true, pxIdx, inBase2, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 32u, regsB, false);
         return;
     }
@@ -415,6 +612,12 @@ void main() {
         if (inImg) {
             loadHalfRegsIn0(inBase2, pxIdx, 32u, regsA);
         }
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(128u, 96u, U32_W5_BOT3_PW4, V4_S5_BOT3_PW4, V4_B5_OFFSET + V4_S5_BOT3_PW4, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+        storeHalfRegsOut0(inImg, pxIdx, 24u, regsB, false);
+        runPwToHalfRegsFp16(96u, 32u, U32_W5_BOT3_KHEAD, V4_S5_BOT3_KHEAD, V4_B5_OFFSET + V4_S5_BOT3_KHEAD, false, false, 0u, 0u, t, !inImg, regsB, regsA);
+        storeHalfRegsOut1(inImg, pxIdx, 8u, regsA, zeroRes);
+#else
         packHalfRegsToSbuf(32u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(128u, 96u, U32_W5_BOT3_PW4, V4_S5_BOT3_PW4, V4_B5_OFFSET + V4_S5_BOT3_PW4, actScale, true, false, 0u, 0u, regsB);
@@ -424,6 +627,7 @@ void main() {
         barrier();
         runPwToHalfRegs(96u, 32u, U32_W5_BOT3_KHEAD, V4_S5_BOT3_KHEAD, V4_B5_OFFSET + V4_S5_BOT3_KHEAD, actScale, false, false, 0u, 0u, regsA);
         storeHalfRegsOut1(inImg, pxIdx, 8u, regsA, zeroRes);
+#endif
         return;
     }
 
@@ -432,9 +636,13 @@ void main() {
         if (inImg) {
             loadUpsampleCatRegs(int(pc.inW), int(pc.inH), W, H, gx, gy, inBase2, 24u, in1Base2, 20u, regsA);
         }
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(176u, 96u, U32_W5_DEC2_PW1, V4_S5_DEC2_PW1, V4_B5_OFFSET + V4_S5_DEC2_PW1, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(44u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(176u, 96u, U32_W5_DEC2_PW1, V4_S5_DEC2_PW1, V4_B5_OFFSET + V4_S5_DEC2_PW1, actScale, true, false, 0u, 0u, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 24u, regsB, false);
         return;
     }
@@ -442,6 +650,12 @@ void main() {
     if (SPEC_STAGE_ID == 9u) {
         // DEC2_DW_PW2_KHEAD: DW(u2_0[96]) -> PW2(96->80, NO residual) -> out0=u2[80]; KHEAD(80->32) -> out1=k2[32]
         runChunkedDw3x3(96u, 1, V4_DW5_DEC2_W, V4_DW5_DEC2_B, W, H, wgX, wgY, lx, ly, t, inBase2, regsA);
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(96u, 80u, U32_W5_DEC2_PW2, V4_S5_DEC2_PW2, V4_B5_OFFSET + V4_S5_DEC2_PW2, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+        storeHalfRegsOut0(inImg, pxIdx, 20u, regsB, false);
+        runPwToHalfRegsFp16(80u, 32u, U32_W5_DEC2_KHEAD, V4_S5_DEC2_KHEAD, V4_B5_OFFSET + V4_S5_DEC2_KHEAD, false, false, 0u, 0u, t, !inImg, regsB, regsA);
+        storeHalfRegsOut1(inImg, pxIdx, 8u, regsA, zeroRes);
+#else
         packHalfRegsToSbuf(24u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(96u, 80u, U32_W5_DEC2_PW2, V4_S5_DEC2_PW2, V4_B5_OFFSET + V4_S5_DEC2_PW2, actScale, true, false, 0u, 0u, regsB);
@@ -451,6 +665,7 @@ void main() {
         barrier();
         runPwToHalfRegs(80u, 32u, U32_W5_DEC2_KHEAD, V4_S5_DEC2_KHEAD, V4_B5_OFFSET + V4_S5_DEC2_KHEAD, actScale, false, false, 0u, 0u, regsA);
         storeHalfRegsOut1(inImg, pxIdx, 8u, regsA, zeroRes);
+#endif
         return;
     }
 
@@ -459,15 +674,40 @@ void main() {
         if (inImg) {
             loadUpsampleCatRegs(int(pc.inW), int(pc.inH), W, H, gx, gy, inBase2, 20u, in1Base2, 12u, regsA);
         }
+#if UPWAYS_IS_FP16
+        runPwToHalfRegsFp16(128u, 64u, U32_W5_DEC1_PW1, V4_S5_DEC1_PW1, V4_B5_OFFSET + V4_S5_DEC1_PW1, true, false, 0u, 0u, t, !inImg, regsA, regsB);
+#else
         packHalfRegsToSbuf(32u, regsA, t, !inImg, actScale);
         barrier();
         runPwToHalfRegs(128u, 64u, U32_W5_DEC1_PW1, V4_S5_DEC1_PW1, V4_B5_OFFSET + V4_S5_DEC1_PW1, actScale, true, false, 0u, 0u, regsB);
+#endif
         storeHalfRegsOut0(inImg, pxIdx, 16u, regsB, false);
         return;
     }
 
     // SPEC_STAGE_ID == 11u: DEC1_DW_PW2_HEADS: DW(u1_0[64]) -> PW2+u1_0 -> u1[64]; out0=k1[32], out1=den_l0[32]@L0
     runChunkedDw3x3(64u, 1, V4_DW5_DEC1_W, V4_DW5_DEC1_B, W, H, wgX, wgY, lx, ly, t, inBase2, regsA);
+#if UPWAYS_IS_FP16
+    runPwToHalfRegsFp16(64u, 64u, U32_W5_DEC1_PW2, V4_S5_DEC1_PW2, V4_B5_OFFSET + V4_S5_DEC1_PW2, true, true, pxIdx, inBase2, t, !inImg, regsA, regsB);
+    runPwToHalfRegsFp16(64u, 32u, U32_W5_DEC1_KHEAD, V4_S5_DEC1_KHEAD, V4_B5_OFFSET + V4_S5_DEC1_KHEAD, false, false, 0u, 0u, t, !inImg, regsB, regsA);
+    storeHalfRegsOut0(inImg, pxIdx, 8u, regsA, zeroRes);
+    runPwToHalfRegsFp16(64u, 128u, U32_W5_DEN_HEAD, V4_S5_DEN_HEAD, V4_B5_OFFSET + V4_S5_DEN_HEAD, false, false, 0u, 0u, t, !inImg, regsB, regsA);
+    if (inImg) {
+        int W0 = int(pc.lrWidth);
+        int H0 = int(pc.lrHeight);
+        for (uint c = 0u; c < 4u; ++c) {
+            int x0 = gx * 2 + int(c & 1u);
+            int y0 = gy * 2 + int(c >> 1u);
+            if (x0 < W0 && y0 < H0) {
+                uint dBase = uint(y0 * W0 + x0) * 8u;
+                uint sBase = c * 8u;
+                for (uint i = 0u; i < 8u; ++i) {
+                    g_out1.act2[dBase + i] = zeroRes ? uvec2(0u) : regsA[sBase + i];
+                }
+            }
+        }
+    }
+#else
     packHalfRegsToSbuf(16u, regsA, t, !inImg, actScale);
     barrier();
     runPwToHalfRegs(64u, 64u, U32_W5_DEC1_PW2, V4_S5_DEC1_PW2, V4_B5_OFFSET + V4_S5_DEC1_PW2, actScale, true, true, pxIdx, inBase2, regsB);
@@ -495,4 +735,5 @@ void main() {
             }
         }
     }
+#endif
 }

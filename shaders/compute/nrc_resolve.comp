@@ -119,7 +119,7 @@ void main() {
                     imageStore(uMlIrradianceImage, pixelCoord, uvec4(cur, 0u, 0u));
                 }
             }
-        } else if ((pc.captureMlData & 1u) != 0u && (isV4 || !isSplit4)) {
+        } else if ((pc.captureMlData & 1u) != 0u) {
             if ((diffR | diffG | diffB) != 0u) {
                 vec3 contribDiff = isV4 ? demodulateMlSafe(radDiff, imageLoad(uMlAlbedoRoughnessImage, pixelCoord).rgb) : radDiff;
                 vec4 prevDiff = imageLoad(uMlDiffuseImage, pixelCoord);

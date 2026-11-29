@@ -238,7 +238,8 @@ public:
                              bool upwaysResetHistory = false,
                              float upwaysExposureScale = 1.0f,
                              bool isReblurBandParallel = false,
-                             const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices = {});
+                             const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices = {},
+                             UpwaysCameraMotion upwaysCameraMotion = {});
 
     // Wait for secondary GPU completion and copy data to destination host buffer
     void syncAndTransfer(uint32_t slot = 0, void* dstHostPtr = nullptr, size_t byteSize = 0);
@@ -341,6 +342,7 @@ private:
         bool upwaysResetHistory = false;
         float upwaysExposureScale = 1.0f;
         ReblurDenoiserPipeline::CameraMatrices reblurCameraMatrices{};
+        UpwaysCameraMotion upwaysCameraMotion{};
         uint64_t timelineValue = 0;
         bool valid = false;
     };

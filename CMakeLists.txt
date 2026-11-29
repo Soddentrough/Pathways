@@ -159,10 +159,6 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/nrc_encode_infer.comp
     ${SHADER_DIR}/compute/nrc_train.comp
     ${SHADER_DIR}/compute/nrc_resolve.comp
-    ${SHADER_DIR}/compute/upways_denoise_prep.comp
-    ${SHADER_DIR}/compute/upways_denoiser_wmma.comp
-    ${SHADER_DIR}/compute/upways_upscaler_wmma.comp
-    ${SHADER_DIR}/compute/upways_upscale_resolve.comp
     ${SHADER_DIR}/compute/upways_band_pack.comp
     ${SHADER_DIR}/compute/upways_band_stitch.comp
     ${SHADER_DIR}/compute/upways_v5_prep.comp
@@ -303,23 +299,18 @@ add_specialized_wf_shader(wavefront_shade_dielectric_restir.comp wavefront_shade
 add_specialized_wf_shader(wavefront_shade_dielectric_sec_restir.comp wavefront_shade_dielectric.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1 -DENABLE_NRC=1)
 add_specialized_wf_shader(wavefront_shade_emissive_restir.comp wavefront_shade_emissive.comp -DENABLE_RESTIR_PT=1)
 
-# Upways 4.0 INT8 QAT & FP16 WMMA variants
-add_specialized_wf_shader(upways_denoise_prep.int8.comp upways_denoise_prep.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_denoiser_wmma.int8.comp upways_denoiser_wmma.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_upscaler_wmma.int8.comp upways_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_upscale_resolve.int8.comp upways_upscale_resolve.comp -DUPWAYS_PRECISION_MODE=1)
-
-add_specialized_wf_shader(upways_denoise_prep.fp16.comp upways_denoise_prep.comp -DUPWAYS_PRECISION_MODE=2)
-add_specialized_wf_shader(upways_denoiser_wmma.fp16.comp upways_denoiser_wmma.comp -DUPWAYS_PRECISION_MODE=2)
-add_specialized_wf_shader(upways_upscaler_wmma.fp16.comp upways_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=2)
-add_specialized_wf_shader(upways_upscale_resolve.fp16.comp upways_upscale_resolve.comp -DUPWAYS_PRECISION_MODE=2)
-
-# Upways 5.0 Pure-ML INT8 QAT variants (FP8 E4M3fn is default UPWAYS_PRECISION_MODE=0)
+# Upways 5.0 Pure-ML INT8 QAT & FP16 WMMA variants (FP8 E4M3fn is default UPWAYS_PRECISION_MODE=0)
 add_specialized_wf_shader(upways_v5_prep.int8.comp upways_v5_prep.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_unet_wmma.int8.comp upways_v5_unet_wmma.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_affinity.int8.comp upways_v5_affinity.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_upscaler_wmma.int8.comp upways_v5_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_resolve.int8.comp upways_v5_resolve.comp -DUPWAYS_PRECISION_MODE=1)
+
+add_specialized_wf_shader(upways_v5_prep.fp16.comp upways_v5_prep.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_unet_wmma.fp16.comp upways_v5_unet_wmma.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_affinity.fp16.comp upways_v5_affinity.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_upscaler_wmma.fp16.comp upways_v5_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_resolve.fp16.comp upways_v5_resolve.comp -DUPWAYS_PRECISION_MODE=2)
 
 add_custom_target(compile_shaders ALL DEPENDS ${SPV_FILES})
 
@@ -633,12 +624,6 @@ add_custom_target(package_upways_weights
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PackageUpwaysWeights.cmake"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/data/models"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights_int8.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights.bin"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -646,41 +631,27 @@ add_custom_target(package_upways_weights
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights_int8.bin"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/data/models"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights_int8.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights.bin"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights_int8.bin"
     BYPRODUCTS
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_default_weights.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_default_int8_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5_default_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5_default_int8_weights.hpp"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights_int8.bin"
-    COMMENT "Checking and packaging updated Upways 4.0 and 5.0 neural weights"
+    COMMENT "Checking and packaging updated Upways 5.0 neural weights"
 )
 
 add_dependencies(pathways_engine_core package_upways_weights)
 
-# Deploy default neural reconstruction weights (4.0 & 5.0) to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_weights.bin upways_weights_int8.bin upways_v5_weights.bin upways_v5_weights_int8.bin)
+# Deploy default neural reconstruction weights (5.0) to build tree
+foreach(UPWAYS_WEIGHT_FILE upways_v5_weights.bin upways_v5_weights_int8.bin)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
@@ -915,12 +886,6 @@ if(WIN32)
         install(FILES ${ROOT_HDR_MP4_SCENES} DESTINATION scenes)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin" DESTINATION data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin" DESTINATION data/models)
-    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin" DESTINATION data/models)
     endif()
@@ -988,12 +953,6 @@ else()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/1024x1024/apps)
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/pixmaps)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)

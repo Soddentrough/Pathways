@@ -98,6 +98,7 @@ public:
     );
 
     void collectQueryResults();
+    void collectQueryResultsForSlot(uint32_t slot);
     [[nodiscard]] const std::array<double, NUM_PASSES>& getPassTimingsMs() const { return m_lastPassTimingsMs; }
 
     [[nodiscard]] Image* getDenoisedImage() const { return m_denoisedImage.get(); }
@@ -116,7 +117,6 @@ private:
     void updateSlotDescriptors(uint32_t slot, const std::array<VkImageView, 9>& extViews);
     void recordPassthroughCopy(VkCommandBuffer cmd);
     void ensureGeneralLayout(VkCommandBuffer cmd, Image* img);
-    void collectQueryResultsForSlot(uint32_t slot);
 
     VkDevice m_device = VK_NULL_HANDLE;
     VkPhysicalDevice m_physDevice = VK_NULL_HANDLE;

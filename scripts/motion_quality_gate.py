@@ -88,11 +88,19 @@ def detect_default_binary():
     env_bin = os.environ.get("PATHWAYS_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
-    candidates = [
-        os.path.join(REPO_ROOT, "build", "linux-release", "bin", "pathways"),
-        os.path.join(REPO_ROOT, "build", "bin", "pathways"),
-        os.path.join(REPO_ROOT, "build", "windows-clang-release", "bin", "pathways.exe"),
-    ]
+    if sys.platform == "win32":
+        candidates = [
+            os.path.join(REPO_ROOT, "build", "windows-clang-release", "bin", "pathways.exe"),
+            os.path.join(REPO_ROOT, "build", "windows-gcc-release", "bin", "pathways.exe"),
+            os.path.join(REPO_ROOT, "build", "bin", "pathways.exe"),
+            os.path.join(REPO_ROOT, "build", "linux-release", "bin", "pathways"),
+        ]
+    else:
+        candidates = [
+            os.path.join(REPO_ROOT, "build", "linux-release", "bin", "pathways"),
+            os.path.join(REPO_ROOT, "build", "bin", "pathways"),
+            os.path.join(REPO_ROOT, "build", "windows-clang-release", "bin", "pathways.exe"),
+        ]
     for path in candidates:
         if os.path.isfile(path):
             return path
@@ -364,8 +372,9 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    default_gpu = 0 if sys.platform == "win32" else 1
     ap.add_argument("--binary", default=detect_default_binary(), help="Path to pathways binary")
-    ap.add_argument("--gpu", type=int, default=1, help="Vulkan GPU index (default: 1, non-display GPU)")
+    ap.add_argument("--gpu", type=int, default=default_gpu, help=f"Vulkan GPU index (default: {default_gpu})")
     ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="Output directory for frames, logs, and report")
     ap.add_argument("--camera-path", default=DEFAULT_CAMERA_PATH, help="Deterministic camera path JSON")
     ap.add_argument("--ref-frames", type=int, default=None, help="Unbiased GT frame count (default: 1024, or 256 with --quick)")
@@ -563,7 +572,7 @@ def main():
         ("default_1spp",     ["--spp", "1"]),
         ("restir_nrc_1spp",  ["--spp", "1", "--restir", "--nrc"]),
         ("upways_auto_1spp", ["--spp", "1", "--denoiser", "upways"]),
-        ("upways5_1spp",     ["--spp", "1", "--denoiser", "upways", "--upways-version", "5"]),
+        ("upways5_fp16_1spp", ["--spp", "1", "--denoiser", "upways", "--upways-precision", "fp16"]),
         ("reblur_1spp",      ["--spp", "1", "--denoiser", "reblur"]),
     ]
 

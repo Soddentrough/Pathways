@@ -2215,8 +2215,11 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
 
     if (wantLegacy &&
         secNode->mlDiffuseImage &&
+        secNode->mlSpecVmvImage &&
         secNode->mlDiffuseImage->getWidth() == secW &&
         secNode->mlDiffuseImage->getHeight() == secH &&
+        secNode->mlSpecVmvImage->getWidth() == secW &&
+        secNode->mlSpecVmvImage->getHeight() == secH &&
         !secNode->mlIrradianceImage) {
         return;
     }
@@ -2242,6 +2245,10 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
     secNode->mlSpecularMotionImage = std::make_unique<Image>(secDevice, secAlloc, secW, secH, VK_FORMAT_R16G16B16A16_SFLOAT, mlUsage);
     secNode->mlSkipImage = std::make_unique<Image>(secDevice, secAlloc, secW, secH, VK_FORMAT_R16G16B16A16_SFLOAT, mlUsage);
     secNode->mlSpecAlbedoImage = std::make_unique<Image>(secDevice, secAlloc, secW, secH, VK_FORMAT_R16G16B16A16_SFLOAT, mlUsage);
+    secNode->mlSpecVmvImage = std::make_unique<Image>(
+        secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32_UINT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    );
 
     VkCommandBufferAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     allocInfo.commandPool = secNode->commandPool;
@@ -2256,22 +2263,28 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
 
     VkClearColorValue zeroClr{};
     VkImageSubresourceRange clearRng{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    Image* mlImgs[6] = {
+    Image* mlImgs[7] = {
         secNode->mlDiffuseImage.get(),
         secNode->mlSpecularImage.get(),
         secNode->mlAlbedoRoughnessImage.get(),
         secNode->mlSpecularMotionImage.get(),
         secNode->mlSkipImage.get(),
-        secNode->mlSpecAlbedoImage.get()
+        secNode->mlSpecAlbedoImage.get(),
+        secNode->mlSpecVmvImage.get()
     };
     for (Image* img : mlImgs) {
         img->transitionLayout(
             initCmd, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
+        );
+        vkCmdClearColorImage(initCmd, img->getImage(), VK_IMAGE_LAYOUT_GENERAL, &zeroClr, 1, &clearRng);
+        img->transitionLayout(
+            initCmd, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
         );
-        vkCmdClearColorImage(initCmd, img->getImage(), VK_IMAGE_LAYOUT_GENERAL, &zeroClr, 1, &clearRng);
     }
     vkEndCommandBuffer(initCmd);
 
@@ -2679,6 +2692,23 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
     if (m_config.secondary_sort_mode == SecondarySortMode::DirectionalDGC && node->wavefrontPipeline) {
         node->wavefrontPipeline->ensureSecondaryIndexQueue();
     }
+    if (node->wavefrontPipeline && !node->wavefrontPipeline->hasAlphaTraversalPipelines()) {
+        const uint32_t camFlags = packet.cameraUniform.flags;
+        const bool needAlphaTraversal =
+            ((camFlags & (1u << 10)) != 0u) ||
+            ((camFlags & (1u << 27)) != 0u) ||
+            (((camFlags & (1u << 26)) != 0u) && ((camFlags & (1u << 8)) != 0u));
+        if (needAlphaTraversal) {
+            vkDeviceWaitIdle(device);
+            node->wavefrontPipeline->initAlphaIntersectPipeline(
+                loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
+                loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
+                loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
+                m_config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+            );
+            node->context->savePipelineCache();
+        }
+    }
 
     // 3. Record secondary GPU commands
     VkCommandBuffer cmd = node->commandBuffers[slot];
@@ -2827,6 +2857,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
                 clearAndTrack(node->mlSpecularImage.get());
                 clearAndTrack(node->mlSkipImage.get());
                 clearAndTrack(node->mlSpecAlbedoImage.get());
+                clearAndTrack(node->mlSpecVmvImage.get());
             }
         }
         if (!clearBarriers.empty()) {
@@ -2949,14 +2980,10 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
 
 
     if (packet.isUpwaysBandParallel && needCompactMl) {
-        const UpwaysRuntimeVersion targetVer = UpwaysPipeline::resolveVersion(
-            m_config.upways_version, m_config.upways_weights_path
-        );
         const UpwaysComputePrecision targetPrec = UpwaysPipeline::selectPrecision(
-            node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance(), targetVer
+            node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
         );
-        if (node->upwaysPipeline &&
-            (node->upwaysPipeline->getVersion() != targetVer || node->upwaysPipeline->getPrecision() != targetPrec)) {
+        if (node->upwaysPipeline && node->upwaysPipeline->getPrecision() != targetPrec) {
             vkDeviceWaitIdle(device);
             node->upwaysPipeline.reset();
             node->resetUpwaysBindingCache();
@@ -2974,47 +3001,26 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             } else if (targetPrec == UpwaysComputePrecision::Fp16) {
                 ext = ".fp16.comp.spv";
             }
-            if (targetVer == UpwaysRuntimeVersion::V5) {
-                node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
-                    device,
-                    node->context->getPhysicalDevice(),
-                    node->context->getAllocator(),
-                    packet.renderWidth,
-                    packet.upwaysBand.botLrH,
-                    packet.displayWidth,
-                    packet.upwaysBand.botHrH,
-                    loadShaderSPIRV(std::string("upways_v5_prep") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_unet_wmma") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_affinity") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_upscaler_wmma") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_resolve") + ext),
-                    m_config.upways_weights_path,
-                    isSuperRes,
-                    upwaysFmt,
-                    targetPrec,
-                    packet.upwaysBand.botHrH,
-                    loadShaderSPIRV("upways_v5_stabilize.comp.spv")
-                );
-            } else {
-                node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
-                    device,
-                    node->context->getPhysicalDevice(),
-                    node->context->getAllocator(),
-                    packet.renderWidth,
-                    packet.upwaysBand.botLrH,
-                    packet.displayWidth,
-                    packet.upwaysBand.botHrH,
-                    loadShaderSPIRV(std::string("upways_denoise_prep") + ext),
-                    loadShaderSPIRV(std::string("upways_denoiser_wmma") + ext),
-                    loadShaderSPIRV(std::string("upways_upscaler_wmma") + ext),
-                    loadShaderSPIRV(std::string("upways_upscale_resolve") + ext),
-                    m_config.upways_weights_path,
-                    isSuperRes,
-                    upwaysFmt,
-                    targetPrec,
-                    packet.upwaysBand.botHrH
-                );
-            }
+            node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
+                device,
+                node->context->getPhysicalDevice(),
+                node->context->getAllocator(),
+                packet.renderWidth,
+                packet.upwaysBand.botLrH,
+                packet.displayWidth,
+                packet.upwaysBand.botHrH,
+                loadShaderSPIRV(std::string("upways_v5_prep") + ext),
+                loadShaderSPIRV(std::string("upways_v5_unet_wmma") + ext),
+                loadShaderSPIRV(std::string("upways_v5_affinity") + ext),
+                loadShaderSPIRV(std::string("upways_v5_upscaler_wmma") + ext),
+                loadShaderSPIRV(std::string("upways_v5_resolve") + ext),
+                m_config.upways_weights_path,
+                isSuperRes,
+                upwaysFmt,
+                targetPrec,
+                packet.upwaysBand.botHrH,
+                loadShaderSPIRV("upways_v5_stabilize.comp.spv")
+            );
             node->resetUpwaysBindingCache();
         } else if (node->upwaysPipeline->getInputWidth() != packet.renderWidth ||
                    node->upwaysPipeline->getInputHeight() != packet.upwaysBand.botLrH ||
@@ -3106,7 +3112,8 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             false,
             m_config.upways_heuristic_fallback,
             packet.upwaysExposureScale,
-            botBand
+            botBand,
+            packet.upwaysCameraMotion
         );
 
         // Timestamp 1: Bottom-Band RT + Bottom-Band Upways (with Fused RGB9E5 Pack) End
@@ -3798,7 +3805,8 @@ void MultiGpuManager::launchSecondaryWork(const CameraUniform& cameraUniform,
                                          bool upwaysResetHistory,
                                          float upwaysExposureScale,
                                          bool isReblurBandParallel,
-                                         const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices) {
+                                         const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices,
+                                         UpwaysCameraMotion upwaysCameraMotion) {
     if (!m_active || m_devices.empty()) return;
 
     {
@@ -3843,6 +3851,7 @@ void MultiGpuManager::launchSecondaryWork(const CameraUniform& cameraUniform,
         m_pendingWork.upwaysResetHistory = upwaysResetHistory;
         m_pendingWork.upwaysExposureScale = upwaysExposureScale;
         m_pendingWork.reblurCameraMatrices = reblurCameraMatrices;
+        m_pendingWork.upwaysCameraMotion = upwaysCameraMotion;
         m_pendingWork.timelineValue = ++m_currentTimelineValue;
         m_pendingWork.valid = true;
         uint32_t slot = bufferSlot % GpuDeviceNode::NUM_IN_FLIGHT;

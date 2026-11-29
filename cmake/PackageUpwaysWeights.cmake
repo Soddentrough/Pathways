@@ -17,24 +17,11 @@ set(UPWAYS_PRODUCTION_BIN "${UPWAYS_DIR}/data/models/upways_weights.bin")
 set(UPWAYS_PRODUCTION_INT8_BIN "${UPWAYS_DIR}/data/models/upways_weights_int8.bin")
 
 set(PATHWAYS_MODEL_DIR "${PATHWAYS_SOURCE_DIR}/data/models")
-set(PATHWAYS_MODEL_BIN "${PATHWAYS_MODEL_DIR}/upways_weights.bin")
-set(PATHWAYS_MODEL_INT8_BIN "${PATHWAYS_MODEL_DIR}/upways_weights_int8.bin")
 set(PATHWAYS_MODEL_V5_BIN "${PATHWAYS_MODEL_DIR}/upways_v5_weights.bin")
 set(PATHWAYS_MODEL_V5_INT8_BIN "${PATHWAYS_MODEL_DIR}/upways_v5_weights_int8.bin")
-set(PATHWAYS_WEIGHTS_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_weights.hpp")
 set(PATHWAYS_V5_WEIGHTS_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5_weights.hpp")
-set(PATHWAYS_DEFAULT_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_default_weights.hpp")
-set(PATHWAYS_DEFAULT_INT8_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_default_int8_weights.hpp")
 set(PATHWAYS_V5_DEFAULT_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5_default_weights.hpp")
 set(PATHWAYS_V5_DEFAULT_INT8_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5_default_int8_weights.hpp")
-
-set(EXPECTED_WEIGHT_BYTES 0)
-if(EXISTS "${PATHWAYS_WEIGHTS_HPP}")
-    file(READ "${PATHWAYS_WEIGHTS_HPP}" WEIGHTS_HPP_CONTENT)
-    if(WEIGHTS_HPP_CONTENT MATCHES "TOTAL_WEIGHT_BYTES = ([0-9]+)u")
-        set(EXPECTED_WEIGHT_BYTES "${CMAKE_MATCH_1}")
-    endif()
-endif()
 
 set(EXPECTED_V5_WEIGHT_BYTES 190208)
 if(EXISTS "${PATHWAYS_V5_WEIGHTS_HPP}")
@@ -125,28 +112,6 @@ function(sync_upways_weight_pair upstream_bin local_bin local_hpp expected_bytes
         endif()
     endif()
 endfunction()
-
-sync_upways_weight_pair(
-    "${UPWAYS_PRODUCTION_BIN}"
-    "${PATHWAYS_MODEL_BIN}"
-    "${PATHWAYS_DEFAULT_HPP}"
-    "${EXPECTED_WEIGHT_BYTES}"
-    "upways"
-    "EMBEDDED_WEIGHTS_SIZE"
-    "DEFAULT_UPWAYS_WEIGHTS"
-    "data/models/upways_weights.bin"
-)
-
-sync_upways_weight_pair(
-    "${UPWAYS_PRODUCTION_INT8_BIN}"
-    "${PATHWAYS_MODEL_INT8_BIN}"
-    "${PATHWAYS_DEFAULT_INT8_HPP}"
-    "${EXPECTED_WEIGHT_BYTES}"
-    "upways"
-    "EMBEDDED_INT8_WEIGHTS_SIZE"
-    "DEFAULT_UPWAYS_INT8_WEIGHTS"
-    "data/models/upways_weights_int8.bin"
-)
 
 sync_upways_weight_pair(
     "${UPWAYS_PRODUCTION_BIN}"

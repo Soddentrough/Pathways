@@ -1184,6 +1184,47 @@ void main() {
         vec4 s2 = vec4(albEff.gb * 4.0, (roughness - 0.5) * 4.0, srFeat.x * 4.0);
         vec4 s3 = vec4(srFeat.yz * 4.0, (jit + vec2(0.5)) * 2.0);
 
+        // Space-to-depth 2x2 L1 write (64 ch/L1px) + odd-edge replication
+        int  qx     = gx >> 1;
+        int  qy     = gy >> 1;
+        uint corner = uint(((gy & 1) << 1) | (gx & 1));
+#if UPWAYS_IS_FP16
+        uvec2 h0 = packHalf4(s0);
+        uvec2 h1 = packHalf4(s1);
+        uvec2 h2 = packHalf4(s2);
+        uvec2 h3 = packHalf4(s3);
+        uint l1Base = uint(qy * W1 + qx) * 16u;
+
+        uint bC = l1Base + corner * 4u;
+        g_srIn.act2[bC + 0u] = h0;
+        g_srIn.act2[bC + 1u] = h1;
+        g_srIn.act2[bC + 2u] = h2;
+        g_srIn.act2[bC + 3u] = h3;
+
+        bool repX = (gx == W - 1) && ((W & 1) != 0);
+        bool repY = (gy == H - 1) && ((H & 1) != 0);
+        if (repX) {
+            uint bX = l1Base + (corner | 1u) * 4u;
+            g_srIn.act2[bX + 0u] = h0;
+            g_srIn.act2[bX + 1u] = h1;
+            g_srIn.act2[bX + 2u] = h2;
+            g_srIn.act2[bX + 3u] = h3;
+        }
+        if (repY) {
+            uint bY = l1Base + (corner | 2u) * 4u;
+            g_srIn.act2[bY + 0u] = h0;
+            g_srIn.act2[bY + 1u] = h1;
+            g_srIn.act2[bY + 2u] = h2;
+            g_srIn.act2[bY + 3u] = h3;
+        }
+        if (repX && repY) {
+            uint bXY = l1Base + 3u * 4u;
+            g_srIn.act2[bXY + 0u] = h0;
+            g_srIn.act2[bXY + 1u] = h1;
+            g_srIn.act2[bXY + 2u] = h2;
+            g_srIn.act2[bXY + 3u] = h3;
+        }
+#else
         uvec4 srPacked = uvec4(
             encodeSrInVec4(s0, V5_SRIN_INT8_MAX_0),
             encodeSrInVec4(s1, V5_SRIN_INT8_MAX_1),
@@ -1191,10 +1232,6 @@ void main() {
             encodeSrInVec4(s3, V5_SRIN_INT8_MAX_3)
         );
 
-        // Space-to-depth 2x2 L1 write (64 ch/L1px = 8 uvec2/L1px) + odd-edge replication
-        int  qx     = gx >> 1;
-        int  qy     = gy >> 1;
-        uint corner = uint(((gy & 1) << 1) | (gx & 1));
         uint l1Base = uint(qy * W1 + qx) * 8u;
 
         uint bC = l1Base + corner * 2u;
@@ -1218,6 +1255,7 @@ void main() {
             g_srIn.act2[bXY + 0u] = srPacked.xy;
             g_srIn.act2[bXY + 1u] = srPacked.zw;
         }
+#endif
     } else if ((pc.flags & UPWAYS_V5_FLAG_RUN_STABILIZE) == 0u) {
         imageStore(uOutputColor, p, vec4(cleanRad, 1.0));
         if ((pc.flags & UPWAYS_V5_FLAG_FUSED_BAND_PACK) != 0u

@@ -337,8 +337,7 @@ void Config::printUsage(const char* progName) {
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
-              << "  --upways-version <v>    Upways runtime version: 'auto' [default] (5.0 when V5 weights present, else 4.0), '4'/'v4', or '5'/'v5'\n"
-              << "  --upways-precision <m>  Upways WMMA compute precision: 'auto' [default] (V5: int8->fp8; V4: fp8->int8->fp16), 'fp8', 'int8', or 'fp16'\n"
+              << "  --upways-precision <m>  Upways 5.0 WMMA compute precision: 'auto' [default] (int8->fp8->fp16), 'fp8', 'int8', or 'fp16'\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
               << "  --no-upways-band-balance Disable dynamic band load balancing (fixed 50/50 split)\n\n"
@@ -1073,23 +1072,7 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.upways_precision = parseUpwaysPrecision(arg.substr(arg.find('=') + 1));
             continue;
         }
-        auto parseUpwaysVersion = [](const std::string& raw) -> UpwaysVersion {
-            std::string v = raw;
-            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            if (v == "4" || v == "v4" || v == "4.0") return UpwaysVersion::V4;
-            if (v == "5" || v == "v5" || v == "5.0") return UpwaysVersion::V5;
-            return UpwaysVersion::Auto;
-        };
-        if (arg == "--upways-version" && i + 1 < argc) {
-            cfg.upways_version = parseUpwaysVersion(argv[++i]);
-            continue;
-        }
-        if (arg.starts_with("--upways-version=")) {
-            cfg.upways_version = parseUpwaysVersion(arg.substr(arg.find('=') + 1));
-            continue;
-        }
+        // --upways-version was removed with Upways 4.0; handled in the removed-flags reject list below.
         auto parseUpwaysBandHalo = [](const std::string& raw, uint32_t fallback) -> uint32_t {
             try {
                 int parsed = std::stoi(raw);
@@ -1855,7 +1838,8 @@ Config Config::parse(int argc, char* argv[]) {
         if (arg == "--svgf" || arg == "--esvgf" ||
             arg == "--relax" || arg == "--asvgf" || arg == "--gateway" || arg == "--gateway-sr" ||
             arg == "--fsr1" || arg == "--fsr2" || arg == "--fsr5" || arg == "--taa" ||
-            arg == "--restir-di" || arg == "--restir-gi") {
+            arg == "--restir-di" || arg == "--restir-gi" ||
+            arg == "--upways-version" || arg.starts_with("--upways-version=")) {
             throw std::runtime_error("Unsupported or removed CLI flag '" + arg + "'");
         }
 

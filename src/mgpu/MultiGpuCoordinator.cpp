@@ -213,10 +213,10 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
         bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
         bool enableJitter = !isStationaryAccum &&
                             ((params.config.upscaler_mode == UpscalerMode::FSR) || upwaysSuperRes || analyticalJitterActive);
+        uint32_t jitterSeqLen = (params.config.upscaler_mode == UpscalerMode::FSR)
+            ? getFsrJitterPhaseCount(plan.mgpuBaseW, params.config.width)
+            : (analyticalJitterActive ? 16u : 32u);
         if (enableJitter && params.camera) {
-            uint32_t jitterSeqLen = (params.config.upscaler_mode == UpscalerMode::FSR)
-                ? getFsrJitterPhaseCount(plan.mgpuBaseW, params.config.width)
-                : (analyticalJitterActive ? 16u : 32u);
             uint32_t phaseOffset = plan.isSampleBlendFsr3 ? (jitterSeqLen / 2u) : 0u;
             plan.uboSec = params.camera->getUniformData(params.frameIndex, plan.secSpp, params.activeBounces, params.flags,
                                                        true, plan.mgpuBaseW, plan.mgpuBaseH, phaseOffset, false, jitterSeqLen);
@@ -302,21 +302,24 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
     // Launch secondary GPU concurrently for current frame
     if (!params.skipRayTracing && params.mgpu) {
         glm::vec2 jitterSec(0.0f);
-        const bool hasDenoiser = (params.config.denoiser_mode != DenoiserMode::None ||
-                                  params.config.upscaler_mode == UpscalerMode::Upways);
-        const bool fsrUpscaling = (params.config.upscaler_mode == UpscalerMode::FSR) &&
-                                  (plan.mgpuBaseW < params.config.width || plan.mgpuBaseH < params.config.height);
-        const bool isStationaryAccum = params.config.progressive_accumulation && !hasDenoiser && !fsrUpscaling && !params.cameraMovedLastFrame && (inOutAccumulatedSamples >= 1);
         const bool upwaysSuperRes = (params.config.upscaler_mode == UpscalerMode::Upways) &&
                                     (plan.mgpuBaseW < params.config.width || plan.mgpuBaseH < params.config.height || params.config.upways_superres);
+        const bool hasDenoiserSec = (params.config.denoiser_mode != DenoiserMode::None ||
+                                     params.config.upscaler_mode == UpscalerMode::Upways);
+        const bool fsrUpscalingSec = (params.config.upscaler_mode == UpscalerMode::FSR) &&
+                                     (params.config.getRenderWidth() < params.config.width ||
+                                      params.config.getRenderHeight() < params.config.height);
+        const bool isStationaryAccumSec = params.config.progressive_accumulation && !hasDenoiserSec && !fsrUpscalingSec &&
+                                          !params.cameraMovedLastFrame && (inOutAccumulatedSamples >= 1);
         const bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
+        const bool enableJitter = !isStationaryAccumSec &&
+                                  ((params.config.upscaler_mode == UpscalerMode::FSR) || upwaysSuperRes || analyticalJitterActive);
+        const uint32_t jitterSeqLen = (params.config.upscaler_mode == UpscalerMode::FSR)
+            ? getFsrJitterPhaseCount(plan.mgpuBaseW, params.config.width)
+            : (analyticalJitterActive ? 16u : 32u);
         if (plan.isBandParallel) {
             jitterSec = glm::vec2(params.ubo.jitterOffset.x, params.ubo.jitterOffset.y);
-        } else if (!isStationaryAccum &&
-            ((params.config.upscaler_mode == UpscalerMode::FSR) || upwaysSuperRes || analyticalJitterActive)) {
-            uint32_t jitterSeqLen = (params.config.upscaler_mode == UpscalerMode::FSR)
-                ? getFsrJitterPhaseCount(plan.mgpuBaseW, params.config.width)
-                : (analyticalJitterActive ? 16u : 32u);
+        } else if (enableJitter) {
             uint32_t phaseOffset = (plan.activeMode == MultiGpuMode::SampleParallel && plan.isSampleBlendFsr3)
                 ? (jitterSeqLen / 2u)
                 : 0u;
@@ -334,7 +337,7 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
                                          static_cast<uint32_t>(params.effectiveWavefrontSortMode),
                                          plan.isUpwaysBandParallel, plan.upwaysBand,
                                          (params.hardReset || params.temporalResetRequested), 1.0f,
-                                         plan.isReblurBandParallel, params.reblurCameraMatrices);
+                                         plan.isReblurBandParallel, params.reblurCameraMatrices, params.upwaysCameraMotion);
     }
 
     return plan;

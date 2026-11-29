@@ -7,6 +7,8 @@
 #include "vulkan/Buffer.hpp"
 #include "vulkan/Image.hpp"
 
+#include <glm/gtc/packing.hpp>
+
 #ifdef _WIN32
     #ifndef WIN32_LEAN_AND_MEAN
         #define WIN32_LEAN_AND_MEAN
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -92,6 +95,39 @@ VkDescriptorBufferInfo bufInfo(const Buffer* buf) noexcept {
     return { buf->getBuffer(), 0u, buf->getSize() };
 }
 
+float decodeE4M3ToFloat(uint8_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b);
+    const float s = ((u & 0x80u) != 0u) ? -1.0f : 1.0f;
+    const uint32_t e = (u >> 3u) & 0xFu;
+    const uint32_t m = u & 0x7u;
+    if (e == 0u) {
+        return s * (static_cast<float>(m) / 512.0f);
+    }
+    if (e == 15u && m == 7u) {
+        return 0.0f;
+    }
+    return s * std::exp2(static_cast<float>(static_cast<int32_t>(e) - 7))
+             * (1.0f + static_cast<float>(m) / 8.0f);
+}
+
+std::vector<uint8_t> expandFp8WeightsToFp16(const std::vector<uint8_t>& blobV5) {
+    if (blobV5.size() != upways_v5::TOTAL_WEIGHT_BYTES) {
+        throw std::runtime_error("UpwaysV5Engine: Expected 190,208-byte weights blob for FP16 expansion");
+    }
+    constexpr size_t kFp16WeightBytes = upways_v5::FP8_WEIGHT_SECTION_BYTES * 2u;
+    std::vector<uint8_t> expanded(kFp16WeightBytes + upways_v5::FP32_WEIGHT_SECTION_BYTES);
+    for (size_t i = 0; i < upways_v5::FP8_WEIGHT_SECTION_BYTES; ++i) {
+        const uint16_t h = glm::packHalf1x16(decodeE4M3ToFloat(blobV5[i]));
+        std::memcpy(expanded.data() + i * sizeof(uint16_t), &h, sizeof(uint16_t));
+    }
+    std::memcpy(
+        expanded.data() + kFp16WeightBytes,
+        blobV5.data() + upways_v5::FP8_WEIGHT_SECTION_OFFSET + upways_v5::FP8_WEIGHT_SECTION_BYTES,
+        upways_v5::FP32_WEIGHT_SECTION_BYTES
+    );
+    return expanded;
+}
+
 } // namespace
 
 UpwaysV5Engine::UpwaysV5Engine(
@@ -123,13 +159,11 @@ UpwaysV5Engine::UpwaysV5Engine(
     , m_outputHeight(std::max(1u, outputHeight))
     , m_outputFullHeight((outputFullHeight > 0u) ? std::max(outputFullHeight, std::max(1u, outputHeight)) : std::max(1u, outputHeight))
     , m_enableSuperRes(enableSuperRes)
-    , m_precision((precision == UpwaysComputePrecision::Int8) ? UpwaysComputePrecision::Int8 : UpwaysComputePrecision::Fp8)
+    , m_precision(precision)
+    , m_weightQuantBytes((precision == UpwaysComputePrecision::Fp16) ? (upways_v5::FP8_WEIGHT_SECTION_BYTES * 2u) : upways_v5::FP8_WEIGHT_SECTION_BYTES)
     , m_imageFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
     , m_dims(computeUpwaysV5Dims(m_inputWidth, m_inputHeight))
 {
-    if (precision == UpwaysComputePrecision::Fp16) {
-        Logger::warn("UpwaysPipeline 5.0 supports FP8/INT8 only; normalizing requested FP16 precision to FP8.");
-    }
     if (imageFormat != VK_FORMAT_UNDEFINED && imageFormat != VK_FORMAT_R16G16B16A16_SFLOAT) {
         Logger::info("UpwaysPipeline 5.0: normalizing output format to R16G16B16A16_SFLOAT to match rgba16f shader bindings.");
     }
@@ -335,6 +369,10 @@ void UpwaysV5Engine::initWeights(const std::string& weightsPath) {
                      rawWeights.size(), upwaysPrecisionDisplayName(m_precision), loadedFrom);
     }
 
+    if (m_precision == UpwaysComputePrecision::Fp16) {
+        rawWeights = expandFp8WeightsToFp16(rawWeights);
+    }
+
     m_weightBuffer = std::make_unique<Buffer>(
         m_allocator,
         rawWeights.size(),
@@ -383,8 +421,9 @@ void UpwaysV5Engine::initRenderResources(uint32_t slotMask) {
     const VkDeviceSize n1 = static_cast<VkDeviceSize>(m_dims.w1) * m_dims.h1;
     const VkDeviceSize n2 = static_cast<VkDeviceSize>(m_dims.w2) * m_dims.h2;
     const VkDeviceSize n3 = static_cast<VkDeviceSize>(m_dims.w3) * m_dims.h3;
+    const bool isFp16 = (m_precision == UpwaysComputePrecision::Fp16);
 
-    m_x1Buf   = makeDeviceSsbo(m_allocator, n1 * 128ULL);
+    m_x1Buf   = makeDeviceSsbo(m_allocator, n1 * (isFp16 ? 256ULL : 128ULL));
     m_s1Buf   = makeDeviceSsbo(m_allocator, n1 * 96ULL);
     m_s2Buf   = makeDeviceSsbo(m_allocator, n2 * 160ULL);
     m_unetABuf = makeDeviceSsbo(m_allocator, std::max({ n1 * 128ULL, n2 * 192ULL, n3 * 256ULL }));
@@ -401,7 +440,7 @@ void UpwaysV5Engine::initRenderResources(uint32_t slotMask) {
     m_hatABuf = makeDeviceSsbo(m_allocator, n1 * 32ULL);
     m_hatBBuf = makeDeviceSsbo(m_allocator, n0 * 32ULL);
 
-    m_srInBuf    = makeDeviceSsbo(m_allocator, n1 * 64ULL);
+    m_srInBuf    = makeDeviceSsbo(m_allocator, n1 * (isFp16 ? 128ULL : 64ULL));
     m_srFieldBuf = makeDeviceSsbo(m_allocator, n0 * 48ULL);
 
     m_transientsTransitioned = false;
@@ -795,11 +834,11 @@ void UpwaysV5Engine::refreshDescriptors() {
     const VkDescriptorBufferInfo w8Bi{
         m_weightBuffer->getBuffer(),
         0u,
-        upways_v5::FP8_WEIGHT_SECTION_BYTES
+        m_weightQuantBytes
     };
     const VkDescriptorBufferInfo w32Bi{
         m_weightBuffer->getBuffer(),
-        upways_v5::FP8_WEIGHT_SECTION_BYTES,
+        m_weightQuantBytes,
         upways_v5::FP32_WEIGHT_SECTION_BYTES
     };
     const VkDescriptorBufferInfo dummyBi = bufInfo(m_dummySsboBuffer.get());

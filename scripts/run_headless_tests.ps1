@@ -10,7 +10,10 @@
 [CmdletBinding()]
 param (
     [ValidateSet("clang", "gcc")]
-    [string]$Toolchain = "clang"
+    [string]$Toolchain = "clang",
+    [switch]$MotionGate,
+    [switch]$QuickMotionGate,
+    [int]$MotionGateGpu = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,8 +61,31 @@ if (-not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Path $OutputDir | Out-Null
 }
 
+if ($MotionGate -or $QuickMotionGate) {
+    Write-Host "`n[Motion Gate] Running P0 Continuous-Motion Ground-Truth Quality Gate..." -ForegroundColor Cyan
+    $gateArgs = @(
+        "scripts/motion_quality_gate.py",
+        "--binary", $PathwaysExe,
+        "--gpu", $MotionGateGpu.ToString(),
+        "--out-dir", (Join-Path $OutputDir "motion_quality_gate"),
+        "--cache-ref"
+    )
+    if ($QuickMotionGate) {
+        $gateArgs += "--quick"
+    }
+    & $Python @gateArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "P0 Motion Quality Gate failed!"
+        exit $LASTEXITCODE
+    }
+    Write-Host "`n==========================================================" -ForegroundColor Green
+    Write-Host "  Pathways: P0 Motion Quality Gate Passed Successfully!" -ForegroundColor Green
+    Write-Host "==========================================================" -ForegroundColor Green
+    exit 0
+}
+
 # 2. Run camera controls unit test suite
-Write-Host "`n[2/7] Running Camera & FPS Navigation Unit Tests..." -ForegroundColor Cyan
+Write-Host "`n[2/8] Running Camera & FPS Navigation Unit Tests..." -ForegroundColor Cyan
 & $TestExe
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Camera unit tests failed!"
@@ -160,6 +186,18 @@ if (Test-Path $VeachAjarPath) {
         Write-Error "glTF Veach Ajar verification failed!"
         exit $LASTEXITCODE
     }
+}
+
+# 8. Test Suite 6: P0 Continuous-Motion Ground-Truth Quality Gate (Cornell Box Pan+Dolly)
+Write-Host "`n[8/8] Running P0 Continuous-Motion Ground-Truth Quality Gate..." -ForegroundColor Cyan
+& $Python scripts/motion_quality_gate.py `
+    --binary $PathwaysExe `
+    --gpu $MotionGateGpu `
+    --out-dir (Join-Path $OutputDir "motion_quality_gate") `
+    --cache-ref
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "P0 Motion Quality Gate failed!"
+    exit $LASTEXITCODE
 }
 
 Write-Host "`n==========================================================" -ForegroundColor Green

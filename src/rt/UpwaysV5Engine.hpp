@@ -195,6 +195,7 @@ private:
     uint32_t         m_outputFullHeight = 1u;
     bool             m_enableSuperRes = false;
     UpwaysComputePrecision m_precision = UpwaysComputePrecision::Fp8;
+    VkDeviceSize           m_weightQuantBytes = 150016u;
     VkFormat         m_imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     UpwaysV5Dims     m_dims{};
 

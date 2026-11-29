@@ -776,18 +776,14 @@ FrameStats TelemetryReporter::getStats() const {
     if (stats.supports_upways_wmma &&
         (m_engine->m_config.denoiser_mode == DenoiserMode::Upways ||
          m_engine->m_config.upscaler_mode == UpscalerMode::Upways)) {
+        stats.upways_version_str = "5.0";
         if (const UpwaysPipeline* upw = m_engine->getUpwaysPipeline(); upw && upw->isInitialized()) {
-            stats.upways_version_str = upwaysVersionName(upw->getVersion());
             stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
         } else {
-            const UpwaysRuntimeVersion ver = UpwaysPipeline::resolveVersion(
-                m_engine->m_config.upways_version, m_engine->m_config.upways_weights_path);
-            stats.upways_version_str = upwaysVersionName(ver);
             stats.upways_precision_str = upwaysPrecisionName(UpwaysPipeline::selectPrecision(
                 m_engine->m_context->getPhysicalDevice(),
                 m_engine->m_config.upways_precision,
-                m_engine->m_context->getInstance(),
-                ver));
+                m_engine->m_context->getInstance()));
         }
     } else {
         stats.upways_version_str = "none";
@@ -1339,7 +1335,7 @@ void TelemetryReporter::printExecutionSummary() const {
             Logger::info("          * Pass 0 (PreBlur, Demod & HitT Recon):    {:.3f} ms", p0);
             Logger::info("          * Pass 1 (Temporal + Curvature Spec VMV):  {:.3f} ms", p1);
             Logger::info("          * Pass 2 (Disocclusion History Fix):       {:.3f} ms", p2);
-            Logger::info("          * Pass 3-4 (5x HitT-Guided A-Trous):       {:.3f} ms", p3);
+            Logger::info("          * Pass 3-4 (4-Step HitT-Guided A-Trous s=1..8): {:.3f} ms", p3);
             Logger::info("          * Pass 5 (Remodulate & Stabilize):         {:.3f} ms", p4);
             if (coupledWithFsr) {
                 const double fsrMs = std::max(0.0, avgDenoiseSrMs - passSum);
