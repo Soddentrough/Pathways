@@ -1,10 +1,15 @@
 #version 460
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : enable
 
 // =============================================================================
-// ReBLUR Pass 1: Temporal Accumulation with World-Space Normal + mvZ
-//                Disocclusion, Exact Jittered-Grid Reprojection, Curvature-Aware
-//                Dual Specular VMV Track, Unbiased Static Fast-History Antilag &
-//                Compact FP16-Packed LDS (< 10 KB)
+// ReBLUR v2 Dispatch 1: Fused Compact-ML Preblur + Unbiased Temporal Accumulation
+//   - Unpacks compact ML directly into 18x18 FP16 LDS (< 11 KB); skips uMlSkipCompact
+//     (-4 B/px) and skips uMlSpecVmv/uPrevHistSpecHit on matte pixels (-10 B/px)
+//   - Linear 2-FMA tangent-plane depth weight in 3x3 LDS loop (zero per-tap unproject)
+//   - Unbiased static camera motion: NO raw 1-SPP 3x3 AABB clip on !isDynamic pixels
+//   - Normal + depth validation on all surfaces including glass PSR (zero rim fireflies)
+//   - Register-liveness split: stores uOutPackedGeom + uOutHistDiff before Specular VMV
 // =============================================================================
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -12,25 +17,23 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define REBLUR_USE_CAMERA_UBO
 #include "reblur_common.glsl"
 
-layout(set = 0, binding = 1,  rgba16f) readonly  uniform image2D uPreDiff;
-layout(set = 0, binding = 2,  rgba16f) readonly  uniform image2D uPreSpec;
-layout(set = 0, binding = 3,  rgba16f) readonly  uniform image2D uCurrWorldND;
-layout(set = 0, binding = 4,  rgba16f) readonly  uniform image2D uPrevWorldND;
-layout(set = 0, binding = 5,  rgba16f) readonly  uniform image2D uMotionVectors;
-layout(set = 0, binding = 6,  rgba16f) readonly  uniform image2D uSpecularMotion;
-layout(set = 0, binding = 7,  rgba16f) readonly  uniform image2D uAlbedoRoughness;
+layout(set = 0, binding = 1,  rg32ui)   readonly  uniform uimage2D  uMlIrradiance;
+layout(set = 0, binding = 2,  rgba32ui) readonly  uniform uimage2D  uMlPrimaryGuide;
+layout(set = 0, binding = 3,  r32ui)    readonly  uniform uimage2D  uMlSurfaceMv;
+layout(set = 0, binding = 4,  r8)       readonly  uniform image2D   uMlDiffHitDist;
+layout(set = 0, binding = 5,  rg32ui)   readonly  uniform uimage2D  uMlSpecVmv;
 
-layout(set = 0, binding = 8,  rgba16f) readonly  uniform image2D uPrevHistDiff;
-layout(set = 0, binding = 9,  rgba16f) readonly  uniform image2D uPrevHistSpec;
-layout(set = 0, binding = 10, rgba16f) readonly  uniform image2D uPrevHistMoments;
-layout(set = 0, binding = 11, rgba16f) readonly  uniform image2D uPrevHistMeta;
-layout(set = 0, binding = 12, rg16f)   readonly  uniform image2D uPrevHistHitT;
+layout(set = 0, binding = 6,  rg32ui)   readonly  uniform uimage2D  uPrevPackedGeom;
+layout(set = 0, binding = 7)            uniform sampler2D           uPrevHistDiff;
+layout(set = 0, binding = 8)            uniform sampler2D           uPrevHistSpec;
+layout(set = 0, binding = 9)            uniform sampler2D           uPrevHistMeta;
+layout(set = 0, binding = 10, r16f)     readonly  uniform image2D   uPrevHistSpecHit;
 
-layout(set = 0, binding = 13, rgba16f) writeonly uniform image2D uOutHistDiff;
-layout(set = 0, binding = 14, rgba16f) writeonly uniform image2D uOutHistSpec;
-layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D uOutHistMoments;
-layout(set = 0, binding = 16, rgba16f) writeonly uniform image2D uOutHistMeta;
-layout(set = 0, binding = 17, rg16f)   writeonly uniform image2D uOutHistHitT;
+layout(set = 0, binding = 11, rg32ui)   writeonly uniform uimage2D  uOutPackedGeom;
+layout(set = 0, binding = 12, rgba16f)  writeonly uniform image2D   uOutHistDiff;
+layout(set = 0, binding = 13, rgba16f)  writeonly uniform image2D   uOutHistSpec;
+layout(set = 0, binding = 14, rgba8)    writeonly uniform image2D   uOutHistMeta;
+layout(set = 0, binding = 15, r16f)     writeonly uniform image2D   uOutHistSpecHit;
 
 layout(push_constant) uniform PushConstants {
     uint  width;
@@ -43,78 +46,132 @@ layout(push_constant) uniform PushConstants {
     float pad1;
 } pc;
 
-// Compact FP16-packed 18x18 LDS (~9.6 KB total for 2x RDNA 4 CU occupancy)
+// 18x18 compact FP16-packed LDS (4 * 342 * 8 = 10,944 B < 11 KB)
 #define TILE_DIM    18
 #define TILE_STRIDE 19
 
-shared uvec2 s_preDiff[TILE_DIM][TILE_STRIDE];
-shared uvec2 s_preSpec[TILE_DIM][TILE_STRIDE];
-shared uvec2 s_worldND[TILE_DIM][TILE_STRIDE];
-shared uint  s_roughZero[TILE_DIM][TILE_STRIDE]; // low 16: fp16 rough, high 16: zeroDiffAlb flag
+shared uvec2 s_worldND[TILE_DIM][TILE_STRIDE]; // fp16x4: worldN.xyz, linearDepth
+shared uvec2 s_diff[TILE_DIM][TILE_STRIDE];    // fp16x4: demodDiff.rgb, rawDiffHitT
+shared uvec2 s_spec[TILE_DIM][TILE_STRIDE];    // fp16x4: demodSpec.rgb, rawSpecHitT
+shared uvec2 s_aux[TILE_DIM][TILE_STRIDE];     // fp16x4: remodDiffLum, remodSpecLum, rough, float(flags)
 
-void loadTileLDS(ivec2 globalCoord, int lx, int ly) {
-    vec4 wnd = imageLoad(uCurrWorldND, globalCoord);
-    s_worldND[ly][lx] = reblurPackHalf4(wnd);
-    if (reblurIsSky(wnd.w)) {
-        s_preDiff[ly][lx]   = uvec2(0u);
-        s_preSpec[ly][lx]   = uvec2(0u);
-        s_roughZero[ly][lx] = packHalf2x16(vec2(1.0, 0.0));
+void loadTexelToLDS(ivec2 globalCoord, int lx, int ly) {
+    uvec4 pg = imageLoad(uMlPrimaryGuide, globalCoord);
+    float rawD = unpackHalf2x16(pg.y).x;
+    float z = reblurSanitizeScalar(rawD, 10000.0);
+
+    if (reblurIsSky(z)) {
+        s_worldND[ly][lx] = reblurPackHalf4(vec4(0.0, 1.0, 0.0, 10000.0));
+        s_diff[ly][lx]    = uvec2(0u);
+        s_spec[ly][lx]    = uvec2(0u);
+        s_aux[ly][lx]     = reblurPackHalf4(vec4(0.0, 0.0, 1.0, 1.0));
         return;
     }
-    vec4 ar = imageLoad(uAlbedoRoughness, globalCoord);
-    float rough = clamp(reblurSanitizeScalar(ar.a, 1.0), 0.0, 1.0);
-    float zeroDiff = (dot(ar.rgb, ar.rgb) <= 1e-5) ? 1.0 : 0.0;
-    s_preDiff[ly][lx]   = reblurPackHalf4(imageLoad(uPreDiff, globalCoord));
-    s_preSpec[ly][lx]   = reblurPackHalf4(imageLoad(uPreSpec, globalCoord));
-    s_roughZero[ly][lx] = packHalf2x16(vec2(rough, zeroDiff));
+
+    vec3  viewN       = reblurUnpackOct32(pg.x);
+    bool  transBit    = (pg.y & (1u << 16u)) != 0u;
+    bool  zeroDiffBit = (pg.y & (1u << 17u)) != 0u;
+    vec4  albR        = unpackUnorm4x8(pg.z);
+    vec4  sAlb        = unpackUnorm4x8(pg.w);
+    vec3  rawDiffAlb  = albR.rgb;
+    float rough       = albR.a;
+    vec3  rawSpecAlb  = sAlb.rgb;
+    float matClass    = sAlb.a;
+
+    vec3 worldN = normalize(mat3(uCam.viewToWorld) * viewN);
+
+    uvec2 irr     = imageLoad(uMlIrradiance, globalCoord).xy;
+    float dhdNorm = imageLoad(uMlDiffHitDist, globalCoord).r;
+
+    // Skip 8 B/px uMlSpecVmv load completely on matte/transmissive pixels (~80% of screen)
+    float rawSpecHitT = 0.0;
+    if (!transBit && rough < 0.45) {
+        uint vmvY = imageLoad(uMlSpecVmv, globalCoord).y;
+        if (vmvY != 0u) {
+            rawSpecHitT = clamp(reblurSanitizeScalar(unpackHalf2x16(vmvY).y, 0.0), 0.0, 10000.0);
+        }
+    }
+
+    bool zeroDiffAlb     = zeroDiffBit || (dot(rawDiffAlb, rawDiffAlb) <= 1e-5);
+    bool isEmissive      = (matClass > 0.85) || (zeroDiffAlb && dot(rawSpecAlb, rawSpecAlb) <= 1e-5);
+    bool isMirrorOrGlass = (rough < 0.04) || transBit;
+
+    vec3 effDiffAlb = reblurEffectiveAlbedoCompact(rawDiffAlb, z, zeroDiffAlb);
+    vec3 effSpecAlb = reblurEffectiveAlbedo(rawSpecAlb, z);
+
+    vec3 rawDiffSum = (irr.x != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.x)) : vec3(0.0);
+    vec3 rawSpecSum = (irr.y != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.y)) : vec3(0.0);
+
+    vec3 demodDiff = min(rawDiffSum / effDiffAlb, vec3(REBLUR_MAX_FP16));
+    vec3 demodSpec = min(rawSpecSum / effSpecAlb, vec3(REBLUR_MAX_FP16));
+
+    float remodDiffLum = min(reblurLuminance(rawDiffSum), REBLUR_MAX_FP16);
+    float remodSpecLum = min(reblurLuminance(rawSpecSum), REBLUR_MAX_FP16);
+    float rawDiffHitT  = reblurDecodeNormHitDist(dhdNorm);
+
+    uint flags = (isEmissive ? 2u : 0u)
+               | (isMirrorOrGlass ? 4u : 0u)
+               | (transBit ? 8u : 0u)
+               | (zeroDiffAlb ? 16u : 0u);
+
+    s_worldND[ly][lx] = reblurPackHalf4(vec4(worldN, z));
+    s_diff[ly][lx]    = reblurPackHalf4(vec4(demodDiff, rawDiffHitT));
+    s_spec[ly][lx]    = reblurPackHalf4(vec4(demodSpec, rawSpecHitT));
+    s_aux[ly][lx]     = reblurPackHalf4(vec4(remodDiffLum, remodSpecLum, rough, float(flags)));
 }
 
-bool validateSurfaceTap(
+bool validateSurfaceTapRaw(
     vec3 currWorldN,
     float expectedPrevZ,
     float grazingFactor,
     bool isDynamic,
-    vec4 qWorldND)
+    uvec2 rawG,
+    out float diffHitT)
 {
-    if (reblurIsSky(qWorldND.w)) {
+    diffHitT = 0.0;
+    float qDepth = reblurSanitizeScalar(unpackHalf2x16(rawG.y).x, 10000.0);
+    if (reblurIsSky(qDepth)) {
         return false;
     }
-    float nDot = dot(currWorldN, qWorldND.xyz);
+    float zTol = (isDynamic ? 0.18 : 0.06) * grazingFactor;
+    float relZ = abs(expectedPrevZ - qDepth) / max(expectedPrevZ, 0.05);
+    if (relZ >= zTol) {
+        return false;
+    }
+    vec3 qWorldN = reblurUnpackOct32(rawG.x);
     float nThresh = isDynamic ? 0.55 : 0.85;
-    if (nDot < nThresh) {
+    if (dot(currWorldN, qWorldN) < nThresh) {
         return false;
     }
-    float zTol = (isDynamic ? 0.15 : 0.06) * grazingFactor;
-    float relZ = abs(expectedPrevZ - qWorldND.w) / max(expectedPrevZ, 0.05);
-    return (relZ < zTol);
+    diffHitT = reblurDecodeDiffHit7((rawG.y >> 25u) & 0x7Fu);
+    return true;
 }
 
-bool validateSpecVmvTap(
+bool validateSpecVmvTapRaw(
     vec3 currWorldN,
     float expectedPrevZ,
     float grazingFactor,
     float currSpecHitT,
     float currRough,
-    vec4 qWorldND,
+    uvec2 rawG,
     float qRawHitS)
 {
-    if (reblurIsSky(qWorldND.w)) {
+    float qDepth = reblurSanitizeScalar(unpackHalf2x16(rawG.y).x, 10000.0);
+    if (reblurIsSky(qDepth)) {
         return false;
     }
-    bool qIsLowRough = (qRawHitS < 0.0);
+    bool  qIsLowRough   = (qRawHitS < 0.0);
     float qPrevSpecHitT = abs(qRawHitS);
 
     if (currRough < 0.04) {
-        // Curved mirrors (e.g. mirror sphere): stay strictly on low-roughness reflector surface
-        // while relaxing normal/depth tolerance across curved VMV offsets.
         if (!qIsLowRough) {
             return false;
         }
-        if (dot(currWorldN, qWorldND.xyz) < 0.40) {
+        float relZ = abs(expectedPrevZ - qDepth) / max(expectedPrevZ, 0.05);
+        if (relZ >= 0.25 * grazingFactor) {
             return false;
         }
-        float relZ = abs(expectedPrevZ - qWorldND.w) / max(expectedPrevZ, 0.05);
-        if (relZ >= 0.25 * grazingFactor) {
+        if (dot(currWorldN, reblurUnpackOct32(rawG.x)) < 0.40) {
             return false;
         }
         if (currSpecHitT > 1e-3 && qPrevSpecHitT > 1e-3) {
@@ -126,11 +183,11 @@ bool validateSpecVmvTap(
         return true;
     }
 
-    if (dot(currWorldN, qWorldND.xyz) < 0.80) {
+    float relZ = abs(expectedPrevZ - qDepth) / max(expectedPrevZ, 0.05);
+    if (relZ >= 0.12 * grazingFactor) {
         return false;
     }
-    float relZ = abs(expectedPrevZ - qWorldND.w) / max(expectedPrevZ, 0.05);
-    if (relZ >= 0.12 * grazingFactor) {
+    if (dot(currWorldN, reblurUnpackOct32(rawG.x)) < 0.80) {
         return false;
     }
     if (currRough < 0.30 && currSpecHitT > 1e-3 && qPrevSpecHitT > 1e-3) {
@@ -142,6 +199,47 @@ bool validateSpecVmvTap(
     return true;
 }
 
+// Cold-path firefly neighbor-diffusion helper (<0.5% of pixels)
+vec3 diffuseFireflyFromLDS(
+    int clx, int cly,
+    vec3 currWorldN, float currZ, float currRough,
+    float cRemodLum, float currDemodLum, float thresh,
+    bool isSpecChannel, uint rejectFlagMask, uint reqFlagMask)
+{
+    vec3  diffused  = vec3(0.0);
+    float spreadCap = max(thresh - cRemodLum, 0.0);
+    float invCurrZ  = 1.0 / max(currZ, 0.05);
+    [[dont_unroll]]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [[dont_unroll]]
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int nx = clx + dx;
+            int ny = cly + dy;
+            vec4 nAux = reblurUnpackHalf4(s_aux[ny][nx]);
+            uint nFlags = uint(round(nAux.w));
+            if ((nFlags & rejectFlagMask) != 0u) continue;
+            if ((nFlags & reqFlagMask) != reqFlagMask) continue;
+            float nLum = isSpecChannel ? nAux.y : nAux.x;
+            if (nLum <= thresh) continue;
+            if (isSpecChannel && reqFlagMask == 0u && abs(currRough - nAux.z) > 0.15) continue;
+            vec4 nWND = reblurUnpackHalf4(s_worldND[ny][nx]);
+            if (dot(currWorldN, nWND.xyz) <= 0.70) continue;
+            if (abs(currZ - nWND.w) * invCurrZ > 0.10) continue;
+            vec3  nCol = reblurSanitizeRgb(reblurUnpackHalf4(isSpecChannel ? s_spec[ny][nx] : s_diff[ny][nx]).rgb);
+            float softN = thresh + (nLum - thresh) / (1.0 + (nLum - thresh) / max(thresh, 1.0));
+            float excessFrac = min(nLum - softN, 2.0 * thresh) * 0.125 / max(nLum, 1e-4);
+            diffused += nCol * excessFrac;
+        }
+    }
+    float addRemodRatio = reblurLuminance(diffused) / max(currDemodLum + 1e-4, 1e-4);
+    float addLumEst = cRemodLum * addRemodRatio;
+    if (addLumEst > spreadCap && addLumEst > 1e-4) {
+        diffused *= (spreadCap / addLumEst);
+    }
+    return diffused;
+}
+
 void main() {
     ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 16;
     uint linearIdx = gl_LocalInvocationIndex;
@@ -150,8 +248,8 @@ void main() {
     ivec2 coord = tileOrigin + ivec2(tx, ty);
     ivec2 imgMax = ivec2(int(pc.width) - 1, int(pc.height) - 1);
 
-    // 1. Cooperative 18x18 LDS load
-    loadTileLDS(clamp(coord, ivec2(0), imgMax), tx + 1, ty + 1);
+    // 1. Cooperative 18x18 LDS load (256 interior + 68 border apron texels)
+    loadTexelToLDS(clamp(coord, ivec2(0), imgMax), tx + 1, ty + 1);
     if (linearIdx < 68u) {
         int lx, ly;
         if (linearIdx < 18u) {
@@ -166,7 +264,7 @@ void main() {
             lx = ((u & 1u) == 0u) ? 0 : 17;
         }
         ivec2 apronCoord = clamp(tileOrigin + ivec2(lx - 1, ly - 1), ivec2(0), imgMax);
-        loadTileLDS(apronCoord, lx, ly);
+        loadTexelToLDS(apronCoord, lx, ly);
     }
     barrier();
 
@@ -177,128 +275,258 @@ void main() {
     int clx = tx + 1;
     int cly = ty + 1;
 
-    vec4  cWorldND    = reblurUnpackHalf4(s_worldND[cly][clx]);
-    vec3  currWorldN  = cWorldND.xyz;
-    float currZ       = cWorldND.w;
-    vec2  cRoughZero  = unpackHalf2x16(s_roughZero[cly][clx]);
-    float currRough   = cRoughZero.x;
-    bool  cZeroDiff   = (cRoughZero.y > 0.5);
+    vec4 cWorldND = reblurUnpackHalf4(s_worldND[cly][clx]);
+    vec4 cDiff    = reblurUnpackHalf4(s_diff[cly][clx]);
+    vec4 cSpec    = reblurUnpackHalf4(s_spec[cly][clx]);
+    vec4 cAux     = reblurUnpackHalf4(s_aux[cly][clx]);
 
-    vec4  cPreDiff    = reblurUnpackHalf4(s_preDiff[cly][clx]);
-    vec4  cPreSpec    = reblurUnpackHalf4(s_preSpec[cly][clx]);
-    vec3  currDiff    = reblurSanitizeRgb(cPreDiff.rgb);
-    vec3  currSpec    = reblurSanitizeRgb(cPreSpec.rgb);
-    float currDiffHit = max(reblurSanitizeScalar(cPreDiff.a, 0.0), 0.0);
-    float currSpecHit = max(reblurSanitizeScalar(cPreSpec.a, 0.0), 0.0);
+    vec3  currWorldN    = cWorldND.xyz;
+    float currZ         = cWorldND.w;
+    float cRemodDiffLum = cAux.x;
+    float cRemodSpecLum = cAux.y;
+    float currRough     = cAux.z;
+    uint  cFlags        = uint(round(cAux.w));
 
-    // Sky fast-path: mark converged so Pass 2 skips sky tiles
-    if (reblurIsSky(currZ)) {
+    bool isSky           = (cFlags & 1u) != 0u;
+    bool isEmissive      = (cFlags & 2u) != 0u;
+    bool isMirrorOrGlass = (cFlags & 4u) != 0u;
+    bool isTransmissive  = (cFlags & 8u) != 0u;
+    bool cZeroDiff       = (cFlags & 16u) != 0u;
+
+    // Sky fast-path
+    if (isSky || reblurIsSky(currZ)) {
+        imageStore(uOutPackedGeom,  coord, uvec4(reblurPackGeom(vec3(0.0, 1.0, 0.0), 10000.0, 1.0, true, false, 0.0), 0u, 0u));
         imageStore(uOutHistDiff,    coord, vec4(0.0));
         imageStore(uOutHistSpec,    coord, vec4(0.0));
-        imageStore(uOutHistMoments, coord, vec4(0.0));
-        imageStore(uOutHistMeta,    coord, vec4(pc.maxDiffHistory, pc.maxSpecHistory, 0.0, 0.0));
-        imageStore(uOutHistHitT,    coord, vec4(0.0));
+        imageStore(uOutHistMeta,    coord, reblurPackMeta(pc.maxDiffHistory, pc.maxSpecHistory, 0.0, 0.0));
+        imageStore(uOutHistSpecHit, coord, vec4(0.0));
         return;
     }
 
-    // 2. 3x3 bilateral neighborhood RGB + luminance statistics (from compact LDS)
-    vec3  diffM1Rgb = currDiff;
-    vec3  diffM2Rgb = currDiff * currDiff;
-    vec3  specM1Rgb = currSpec;
-    vec3  specM2Rgb = currSpec * currSpec;
-    float currDiffLum = reblurLuminance(currDiff);
-    float currSpecLum = reblurLuminance(currSpec);
-    float diffM1Lum = currDiffLum;
-    float diffM2Lum = currDiffLum * currDiffLum;
-    float specM1Lum = currSpecLum;
-    float specM2Lum = currSpecLum * currSpecLum;
-    float validD = 1.0;
-    float validS = 1.0;
-
+    vec2 res = vec2(float(pc.width), float(pc.height));
     float invCurrZ = 1.0 / max(currZ, 0.05);
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            int nx = clx + dx;
-            int ny = cly + dy;
-            vec4 nWND = reblurUnpackHalf4(s_worldND[ny][nx]);
-            if (reblurIsSky(nWND.w)) continue;
-            if (dot(currWorldN, nWND.xyz) <= 0.70) continue;
-            if (abs(currZ - nWND.w) * invCurrZ > 0.10) continue;
 
-            vec3 nD = reblurSanitizeRgb(reblurUnpackHalf4(s_preDiff[ny][nx]).rgb);
-            float nDL = reblurLuminance(nD);
-            diffM1Rgb += nD;
-            diffM2Rgb += nD * nD;
-            diffM1Lum += nDL;
-            diffM2Lum += nDL * nDL;
-            validD += 1.0;
+    // 2. Hot 3x3 LDS pass with 2-FMA linear tangent-plane depth (zero per-tap unprojection!)
+    float diffHitAcc = 0.0, diffHitW = 0.0;
+    float specHitAcc = 0.0, specHitW = 0.0;
+    float m1DRem = 0.0, m2DRem = 0.0, maxNbrDRem = 0.0, validNbrDRem = 0.0;
+    float m1SRem = 0.0, m2SRem = 0.0, maxNbrSRem = 0.0, validNbrSRem = 0.0;
+    float diffM1Lum = 0.0, diffM2Lum = 0.0, validD = 0.0;
+    float specM1Lum = 0.0, specM2Lum = 0.0, validS = 0.0;
 
-            float nRough = unpackHalf2x16(s_roughZero[ny][nx]).x;
-            if (abs(currRough - nRough) <= 0.20) {
-                vec3 nS = reblurSanitizeRgb(reblurUnpackHalf4(s_preSpec[ny][nx]).rgb);
-                float nSL = reblurLuminance(nS);
-                specM1Rgb += nS;
-                specM2Rgb += nS * nS;
-                specM1Lum += nSL;
-                specM2Lum += nSL * nSL;
-                validS += 1.0;
+    bool needDiffHitRecon = (cDiff.a <= 1e-4);
+    bool needSpecHitRecon = (cSpec.a <= 1e-4) && (currRough < 0.45) && !isTransmissive;
+
+    {
+        vec3 nVkView = reblurWorldNormalToVkView(currWorldN, uCam.viewToWorld);
+        float kx = uCam.aspectRatio * uCam.tanHalfFovY * nVkView.x;
+        float ky = uCam.tanHalfFovY * nVkView.y;
+        float scaleX = (2.0 * kx) / res.x;
+        float scaleY = (2.0 * ky) / res.y;
+        float bias   = nVkView.z - kx - ky;
+        float centerPlaneDot = currZ * ((float(coord.x) + 0.5) * scaleX + (float(coord.y) + 0.5) * scaleY + bias);
+        float pixelFootprint = 2.0 * currZ * uCam.tanHalfFovY / max(res.y, 1.0);
+        float invDepthTol    = 1.0 / max(2.5 * pixelFootprint, max(currZ * 0.0009765625, 1e-4));
+
+        [[dont_unroll]]
+        for (int dy = -1; dy <= 1; ++dy) {
+            int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
+            float planeY = (float(tapY) + 0.5) * scaleY + bias;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clx + dx;
+                int ny = cly + dy;
+
+                vec4 nAux = reblurUnpackHalf4(s_aux[ny][nx]);
+                uint nFlags = uint(round(nAux.w));
+                if ((nFlags & 1u) != 0u) continue;
+
+                vec4 nWorldND = reblurUnpackHalf4(s_worldND[ny][nx]);
+                float nDot = dot(currWorldN, nWorldND.xyz);
+                if (nDot <= 0.70) continue;
+
+                bool  relZOk   = (abs(currZ - nWorldND.w) * invCurrZ <= 0.10);
+                int   tapX     = clamp(coord.x + dx, 0, imgMax.x);
+                float depthArg = abs(nWorldND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
+                bool  planeOk  = (depthArg < 2.302585); // exp(-2.3026) = 0.10
+                if (!planeOk && !relZOk) continue;
+
+                float nRough = nAux.z;
+                vec4  nDiffPack = reblurUnpackHalf4(s_diff[ny][nx]);
+                vec4  nSpecPack = reblurUnpackHalf4(s_spec[ny][nx]);
+
+                if (planeOk) {
+                    float wZ    = exp2(-depthArg * REBLUR_LOG2E);
+                    float wR    = exp2(-abs(currRough - nRough) * (REBLUR_LOG2E / 0.15));
+                    float wGeom = nDot * nDot * wZ;
+
+                    if (needDiffHitRecon && nDiffPack.a > 1e-4) {
+                        diffHitAcc += nDiffPack.a * wGeom;
+                        diffHitW   += wGeom;
+                    }
+                    if (needSpecHitRecon && wR > 0.20 && nSpecPack.a > 1e-4) {
+                        float wGeomSpec = wGeom * wR;
+                        specHitAcc += nSpecPack.a * wGeomSpec;
+                        specHitW   += wGeomSpec;
+                    }
+
+                    if (((nFlags & 2u) != 0u) == isEmissive) {
+                        float lumDRem = nAux.x;
+                        m1DRem      += lumDRem;
+                        m2DRem      += lumDRem * lumDRem;
+                        maxNbrDRem   = max(maxNbrDRem, lumDRem);
+                        validNbrDRem += 1.0;
+
+                        if (wR > 0.25) {
+                            float lumSRem = nAux.y;
+                            m1SRem      += lumSRem;
+                            m2SRem      += lumSRem * lumSRem;
+                            maxNbrSRem   = max(maxNbrSRem, lumSRem);
+                            validNbrSRem += 1.0;
+                        }
+                    }
+                }
+
+                if (relZOk) {
+                    float nDL = reblurLuminance(reblurSanitizeRgb(nDiffPack.rgb));
+                    diffM1Lum += nDL;
+                    diffM2Lum += nDL * nDL;
+                    validD    += 1.0;
+
+                    if (abs(currRough - nRough) <= 0.20) {
+                        float nSL = reblurLuminance(reblurSanitizeRgb(nSpecPack.rgb));
+                        specM1Lum += nSL;
+                        specM2Lum += nSL * nSL;
+                        validS    += 1.0;
+                    }
+                }
             }
         }
     }
 
-    float invValidD = 1.0 / validD;
-    vec3  diffMeanRgb = diffM1Rgb * invValidD;
-    vec3  diffSigmaRgb = sqrt(max(diffM2Rgb * invValidD - diffMeanRgb * diffMeanRgb, vec3(0.0)));
-    float diffMeanLum = diffM1Lum * invValidD;
-    float spatialVarDiff = max(0.0, diffM2Lum * invValidD - diffMeanLum * diffMeanLum);
+    float currDiffHit = needDiffHitRecon ? ((diffHitW > 1e-4) ? (diffHitAcc / diffHitW) : 0.0) : max(cDiff.a, 0.0);
+    float currSpecHit = needSpecHitRecon ? ((specHitW > 1e-4) ? (specHitAcc / specHitW) : 0.0) : max(cSpec.a, 0.0);
 
-    float invValidS = 1.0 / validS;
-    vec3  specMeanRgb = specM1Rgb * invValidS;
-    vec3  specSigmaRgb = sqrt(max(specM2Rgb * invValidS - specMeanRgb * specMeanRgb, vec3(0.0)));
-    float specMeanLum = specM1Lum * invValidS;
-    float spatialVarSpec = max(0.0, specM2Lum * invValidS - specMeanLum * specMeanLum);
+    // 3. Max-trimmed energy-preserving firefly diffusion in remodulated luminance space
+    vec3 currDiff = reblurSanitizeRgb(cDiff.rgb);
+    vec3 currSpec = reblurSanitizeRgb(cSpec.rgb);
 
-    // 3. Exact jittered-grid surface reprojection & affine dynamic-object check
-    vec2 res = vec2(float(pc.width), float(pc.height));
-    vec2 currUV = (vec2(coord) + 0.5) / res;
+    if (!isEmissive && !isTransmissive && validNbrDRem >= 3.0) {
+        float trimN   = (validNbrDRem >= 4.0) ? (validNbrDRem - 1.0) : validNbrDRem;
+        float trimM1  = (validNbrDRem >= 4.0) ? (m1DRem - maxNbrDRem) : m1DRem;
+        float trimM2  = (validNbrDRem >= 4.0) ? max(m2DRem - maxNbrDRem * maxNbrDRem, 0.0) : m2DRem;
+        float invN    = 1.0 / trimN;
+        float muD     = trimM1 * invN;
+        float sigD    = sqrt(max(0.0, trimM2 * invN - muD * muD));
+        float threshD = max(muD + 6.0 * max(sigD, 0.05 * muD), 24.0);
 
-    vec4 mv4 = imageLoad(uMotionVectors, coord);
-    vec2 mvSurface = reblurSanitizeVec2(mv4.xy);
-    float mvZ = reblurSanitizeScalar(mv4.z, 0.0); // prevZ - currZ
-
-    vec2 jitterDelta = uCam.currJitterUv - uCam.prevJitterUv;
-    vec2 prevUV = currUV - mvSurface + jitterDelta;
-
-    vec2 currUnjitUV = currUV + uCam.currJitterUv;
-    vec3 currViewPos = reblurUnprojectUvToView(currUnjitUV, currZ, uCam.tanHalfFovY, uCam.aspectRatio);
-    vec4 prevViewPos = uCam.currViewToPrevView * vec4(currViewPos, 1.0);
-    float prevAspect = (uCam.prevAspectRatio > 1e-4) ? uCam.prevAspectRatio : uCam.aspectRatio;
-    float prevTanFov = (uCam.prevTanHalfFovY > 1e-4) ? uCam.prevTanHalfFovY : uCam.tanHalfFovY;
-    vec2 expectedPrevNDC = prevViewPos.xy / (vec2(prevAspect, 1.0) * prevTanFov * max(prevViewPos.z, 1e-4));
-    vec2 expectedPrevUnjitUV = expectedPrevNDC * 0.5 + 0.5;
-    vec2 actualPrevUnjitUV = currUnjitUV - mvSurface;
-    float mvDiscrepancyPx = length((actualPrevUnjitUV - expectedPrevUnjitUV) * res);
-    bool isDynamic = (mvDiscrepancyPx > 2.0);
-
-    float expectedPrevZ = currZ + mvZ;
-    if (expectedPrevZ <= 1e-3) {
-        expectedPrevZ = max(prevViewPos.z, 1e-3);
+        if (cRemodDiffLum > threshD && cRemodDiffLum > 1e-4) {
+            float softLum = threshD + (cRemodDiffLum - threshD) / (1.0 + (cRemodDiffLum - threshD) / max(threshD, 1.0));
+            currDiff *= (softLum / cRemodDiffLum);
+        } else if (maxNbrDRem > threshD) {
+            currDiff += diffuseFireflyFromLDS(clx, cly, currWorldN, currZ, currRough,
+                                              cRemodDiffLum, reblurLuminance(currDiff), threshD,
+                                              false, 11u, 0u);
+        }
     }
 
-    vec3 currViewNGlm = transpose(mat3(uCam.viewToWorld)) * currWorldN;
-    float grazingFactor = 1.0 + 3.0 * (1.0 - clamp(abs(currViewNGlm.z), 0.0, 1.0));
+    if (!isEmissive && validNbrSRem >= 3.0) {
+        float trimN  = (validNbrSRem >= 4.0) ? (validNbrSRem - 1.0) : validNbrSRem;
+        float trimM1 = (validNbrSRem >= 4.0) ? (m1SRem - maxNbrSRem) : m1SRem;
+        float trimM2 = (validNbrSRem >= 4.0) ? max(m2SRem - maxNbrSRem * maxNbrSRem, 0.0) : m2SRem;
+        float invN   = 1.0 / trimN;
+        float muS    = trimM1 * invN;
+        float sigS   = sqrt(max(0.0, trimM2 * invN - muS * muS));
 
-    // 4. Surface-MV history gather
-    bool  validSurf     = false;
-    vec3  surfPrevDiff  = vec3(0.0);
-    vec3  surfPrevSpec  = vec3(0.0);
-    vec4  surfPrevMom   = vec4(0.0);
-    vec4  surfPrevMeta  = vec4(0.0);
-    vec2  surfPrevHitT  = vec2(0.0);
-    bool  surfSpecHitOk = true;
+        if (!isMirrorOrGlass) {
+            float threshS = max(muS + 6.0 * max(sigS, 0.05 * muS), 32.0);
+            if (cRemodSpecLum > threshS && cRemodSpecLum > 1e-4) {
+                float softLum = threshS + (cRemodSpecLum - threshS) / (1.0 + (cRemodSpecLum - threshS) / max(threshS, 1.0));
+                currSpec *= (softLum / cRemodSpecLum);
+            } else if (maxNbrSRem > threshS) {
+                currSpec += diffuseFireflyFromLDS(clx, cly, currWorldN, currZ, currRough,
+                                                  cRemodSpecLum, reblurLuminance(currSpec), threshS,
+                                                  true, 15u, 0u);
+            }
+        } else if (muS < 4.0) {
+            float threshIso = max(muS + 6.0 * max(sigS, 0.10 * muS), 12.0);
+            if (cRemodSpecLum > threshIso && cRemodSpecLum > 1e-4) {
+                float softLum = threshIso + (cRemodSpecLum - threshIso) / (1.0 + (cRemodSpecLum - threshIso) / max(threshIso, 1.0));
+                currSpec *= (softLum / cRemodSpecLum);
+            } else if (maxNbrSRem > threshIso) {
+                currSpec += diffuseFireflyFromLDS(clx, cly, currWorldN, currZ, currRough,
+                                                  cRemodSpecLum, reblurLuminance(currSpec), threshIso,
+                                                  true, 3u, 4u);
+            }
+        }
+    }
 
-    vec2 shiftPx = (prevUV - currUV) * res;
+    currDiff = clamp(currDiff, vec3(0.0), vec3(REBLUR_MAX_FP16));
+    currSpec = clamp(currSpec, vec3(0.0), vec3(REBLUR_MAX_FP16));
+    float currDiffLum = reblurLuminance(currDiff);
+    float currSpecLum = reblurLuminance(currSpec);
+
+    diffM1Lum += currDiffLum;
+    diffM2Lum += currDiffLum * currDiffLum;
+    validD    += 1.0;
+
+    specM1Lum += currSpecLum;
+    specM2Lum += currSpecLum * currSpecLum;
+    validS    += 1.0;
+
+    float diffMeanLum    = diffM1Lum / validD;
+    float spatialVarDiff = max(0.0, diffM2Lum / validD - diffMeanLum * diffMeanLum);
+    float specMeanLum    = specM1Lum / validS;
+    float spatialVarSpec = max(0.0, specM2Lum / validS - specMeanLum * specMeanLum);
+
+    // Prevent isolated grazing silhouette rim pixels (valid == 1) from emitting zero variance,
+    // which would trigger downstream skipDiff/skipSpec and leave 1-spp black rim holes unfilled.
+    if (validD < 2.0) {
+        spatialVarDiff = max(spatialVarDiff, 0.25);
+    }
+    if (validS < 2.0) {
+        spatialVarSpec = max(spatialVarSpec, 0.25);
+    }
+
+    // 4. Exact jittered-grid surface reprojection & affine expectedPrevZ + dynamic check
+    vec2 currUV      = (vec2(coord) + 0.5) / res;
+    vec2 mvSurface   = reblurSanitizeVec2(unpackHalf2x16(imageLoad(uMlSurfaceMv, coord).x));
+    vec2 jitterDelta = uCam.currJitterUv - uCam.prevJitterUv;
+    vec2 prevUV      = currUV - mvSurface + jitterDelta;
+
+    float expectedPrevZ;
+    bool  isDynamic;
+    {
+        vec2 currUnjitUV = currUV + uCam.currJitterUv;
+        vec3 currViewPos = reblurUnprojectUvToView(currUnjitUV, currZ, uCam.tanHalfFovY, uCam.aspectRatio);
+        vec4 prevViewPos = uCam.currViewToPrevView * vec4(currViewPos, 1.0);
+        float prevAspect = (uCam.prevAspectRatio > 1e-4) ? uCam.prevAspectRatio : uCam.aspectRatio;
+        float prevTanFov = (uCam.prevTanHalfFovY > 1e-4) ? uCam.prevTanHalfFovY : uCam.tanHalfFovY;
+        expectedPrevZ    = max(prevViewPos.z, 1e-3);
+        vec2 expectedPrevNDC     = prevViewPos.xy / (vec2(prevAspect, 1.0) * prevTanFov * expectedPrevZ);
+        vec2 expectedPrevUnjitUV = expectedPrevNDC * 0.5 + 0.5;
+        vec2 actualPrevUnjitUV   = currUnjitUV - mvSurface;
+        isDynamic = (length((actualPrevUnjitUV - expectedPrevUnjitUV) * res) > 2.0);
+    }
+
+    float motionPx        = length(mvSurface * res);
+    float fastPanBlend    = smoothstep(6.0, 28.0, motionPx);
+    float currViewNZ      = dot(vec3(uCam.viewToWorld[2].xyz), currWorldN);
+    float grazingFactor   = 1.0 + 3.0 * (1.0 - clamp(abs(currViewNZ), 0.0, 1.0));
+    bool  needPrevSpecHit = (!isTransmissive) && (currRough < 0.35);
+
+    // 5. Streaming Surface-MV history gather
+    bool  validSurf        = false;
+    vec3  surfPrevDiff     = vec3(0.0);
+    float surfPrevVarD     = spatialVarDiff;
+    vec3  surfPrevSpec     = vec3(0.0);
+    float surfPrevVarS     = spatialVarSpec;
+    vec4  surfPrevMeta     = vec4(0.0);
+    float surfPrevDiffHitT = 0.0;
+    float surfPrevSpecHitT = 0.0;
+    bool  surfSpecHitOk    = true;
+
+    vec2 shiftPx   = (prevUV - currUV) * res;
     bool zeroShift = (dot(shiftPx, shiftPx) <= 1e-4);
 
     if (pc.resetHistory == 0u &&
@@ -306,78 +534,127 @@ void main() {
         prevUV.y >= 0.0 && prevUV.y <= 1.0)
     {
         if (zeroShift) {
-            vec4 qWND = imageLoad(uPrevWorldND, coord);
-            if (validateSurfaceTap(currWorldN, expectedPrevZ, grazingFactor, isDynamic, qWND)) {
-                validSurf    = true;
-                surfPrevDiff = reblurSanitizeRgb(imageLoad(uPrevHistDiff, coord).rgb);
-                surfPrevSpec = reblurSanitizeRgb(imageLoad(uPrevHistSpec, coord).rgb);
-                surfPrevMom  = imageLoad(uPrevHistMoments, coord);
-                surfPrevMeta = imageLoad(uPrevHistMeta, coord);
-                surfPrevHitT = abs(imageLoad(uPrevHistHitT, coord).rg);
-            }
-        } else {
-            vec2 prevSub = prevUV * res - 0.5;
-            ivec2 p00 = ivec2(floor(prevSub));
-            vec2 f = prevSub - vec2(p00);
-
-            float wSum = 0.0;
-            vec3 dAcc = vec3(0.0);
-            vec3 sAcc = vec3(0.0);
-            vec4 mAcc = vec4(0.0);
-            vec4 mtAcc = vec4(0.0);
-            vec2 hAcc = vec2(0.0);
-
-            for (int dy = 0; dy <= 1; ++dy) {
-                for (int dx = 0; dx <= 1; ++dx) {
-                    ivec2 tc = clamp(p00 + ivec2(dx, dy), ivec2(0), imgMax);
-                    float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-                    if (bw <= 1e-4) continue;
-
-                    vec4 qWND = imageLoad(uPrevWorldND, tc);
-                    if (validateSurfaceTap(currWorldN, expectedPrevZ, grazingFactor, isDynamic, qWND)) {
-                        wSum  += bw;
-                        dAcc  += reblurSanitizeRgb(imageLoad(uPrevHistDiff, tc).rgb) * bw;
-                        sAcc  += reblurSanitizeRgb(imageLoad(uPrevHistSpec, tc).rgb) * bw;
-                        mAcc  += imageLoad(uPrevHistMoments, tc) * bw;
-                        mtAcc += imageLoad(uPrevHistMeta, tc) * bw;
-                        hAcc  += abs(imageLoad(uPrevHistHitT, tc).rg) * bw;
-                    }
+            float dh;
+            if (validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic,
+                                      imageLoad(uPrevPackedGeom, coord).xy, dh)) {
+                validSurf        = true;
+                vec4 pD          = texelFetch(uPrevHistDiff, coord, 0);
+                vec4 pS          = texelFetch(uPrevHistSpec, coord, 0);
+                surfPrevDiff     = reblurSanitizeRgb(pD.rgb);
+                surfPrevVarD     = max(reblurSanitizeScalar(pD.a, spatialVarDiff), 0.0);
+                surfPrevSpec     = reblurSanitizeRgb(pS.rgb);
+                surfPrevVarS     = max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0);
+                surfPrevMeta     = reblurUnpackMeta(texelFetch(uPrevHistMeta, coord, 0));
+                surfPrevDiffHitT = dh;
+                if (needPrevSpecHit) {
+                    surfPrevSpecHitT = abs(reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, coord).r, 0.0));
                 }
             }
+        } else {
+            vec2  prevSub = prevUV * res - 0.5;
+            ivec2 p00     = ivec2(floor(prevSub));
+            vec2  f       = prevSub - vec2(p00);
 
-            if (wSum > 1e-4) {
-                float invW = 1.0 / wSum;
+            float dh00, dh10, dh01, dh11;
+            bool ok00 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00, ivec2(0), imgMax)).xy, dh00);
+            bool ok10 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(1, 0), ivec2(0), imgMax)).xy, dh10);
+            bool ok01 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(0, 1), ivec2(0), imgMax)).xy, dh01);
+            bool ok11 = validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic, imageLoad(uPrevPackedGeom, clamp(p00 + ivec2(1, 1), ivec2(0), imgMax)).xy, dh11);
+
+            if (ok00 && ok10 && ok01 && ok11) {
                 validSurf    = true;
-                surfPrevDiff = dAcc * invW;
-                surfPrevSpec = sAcc * invW;
-                surfPrevMom  = mAcc * invW;
-                surfPrevMeta = mtAcc * invW;
-                surfPrevHitT = hAcc * invW;
+                vec4 pD      = textureLod(uPrevHistDiff, prevUV, 0.0);
+                vec4 pS      = textureLod(uPrevHistSpec, prevUV, 0.0);
+                surfPrevDiff = reblurSanitizeRgb(pD.rgb);
+                surfPrevVarD = max(reblurSanitizeScalar(pD.a, spatialVarDiff), 0.0);
+                surfPrevSpec = reblurSanitizeRgb(pS.rgb);
+                surfPrevVarS = max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0);
+                surfPrevMeta = reblurUnpackMeta(textureLod(uPrevHistMeta, prevUV, 0.0));
+                surfPrevDiffHitT = mix(mix(dh00, dh10, f.x), mix(dh01, dh11, f.x), f.y);
+                if (needPrevSpecHit) {
+                    ivec2 nearCoord  = clamp(ivec2(floor(prevUV * res)), ivec2(0), imgMax);
+                    surfPrevSpecHitT = abs(reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, nearCoord).r, 0.0));
+                }
             } else {
-                ivec2 nearCoord = clamp(ivec2(floor(prevUV * res)), ivec2(0), imgMax);
-                vec4 qWND = imageLoad(uPrevWorldND, nearCoord);
-                if (validateSurfaceTap(currWorldN, expectedPrevZ, grazingFactor, isDynamic, qWND)) {
-                    validSurf    = true;
-                    surfPrevDiff = reblurSanitizeRgb(imageLoad(uPrevHistDiff, nearCoord).rgb);
-                    surfPrevSpec = reblurSanitizeRgb(imageLoad(uPrevHistSpec, nearCoord).rgb);
-                    surfPrevMom  = imageLoad(uPrevHistMoments, nearCoord);
-                    surfPrevMeta = imageLoad(uPrevHistMeta, nearCoord);
-                    surfPrevHitT = abs(imageLoad(uPrevHistHitT, nearCoord).rg);
+                const ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+                const bool  oks[4]  = bool[4](ok00, ok10, ok01, ok11);
+                const float dHts[4] = float[4](dh00, dh10, dh01, dh11);
+                const float bws[4]  = float[4](
+                    (1.0 - f.x) * (1.0 - f.y),
+                    f.x * (1.0 - f.y),
+                    (1.0 - f.x) * f.y,
+                    f.x * f.y
+                );
+
+                float wSum  = 0.0;
+                vec3  dAcc  = vec3(0.0);
+                float vdAcc = 0.0;
+                vec3  sAcc  = vec3(0.0);
+                float vsAcc = 0.0;
+                vec4  mtAcc = vec4(0.0);
+                float dhAcc = 0.0;
+                float shAcc = 0.0;
+
+                [[dont_unroll]]
+                for (int k = 0; k < 4; ++k) {
+                    float bw = bws[k];
+                    if (!oks[k] || bw <= 1e-4) continue;
+                    ivec2 tc = clamp(p00 + offs[k], ivec2(0), imgMax);
+                    vec4 pD = texelFetch(uPrevHistDiff, tc, 0);
+                    vec4 pS = texelFetch(uPrevHistSpec, tc, 0);
+                    wSum  += bw;
+                    dAcc  += reblurSanitizeRgb(pD.rgb) * bw;
+                    vdAcc += max(reblurSanitizeScalar(pD.a, spatialVarDiff), 0.0) * bw;
+                    sAcc  += reblurSanitizeRgb(pS.rgb) * bw;
+                    vsAcc += max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0) * bw;
+                    mtAcc += reblurUnpackMeta(texelFetch(uPrevHistMeta, tc, 0)) * bw;
+                    dhAcc += dHts[k] * bw;
+                    if (needPrevSpecHit) {
+                        shAcc += abs(reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc).r, 0.0)) * bw;
+                    }
+                }
+
+                if (wSum > 1e-4) {
+                    float invW       = 1.0 / wSum;
+                    validSurf        = true;
+                    surfPrevDiff     = dAcc * invW;
+                    surfPrevVarD     = vdAcc * invW;
+                    surfPrevSpec     = sAcc * invW;
+                    surfPrevVarS     = vsAcc * invW;
+                    surfPrevMeta     = mtAcc * invW;
+                    surfPrevDiffHitT = dhAcc * invW;
+                    surfPrevSpecHitT = shAcc * invW;
+                } else {
+                    ivec2 nearCoord = clamp(ivec2(floor(prevUV * res)), ivec2(0), imgMax);
+                    float dhN;
+                    if (validateSurfaceTapRaw(currWorldN, expectedPrevZ, grazingFactor, isDynamic,
+                                              imageLoad(uPrevPackedGeom, nearCoord).xy, dhN)) {
+                        validSurf        = true;
+                        vec4 pD          = texelFetch(uPrevHistDiff, nearCoord, 0);
+                        vec4 pS          = texelFetch(uPrevHistSpec, nearCoord, 0);
+                        surfPrevDiff     = reblurSanitizeRgb(pD.rgb);
+                        surfPrevVarD     = max(reblurSanitizeScalar(pD.a, spatialVarDiff), 0.0);
+                        surfPrevSpec     = reblurSanitizeRgb(pS.rgb);
+                        surfPrevVarS     = max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0);
+                        surfPrevMeta     = reblurUnpackMeta(texelFetch(uPrevHistMeta, nearCoord, 0));
+                        surfPrevDiffHitT = dhN;
+                        if (needPrevSpecHit) {
+                            surfPrevSpecHitT = abs(reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, nearCoord).r, 0.0));
+                        }
+                    }
                 }
             }
         }
     }
 
-    if (validSurf && currRough < 0.25 && currSpecHit > 1e-3 && surfPrevHitT.y > 1e-3) {
-        float relH = abs(currSpecHit - surfPrevHitT.y) / max(max(currSpecHit, surfPrevHitT.y), 0.1);
+    if (validSurf && currRough < 0.25 && currSpecHit > 1e-3 && surfPrevSpecHitT > 1e-3) {
+        float relH = abs(currSpecHit - surfPrevSpecHitT) / max(max(currSpecHit, surfPrevSpecHitT), 0.1);
         surfSpecHitOk = (relH < 0.30);
     }
 
-    // 5. Diffuse temporal accumulation + unbiased static fast-history antilag
+    // 6. Diffuse temporal accumulation (unbiased Welford EMA + 1-SPP-safe antilag)
     vec3  accDiff     = currDiff;
     float varDiff     = spatialVarDiff;
-    float accM1d      = currDiffLum;
-    float accM2d      = currDiffLum * currDiffLum + spatialVarDiff;
     float nDiff       = 1.0;
     float fastDiffLum = diffMeanLum;
     float accDiffHit  = currDiffHit;
@@ -385,122 +662,179 @@ void main() {
     if (validSurf) {
         float prevNDiff    = max(reblurSanitizeScalar(surfPrevMeta.r, 1.0), 1.0);
         float prevFastDiff = max(reblurSanitizeScalar(surfPrevMeta.b, diffMeanLum), 0.0);
-        float prevM1d      = max(reblurSanitizeScalar(surfPrevMom.x, diffMeanLum), 0.0);
-        float prevM2d      = max(reblurSanitizeScalar(surfPrevMom.y, prevM1d * prevM1d), prevM1d * prevM1d);
+        float prevDiffLum  = reblurLuminance(surfPrevDiff);
 
-        // Update fast EMA from 3x3 bilateral mean (not noisy 1-spp center) to eliminate spurious antilag trips
         fastDiffLum = mix(prevFastDiff, diffMeanLum, 0.25);
 
-        float tempSigD = sqrt(max(0.0, prevM2d - prevM1d * prevM1d));
-        float refSigD  = max(max(tempSigD, sqrt(spatialVarDiff)), 0.12 * max(fastDiffLum, prevM1d) + 0.02);
-        float lagD     = abs(fastDiffLum - prevM1d) / refSigD;
+        float tempSigD = sqrt(max(surfPrevVarD, 0.0));
+        float refSigD  = max(max(tempSigD, sqrt(spatialVarDiff)), 0.12 * max(fastDiffLum, prevDiffLum) + 0.02);
+        float lagD     = abs(fastDiffLum - prevDiffLum) / refSigD;
         float antilagD = clamp((lagD - 2.25) / 2.25, 0.0, 0.85);
 
         if (antilagD > 1e-3) {
             prevNDiff = mix(prevNDiff, 2.0, antilagD);
         }
 
-        // Only apply 3x3 single-frame AABB clamp on dynamic objects (static geometry stays unbiased!)
         vec3 histDiff = surfPrevDiff;
         if (isDynamic && validD >= 3.0) {
-            float clampMixD = max(antilagD, 0.65);
-            float gammaD = mix(3.5, 1.5, clampMixD);
-            vec3 clampMin = max(diffMeanRgb - gammaD * diffSigmaRgb, vec3(0.0));
-            vec3 clampMax = diffMeanRgb + gammaD * diffSigmaRgb;
-            histDiff = mix(histDiff, clamp(histDiff, clampMin, clampMax), clampMixD * 0.85);
+            vec3 dM1 = currDiff;
+            vec3 dM2 = currDiff * currDiff;
+            float dCnt = 1.0;
+            [[dont_unroll]]
+            for (int dy = -1; dy <= 1; ++dy) {
+                [[dont_unroll]]
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    vec4 nWND = reblurUnpackHalf4(s_worldND[cly + dy][clx + dx]);
+                    if (reblurIsSky(nWND.w) || dot(currWorldN, nWND.xyz) <= 0.70 || abs(currZ - nWND.w) * invCurrZ > 0.10) continue;
+                    vec3 nD = reblurSanitizeRgb(reblurUnpackHalf4(s_diff[cly + dy][clx + dx]).rgb);
+                    dM1 += nD;
+                    dM2 += nD * nD;
+                    dCnt += 1.0;
+                }
+            }
+            vec3  dMean  = dM1 / dCnt;
+            vec3  dSig   = sqrt(max(dM2 / dCnt - dMean * dMean, vec3(0.0)));
+            float cMix   = max(antilagD, 0.65);
+            float gammaD = mix(3.5, 1.5, cMix);
+            vec3  cMin   = max(dMean - gammaD * dSig, vec3(0.0));
+            vec3  cMax   = dMean + gammaD * dSig;
+            histDiff     = mix(histDiff, max(reblurClipAABB(cMin, cMax, histDiff), vec3(0.0)), cMix * 0.85);
         }
 
-        float maxDiffN = isDynamic ? min(pc.maxDiffHistory, 12.0) : pc.maxDiffHistory;
-        nDiff = min(prevNDiff + 1.0, maxDiffN);
-        float alphaD = 1.0 / max(nDiff, 1.0);
+        float maxDiffN = mix(pc.maxDiffHistory, 16.0, fastPanBlend);
+        if (isDynamic) {
+            maxDiffN = min(maxDiffN, 12.0);
+        }
+        nDiff = clamp(prevNDiff + 1.0, 1.0, maxDiffN);
+        float alphaD = 1.0 / nDiff;
 
         accDiff = mix(histDiff, currDiff, alphaD);
-        accM1d  = mix(prevM1d, currDiffLum, alphaD);
-        accM2d  = mix(prevM2d, currDiffLum * currDiffLum, alphaD);
-        float rawVarD = max(0.0, accM2d - accM1d * accM1d);
-        float spatBlendD = clamp(1.0 - (nDiff - 1.0) / 3.0, 0.0, 1.0);
-        varDiff = mix(rawVarD, max(rawVarD, spatialVarDiff), spatBlendD);
 
-        if (currDiffHit > 1e-4 && surfPrevHitT.x > 1e-4) {
-            accDiffHit = mix(surfPrevHitT.x, currDiffHit, alphaD);
+        float dLumD      = currDiffLum - prevDiffLum;
+        float rawVarD    = mix(surfPrevVarD, min(dLumD * dLumD, REBLUR_MAX_FP16), alphaD);
+        float spatBlendD = clamp(1.0 - (nDiff - 1.0) / 3.0, 0.0, 1.0);
+        varDiff          = mix(rawVarD, max(rawVarD, spatialVarDiff), spatBlendD);
+
+        if (currDiffHit > 1e-4 && surfPrevDiffHitT > 1e-4) {
+            accDiffHit = mix(surfPrevDiffHitT, currDiffHit, alphaD);
         } else {
-            accDiffHit = max(currDiffHit, surfPrevHitT.x);
+            accDiffHit = max(currDiffHit, surfPrevDiffHitT);
         }
     }
 
-    // 6. Dual Surface + Curvature-Aware Specular VMV reprojection track
-    vec4  specMot        = imageLoad(uSpecularMotion, coord);
-    bool  isTransmissive = (reblurSanitizeScalar(specMot.z, 0.0) < 0.0);
-    vec2  vSpec          = reblurSanitizeVec2(specMot.rg);
-    float specReflDist   = max(max(reblurSanitizeScalar(specMot.a, 0.0), 0.0), currSpecHit);
-    bool  hasValidVmv    = (!isTransmissive) && (specReflDist > 1e-4);
-    float vmvTrust       = hasValidVmv ? (1.0 - smoothstep(0.12, 0.35, currRough)) : 0.0;
+    // Store packedGeom & diffuse history immediately to free diffuse VGPRs before Specular VMV
+    uvec2 packedGeom = reblurPackGeom(currWorldN, currZ, currRough, cZeroDiff, isTransmissive, clamp(accDiffHit, 0.0, 1000.0));
+    imageStore(uOutPackedGeom, coord, uvec4(packedGeom, 0u, 0u));
+    imageStore(uOutHistDiff,   coord, vec4(clamp(accDiff, 0.0, REBLUR_MAX_FP16), clamp(varDiff, 0.0, REBLUR_MAX_FP16)));
 
-    vec2  prevUVSpec     = currUV - vSpec + jitterDelta;
-    bool  separateVmv    = (vmvTrust > 0.01) && (length((vSpec - mvSurface) * res) > 0.05);
+    // 7. Dual Surface + Curvature-Aware Specular VMV reprojection track (subgroupAll skipped on matte tiles!)
+    vec2  vSpec       = mvSurface;
+    float vmvTrust    = 0.0;
+    bool  separateVmv = false;
 
-    bool  validVmv       = false;
-    vec3  vmvPrevSpec    = vec3(0.0);
-    vec2  vmvPrevMom     = vec2(0.0);
-    float vmvPrevNSpec   = 1.0;
-    float vmvPrevFast    = currSpecLum;
-    float vmvPrevHitT    = 0.0;
+    if (!isTransmissive && currRough < 0.35) {
+        uvec2 specVmvRaw = imageLoad(uMlSpecVmv, coord).xy;
+        float vmvDist;
+        reblurUnpackCompactSpecVmv(specVmvRaw, mvSurface, vSpec, vmvDist);
+        float specReflDist = max(vmvDist, currSpecHit);
+        if (specReflDist > 1e-4) {
+            vmvTrust    = 1.0 - smoothstep(0.12, 0.35, currRough);
+            separateVmv = (vmvTrust > 0.01) && (length((vSpec - mvSurface) * res) > 0.05);
+        }
+    }
 
-    if (pc.resetHistory == 0u && separateVmv &&
-        prevUVSpec.x >= 0.0 && prevUVSpec.x <= 1.0 &&
-        prevUVSpec.y >= 0.0 && prevUVSpec.y <= 1.0)
-    {
-        vec2 prevSub = prevUVSpec * res - 0.5;
-        ivec2 p00 = ivec2(floor(prevSub));
-        vec2 f = prevSub - vec2(p00);
+    bool  validVmv     = false;
+    vec3  vmvPrevSpec  = vec3(0.0);
+    float vmvPrevVarS  = spatialVarSpec;
+    float vmvPrevNSpec = 1.0;
+    float vmvPrevFast  = currSpecLum;
+    float vmvPrevHitT  = 0.0;
 
-        float wSum = 0.0;
-        vec3  sAcc = vec3(0.0);
-        vec2  mAcc = vec2(0.0);
-        float nAcc = 0.0;
-        float fAcc = 0.0;
-        float hAcc = 0.0;
+    if (pc.resetHistory == 0u && !subgroupAll(!separateVmv) && separateVmv) {
+        vec2 prevUVSpec = currUV - vSpec + jitterDelta;
+        if (prevUVSpec.x >= 0.0 && prevUVSpec.x <= 1.0 &&
+            prevUVSpec.y >= 0.0 && prevUVSpec.y <= 1.0)
+        {
+            vec2  prevSub = prevUVSpec * res - 0.5;
+            ivec2 p00     = ivec2(floor(prevSub));
+            vec2  f       = prevSub - vec2(p00);
 
-        for (int dy = 0; dy <= 1; ++dy) {
-            for (int dx = 0; dx <= 1; ++dx) {
-                ivec2 tc = clamp(p00 + ivec2(dx, dy), ivec2(0), imgMax);
-                float bw = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-                if (bw <= 1e-4) continue;
+            ivec2 tc00 = clamp(p00, ivec2(0), imgMax);
+            ivec2 tc10 = clamp(p00 + ivec2(1, 0), ivec2(0), imgMax);
+            ivec2 tc01 = clamp(p00 + ivec2(0, 1), ivec2(0), imgMax);
+            ivec2 tc11 = clamp(p00 + ivec2(1, 1), ivec2(0), imgMax);
+            float qH00 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc00).r, 0.0);
+            float qH10 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc10).r, 0.0);
+            float qH01 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc01).r, 0.0);
+            float qH11 = reblurSanitizeScalar(imageLoad(uPrevHistSpecHit, tc11).r, 0.0);
+            bool ok00 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc00).xy, qH00);
+            bool ok10 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc10).xy, qH10);
+            bool ok01 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc01).xy, qH01);
+            bool ok11 = validateSpecVmvTapRaw(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, imageLoad(uPrevPackedGeom, tc11).xy, qH11);
 
-                vec4  qWND     = imageLoad(uPrevWorldND, tc);
-                float qRawHitS = imageLoad(uPrevHistHitT, tc).g;
-                if (validateSpecVmvTap(currWorldN, expectedPrevZ, grazingFactor, currSpecHit, currRough, qWND, qRawHitS)) {
+            if (ok00 && ok10 && ok01 && ok11) {
+                validVmv     = true;
+                vec4 pS      = textureLod(uPrevHistSpec, prevUVSpec, 0.0);
+                vmvPrevSpec  = reblurSanitizeRgb(pS.rgb);
+                vmvPrevVarS  = max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0);
+                vec4 qMeta   = reblurUnpackMeta(textureLod(uPrevHistMeta, prevUVSpec, 0.0));
+                vmvPrevNSpec = max(reblurSanitizeScalar(qMeta.g, 1.0), 1.0);
+                vmvPrevFast  = max(reblurSanitizeScalar(qMeta.a, currSpecLum), 0.0);
+                vmvPrevHitT  = mix(mix(abs(qH00), abs(qH10), f.x), mix(abs(qH01), abs(qH11), f.x), f.y);
+            } else {
+                const ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+                const bool  oks[4]  = bool[4](ok00, ok10, ok01, ok11);
+                const float qHs[4]  = float[4](qH00, qH10, qH01, qH11);
+                const float bws[4]  = float[4](
+                    (1.0 - f.x) * (1.0 - f.y),
+                    f.x * (1.0 - f.y),
+                    (1.0 - f.x) * f.y,
+                    f.x * f.y
+                );
+
+                float wSum = 0.0;
+                vec3  sAcc = vec3(0.0);
+                float vAcc = 0.0;
+                float nAcc = 0.0;
+                float fAcc = 0.0;
+                float hAcc = 0.0;
+
+                [[dont_unroll]]
+                for (int k = 0; k < 4; ++k) {
+                    float bw = bws[k];
+                    if (!oks[k] || bw <= 1e-4) continue;
+                    ivec2 tc = clamp(p00 + offs[k], ivec2(0), imgMax);
+                    vec4 pS = texelFetch(uPrevHistSpec, tc, 0);
                     wSum += bw;
-                    sAcc += reblurSanitizeRgb(imageLoad(uPrevHistSpec, tc).rgb) * bw;
-                    mAcc += imageLoad(uPrevHistMoments, tc).zw * bw;
-                    vec4 qMeta = imageLoad(uPrevHistMeta, tc);
+                    sAcc += reblurSanitizeRgb(pS.rgb) * bw;
+                    vAcc += max(reblurSanitizeScalar(pS.a, spatialVarSpec), 0.0) * bw;
+                    vec4 qMeta = reblurUnpackMeta(texelFetch(uPrevHistMeta, tc, 0));
                     nAcc += max(reblurSanitizeScalar(qMeta.g, 1.0), 1.0) * bw;
                     fAcc += max(reblurSanitizeScalar(qMeta.a, currSpecLum), 0.0) * bw;
-                    hAcc += abs(qRawHitS) * bw;
+                    hAcc += abs(qHs[k]) * bw;
+                }
+
+                if (wSum > 1e-4) {
+                    float invW   = 1.0 / wSum;
+                    validVmv     = true;
+                    vmvPrevSpec  = sAcc * invW;
+                    vmvPrevVarS  = vAcc * invW;
+                    vmvPrevNSpec = nAcc * invW;
+                    vmvPrevFast  = fAcc * invW;
+                    vmvPrevHitT  = hAcc * invW;
                 }
             }
         }
-
-        if (wSum > 1e-4) {
-            float invW   = 1.0 / wSum;
-            validVmv     = true;
-            vmvPrevSpec  = sAcc * invW;
-            vmvPrevMom   = mAcc * invW;
-            vmvPrevNSpec = nAcc * invW;
-            vmvPrevFast  = fAcc * invW;
-            vmvPrevHitT  = hAcc * invW;
-        }
     }
 
-    // Fuse Surface-MV & Specular-VMV tracks.
-    // CRITICAL: On curved mirrors (currRough < 0.04) with separate VMV, NEVER fall back
-    // to surfPrevSpec (vSurface drags reflections forward); reset nSpec=1 if VMV misses.
-    bool  validSpec     = false;
-    vec3  prevSpecRGB   = vec3(0.0);
-    vec2  prevSpecMom   = vec2(0.0);
-    float prevNSpec     = 1.0;
-    float prevFastSpec  = (currRough < 0.04) ? currSpecLum : specMeanLum;
-    float prevSpecHitT  = 0.0;
+    // Fuse Surface-MV & Specular-VMV tracks
+    bool  validSpec    = false;
+    vec3  prevSpecRGB  = vec3(0.0);
+    float prevSpecVar  = spatialVarSpec;
+    float prevNSpec    = 1.0;
+    float prevFastSpec = (currRough < 0.04) ? currSpecLum : specMeanLum;
+    float prevSpecHitT = 0.0;
 
     bool allowSurfFallback = !(separateVmv && currRough < 0.04);
     bool surfTrackUsable   = validSurf && allowSurfFallback && (surfSpecHitOk || !separateVmv || currRough >= 0.25);
@@ -508,57 +842,51 @@ void main() {
     if (validVmv && surfTrackUsable) {
         validSpec    = true;
         prevSpecRGB  = mix(surfPrevSpec, vmvPrevSpec, vmvTrust);
-        prevSpecMom  = mix(surfPrevMom.zw, vmvPrevMom, vmvTrust);
+        prevSpecVar  = mix(surfPrevVarS, vmvPrevVarS, vmvTrust);
         prevNSpec    = mix(max(reblurSanitizeScalar(surfPrevMeta.g, 1.0), 1.0), vmvPrevNSpec, vmvTrust);
         prevFastSpec = mix(max(reblurSanitizeScalar(surfPrevMeta.a, prevFastSpec), 0.0), vmvPrevFast, vmvTrust);
-        prevSpecHitT = mix(surfPrevHitT.y, vmvPrevHitT, vmvTrust);
+        prevSpecHitT = mix(surfPrevSpecHitT, vmvPrevHitT, vmvTrust);
     } else if (validVmv) {
         validSpec    = true;
         prevSpecRGB  = vmvPrevSpec;
-        prevSpecMom  = vmvPrevMom;
+        prevSpecVar  = vmvPrevVarS;
         prevNSpec    = vmvPrevNSpec;
         prevFastSpec = vmvPrevFast;
         prevSpecHitT = vmvPrevHitT;
     } else if (surfTrackUsable) {
         validSpec    = true;
         prevSpecRGB  = surfPrevSpec;
-        prevSpecMom  = surfPrevMom.zw;
+        prevSpecVar  = surfPrevVarS;
         prevNSpec    = max(reblurSanitizeScalar(surfPrevMeta.g, 1.0), 1.0);
         prevFastSpec = max(reblurSanitizeScalar(surfPrevMeta.a, prevFastSpec), 0.0);
-        prevSpecHitT = surfPrevHitT.y;
+        prevSpecHitT = surfPrevSpecHitT;
         if (separateVmv && vmvTrust > 0.5) {
             prevNSpec = min(prevNSpec, 2.0);
         }
     }
 
-    // Fast high-contrast luma-jump rejection on smooth mirrors driven by 3x3 specMeanLum
-    // (not noisy 1-spp currSpecLum): snaps immediately on real moving reflected light edges
-    // while preserving converged temporal history on 1-spp floor sparkles.
-    if (validSpec && currRough < 0.04) {
-        float prevSpecLum = reblurLuminance(prevSpecRGB);
-        if (abs(specMeanLum - prevSpecLum) > max(2.5, 2.5 * min(specMeanLum, prevSpecLum))) {
+    if (validSpec && currRough < 0.04 && !isTransmissive) {
+        float prevSpecLumCheck = reblurLuminance(prevSpecRGB);
+        if (abs(specMeanLum - prevSpecLumCheck) > max(2.5, 2.5 * min(specMeanLum, prevSpecLumCheck))) {
             validSpec = false;
         }
     }
 
-    // 7. Specular temporal accumulation + unbiased fast-history antilag
+    // 8. Specular temporal accumulation
     vec3  accSpec     = currSpec;
     float varSpec     = spatialVarSpec;
-    float accM1s      = currSpecLum;
-    float accM2s      = currSpecLum * currSpecLum + spatialVarSpec;
     float nSpec       = 1.0;
     float fastSpecLum = specMeanLum;
     float accSpecHit  = currSpecHit;
 
     if (validSpec) {
-        float prevM1s = max(reblurSanitizeScalar(prevSpecMom.x, fastSpecLum), 0.0);
-        float prevM2s = max(reblurSanitizeScalar(prevSpecMom.y, prevM1s * prevM1s), prevM1s * prevM1s);
+        float prevSpecLum = reblurLuminance(prevSpecRGB);
 
         fastSpecLum = mix(prevFastSpec, specMeanLum, 0.25);
 
-        float tempSigS = sqrt(max(0.0, prevM2s - prevM1s * prevM1s));
-        float refSigS  = max(max(tempSigS, sqrt(spatialVarSpec)), 0.12 * max(fastSpecLum, prevM1s) + 0.02);
-        float lagS     = abs(fastSpecLum - prevM1s) / refSigS;
+        float tempSigS = sqrt(max(prevSpecVar, 0.0));
+        float refSigS  = max(max(tempSigS, sqrt(spatialVarSpec)), 0.12 * max(fastSpecLum, prevSpecLum) + 0.02);
+        float lagS     = abs(fastSpecLum - prevSpecLum) / refSigS;
         float antilagS = clamp((lagS - 2.00) / 2.00, 0.0, 0.90);
 
         if (antilagS > 1e-3) {
@@ -566,25 +894,47 @@ void main() {
         }
 
         vec3 histSpec = prevSpecRGB;
-        // Only apply 3x3 AABB clamp on dynamic non-mirror specular (static stays unbiased!)
-        if (isDynamic && currRough >= 0.04 && validS >= 3.0) {
-            float clampMixS = max(antilagS, 0.55);
-            float gammaS = mix(3.5, 1.5, clampMixS);
-            vec3 clampMin = max(specMeanRgb - gammaS * specSigmaRgb, vec3(0.0));
-            vec3 clampMax = specMeanRgb + gammaS * specSigmaRgb;
-            histSpec = mix(histSpec, clamp(histSpec, clampMin, clampMax), clampMixS * 0.85);
+        if (isDynamic && currRough >= 0.04 && !isTransmissive && validS >= 3.0) {
+            vec3 sM1 = currSpec;
+            vec3 sM2 = currSpec * currSpec;
+            float sCnt = 1.0;
+            [[dont_unroll]]
+            for (int dy = -1; dy <= 1; ++dy) {
+                [[dont_unroll]]
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    vec4 nWND = reblurUnpackHalf4(s_worldND[cly + dy][clx + dx]);
+                    if (reblurIsSky(nWND.w) || dot(currWorldN, nWND.xyz) <= 0.70 || abs(currZ - nWND.w) * invCurrZ > 0.10) continue;
+                    float nR = reblurUnpackHalf4(s_aux[cly + dy][clx + dx]).z;
+                    if (abs(currRough - nR) > 0.20) continue;
+                    vec3 nS = reblurSanitizeRgb(reblurUnpackHalf4(s_spec[cly + dy][clx + dx]).rgb);
+                    sM1 += nS;
+                    sM2 += nS * nS;
+                    sCnt += 1.0;
+                }
+            }
+            vec3  sMean  = sM1 / sCnt;
+            vec3  sSig   = sqrt(max(sM2 / sCnt - sMean * sMean, vec3(0.0)));
+            float cMix   = max(antilagS, 0.55);
+            float gammaS = mix(3.5, 1.5, cMix);
+            vec3  cMin   = max(sMean - gammaS * sSig, vec3(0.0));
+            vec3  cMax   = sMean + gammaS * sSig;
+            histSpec     = mix(histSpec, max(reblurClipAABB(cMin, cMax, histSpec), vec3(0.0)), cMix * 0.85);
         }
 
-        float maxSpecN = isDynamic ? min(pc.maxSpecHistory, 8.0) : pc.maxSpecHistory;
-        nSpec = min(prevNSpec + 1.0, maxSpecN);
-        float alphaS = 1.0 / max(nSpec, 1.0);
+        float maxSpecN = mix(pc.maxSpecHistory, 10.0, fastPanBlend);
+        if (isDynamic) {
+            maxSpecN = min(maxSpecN, 8.0);
+        }
+        nSpec = clamp(prevNSpec + 1.0, 1.0, maxSpecN);
+        float alphaS = 1.0 / nSpec;
 
         accSpec = mix(histSpec, currSpec, alphaS);
-        accM1s  = mix(prevM1s, currSpecLum, alphaS);
-        accM2s  = mix(prevM2s, currSpecLum * currSpecLum, alphaS);
-        float rawVarS = max(0.0, accM2s - accM1s * accM1s);
+
+        float dLumS      = currSpecLum - prevSpecLum;
+        float rawVarS    = mix(prevSpecVar, min(dLumS * dLumS, REBLUR_MAX_FP16), alphaS);
         float spatBlendS = clamp(1.0 - (nSpec - 1.0) / 3.0, 0.0, 1.0);
-        varSpec = mix(rawVarS, max(rawVarS, spatialVarSpec), spatBlendS);
+        varSpec          = mix(rawVarS, max(rawVarS, spatialVarSpec), spatBlendS);
 
         if (currSpecHit > 1e-4 && prevSpecHitT > 1e-4) {
             accSpecHit = mix(prevSpecHitT, currSpecHit, alphaS);
@@ -593,19 +943,12 @@ void main() {
         }
     }
 
-    // 8. Pack sign-bit metadata with zero extra bandwidth:
-    //    - uOutHistDiff.a < 0.0 => zeroDiffAlb (eliminates uAlbedoRoughness tap loads in A-Trous diffuse!)
-    //    - uOutHistHitT.g < 0.0 => lowRough (< 0.15) OR transmissive glass PSR
-    float clampedVarD = clamp(varDiff, 0.0, REBLUR_MAX_FP16);
-    float packedVarD  = cZeroDiff ? -max(clampedVarD, 2e-6) : clampedVarD;
-
+    // 9. Store specular history (8 B/px), meta (4 B/px) & signed specHitT (2 B/px)
     bool  flagLowRoughOrGlass = (currRough < 0.15) || isTransmissive;
     float clampedSpecHit      = clamp(accSpecHit, 0.0, 10000.0);
     float packedSpecHit       = flagLowRoughOrGlass ? -max(clampedSpecHit, 2e-4) : clampedSpecHit;
 
-    imageStore(uOutHistDiff,    coord, vec4(clamp(accDiff, 0.0, REBLUR_MAX_FP16), packedVarD));
     imageStore(uOutHistSpec,    coord, vec4(clamp(accSpec, 0.0, REBLUR_MAX_FP16), clamp(varSpec, 0.0, REBLUR_MAX_FP16)));
-    imageStore(uOutHistMoments, coord, clamp(vec4(accM1d, accM2d, accM1s, accM2s), 0.0, REBLUR_MAX_FP16));
-    imageStore(uOutHistMeta,    coord, vec4(nDiff, nSpec, clamp(fastDiffLum, 0.0, REBLUR_MAX_FP16), clamp(fastSpecLum, 0.0, REBLUR_MAX_FP16)));
-    imageStore(uOutHistHitT,    coord, vec4(clamp(accDiffHit, 0.0, 10000.0), packedSpecHit, 0.0, 0.0));
+    imageStore(uOutHistMeta,    coord, reblurPackMeta(nDiff, nSpec, clamp(fastDiffLum, 0.0, REBLUR_MAX_FP16), clamp(fastSpecLum, 0.0, REBLUR_MAX_FP16)));
+    imageStore(uOutHistSpecHit, coord, vec4(packedSpecHit, 0.0, 0.0, 0.0));
 }

@@ -333,12 +333,12 @@ void Config::printUsage(const char* progName) {
               << "  --restir-m-cap <int>    ReSTIR PT temporal reuse M-cap (default: 60)\n"
               << "  --debug-view <name>     Reservoir debug overlay (requires --restir): restir-m | restir-w |\n"
               << "                          restir-light | restir-indirect-m | restir-indirect-w | restir-coverage | none\n"
-              << "  --denoiser <mode>       Real-time denoiser: 'reblur' (Analytical 6-pass NRD ReBLUR), 'upways' (Wave32 WMMA), 'rayregen' (FFX 1.2.1), or 'none' [default: none]\n"
+              << "  --denoiser <mode>       Real-time denoiser: 'reblur' (Analytical 6-pass NRD ReBLUR), 'upways' (Wave32 WMMA), 'rayregen' (FFX 1.2.1), or 'none' [default: reblur interactive, none headless/reference]\n"
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
               << "  --upways-version <v>    Upways runtime version: 'auto' [default] (5.0 when V5 weights present, else 4.0), '4'/'v4', or '5'/'v5'\n"
-              << "  --upways-precision <m>  Upways WMMA compute precision: 'auto' [default] (fp8->int8->fp16), 'fp8', 'int8', or 'fp16'\n"
+              << "  --upways-precision <m>  Upways WMMA compute precision: 'auto' [default] (V5: int8->fp8; V4: fp8->int8->fp16), 'fp8', 'int8', or 'fp16'\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
               << "  --no-upways-band-balance Disable dynamic band load balancing (fixed 50/50 split)\n\n"
@@ -432,6 +432,7 @@ Config Config::parse(int argc, char* argv[]) {
 
     bool fullscreen_explicit = false;
     bool frame_time_explicit = false;
+    bool explicit_denoiser = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -871,6 +872,7 @@ Config Config::parse(int argc, char* argv[]) {
             } else {
                 throw std::runtime_error("Unsupported denoiser mode '" + mode + "'. Expected reblur, upways, rayregen, or none.");
             }
+            explicit_denoiser = true;
             continue;
         }
         if (arg.starts_with("--denoiser=")) {
@@ -898,6 +900,7 @@ Config Config::parse(int argc, char* argv[]) {
             } else {
                 throw std::runtime_error("Unsupported denoiser mode '" + mode + "'. Expected reblur, upways, rayregen, or none.");
             }
+            explicit_denoiser = true;
             continue;
         }
         // Consolidated Scaler / Upscaler CLI flag:
@@ -924,6 +927,7 @@ Config Config::parse(int argc, char* argv[]) {
                 }
             }
             applyScaler(cfg, algo, param);
+            if (cfg.denoiser_mode != DenoiserMode::None) explicit_denoiser = true;
             continue;
         }
         if (arg.starts_with("--scaler=") || arg.starts_with("--upscaler=")) {
@@ -946,6 +950,7 @@ Config Config::parse(int argc, char* argv[]) {
                 }
             }
             applyScaler(cfg, algo, param);
+            if (cfg.denoiser_mode != DenoiserMode::None) explicit_denoiser = true;
             continue;
         }
 
@@ -975,10 +980,12 @@ Config Config::parse(int argc, char* argv[]) {
         // Standalone shortcuts:
         if (arg == "--reblur") {
             cfg.denoiser_mode = DenoiserMode::Reblur;
+            explicit_denoiser = true;
             continue;
         }
         if (arg == "--upways") {
             cfg.denoiser_mode = DenoiserMode::Upways;
+            explicit_denoiser = true;
             continue;
         }
         if (arg == "--upways-heuristic") {
@@ -987,10 +994,12 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--ray-regeneration" || arg == "--ffx-denoiser" || arg == "--fsr-ray-regeneration" || arg == "--ffx-rr") {
             cfg.denoiser_mode = DenoiserMode::FfxRayRegeneration;
+            explicit_denoiser = true;
             continue;
         }
         if (arg == "--upways-sr" || arg == "--upways-superres") {
             applyScaler(cfg, "upways");
+            explicit_denoiser = true;
             continue;
         }
         if (arg == "--fsr") {
@@ -1906,6 +1915,12 @@ Config Config::parse(int argc, char* argv[]) {
     } else if (cfg.headless && cfg.frame_limit == 0) {
         // In headless mode, default to 1 frame unless explicitly told to run more
         cfg.frame_limit = 1;
+    }
+
+    if (!cfg.headless && !cfg.reference_mode && cfg.capture_training_data_dir.empty() &&
+        !explicit_denoiser && cfg.denoiser_mode == DenoiserMode::None) {
+        cfg.denoiser_mode = DenoiserMode::Reblur;
+        Logger::info("Config: Interactive viewport default denoiser -> ReBLUR (pass --denoiser none for raw Monte Carlo).");
     }
 
     // Multi-GPU accumulation format defaults to RGBA16_SFLOAT (FP16) for seamless precision across devices.

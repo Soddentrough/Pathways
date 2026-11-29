@@ -224,7 +224,7 @@ struct Config {
     bool upways_superres = false;         // Upways Continuous Super-Resolution (e.g. 1080p -> 4K)
     bool upways_heuristic_fallback = false; // Debug bypass: force analytical temporal/spatial heuristic instead of WMMA U-Net + KPN
     std::string upways_weights_path = ""; // Custom path to upways_weights.bin
-    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8->FP16), Fp8, Int8, Fp16
+    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (V5: INT8->FP8; V4: FP8->INT8->FP16), Fp8, Int8, Fp16
     UpwaysVersion upways_version = UpwaysVersion::Auto; // Runtime model version: Auto (5.0 when V5 weights present, else 4.0), V4, V5
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]

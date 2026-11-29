@@ -113,13 +113,14 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
     const bool isUpwaysActive = (params.config.denoiser_mode == DenoiserMode::Upways ||
                                  params.config.upscaler_mode == UpscalerMode::Upways ||
                                  params.config.upways_superres);
+    const bool isReblurActive = (params.config.denoiser_mode == DenoiserMode::Reblur);
     const bool isSplitSignalDenoiserActive =
-        (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration ||
-         params.config.denoiser_mode == DenoiserMode::Reblur);
+        (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
     const bool isTrainingCapture = !params.config.capture_training_data_dir.empty();
-    const bool useCompactMlLive = isUpwaysActive && !isTrainingCapture && !isSplitSignalDenoiserActive;
+    const bool useCompactMlLive = (isUpwaysActive || isReblurActive) && !isTrainingCapture && !isSplitSignalDenoiserActive;
 
     plan.isUpwaysBandParallel = (plan.activeMode == MultiGpuMode::CheckerboardTile) &&
+                                isUpwaysActive &&
                                 useCompactMlLive &&
                                 !plan.isSampleBlendFsr3 &&
                                 (params.config.upscaler_mode != UpscalerMode::FSR) &&
@@ -195,8 +196,7 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
                              params.config.getRenderHeight() < params.config.height);
         bool isStationaryAccum = params.config.progressive_accumulation && !hasDenoiser && !fsrUpscaling && !params.cameraMovedLastFrame && (inOutAccumulatedSamples >= 1);
         bool upwaysSuperRes = params.config.isUpwaysSuperResActive();
-        bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::Reblur ||
-                                       params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
+        bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
         bool enableJitter = !isStationaryAccum &&
                             ((params.config.upscaler_mode == UpscalerMode::FSR) || upwaysSuperRes || analyticalJitterActive);
         if (enableJitter && params.camera) {
@@ -231,6 +231,22 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
         plan.frameBytes = static_cast<size_t>(params.config.width) * (params.config.height - plan.upwaysBand.splitHrY) * 4ull;
     } else if (plan.activeMode == MultiGpuMode::SampleParallel && useCompactMlLive) {
         plan.frameBytes = static_cast<size_t>(params.renderW) * params.renderH * 8ull;
+    } else if (plan.tileOffsetX_sec == 2u && useCompactMlLive) {
+        auto align64k = [](size_t sz) -> size_t { return (sz + 65535u) & ~static_cast<size_t>(65535u); };
+        const size_t cbPixels = static_cast<size_t>(plan.secDispatchWidth) * plan.dispatchHeight;
+        size_t total = align64k(cbPixels * 8u)   // mlIrradiance
+                     + align64k(cbPixels * 16u)  // mlPrimaryGuide
+                     + align64k(cbPixels * 4u)   // mlSurfaceMv
+                     + align64k(cbPixels * 1u)   // mlDiffHitDist
+                     + align64k(cbPixels * 8u)   // mlSpecVmv
+                     + align64k(cbPixels * 4u);  // mlSkipCompact
+        const bool compactNeedNd = (params.config.upscaler_mode == UpscalerMode::FSR) ||
+                                   params.config.enable_restir ||
+                                   params.config.enable_caustics;
+        if (compactNeedNd) {
+            total += 2u * align64k(cbPixels * 8u); // motionVector + normalDepth
+        }
+        plan.frameBytes = total;
     } else {
         auto align64k = [](size_t sz) -> size_t { return (sz + 65535u) & ~static_cast<size_t>(65535u); };
         size_t radRaw = static_cast<size_t>(plan.secDispatchWidth) * plan.dispatchHeight * bytesPerPixel;
@@ -277,8 +293,7 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
         const bool isStationaryAccum = params.config.progressive_accumulation && !hasDenoiser && !fsrUpscaling && !params.cameraMovedLastFrame && (inOutAccumulatedSamples >= 1);
         const bool upwaysSuperRes = (params.config.upscaler_mode == UpscalerMode::Upways) &&
                                     (plan.mgpuBaseW < params.config.width || plan.mgpuBaseH < params.config.height || params.config.upways_superres);
-        const bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::Reblur ||
-                                             params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
+        const bool analyticalJitterActive = (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
         if (plan.isUpwaysBandParallel) {
             jitterSec = glm::vec2(params.ubo.jitterOffset.x, params.ubo.jitterOffset.y);
         } else if (!isStationaryAccum &&
@@ -589,13 +604,13 @@ void MultiGpuCoordinator::recordMergePass(
         const bool isUpwaysActive = (params.config.upscaler_mode == UpscalerMode::Upways ||
                                      params.config.denoiser_mode == DenoiserMode::Upways ||
                                      params.config.upways_superres);
+        const bool isReblurActive = (params.config.denoiser_mode == DenoiserMode::Reblur);
         const bool isSplitSignalDenoiserActive =
-            (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration ||
-             params.config.denoiser_mode == DenoiserMode::Reblur);
+            (params.config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
         const bool isTrainingCapture = !params.config.capture_training_data_dir.empty();
-        const bool useCompactMlLive = isUpwaysActive && !isTrainingCapture && !isSplitSignalDenoiserActive;
+        const bool useCompactMlLive = (isUpwaysActive || isReblurActive) && !isTrainingCapture && !isSplitSignalDenoiserActive;
         const bool needMlGbuffers =
-            (isUpwaysActive || isSplitSignalDenoiserActive || isTrainingCapture);
+            (isUpwaysActive || isReblurActive || isSplitSignalDenoiserActive || isTrainingCapture);
         bool needNormals = (needMlGbuffers ||
                             params.config.enable_restir ||
                             params.config.enable_caustics);
@@ -603,6 +618,11 @@ void MultiGpuCoordinator::recordMergePass(
         uint32_t mergeGbuffersMode = needNormals ? 1u : (needMvDepth ? ((plan.formatMode != 2u) ? 3u : 2u) : 0u);
         if (plan.activeMode == MultiGpuMode::SampleParallel && useCompactMlLive) {
             mergeGbuffersMode = 32u;
+        } else if (plan.activeMode == MultiGpuMode::CheckerboardTile && useCompactMlLive) {
+            const bool compactNeedNd = (params.config.upscaler_mode == UpscalerMode::FSR) ||
+                                       params.config.enable_restir ||
+                                       params.config.enable_caustics;
+            mergeGbuffersMode = 32u | (compactNeedNd ? 1u : 0u);
         } else if (needMlGbuffers) {
             mergeGbuffersMode |= 16u;
         }

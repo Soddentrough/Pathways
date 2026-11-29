@@ -406,11 +406,11 @@ void RayTracingOrchestrator::recordRayTracing(
                                      config.upways_superres);
         const bool isFfxRrActive = (config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
         const bool isReblurActive = (config.denoiser_mode == DenoiserMode::Reblur);
-        const bool isSplit4SigDenoiser = (isFfxRrActive || isReblurActive);
+        const bool isSplit4SigDenoiser = isFfxRrActive;
         const bool isTrainingCapture = !config.capture_training_data_dir.empty();
-        bool isDenoisingActive = (isSplit4SigDenoiser || isUpwaysActive);
+        bool isDenoisingActive = (isSplit4SigDenoiser || isUpwaysActive || isReblurActive);
         const bool needSplit4SigBuffers = (isSplit4SigDenoiser || config.capture_channels >= 44u);
-        const bool useCompactMlLive = isUpwaysActive && !isTrainingCapture && !isSplit4SigDenoiser &&
+        const bool useCompactMlLive = (isUpwaysActive || isReblurActive) && !isTrainingCapture && !isSplit4SigDenoiser &&
                                       (mlIrradianceImage != nullptr) &&
                                       (mlPrimaryGuideImage != nullptr) &&
                                       (mlSurfaceMvImage != nullptr) &&
@@ -585,6 +585,7 @@ void RayTracingOrchestrator::recordRayTracing(
         bool needNormals = (config.upscaler_mode == UpscalerMode::Upways ||
                             config.upscaler_mode == UpscalerMode::FSR ||
                             config.denoiser_mode == DenoiserMode::Upways ||
+                            isReblurActive ||
                             isSplit4SigDenoiser ||
                             config.enable_caustics ||
                             isTrainingCapture);
@@ -599,7 +600,7 @@ void RayTracingOrchestrator::recordRayTracing(
                            params.isRestirActive ||
                            config.enable_caustics ||
                            isTrainingCapture;
-        bool captureMl = (isUpwaysActive || isSplit4SigDenoiser || isTrainingCapture);
+        bool captureMl = (isUpwaysActive || isReblurActive || isSplit4SigDenoiser || isTrainingCapture);
         bool captureMlV4 = (isUpwaysActive || config.capture_channels >= 32u);
         const bool captureSplit4Sig = (isSplit4SigDenoiser || config.capture_channels >= 44u);
         wfSceneData.captureMlData = (captureMl ? 1u : 0u)

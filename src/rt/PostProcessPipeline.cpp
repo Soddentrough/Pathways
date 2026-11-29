@@ -28,6 +28,18 @@ PostProcessPipeline::PostProcessPipeline(
         m_device, m_allocator, 1u, 1u, VK_FORMAT_R32G32_UINT,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
     );
+    m_dummyRgba32uiImage = std::make_unique<Image>(
+        m_device, m_allocator, 1u, 1u, VK_FORMAT_R32G32B32A32_UINT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    );
+    m_dummyR32uiImage = std::make_unique<Image>(
+        m_device, m_allocator, 1u, 1u, VK_FORMAT_R32_UINT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    );
+    m_dummyR8Image = std::make_unique<Image>(
+        m_device, m_allocator, 1u, 1u, VK_FORMAT_R8_UNORM,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    );
     m_dummyTonemapStitchBuffer = std::make_unique<Buffer>(
         m_allocator, 256,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -52,6 +64,9 @@ PostProcessPipeline::~PostProcessPipeline() {
     m_debugDummyBuffer.reset();
     m_dummyTonemapStitchBuffer.reset();
     m_dummyRg32uiImage.reset();
+    m_dummyRgba32uiImage.reset();
+    m_dummyR32uiImage.reset();
+    m_dummyR8Image.reset();
 
     if (m_tonemapPipelineLayout)          { vkDestroyPipelineLayout(m_device, m_tonemapPipelineLayout, nullptr); m_tonemapPipelineLayout = VK_NULL_HANDLE; }
     if (m_accumRunningAvgPipelineLayout)  { vkDestroyPipelineLayout(m_device, m_accumRunningAvgPipelineLayout, nullptr); m_accumRunningAvgPipelineLayout = VK_NULL_HANDLE; }
@@ -136,7 +151,7 @@ void PostProcessPipeline::createDescriptorLayouts() {
         throw std::runtime_error("Failed to create FSR3 blend descriptor set layout");
     }
 
-    // 5. Multi-GPU Merge Layout: (0: img, 1..2: buf, 3..4: img, 5..7: buf, 8..13: ML guide imgs, 14: compact ML irradiance rg32ui)
+    // 5. Multi-GPU Merge Layout: (0: img, 1..2: buf, 3..4: img, 5..7: buf, 8..13: legacy ML guide imgs, 14..19: compact ML imgs)
     std::vector<VkDescriptorSetLayoutBinding> mergeBindings = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
@@ -152,7 +167,12 @@ void PostProcessPipeline::createDescriptorLayouts() {
         { 11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-        { 14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        { 14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 16, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 18, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
     };
     VkDescriptorSetLayoutCreateInfo mergeLayoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     mergeLayoutInfo.bindingCount = static_cast<uint32_t>(mergeBindings.size());
@@ -570,7 +590,12 @@ void PostProcessPipeline::updateMergeDescriptors(
     Image* mlSpecularMotionImage,
     Image* mlSkipImage,
     Image* mlSpecAlbedoImage,
-    Image* mlIrradianceImage)
+    Image* mlIrradianceImage,
+    Image* mlPrimaryGuideImage,
+    Image* mlSurfaceMvImage,
+    Image* mlDiffHitDistImage,
+    Image* mlSpecVmvImage,
+    Image* mlSkipCompactImage)
 {
     if (slot >= 2 || m_mergeDescSets[slot] == VK_NULL_HANDLE || secBuffer == VK_NULL_HANDLE) return;
     (void)width;
@@ -601,9 +626,9 @@ void PostProcessPipeline::updateMergeDescriptors(
     }
 
     Image* fallbackImg = frameImage ? frameImage : mvImage;
-    auto makeImgInfo = [&](Image* img) {
+    auto makeImgInfo = [&](Image* img, Image* fb = nullptr) {
         VkDescriptorImageInfo info{};
-        Image* actual = img ? img : fallbackImg;
+        Image* actual = img ? img : (fb ? fb : fallbackImg);
         if (actual) {
             info.sampler = VK_NULL_HANDLE;
             info.imageView = actual->getImageView();
@@ -617,12 +642,12 @@ void PostProcessPipeline::updateMergeDescriptors(
     VkDescriptorImageInfo mlSmvInfo  = makeImgInfo(mlSpecularMotionImage);
     VkDescriptorImageInfo mlSkipInfo = makeImgInfo(mlSkipImage);
     VkDescriptorImageInfo mlSalbInfo = makeImgInfo(mlSpecAlbedoImage);
-    VkDescriptorImageInfo mlIrrInfo{};
-    if (Image* irrImg = mlIrradianceImage ? mlIrradianceImage : m_dummyRg32uiImage.get()) {
-        mlIrrInfo.sampler = VK_NULL_HANDLE;
-        mlIrrInfo.imageView = irrImg->getImageView();
-        mlIrrInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    }
+    VkDescriptorImageInfo mlIrrInfo     = makeImgInfo(mlIrradianceImage, m_dummyRg32uiImage.get());
+    VkDescriptorImageInfo mlPgInfo      = makeImgInfo(mlPrimaryGuideImage, m_dummyRgba32uiImage.get());
+    VkDescriptorImageInfo mlSurfMvInfo  = makeImgInfo(mlSurfaceMvImage, m_dummyR32uiImage.get());
+    VkDescriptorImageInfo mlDiffHdInfo  = makeImgInfo(mlDiffHitDistImage, m_dummyR8Image.get());
+    VkDescriptorImageInfo mlSpecVmvInfo = makeImgInfo(mlSpecVmvImage, m_dummyRg32uiImage.get());
+    VkDescriptorImageInfo mlSkipCmpInfo = makeImgInfo(mlSkipCompactImage, m_dummyR32uiImage.get());
 
     std::vector<VkWriteDescriptorSet> mergeWrites = {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &frameInfo, nullptr, nullptr },
@@ -639,7 +664,12 @@ void PostProcessPipeline::updateMergeDescriptors(
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSmvInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSkipInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSalbInfo, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlIrrInfo, nullptr, nullptr }
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlIrrInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 15, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlPgInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 16, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSurfMvInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 17, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlDiffHdInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 18, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSpecVmvInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_mergeDescSets[slot], 19, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSkipCmpInfo, nullptr, nullptr }
     };
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(mergeWrites.size()), mergeWrites.data(), 0, nullptr);
 }
@@ -700,20 +730,22 @@ void PostProcessPipeline::recordBlend4K(VkCommandBuffer cmd, const Blend4KPushCo
 
 void PostProcessPipeline::recordMerge(VkCommandBuffer cmd, uint32_t slot, const MergePushConstants& pc, uint32_t groupCountX, uint32_t groupCountY) {
     if (!m_mergePipeline || slot >= 2 || m_mergeDescSets[slot] == VK_NULL_HANDLE) return;
-    if (m_dummyRg32uiImage && m_dummyRg32uiImage->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
-        m_dummyRg32uiImage->transitionLayout(
-            cmd, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
-        );
-        VkClearColorValue zeroUint{};
-        VkImageSubresourceRange clrRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdClearColorImage(cmd, m_dummyRg32uiImage->getImage(), VK_IMAGE_LAYOUT_GENERAL, &zeroUint, 1, &clrRange);
-        m_dummyRg32uiImage->transitionLayout(
-            cmd, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-        );
+    for (Image* dummyImg : { m_dummyRg32uiImage.get(), m_dummyRgba32uiImage.get(), m_dummyR32uiImage.get(), m_dummyR8Image.get() }) {
+        if (dummyImg && dummyImg->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
+            dummyImg->transitionLayout(
+                cmd, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
+            );
+            VkClearColorValue zeroUint{};
+            VkImageSubresourceRange clrRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(cmd, dummyImg->getImage(), VK_IMAGE_LAYOUT_GENERAL, &zeroUint, 1, &clrRange);
+            dummyImg->transitionLayout(
+                cmd, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+        }
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergePipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergePipelineLayout, 0, 1, &m_mergeDescSets[slot], 0, nullptr);

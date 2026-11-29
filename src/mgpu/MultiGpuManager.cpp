@@ -31,13 +31,16 @@ bool isUpwaysCompactLiveConfig(const Config& cfg) {
     const bool isUpwaysActive = (cfg.denoiser_mode == DenoiserMode::Upways ||
                                  cfg.upscaler_mode == UpscalerMode::Upways ||
                                  cfg.upways_superres);
-    return isUpwaysActive &&
+    const bool isReblurActive = (cfg.denoiser_mode == DenoiserMode::Reblur);
+    return (isUpwaysActive || isReblurActive) &&
            cfg.capture_training_data_dir.empty() &&
-           cfg.denoiser_mode != DenoiserMode::FfxRayRegeneration &&
-           cfg.denoiser_mode != DenoiserMode::Reblur;
+           cfg.denoiser_mode != DenoiserMode::FfxRayRegeneration;
 }
 
 bool isUpwaysBandParallelConfig(const Config& cfg, MultiGpuMode mode) {
+    const bool isUpwaysActive = (cfg.denoiser_mode == DenoiserMode::Upways ||
+                                 cfg.upscaler_mode == UpscalerMode::Upways ||
+                                 cfg.upways_superres);
     MultiGpuMode effMode = (cfg.mgpu_mode != MultiGpuMode::Off) ? cfg.mgpu_mode : mode;
     if (effMode == MultiGpuMode::Auto) {
         effMode = (cfg.spp > 1) ? MultiGpuMode::SampleParallel : MultiGpuMode::CheckerboardTile;
@@ -45,6 +48,7 @@ bool isUpwaysBandParallelConfig(const Config& cfg, MultiGpuMode mode) {
     const uint32_t renderH = (cfg.upscaler_mode != UpscalerMode::None && cfg.render_scale < 1.0f)
         ? cfg.getRenderHeight() : cfg.height;
     return (effMode == MultiGpuMode::CheckerboardTile) &&
+           isUpwaysActive &&
            isUpwaysCompactLiveConfig(cfg) &&
            (cfg.upscaler_mode != UpscalerMode::FSR) &&
            (renderH > 128u);
@@ -1309,8 +1313,11 @@ VkDeviceSize MultiGpuManager::calculateSharedBufferSize(uint32_t width, uint32_t
     const bool needMvDepth = needNormals || (m_config.upscaler_mode == UpscalerMode::FSR);
     const bool copyMv = needNormals || (needMvDepth && m_config.accum_format == AccumFormat::R11G11B10_UFLOAT);
 
+    const bool isUpwaysActive = (m_config.denoiser_mode == DenoiserMode::Upways ||
+                                 m_config.upscaler_mode == UpscalerMode::Upways ||
+                                 m_config.upways_superres);
     const bool compactLive = isUpwaysCompactLiveConfig(m_config);
-    const bool bandParallelCapable = compactLive && (m_config.upscaler_mode != UpscalerMode::FSR) && (renderH > 128u);
+    const bool bandParallelCapable = isUpwaysActive && compactLive && (m_config.upscaler_mode != UpscalerMode::FSR) && (renderH > 128u);
     const uint32_t haloLr = (m_config.upways_band_halo > 0u)
         ? std::clamp((m_config.upways_band_halo + 2u) & ~3u, 8u, 64u)
         : UPWAYS_DEFAULT_BAND_HALO_LR;
@@ -1321,6 +1328,21 @@ VkDeviceSize MultiGpuManager::calculateSharedBufferSize(uint32_t width, uint32_t
     VkDeviceSize cbTotalSize = 0;
     if (bandParallelCapable) {
         cbTotalSize = bandMinBytes;
+    } else if (compactLive) {
+        // Compact 41 B/px CheckerboardTile: 6 compact ML planes (+ optional MV + ND for FSR/ReSTIR/caustics)
+        const VkDeviceSize cbPixels = static_cast<VkDeviceSize>(cbWidth) * renderH;
+        cbTotalSize = align64k(cbPixels * 8u)   // mlIrradiance
+                    + align64k(cbPixels * 16u)  // mlPrimaryGuide
+                    + align64k(cbPixels * 4u)   // mlSurfaceMv
+                    + align64k(cbPixels * 1u)   // mlDiffHitDist
+                    + align64k(cbPixels * 8u)   // mlSpecVmv
+                    + align64k(cbPixels * 4u);  // mlSkipCompact
+        const bool compactNeedNd = (m_config.upscaler_mode == UpscalerMode::FSR) ||
+                                   m_config.enable_restir ||
+                                   m_config.enable_caustics;
+        if (compactNeedNd) {
+            cbTotalSize += 2u * align64k(cbPixels * 8u);
+        }
     } else {
         // CheckerboardTile: radiance + only the active auxiliary G-buffer planes
         const VkDeviceSize cbRadAligned = align64k(static_cast<VkDeviceSize>(cbWidth) * renderH * bpp);
@@ -2073,29 +2095,25 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
         secNode->mlSpecAlbedoImage.reset();
 
         if (!alreadySized) {
+            constexpr VkImageUsageFlags compactUsage =
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             secNode->mlIrradianceImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32_UINT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32_UINT, compactUsage
             );
             secNode->mlPrimaryGuideImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32B32A32_UINT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32B32A32_UINT, compactUsage
             );
             secNode->mlSurfaceMvImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R32_UINT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R32_UINT, compactUsage
             );
             secNode->mlDiffHitDistImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R8_UNORM,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R8_UNORM, compactUsage
             );
             secNode->mlSpecVmvImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32_UINT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32_UINT, compactUsage
             );
             secNode->mlSkipCompactImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R32_UINT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R32_UINT, compactUsage
             );
             secNode->resetUpwaysBindingCache();
 
@@ -2822,9 +2840,12 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
         wfSceneData.fullWidth = packet.tileWidth;
         wfSceneData.fullHeight = packet.tileHeight;
         if (needCompactMl) {
-            const bool needCompactNd = packet.enableUpscaler || m_config.enable_restir || m_config.enable_caustics;
-            const bool needCompactMv = packet.enableUpscaler || m_config.enable_restir || m_config.enable_caustics;
-            wfSceneData.captureMlData = 1u | 4u | 16u | (needCompactNd ? 32u : 0u);
+            const bool secIsUpways = (m_config.denoiser_mode == DenoiserMode::Upways ||
+                                      m_config.upscaler_mode == UpscalerMode::Upways ||
+                                      m_config.upways_superres);
+            const bool needCompactNd = packet.enableUpscaler || (m_config.upscaler_mode == UpscalerMode::FSR) || m_config.enable_restir || m_config.enable_caustics;
+            const bool needCompactMv = needCompactNd;
+            wfSceneData.captureMlData = 1u | (secIsUpways ? 4u : 0u) | 16u | (needCompactNd ? 32u : 0u);
             wfSceneData.gbufferFlags = (1u << 31) | 1u | (needCompactNd ? 2u : 0u) | (needCompactMv ? 4u : 0u);
         } else {
             const bool needMlV4 = needLegacyMl && (m_config.denoiser_mode == DenoiserMode::Upways ||
@@ -2832,8 +2853,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
                                                    m_config.upways_superres ||
                                                    m_config.capture_channels >= 32u);
             const bool needSplit4Sig = needLegacyMl && !needMlV4 &&
-                                       (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration ||
-                                        m_config.denoiser_mode == DenoiserMode::Reblur);
+                                       (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
             wfSceneData.captureMlData = needLegacyMl ? (3u | (needMlV4 ? 4u : 0u) | (needSplit4Sig ? 8u : 0u)) : 0u;
             wfSceneData.gbufferFlags = (1u << 31) |
                                        (needNormals ? 1u : 0u) |
@@ -3122,6 +3142,119 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
         toGenDep.pMemoryBarriers = &copyFlushBarrier;
         toGenDep.imageMemoryBarrierCount = 1;
         toGenDep.pImageMemoryBarriers = &toGenBarrier;
+        vkCmdPipelineBarrier2(cmd, &toGenDep);
+    } else if (needCompactMl && packet.tileOffsetX == 2u) {
+        // CheckerboardTile compact ML (e.g. ReBLUR v2 1-spp): transfer 6 compact planes (41 B/px) + optional MV/ND
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, node->queryPools[slot], 1);
+
+        const bool compactCopyNd = ((m_config.upscaler_mode == UpscalerMode::FSR) || m_config.enable_restir || m_config.enable_caustics) &&
+                                   node->motionVectorImage && node->normalDepthImage;
+        VkImageSubresourceRange colorRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        auto makeBarrier = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL,
+                               VkPipelineStageFlags2 srcS, VkAccessFlags2 srcA,
+                               VkPipelineStageFlags2 dstS, VkAccessFlags2 dstA) {
+            VkImageMemoryBarrier2 b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+            b.srcStageMask = srcS;
+            b.srcAccessMask = srcA;
+            b.dstStageMask = dstS;
+            b.dstAccessMask = dstA;
+            b.oldLayout = oldL;
+            b.newLayout = newL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = colorRange;
+            return b;
+        };
+
+        std::vector<VkImage> copyImgs = {
+            node->mlIrradianceImage->getImage(),
+            node->mlPrimaryGuideImage->getImage(),
+            node->mlSurfaceMvImage->getImage(),
+            node->mlDiffHitDistImage->getImage(),
+            node->mlSpecVmvImage->getImage(),
+            node->mlSkipCompactImage->getImage()
+        };
+        if (compactCopyNd) {
+            copyImgs.push_back(node->motionVectorImage->getImage());
+            copyImgs.push_back(node->normalDepthImage->getImage());
+        }
+
+        std::vector<VkImageMemoryBarrier2> toSrcBarriers;
+        toSrcBarriers.reserve(copyImgs.size());
+        for (VkImage img : copyImgs) {
+            toSrcBarriers.push_back(makeBarrier(
+                img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT
+            ));
+        }
+        VkDependencyInfo toSrcDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        toSrcDep.imageMemoryBarrierCount = static_cast<uint32_t>(toSrcBarriers.size());
+        toSrcDep.pImageMemoryBarriers = toSrcBarriers.data();
+        vkCmdPipelineBarrier2(cmd, &toSrcDep);
+
+        const uint32_t sharedSlot = m_config.double_buffered_shared_mem ? slot : 0u;
+        VkBuffer targetBuffer = (m_transferMode == InterGpuTransferMode::P2P_Direct_BAR)
+            ? m_p2pBufferSecondary[sharedSlot]
+            : m_sharedBufferSecondary[sharedSlot];
+
+        auto align64k = [](VkDeviceSize sz) -> VkDeviceSize {
+            return (sz + 65535u) & ~static_cast<VkDeviceSize>(65535u);
+        };
+        const VkDeviceSize numPx = static_cast<VkDeviceSize>(dispatchWidth) * dispatchHeight;
+        const VkDeviceSize sIrr  = align64k(numPx * 8u);
+        const VkDeviceSize sPg   = align64k(numPx * 16u);
+        const VkDeviceSize sSmv  = align64k(numPx * 4u);
+        const VkDeviceSize sDhd  = align64k(numPx * 1u);
+        const VkDeviceSize sVmv  = align64k(numPx * 8u);
+        const VkDeviceSize sSkip = align64k(numPx * 4u);
+
+        const VkDeviceSize offsets[8] = {
+            0u,
+            sIrr,
+            sIrr + sPg,
+            sIrr + sPg + sSmv,
+            sIrr + sPg + sSmv + sDhd,
+            sIrr + sPg + sSmv + sDhd + sVmv,
+            sIrr + sPg + sSmv + sDhd + sVmv + sSkip,
+            sIrr + sPg + sSmv + sDhd + sVmv + sSkip + sIrr
+        };
+
+        VkBufferImageCopy copyRegion{};
+        copyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copyRegion.imageSubresource.layerCount = 1;
+        copyRegion.imageExtent = { dispatchWidth, dispatchHeight, 1 };
+
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, node->queryPools[slot], 2);
+        for (size_t i = 0; i < copyImgs.size(); ++i) {
+            copyRegion.bufferOffset = offsets[i];
+            vkCmdCopyImageToBuffer(cmd, copyImgs[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   targetBuffer, 1, &copyRegion);
+        }
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, node->queryPools[slot], 3);
+
+        std::vector<VkImageMemoryBarrier2> toGenBarriers;
+        toGenBarriers.reserve(copyImgs.size());
+        for (VkImage img : copyImgs) {
+            toGenBarriers.push_back(makeBarrier(
+                img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            ));
+        }
+        VkMemoryBarrier2 copyFlushBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        copyFlushBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+        copyFlushBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        copyFlushBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+        copyFlushBarrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+
+        VkDependencyInfo toGenDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        toGenDep.memoryBarrierCount = 1;
+        toGenDep.pMemoryBarriers = &copyFlushBarrier;
+        toGenDep.imageMemoryBarrierCount = static_cast<uint32_t>(toGenBarriers.size());
+        toGenDep.pImageMemoryBarriers = toGenBarriers.data();
         vkCmdPipelineBarrier2(cmd, &toGenDep);
     } else if (packet.enableUpscaler && node->upscaler) {
         // Timestamp 1: RT End

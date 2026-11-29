@@ -404,7 +404,7 @@ void main() {
                     if (matId < pc.numMaterials) {
                         Material mat = materials[matId];
                         reactiveInit = computeDynamicReactiveMask(mat, ubo.flags);
-                        bool needPrimaryGuidesForEmissive = ((pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ||
+                        bool needPrimaryGuidesForEmissive = ((pc.captureMlData & (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u) ||
                                                             (archetype != MATERIAL_ARCHETYPE_EMISSIVE);
                         vec4 baseColor = mat.albedo;
                         if (mat.albedoTex > 0u && mat.albedoTex <= 512u &&
@@ -418,7 +418,7 @@ void main() {
                         } else {
                             albedoVal = baseColor.rgb;
                         }
-                        if ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u &&
+                        if ((pc.captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u &&
                             archetype != MATERIAL_ARCHETYPE_EMISSIVE) {
                             emissiveVal = mat.emissive.rgb;
                             if (mat.emissiveTex > 0u && mat.emissiveTex <= 512u) {
@@ -462,23 +462,36 @@ void main() {
                     if (dot(direction, hitNormal) > 0.0) kappaWorld = -kappaWorld;
                     float curvTerm = clamp(2.0 * kappaWorld / max(dot(shadingNormal, -direction), 0.1), -100.0, 100.0);
                     imageStore(uMlSpecVmvImage, storeCoord, uvec4(packHalf2x16(vec2(curvTerm, 0.0)), 0u, 0u, 0u));
-                    if ((pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u) {
+                    const bool isV4Capture = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+                    const bool isCompactLive = (pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
+                    if (isV4Capture || isCompactLive) {
                         vec3 demodDiff = vec3(0.0);
                         vec3 demodSpec = vec3(0.0);
+                        uint zeroDiffBit = 0u;
                         if (isPrimaryEmissive == 0.0) {
                             float rawDiffFactor = 1.0 - clampedMet;
-                            demodDiff = max(albedoVal * rawDiffFactor, vec3(0.04));
                             vec3 rawF0 = mix(vec3(0.04), clamp(albedoVal, vec3(0.0), vec3(1.0)), clampedMet);
                             vec3 approxSpec = ffxApproximateBRDF(rawF0, physicalRoughness, shadingNormal, -direction);
-                            demodSpec = max(clamp(approxSpec, vec3(0.0), vec3(1.0)), vec3(0.02));
+                            if (isV4Capture) {
+                                demodDiff = max(albedoVal * rawDiffFactor, vec3(0.04));
+                                demodSpec = max(clamp(approxSpec, vec3(0.0), vec3(1.0)), vec3(0.02));
+                            } else {
+                                demodDiff = clamp(albedoVal, vec3(0.0), vec3(1.0)) * rawDiffFactor;
+                                demodSpec = clamp(approxSpec, vec3(0.0), vec3(1.0));
+                                if (max(demodDiff.r, max(demodDiff.g, demodDiff.b)) < 1e-4) {
+                                    zeroDiffBit = (1u << 17u);
+                                }
+                            }
+                        } else if (!isV4Capture) {
+                            zeroDiffBit = (1u << 17u);
                         }
-                        if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                        if (isCompactLive) {
                             uint depthHalf = packHalf2x16(vec2(min(primaryDepth, 65504.0), 0.0)) & 0xFFFFu;
                             uint transBit = (clampedTrans >= 0.5 || archetype == MATERIAL_ARCHETYPE_DIELECTRIC) ? (1u << 16u) : 0u;
                             uint react8 = uint(clamp(round(reactiveInit * 255.0), 0.0, 255.0));
                             imageStore(uMlPrimaryGuideImage, storeCoord, uvec4(
                                 packOct32(primaryNormal),
-                                depthHalf | transBit | (react8 << 24u),
+                                depthHalf | transBit | zeroDiffBit | (react8 << 24u),
                                 packUnorm4x8(vec4(clamp(demodDiff, 0.0, 1.0), physicalRoughness)),
                                 packUnorm4x8(vec4(clamp(demodSpec, 0.0, 1.0), clamp(float(archetype) / 3.0, 0.0, 1.0)))
                             ));
@@ -545,9 +558,10 @@ void main() {
             }
             if (pc.captureMlData != 0u) {
                 if (compactFallback) {
+                    uint skyZeroDiffBit = ((pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
                     imageStore(uMlPrimaryGuideImage, storeCoord, uvec4(
                         packOct32(primaryNormal),
-                        packHalf2x16(vec2(10000.0, 0.0)) & 0xFFFFu,
+                        (packHalf2x16(vec2(10000.0, 0.0)) & 0xFFFFu) | skyZeroDiffBit,
                         0u,
                         0u
                     ));

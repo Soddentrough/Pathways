@@ -160,9 +160,10 @@ void writeDielectricPsrSkyGuides(ivec2 pixelCoord, vec3 rayDir, uint captureMlDa
     }
     if (captureMlData != 0u) {
         if (isCompact) {
+            uint skyZeroDiffBit = ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
             imageStore(uMlPrimaryGuideImage, pixelCoord, uvec4(
                 packOct32(vec3(0.0, 0.0, 1.0)),
-                (packHalf2x16(vec2(10000.0, 0.0)) & 0xFFFFu) | (1u << 16u),
+                (packHalf2x16(vec2(10000.0, 0.0)) & 0xFFFFu) | (1u << 16u) | skyZeroDiffBit,
                 packUnorm4x8(vec4(0.0, 0.0, 0.0, 0.12)),
                 0u
             ));
@@ -301,24 +302,41 @@ bool writeDielectricPsrSurfaceGuides(
             vec3 repDemodDiff = vec3(0.0);
             vec3 repDemodSpec = vec3(0.0);
             float psrRough = 0.12;
+            const bool isV4Compact = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+            uint zeroDiffBit = 0u;
             if (repIsEmissive) {
                 forceDiffusePath = true;
                 if (isCompact) {
-                    repDemodDiff = vec3(1.0);
-                    repDemodSpec = vec3(1.0);
+                    if (isV4Compact) {
+                        repDemodDiff = vec3(1.0);
+                        repDemodSpec = vec3(1.0);
+                    } else {
+                        zeroDiffBit = (1u << 17u);
+                    }
                 }
             } else {
-                if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u && repMat.emissiveTex > 0u) {
+                if ((captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u && repMat.emissiveTex > 0u) {
                     repAlbedo = clamp(repAlbedo + repEmissive, vec3(0.0), vec3(1.0));
                 }
                 vec3 clampedRepAlb = clamp(repAlbedo, vec3(0.0), vec3(1.0));
-                repDemodDiff = max(clamp(psrThroughput * clampedRepAlb * (1.0 - repMetallic), vec3(0.0), vec3(1.0)), vec3(0.04));
+                vec3 rawRepDiff = clamp(psrThroughput * clampedRepAlb * (1.0 - repMetallic), vec3(0.0), vec3(1.0));
                 vec3 repRawF0 = mix(vec3(0.04), clampedRepAlb, repMetallic);
                 vec3 repApproxSpec = ffxApproximateBRDF(repRawF0, physicalRough, faceN, -currDirection);
-                repDemodSpec = max(clamp(psrThroughput * repApproxSpec, vec3(0.0), vec3(1.0)), vec3(0.02));
-                psrRough = (repMetallic >= 0.5 || repCc > 0.1)
-                    ? clamp(physicalRough, 0.05, 0.65)
-                    : clamp(physicalRough, 0.12, 0.26);
+                vec3 rawRepSpec = clamp(psrThroughput * repApproxSpec, vec3(0.0), vec3(1.0));
+                if (isCompact && !isV4Compact) {
+                    repDemodDiff = rawRepDiff;
+                    repDemodSpec = rawRepSpec;
+                    psrRough = physicalRough;
+                    if (max(repDemodDiff.r, max(repDemodDiff.g, repDemodDiff.b)) < 1e-4) {
+                        zeroDiffBit = (1u << 17u);
+                    }
+                } else {
+                    repDemodDiff = max(rawRepDiff, vec3(0.04));
+                    repDemodSpec = max(rawRepSpec, vec3(0.02));
+                    psrRough = (repMetallic >= 0.5 || repCc > 0.1)
+                        ? clamp(physicalRough, 0.05, 0.65)
+                        : clamp(physicalRough, 0.12, 0.26);
+                }
                 if (!repTrans && repMetallic < 0.85) {
                     forceDiffusePath = true;
                 }
@@ -329,7 +347,7 @@ bool writeDielectricPsrSurfaceGuides(
                 uint react8 = uint(clamp(round(repReactive * 255.0), 0.0, 255.0));
                 imageStore(uMlPrimaryGuideImage, psrCoord, uvec4(
                     packOct32(virtViewN),
-                    depthHalf | (1u << 16u) | (react8 << 24u),
+                    depthHalf | (1u << 16u) | zeroDiffBit | (react8 << 24u),
                     packUnorm4x8(vec4(clamp(repDemodDiff, 0.0, 1.0), psrRough)),
                     packUnorm4x8(vec4(clamp(repDemodSpec, 0.0, 1.0), repMatClass))
                 ));
@@ -884,6 +902,9 @@ void main() {
                                         if (outIsSpecularPath) {
                                             wfStoreIndirectSpecularHitDist(pixelCoord, psrPathLength, true, pc.captureMlData, pc.sppSampleIndex);
                                         } else {
+                                            if (isCompact && !isV4Capture && pc.sppSampleIndex == 0u) {
+                                                imageStore(uMlDiffHitDistImage, pixelCoord, vec4(1.0, 0.0, 0.0, 0.0));
+                                            }
                                             wfStoreIndirectDiffuseHitDist(pixelCoord, psrPathLength, true, pc.captureMlData, pc.sppSampleIndex);
                                         }
                                     }
@@ -937,6 +958,10 @@ void main() {
                                         if (outIsSpecularPath) {
                                             wfStoreIndirectSpecularHitDist(psrCoord, psrPathLength, false, pc.captureMlData, pc.sppSampleIndex);
                                         } else {
+                                            if (isCompact && !isV4Capture && pc.sppSampleIndex == 0u) {
+                                                float normDist = clamp(psrPathLength / (1.0 + max(psrPathLength, 0.0)), 0.0, 1.0);
+                                                imageStore(uMlDiffHitDistImage, psrCoord, vec4(normDist, 0.0, 0.0, 0.0));
+                                            }
                                             wfStoreIndirectDiffuseHitDist(psrCoord, psrPathLength, false, pc.captureMlData, pc.sppSampleIndex);
                                         }
                                     }

@@ -766,7 +766,7 @@ void unpackRayState(RayState s, out f16vec3 throughput, out uint seed, out uint 
 #define RECORD_DIFFUSE_HIT_DIST(pixelIdx, hitDist, isMiss) \
     do { \
         if (pc.currentBounce == 1u && !isSpecularPath && \
-            ((pc.captureMlData & (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_SPLIT_4SIG_BIT)) != 0u) && \
+            ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) && \
             pc.sppSampleIndex == 0u) { \
             ivec2 dCoord_ = ivec2(int((pixelIdx) % pc.width), int((pixelIdx) / pc.width)); \
             if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) { \

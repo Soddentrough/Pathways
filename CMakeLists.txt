@@ -175,11 +175,10 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
     ${SHADER_DIR}/compute/ffx_rr_compose.comp
-    ${SHADER_DIR}/compute/reblur_preblur.comp
     ${SHADER_DIR}/compute/reblur_temporal.comp
     ${SHADER_DIR}/compute/reblur_history_fix.comp
     ${SHADER_DIR}/compute/reblur_atrous.comp
-    ${SHADER_DIR}/compute/reblur_stabilize.comp
+    ${SHADER_DIR}/compute/reblur_atrous_resolve.comp
     ${SHADER_DIR}/compute/caustic_photon_trace.comp
     ${SHADER_DIR}/compute/caustic_splat.comp
     ${SHADER_DIR}/compute/caustic_filter.comp

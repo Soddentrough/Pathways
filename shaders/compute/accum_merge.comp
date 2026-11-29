@@ -47,6 +47,11 @@ layout(binding = 11) uniform image2D uPrimaryMlSpecularMotion;
 layout(binding = 12) uniform image2D uPrimaryMlSkip;
 layout(binding = 13) uniform image2D uPrimaryMlSpecAlbedo;
 layout(binding = 14, rg32ui) uniform uimage2D uPrimaryMlIrradiance;
+layout(binding = 15, rgba32ui) uniform uimage2D uPrimaryMlPrimaryGuide;
+layout(binding = 16, r32ui) uniform uimage2D uPrimaryMlSurfaceMv;
+layout(binding = 17, r8) uniform image2D uPrimaryMlDiffHitDist;
+layout(binding = 18, rg32ui) uniform uimage2D uPrimaryMlSpecVmv;
+layout(binding = 19, r32ui) uniform uimage2D uPrimaryMlSkipCompact;
 
 layout(push_constant) uniform PushConstants {
     uint width;
@@ -129,6 +134,60 @@ void main() {
             secX = tx_half * tileSize + localX;
         }
         uint linearIndex = uint(pixelCoord.y) * secPitch + secX;
+
+        if ((pc.mergeGbuffers & 32u) != 0u) {
+            // Compact 41 B/px CheckerboardTile odd-tile scatter (6 compact ML planes + optional MV/ND)
+            uint numPx = secPitch * pc.height;
+            uint sIrr  = (numPx * 8u  + 65535u) & ~65535u;
+            uint sPg   = (numPx * 16u + 65535u) & ~65535u;
+            uint sSmv  = (numPx * 4u  + 65535u) & ~65535u;
+            uint sDhd  = (numPx       + 65535u) & ~65535u;
+            uint sVmv  = (numPx * 8u  + 65535u) & ~65535u;
+            uint sSkip = (numPx * 4u  + 65535u) & ~65535u;
+
+            uint offPg   = sIrr;
+            uint offSmv  = offPg  + sPg;
+            uint offDhd  = offSmv + sSmv;
+            uint offVmv  = offDhd + sDhd;
+            uint offSkip = offVmv + sVmv;
+
+            uvec2 rawIrr = secondaryWords16[linearIndex];
+            imageStore(uPrimaryMlIrradiance, pixelCoord, uvec4(rawIrr, 0u, 0u));
+
+            uint pgBase = (offPg >> 3u) + linearIndex * 2u;
+            uvec4 rawPg = uvec4(secondaryWords16[pgBase], secondaryWords16[pgBase + 1u]);
+            imageStore(uPrimaryMlPrimaryGuide, pixelCoord, rawPg);
+
+            uint rawSmv = secondaryRadiancePacked[(offSmv >> 2u) + linearIndex];
+            imageStore(uPrimaryMlSurfaceMv, pixelCoord, uvec4(rawSmv, 0u, 0u, 0u));
+
+            uint dhdWord = secondaryRadiancePacked[(offDhd >> 2u) + (linearIndex >> 2u)];
+            uint dhdByte = (dhdWord >> ((linearIndex & 3u) * 8u)) & 0xFFu;
+            imageStore(uPrimaryMlDiffHitDist, pixelCoord, vec4(float(dhdByte) * (1.0 / 255.0), 0.0, 0.0, 0.0));
+
+            uvec2 rawVmv = secondaryWords16[(offVmv >> 3u) + linearIndex];
+            imageStore(uPrimaryMlSpecVmv, pixelCoord, uvec4(rawVmv, 0u, 0u));
+
+            uint rawSkip = secondaryRadiancePacked[(offSkip >> 2u) + linearIndex];
+            imageStore(uPrimaryMlSkipCompact, pixelCoord, uvec4(rawSkip, 0u, 0u, 0u));
+
+            uint baseGbufMode = pc.mergeGbuffers & 15u;
+            if (baseGbufMode != 0u) {
+                uint offMv = offSkip + sSkip;
+                uvec2 rawMv = secondaryWords16[(offMv >> 3u) + linearIndex];
+                vec4 secMv = vec4(unpackHalf2x16(rawMv.x), unpackHalf2x16(rawMv.y));
+                imageStore(uPrimaryMotionVectors, pixelCoord, secMv);
+                if (baseGbufMode == 1u) {
+                    uint offNd = offMv + sIrr;
+                    uvec2 rawNd = secondaryWords16[(offNd >> 3u) + linearIndex];
+                    vec4 secNd = vec4(unpackHalf2x16(rawNd.x), unpackHalf2x16(rawNd.y));
+                    imageStore(uPrimaryNormalDepth, pixelCoord, secNd);
+                } else {
+                    imageStore(uPrimaryNormalDepth, pixelCoord, vec4(0.0, 0.0, 1.0, secMv.w));
+                }
+            }
+            return;
+        }
 
         vec4 secVal;
         if (pc.formatMode == 0u) {

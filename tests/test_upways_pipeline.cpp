@@ -1488,6 +1488,13 @@ int main(int argc, char** argv) {
                     );
                     check_true(v5Fp16Fallback != UpwaysComputePrecision::Fp16,
                                "Upways 5.0 selectPrecision(Fp16) must fall back to FP8/INT8");
+                    if (UpwaysPipeline::supportsInt8CoopMatrix(vkCtx.getPhysicalDevice(), vkCtx.getInstance())) {
+                        const UpwaysComputePrecision v5AutoPrec = UpwaysPipeline::selectPrecision(
+                            vkCtx.getPhysicalDevice(), UpwaysPrecision::Auto, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
+                        );
+                        check_true(v5AutoPrec == UpwaysComputePrecision::Int8,
+                                   "Upways 5.0 selectPrecision(Auto) must prefer INT8 when supported");
+                    }
 
                     std::vector<UpwaysComputePrecision> v5Precs;
                     for (UpwaysComputePrecision p : supportedPrecisions) {

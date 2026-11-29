@@ -20,6 +20,12 @@ VkDescriptorSetLayoutBinding makeBinding(uint32_t binding, VkDescriptorType type
     return b;
 }
 
+bool isUintFormat(VkFormat fmt) {
+    return fmt == VK_FORMAT_R32_UINT ||
+           fmt == VK_FORMAT_R32G32_UINT ||
+           fmt == VK_FORMAT_R32G32B32A32_UINT;
+}
+
 } // namespace
 
 ReblurDenoiserPipeline::ReblurDenoiserPipeline(
@@ -66,7 +72,7 @@ ReblurDenoiserPipeline::ReblurDenoiserPipeline(
         }
     }
 
-    Logger::info("ReblurDenoiserPipeline (6-pass NRD ReBLUR analytical denoiser) initialized.");
+    Logger::info("ReblurDenoiserPipeline (ReBLUR v2 compact 3-dispatch zero-smear denoiser) initialized.");
 }
 
 ReblurDenoiserPipeline::~ReblurDenoiserPipeline() {
@@ -94,11 +100,9 @@ ReblurDenoiserPipeline::~ReblurDenoiserPipeline() {
         }
     };
 
-    destroyPipe(m_preblurPipeline,    m_preblurPipelineLayout,    m_preblurDescLayout);
-    destroyPipe(m_temporalPipeline,   m_temporalPipelineLayout,   m_temporalDescLayout);
-    destroyPipe(m_historyFixPipeline, m_historyFixPipelineLayout, m_historyFixDescLayout);
-    destroyPipe(m_atrousPipeline,     m_atrousPipelineLayout,     m_atrousDescLayout);
-    destroyPipe(m_stabilizePipeline,  m_stabilizePipelineLayout,  m_stabilizeDescLayout);
+    destroyPipe(m_temporalPipeline,      m_temporalPipelineLayout,      m_temporalDescLayout);
+    destroyPipe(m_historyFixPipeline,    m_historyFixPipelineLayout,    m_historyFixDescLayout);
+    destroyPipe(m_atrousResolvePipeline, m_atrousResolvePipelineLayout, m_atrousResolveDescLayout);
 
     if (m_descPool != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(m_device, m_descPool, nullptr);
@@ -141,58 +145,40 @@ void ReblurDenoiserPipeline::createDescriptorSetLayouts() {
         }
     };
 
-    // Pass 0 (reblur_preblur.comp): binding 0 UBO + bindings 1..12 STORAGE_IMAGE
+    // Dispatch 1 (reblur_temporal.comp):
+    //   0 UBO + 1..6 STORAGE_IMAGE + 7..9 COMBINED_IMAGE_SAMPLER + 10..15 STORAGE_IMAGE
     {
         std::vector<VkDescriptorSetLayoutBinding> b;
-        b.reserve(13);
+        b.reserve(16);
         b.push_back(makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
-        for (uint32_t i = 1; i <= 12; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        createLayout(b, m_preblurDescLayout, "reblur_preblur");
-    }
-
-    // Pass 1 (reblur_temporal.comp): binding 0 UBO + bindings 1..17 STORAGE_IMAGE
-    {
-        std::vector<VkDescriptorSetLayoutBinding> b;
-        b.reserve(18);
-        b.push_back(makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
-        for (uint32_t i = 1; i <= 17; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+        for (uint32_t i = 1; i <= 6; ++i)   b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+        for (uint32_t i = 7; i <= 9; ++i)   b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
+        for (uint32_t i = 10; i <= 15; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
         createLayout(b, m_temporalDescLayout, "reblur_temporal");
     }
 
-    // Pass 2 (reblur_history_fix.comp): binding 0 UBO + bindings 1..8 STORAGE_IMAGE
+    // Dispatch 2 (reblur_history_fix.comp): 0 UBO + 1..7 STORAGE_IMAGE
     {
         std::vector<VkDescriptorSetLayoutBinding> b;
-        b.reserve(9);
+        b.reserve(8);
         b.push_back(makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
-        for (uint32_t i = 1; i <= 8; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+        for (uint32_t i = 1; i <= 7; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
         createLayout(b, m_historyFixDescLayout, "reblur_history_fix");
     }
 
-    // Passes 3-4 (reblur_atrous.comp): binding 0 UBO + bindings 1..8 STORAGE_IMAGE
+    // Dispatch 3 (reblur_atrous_resolve.comp): 0 UBO + 1..7 STORAGE_IMAGE
     {
         std::vector<VkDescriptorSetLayoutBinding> b;
-        b.reserve(9);
+        b.reserve(8);
         b.push_back(makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
-        for (uint32_t i = 1; i <= 8; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        createLayout(b, m_atrousDescLayout, "reblur_atrous");
-    }
-
-    // Pass 5 (reblur_stabilize.comp): 0 UBO + 1..8 STORAGE_IMAGE + 9 COMBINED_IMAGE_SAMPLER + 10..11 STORAGE_IMAGE
-    {
-        std::vector<VkDescriptorSetLayoutBinding> b;
-        b.reserve(12);
-        b.push_back(makeBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
-        for (uint32_t i = 1; i <= 8; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        b.push_back(makeBinding(9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
-        b.push_back(makeBinding(10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        b.push_back(makeBinding(11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
-        createLayout(b, m_stabilizeDescLayout, "reblur_stabilize");
+        for (uint32_t i = 1; i <= 7; ++i) b.push_back(makeBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+        createLayout(b, m_atrousResolveDescLayout, "reblur_atrous_resolve");
     }
 
     std::array<VkDescriptorPoolSize, 4> poolSizes = {
         VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32 },
-        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 320 },
-        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 },
+        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256 },
+        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32 },
         VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 },
     };
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -219,12 +205,9 @@ void ReblurDenoiserPipeline::allocateDescriptorSets() {
     };
 
     for (uint32_t v = 0; v < NUM_DESC_VARIANTS; ++v) {
-        allocOne(m_preblurDescLayout,    m_preblurDescSets[v],    "preblur");
-        allocOne(m_temporalDescLayout,   m_temporalDescSets[v],   "temporal");
-        allocOne(m_historyFixDescLayout, m_historyFixDescSets[v], "history_fix");
-        allocOne(m_atrousDescLayout,     m_atrousDescSets[v][0],  "atrous_0");
-        allocOne(m_atrousDescLayout,     m_atrousDescSets[v][1],  "atrous_1");
-        allocOne(m_stabilizeDescLayout,  m_stabilizeDescSets[v],  "stabilize");
+        allocOne(m_temporalDescLayout,      m_temporalDescSets[v],      "temporal");
+        allocOne(m_historyFixDescLayout,    m_historyFixDescSets[v],    "history_fix");
+        allocOne(m_atrousResolveDescLayout, m_atrousResolveDescSets[v], "atrous_resolve");
     }
 }
 
@@ -275,16 +258,12 @@ void ReblurDenoiserPipeline::initPipelines() {
         }
     };
 
-    createCompute("reblur_preblur.comp.spv",     m_preblurDescLayout,    sizeof(PreblurPushConstants),
-                  m_preblurPipelineLayout,       m_preblurPipeline);
-    createCompute("reblur_temporal.comp.spv",    m_temporalDescLayout,   sizeof(TemporalPushConstants),
-                  m_temporalPipelineLayout,      m_temporalPipeline);
-    createCompute("reblur_history_fix.comp.spv", m_historyFixDescLayout, sizeof(HistoryFixPushConstants),
-                  m_historyFixPipelineLayout,    m_historyFixPipeline);
-    createCompute("reblur_atrous.comp.spv",      m_atrousDescLayout,     sizeof(AtrousPushConstants),
-                  m_atrousPipelineLayout,        m_atrousPipeline);
-    createCompute("reblur_stabilize.comp.spv",   m_stabilizeDescLayout,  sizeof(StabilizePushConstants),
-                  m_stabilizePipelineLayout,     m_stabilizePipeline);
+    createCompute("reblur_temporal.comp.spv",       m_temporalDescLayout,      sizeof(TemporalPushConstants),
+                  m_temporalPipelineLayout,         m_temporalPipeline);
+    createCompute("reblur_history_fix.comp.spv",    m_historyFixDescLayout,    sizeof(HistoryFixPushConstants),
+                  m_historyFixPipelineLayout,       m_historyFixPipeline);
+    createCompute("reblur_atrous_resolve.comp.spv", m_atrousResolveDescLayout, sizeof(AtrousPushConstants),
+                  m_atrousResolvePipelineLayout,    m_atrousResolvePipeline);
 }
 
 void ReblurDenoiserPipeline::resize(uint32_t width, uint32_t height, AccumFormat accumFormat, VkCommandBuffer cmd) {
@@ -304,40 +283,45 @@ void ReblurDenoiserPipeline::resize(uint32_t width, uint32_t height, AccumFormat
     m_historyParity = 0;
     invalidateDescriptors();
 
-    constexpr VkImageUsageFlags kUsage =
+    constexpr VkImageUsageFlags kSampledStorageUsage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    constexpr VkImageUsageFlags kStorageOnlyUsage =
+        VK_IMAGE_USAGE_STORAGE_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    auto allocImg = [&](uint32_t w, uint32_t h, VkFormat fmt) {
-        return std::make_unique<Image>(m_device, m_allocator, w, h, fmt, kUsage);
+    auto allocSampledImg = [&](uint32_t w, uint32_t h, VkFormat fmt) {
+        return std::make_unique<Image>(m_device, m_allocator, w, h, fmt, kSampledStorageUsage);
+    };
+    auto allocStorageImg = [&](uint32_t w, uint32_t h, VkFormat fmt) {
+        return std::make_unique<Image>(m_device, m_allocator, w, h, fmt, kStorageOnlyUsage);
     };
 
-    m_preDiff = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-    m_preSpec = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-
     for (uint32_t i = 0; i < 2; ++i) {
-        m_currWorldND[i]  = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_histDiff[i]     = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_histSpec[i]     = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_histMoments[i]  = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_histMeta[i]     = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_histHitT[i]     = allocImg(width, height, VK_FORMAT_R16G16_SFLOAT);
-        m_pingPongDiff[i] = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_pingPongSpec[i] = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_stabHistory[i]  = allocImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
+        m_packedGeom[i]  = allocStorageImg(width, height, VK_FORMAT_R32G32_UINT);
+        m_histDiff[i]    = allocSampledImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
+        m_histSpec[i]    = allocSampledImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
+        m_histMeta[i]    = allocSampledImg(width, height, VK_FORMAT_R8G8B8A8_UNORM);
+        m_histSpecHit[i] = allocStorageImg(width, height, VK_FORMAT_R16_SFLOAT);
     }
+
+    m_spatialDiff = allocStorageImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
+    m_spatialSpec = allocStorageImg(width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
 
     const VkFormat outFmt = (accumFormat == AccumFormat::RGBA32_SFLOAT)
         ? VK_FORMAT_R32G32B32A32_SFLOAT
         : VK_FORMAT_R16G16B16A16_SFLOAT;
-    m_denoisedImage = allocImg(width, height, outFmt);
+    m_denoisedImage = allocSampledImg(width, height, outFmt);
 
-    if (!m_fallbackBlack1x1) {
-        m_fallbackBlack1x1 = allocImg(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
-        m_fallbackCleared = false;
+    if (!m_fallbackRgba32ui1x1) {
+        m_fallbackRgba32ui1x1 = allocStorageImg(1, 1, VK_FORMAT_R32G32B32A32_UINT);
+        m_fallbackRg32ui1x1   = allocStorageImg(1, 1, VK_FORMAT_R32G32_UINT);
+        m_fallbackR32ui1x1    = allocStorageImg(1, 1, VK_FORMAT_R32_UINT);
+        m_fallbackR8Unorm1x1  = allocStorageImg(1, 1, VK_FORMAT_R8_UNORM);
+        m_fallbacksCleared    = false;
     }
 
-    Logger::info("ReblurDenoiserPipeline: allocated internal buffers ({}x{}, accumFormat={}).",
+    Logger::info("ReblurDenoiserPipeline: allocated ReBLUR v2 compact 3-dispatch buffers ({}x{}, accumFormat={}).",
                  width, height, static_cast<int>(accumFormat));
 }
 
@@ -366,7 +350,7 @@ void ReblurDenoiserPipeline::invalidateDescriptors() {
 void ReblurDenoiserPipeline::updateVariantDescriptors(
     uint32_t frameSlot,
     uint32_t currParity,
-    const std::array<VkImageView, 10>& extViews
+    const std::array<VkImageView, 6>& extViews
 ) {
     const uint32_t variantIdx = frameSlot * 2u + currParity;
     const uint32_t prevParity = 1u - currParity;
@@ -374,9 +358,9 @@ void ReblurDenoiserPipeline::updateVariantDescriptors(
     std::vector<VkDescriptorBufferInfo> bufInfos;
     std::vector<VkDescriptorImageInfo> imgInfos;
     std::vector<VkWriteDescriptorSet> writes;
-    bufInfos.reserve(8);
-    imgInfos.reserve(72);
-    writes.reserve(80);
+    bufInfos.reserve(4);
+    imgInfos.reserve(40);
+    writes.reserve(44);
 
     auto addUbo = [&](VkDescriptorSet dstSet, uint32_t binding) {
         bufInfos.push_back({ m_cameraUbos[frameSlot]->getBuffer(), 0, sizeof(CameraUboData) });
@@ -411,96 +395,55 @@ void ReblurDenoiserPipeline::updateVariantDescriptors(
         writes.push_back(w);
     };
 
-    // extViews order:
-    // 0: normalDepth, 1: motionVectors, 2: specularMotion, 3: albedoRoughness, 4: specAlbedo,
-    // 5: skipImage, 6: directDiffuse, 7: indirectDiffuse, 8: directSpecular, 9: indirectSpecular
+    // extViews order (6 compact 41 B/px ML inputs):
+    //   0: mlIrradiance (RG32UI), 1: mlPrimaryGuide (RGBA32UI), 2: mlSurfaceMv (R32UI),
+    //   3: mlDiffHitDist (R8_UNORM), 4: mlSpecVmv (RG32UI), 5: mlSkipCompact (R32UI)
 
-    // Pass 0: reblur_preblur.comp
-    {
-        VkDescriptorSet set = m_preblurDescSets[variantIdx];
-        addUbo(set, 0);
-        addImg(set, 1,  extViews[0]); // uInNormalDepth
-        addImg(set, 2,  extViews[3]); // uInAlbedoRoughness
-        addImg(set, 3,  extViews[4]); // uInSpecAlbedo
-        addImg(set, 4,  extViews[5]); // uInSkip
-        addImg(set, 5,  extViews[6]); // uInDirectDiffuse
-        addImg(set, 6,  extViews[7]); // uInIndirectDiffuse
-        addImg(set, 7,  extViews[8]); // uInDirectSpecular
-        addImg(set, 8,  extViews[9]); // uInIndirectSpecular
-        addImg(set, 9,  extViews[2]); // uInSpecularMotion
-        addImg(set, 10, m_preDiff->getImageView());
-        addImg(set, 11, m_preSpec->getImageView());
-        addImg(set, 12, m_currWorldND[currParity]->getImageView());
-    }
-
-    // Pass 1: reblur_temporal.comp
+    // Dispatch 1: reblur_temporal.comp (fused compact preblur + temporal accumulation)
     {
         VkDescriptorSet set = m_temporalDescSets[variantIdx];
         addUbo(set, 0);
-        addImg(set, 1,  m_preDiff->getImageView());
-        addImg(set, 2,  m_preSpec->getImageView());
-        addImg(set, 3,  m_currWorldND[currParity]->getImageView());
-        addImg(set, 4,  m_currWorldND[prevParity]->getImageView());
-        addImg(set, 5,  extViews[1]); // uMotionVectors
-        addImg(set, 6,  extViews[2]); // uSpecularMotion
-        addImg(set, 7,  extViews[3]); // uAlbedoRoughness
-        addImg(set, 8,  m_histDiff[prevParity]->getImageView());
-        addImg(set, 9,  m_histSpec[prevParity]->getImageView());
-        addImg(set, 10, m_histMoments[prevParity]->getImageView());
-        addImg(set, 11, m_histMeta[prevParity]->getImageView());
-        addImg(set, 12, m_histHitT[prevParity]->getImageView());
-        addImg(set, 13, m_histDiff[currParity]->getImageView());
-        addImg(set, 14, m_histSpec[currParity]->getImageView());
-        addImg(set, 15, m_histMoments[currParity]->getImageView());
-        addImg(set, 16, m_histMeta[currParity]->getImageView());
-        addImg(set, 17, m_histHitT[currParity]->getImageView());
+        addImg(set, 1,  extViews[0]); // uMlIrradiance
+        addImg(set, 2,  extViews[1]); // uMlPrimaryGuide
+        addImg(set, 3,  extViews[2]); // uMlSurfaceMv
+        addImg(set, 4,  extViews[3]); // uMlDiffHitDist
+        addImg(set, 5,  extViews[4]); // uMlSpecVmv
+        addImg(set, 6,  m_packedGeom[prevParity]->getImageView());
+        addSampledImg(set, 7, m_histDiff[prevParity]->getImageView());
+        addSampledImg(set, 8, m_histSpec[prevParity]->getImageView());
+        addSampledImg(set, 9, m_histMeta[prevParity]->getImageView());
+        addImg(set, 10, m_histSpecHit[prevParity]->getImageView());
+        addImg(set, 11, m_packedGeom[currParity]->getImageView());
+        addImg(set, 12, m_histDiff[currParity]->getImageView());
+        addImg(set, 13, m_histSpec[currParity]->getImageView());
+        addImg(set, 14, m_histMeta[currParity]->getImageView());
+        addImg(set, 15, m_histSpecHit[currParity]->getImageView());
     }
 
-    // Pass 2: reblur_history_fix.comp (+ fused LDS step=1 A-Trous) -> writes m_pingPong[0]
+    // Dispatch 2: reblur_history_fix.comp (+ fused pre-unpacked LDS s=1 A-Trous) -> m_spatialDiff/Spec
     {
         VkDescriptorSet set = m_historyFixDescSets[variantIdx];
         addUbo(set, 0);
         addImg(set, 1, m_histDiff[currParity]->getImageView());
         addImg(set, 2, m_histSpec[currParity]->getImageView());
         addImg(set, 3, m_histMeta[currParity]->getImageView());
-        addImg(set, 4, m_currWorldND[currParity]->getImageView());
-        addImg(set, 5, extViews[3]); // uAlbedoRoughness
-        addImg(set, 6, m_histHitT[currParity]->getImageView());
-        addImg(set, 7, m_pingPongDiff[0]->getImageView());
-        addImg(set, 8, m_pingPongSpec[0]->getImageView());
+        addImg(set, 4, m_packedGeom[currParity]->getImageView());
+        addImg(set, 5, m_histSpecHit[currParity]->getImageView());
+        addImg(set, 6, m_spatialDiff->getImageView());
+        addImg(set, 7, m_spatialSpec->getImageView());
     }
 
-    // Passes 3-4: reblur_atrous.comp (dir 0: pingPong[0]->[1], dir 1: pingPong[1]->[0])
-    for (uint32_t dir = 0; dir < 2; ++dir) {
-        const uint32_t srcIdx = dir;
-        const uint32_t dstIdx = 1u - dir;
-        VkDescriptorSet set = m_atrousDescSets[variantIdx][dir];
-        addUbo(set, 0);
-        addImg(set, 1, m_pingPongDiff[srcIdx]->getImageView());
-        addImg(set, 2, m_pingPongSpec[srcIdx]->getImageView());
-        addImg(set, 3, m_currWorldND[currParity]->getImageView());
-        addImg(set, 4, extViews[3]); // uAlbedoRoughness
-        addImg(set, 5, m_histHitT[currParity]->getImageView());
-        addImg(set, 6, m_histMeta[currParity]->getImageView());
-        addImg(set, 7, m_pingPongDiff[dstIdx]->getImageView());
-        addImg(set, 8, m_pingPongSpec[dstIdx]->getImageView());
-    }
-
-    // Pass 5: reblur_stabilize.comp (reads m_pingPong[1] after 5 atrous dispatches)
+    // Dispatch 3: reblur_atrous_resolve.comp (20x20 LDS 3x3 s=2 + crisp resolve) -> m_denoisedImage
     {
-        VkDescriptorSet set = m_stabilizeDescSets[variantIdx];
+        VkDescriptorSet set = m_atrousResolveDescSets[variantIdx];
         addUbo(set, 0);
-        addImg(set, 1,  m_pingPongDiff[1]->getImageView());
-        addImg(set, 2,  m_pingPongSpec[1]->getImageView());
-        addImg(set, 3,  extViews[3]); // uInAlbedoRoughness
-        addImg(set, 4,  extViews[4]); // uInSpecAlbedo
-        addImg(set, 5,  extViews[5]); // uInSkip
-        addImg(set, 6,  m_currWorldND[currParity]->getImageView());
-        addImg(set, 7,  extViews[1]); // uInMotionVectors
-        addImg(set, 8,  m_histMeta[currParity]->getImageView());
-        addSampledImg(set, 9, m_stabHistory[prevParity]->getImageView());
-        addImg(set, 10, m_stabHistory[currParity]->getImageView());
-        addImg(set, 11, m_denoisedImage->getImageView());
+        addImg(set, 1, m_spatialDiff->getImageView());
+        addImg(set, 2, m_spatialSpec->getImageView());
+        addImg(set, 3, m_packedGeom[currParity]->getImageView());
+        addImg(set, 4, m_histSpecHit[currParity]->getImageView());
+        addImg(set, 5, extViews[1]); // uMlPrimaryGuide (center pixel crisp albedo)
+        addImg(set, 6, extViews[5]); // uMlSkipCompact (center pixel sky/emissive)
+        addImg(set, 7, m_denoisedImage->getImageView());
     }
 
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -524,21 +467,18 @@ void ReblurDenoiserPipeline::ensureGeneralLayout(VkCommandBuffer cmd, Image* img
 }
 
 void ReblurDenoiserPipeline::clearAndTransitionInternalImages(VkCommandBuffer cmd) {
-    const std::array<Image*, 21> allImages = {
-        m_preDiff.get(), m_preSpec.get(),
-        m_currWorldND[0].get(),  m_currWorldND[1].get(),
-        m_histDiff[0].get(),     m_histDiff[1].get(),
-        m_histSpec[0].get(),     m_histSpec[1].get(),
-        m_histMoments[0].get(),  m_histMoments[1].get(),
-        m_histMeta[0].get(),     m_histMeta[1].get(),
-        m_histHitT[0].get(),     m_histHitT[1].get(),
-        m_pingPongDiff[0].get(), m_pingPongDiff[1].get(),
-        m_pingPongSpec[0].get(), m_pingPongSpec[1].get(),
-        m_stabHistory[0].get(),  m_stabHistory[1].get(),
+    const std::array<Image*, 13> allImages = {
+        m_packedGeom[0].get(),  m_packedGeom[1].get(),
+        m_histDiff[0].get(),    m_histDiff[1].get(),
+        m_histSpec[0].get(),    m_histSpec[1].get(),
+        m_histMeta[0].get(),    m_histMeta[1].get(),
+        m_histSpecHit[0].get(), m_histSpecHit[1].get(),
+        m_spatialDiff.get(),    m_spatialSpec.get(),
         m_denoisedImage.get()
     };
 
-    VkClearColorValue clearZero = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+    VkClearColorValue clearZeroF{};
+    VkClearColorValue clearZeroU{};
     VkImageSubresourceRange clearRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
     for (Image* img : allImages) {
@@ -552,7 +492,8 @@ void ReblurDenoiserPipeline::clearAndTransitionInternalImages(VkCommandBuffer cm
             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT
         );
-        vkCmdClearColorImage(cmd, img->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearZero, 1, &clearRange);
+        const VkClearColorValue& clearVal = isUintFormat(img->getFormat()) ? clearZeroU : clearZeroF;
+        vkCmdClearColorImage(cmd, img->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearVal, 1, &clearRange);
         img->transitionLayout(
             cmd,
             VK_IMAGE_LAYOUT_GENERAL,
@@ -563,6 +504,38 @@ void ReblurDenoiserPipeline::clearAndTransitionInternalImages(VkCommandBuffer cm
         );
     }
     m_needsInitialClear = false;
+}
+
+void ReblurDenoiserPipeline::clearAndTransitionFallbackImages(VkCommandBuffer cmd) {
+    const std::array<Image*, 4> fallbacks = {
+        m_fallbackRgba32ui1x1.get(),
+        m_fallbackRg32ui1x1.get(),
+        m_fallbackR32ui1x1.get(),
+        m_fallbackR8Unorm1x1.get()
+    };
+
+    VkClearColorValue clearZeroF{};
+    VkClearColorValue clearZeroU{};
+    VkImageSubresourceRange clearRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+    for (Image* img : fallbacks) {
+        if (!img) continue;
+        img->transitionLayout(
+            cmd,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
+        );
+        const VkClearColorValue& clearVal = isUintFormat(img->getFormat()) ? clearZeroU : clearZeroF;
+        vkCmdClearColorImage(cmd, img->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearVal, 1, &clearRange);
+        img->transitionLayout(
+            cmd,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+        );
+    }
+    m_fallbacksCleared = true;
 }
 
 void ReblurDenoiserPipeline::collectQueryResultsForSlot(uint32_t slot) {
@@ -585,15 +558,23 @@ void ReblurDenoiserPipeline::collectQueryResultsForSlot(uint32_t slot) {
 
     if (res == VK_SUCCESS) {
         const double ticksToMs = static_cast<double>(m_timestampPeriodNs) * 1e-6;
+        // Map 3-dispatch timings onto the 6-slot telemetry contract:
+        //   [0]=0.0 (fused preblur), [1]=temporal(fused), [2]=historyFix(s=1),
+        //   [3]=atrous_resolve(s=2_3x3+s=4_axial+resolve), [4]=0.0 (fused resolve), [5]=total
+        m_lastPassTimingsMs[0] = 0.0;
+        m_lastPassTimingsMs[4] = 0.0;
+
+        constexpr std::array<uint32_t, 3> kDstSlot = { 1u, 2u, 3u };
         double sumMs = 0.0;
-        for (uint32_t p = 0; p < 5; ++p) {
+        for (uint32_t p = 0; p < 3; ++p) {
             const uint64_t t0 = results[(p * 2) * 2];
             const uint64_t a0 = results[(p * 2) * 2 + 1];
             const uint64_t t1 = results[(p * 2 + 1) * 2];
             const uint64_t a1 = results[(p * 2 + 1) * 2 + 1];
             if (a0 != 0 && a1 != 0 && t1 >= t0) {
-                m_lastPassTimingsMs[p] = static_cast<double>(t1 - t0) * ticksToMs;
-                sumMs += m_lastPassTimingsMs[p];
+                const double ms = static_cast<double>(t1 - t0) * ticksToMs;
+                m_lastPassTimingsMs[kDstSlot[p]] = ms;
+                sumMs += ms;
             }
         }
         const uint64_t firstT = results[0];
@@ -619,16 +600,12 @@ void ReblurDenoiserPipeline::recordDenoise(
     VkCommandBuffer cmd,
     uint32_t frameIndex,
     bool resetHistory,
-    Image* normalDepth,
-    Image* motionVectors,
-    Image* specularMotion,
-    Image* albedoRoughness,
-    Image* specAlbedo,
-    Image* skipImage,
-    Image* directDiffuse,
-    Image* indirectDiffuse,
-    Image* directSpecular,
-    Image* indirectSpecular,
+    Image* mlIrradiance,
+    Image* mlPrimaryGuide,
+    Image* mlSurfaceMv,
+    Image* mlDiffHitDist,
+    Image* mlSpecVmv,
+    Image* mlSkipCompact,
     const CameraMatrices& cameraMatrices
 ) {
     if (!isInitialized() || cmd == VK_NULL_HANDLE || m_width == 0 || m_height == 0) {
@@ -640,25 +617,9 @@ void ReblurDenoiserPipeline::recordDenoise(
     const uint32_t variantIdx = frameSlot * 2u + currParity;
     const bool effectiveReset = resetHistory || !m_historyValid;
 
-    // Lazy init 1x1 fallback zero image
-    if (!m_fallbackCleared && m_fallbackBlack1x1) {
-        m_fallbackBlack1x1->transitionLayout(
-            cmd,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
-        );
-        VkClearColorValue clearZero = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-        VkImageSubresourceRange clearRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdClearColorImage(cmd, m_fallbackBlack1x1->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             &clearZero, 1, &clearRange);
-        m_fallbackBlack1x1->transitionLayout(
-            cmd,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-        );
-        m_fallbackCleared = true;
+    // Lazy init format-exact 1x1 zero fallback images
+    if (!m_fallbacksCleared) {
+        clearAndTransitionFallbackImages(cmd);
     }
 
     // Initial clear & layout transition on first frame after resize
@@ -666,40 +627,32 @@ void ReblurDenoiserPipeline::recordDenoise(
         clearAndTransitionInternalImages(cmd);
     } else {
         for (Image* img : {
-            m_preDiff.get(), m_preSpec.get(),
-            m_currWorldND[0].get(),  m_currWorldND[1].get(),
-            m_histDiff[0].get(),     m_histDiff[1].get(),
-            m_histSpec[0].get(),     m_histSpec[1].get(),
-            m_histMoments[0].get(),  m_histMoments[1].get(),
-            m_histMeta[0].get(),     m_histMeta[1].get(),
-            m_histHitT[0].get(),     m_histHitT[1].get(),
-            m_pingPongDiff[0].get(), m_pingPongDiff[1].get(),
-            m_pingPongSpec[0].get(), m_pingPongSpec[1].get(),
-            m_stabHistory[0].get(),  m_stabHistory[1].get(),
+            m_packedGeom[0].get(),  m_packedGeom[1].get(),
+            m_histDiff[0].get(),    m_histDiff[1].get(),
+            m_histSpec[0].get(),    m_histSpec[1].get(),
+            m_histMeta[0].get(),    m_histMeta[1].get(),
+            m_histSpecHit[0].get(), m_histSpecHit[1].get(),
+            m_spatialDiff.get(),    m_spatialSpec.get(),
             m_denoisedImage.get()
         }) {
             ensureGeneralLayout(cmd, img);
         }
     }
 
-    auto resolveView = [&](Image* img) -> VkImageView {
+    auto resolveView = [](Image* img, Image* fallback) -> VkImageView {
         if (img && img->getImageView() != VK_NULL_HANDLE) {
             return img->getImageView();
         }
-        return m_fallbackBlack1x1->getImageView();
+        return fallback->getImageView();
     };
 
-    const std::array<VkImageView, 10> extViews = {
-        resolveView(normalDepth),
-        resolveView(motionVectors),
-        resolveView(specularMotion),
-        resolveView(albedoRoughness),
-        resolveView(specAlbedo),
-        resolveView(skipImage),
-        resolveView(directDiffuse),
-        resolveView(indirectDiffuse),
-        resolveView(directSpecular),
-        resolveView(indirectSpecular),
+    const std::array<VkImageView, 6> extViews = {
+        resolveView(mlIrradiance,   m_fallbackRg32ui1x1.get()),
+        resolveView(mlPrimaryGuide, m_fallbackRgba32ui1x1.get()),
+        resolveView(mlSurfaceMv,    m_fallbackR32ui1x1.get()),
+        resolveView(mlDiffHitDist,  m_fallbackR8Unorm1x1.get()),
+        resolveView(mlSpecVmv,      m_fallbackRg32ui1x1.get()),
+        resolveView(mlSkipCompact,  m_fallbackR32ui1x1.get()),
     };
 
     if (!m_variantBound[variantIdx] || m_cachedVariantViews[variantIdx] != extViews) {
@@ -740,10 +693,10 @@ void ReblurDenoiserPipeline::recordDenoise(
         vkCmdPipelineBarrier2(cmd, &dep);
     };
 
-    // Synchronize upstream wavefront 4-signal & G-buffer storage writes
+    // Synchronize upstream wavefront compact ML storage writes (and prior-frame sampled history writes)
     insertComputeBarrier(
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
     );
 
     // Harvest previous timestamps for this slot before resetting
@@ -763,27 +716,7 @@ void ReblurDenoiserPipeline::recordDenoise(
     const uint32_t groupsY = (m_height + 15u) / 16u;
 
     // =========================================================================
-    // Pass 0: reblur_preblur.comp
-    // =========================================================================
-    {
-        PreblurPushConstants pc{};
-        pc.width = m_width;
-        pc.height = m_height;
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_preblurPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_preblurPipelineLayout,
-                                0, 1, &m_preblurDescSets[variantIdx], 0, nullptr);
-        vkCmdPushConstants(cmd, m_preblurPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-
-        writeTs(0);
-        vkCmdDispatch(cmd, groupsX, groupsY, 1);
-        writeTs(1);
-    }
-
-    insertComputeBarrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-
-    // =========================================================================
-    // Pass 1: reblur_temporal.comp
+    // Dispatch 1: Fused reblur_temporal.comp (compact preblur + temporal accum)
     // =========================================================================
     {
         TemporalPushConstants pc{};
@@ -799,15 +732,15 @@ void ReblurDenoiserPipeline::recordDenoise(
                                 0, 1, &m_temporalDescSets[variantIdx], 0, nullptr);
         vkCmdPushConstants(cmd, m_temporalPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
-        writeTs(2);
+        writeTs(0);
         vkCmdDispatch(cmd, groupsX, groupsY, 1);
-        writeTs(3);
+        writeTs(1);
     }
 
     insertComputeBarrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
     // =========================================================================
-    // Pass 2: reblur_history_fix.comp -> writes m_pingPong[0]
+    // Dispatch 2: reblur_history_fix.comp (N<3 + fused LDS s=1) -> m_spatialDiff/Spec
     // =========================================================================
     {
         HistoryFixPushConstants pc{};
@@ -819,72 +752,36 @@ void ReblurDenoiserPipeline::recordDenoise(
                                 0, 1, &m_historyFixDescSets[variantIdx], 0, nullptr);
         vkCmdPushConstants(cmd, m_historyFixPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
-        writeTs(4);
+        writeTs(2);
         vkCmdDispatch(cmd, groupsX, groupsY, 1);
-        writeTs(5);
+        writeTs(3);
     }
 
     insertComputeBarrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
     // =========================================================================
-    // Passes 3-4: reblur_atrous.comp (3x alternating 5-tap ping-pong: s = 2, 4, 8;
-    //             step=1 is fused into Pass 2 LDS for 4K throughput)
-    //   iter 0 (s=2, +): pingPong[0] -> pingPong[1]
-    //   iter 1 (s=4, x): pingPong[1] -> pingPong[0]
-    //   iter 2 (s=8, +): pingPong[0] -> pingPong[1]
+    // Dispatch 3: Fused reblur_atrous_resolve.comp
+    //             (20x20 LDS isotropic 3x3 s=2 + axial s=4 + crisp albedo resolve) -> m_denoisedImage
     // =========================================================================
     {
-        constexpr std::array<int32_t, 3> kStepSizes = { 2, 4, 8 };
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeline);
-
-        writeTs(6);
-        for (uint32_t iter = 0; iter < 3; ++iter) {
-            const uint32_t dir = iter & 1u;
-            AtrousPushConstants pc{};
-            pc.width = m_width;
-            pc.height = m_height;
-            pc.stepSize = kStepSizes[iter];
-            pc.passIndex = iter;
-            pc.phiNormal = 32.0f;
-            pc.phiPlaneDepth = 2.0f;
-            pc.phiLumDiff = 4.0f;
-            pc.phiLumSpec = 3.0f;
-
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipelineLayout,
-                                    0, 1, &m_atrousDescSets[variantIdx][dir], 0, nullptr);
-            vkCmdPushConstants(cmd, m_atrousPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(cmd, groupsX, groupsY, 1);
-
-            if (iter < 2) {
-                insertComputeBarrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-            }
-        }
-        writeTs(7);
-    }
-
-    insertComputeBarrier(
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
-    );
-
-    // =========================================================================
-    // Pass 5: reblur_stabilize.comp -> writes m_stabHistory[curr] & m_denoisedImage
-    // =========================================================================
-    {
-        StabilizePushConstants pc{};
+        AtrousPushConstants pc{};
         pc.width = m_width;
         pc.height = m_height;
-        pc.resetHistory = effectiveReset ? 1u : 0u;
-        pc.upscalerCoupled = cameraMatrices.upscalerCoupled ? 1u : 0u;
+        pc.stepSize = 2;
+        pc.passIndex = 0u;
+        pc.phiNormal = 32.0f;
+        pc.phiPlaneDepth = 2.0f;
+        pc.phiLumDiff = 4.2f;
+        pc.phiLumSpec = 2.6f;
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stabilizePipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stabilizePipelineLayout,
-                                0, 1, &m_stabilizeDescSets[variantIdx], 0, nullptr);
-        vkCmdPushConstants(cmd, m_stabilizePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousResolvePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousResolvePipelineLayout,
+                                0, 1, &m_atrousResolveDescSets[variantIdx], 0, nullptr);
+        vkCmdPushConstants(cmd, m_atrousResolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
-        writeTs(8);
+        writeTs(4);
         vkCmdDispatch(cmd, groupsX, groupsY, 1);
-        writeTs(9);
+        writeTs(5);
     }
 
     // Make m_denoisedImage visible to FSR upscaler, post-process tonemap, and staging readback

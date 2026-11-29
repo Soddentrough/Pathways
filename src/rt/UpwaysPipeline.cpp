@@ -336,9 +336,14 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
     const CoopMatrixSupport sup = queryCoopMatrixSupport(physicalDevice, instance);
     const bool allowFp16 = (version != UpwaysRuntimeVersion::V5);
     auto pickAuto = [&]() -> UpwaysComputePrecision {
-        if (sup.fp8) return UpwaysComputePrecision::Fp8;
-        if (sup.int8) return UpwaysComputePrecision::Int8;
-        if (allowFp16 && sup.fp16) return UpwaysComputePrecision::Fp16;
+        if (version == UpwaysRuntimeVersion::V5) {
+            if (sup.int8) return UpwaysComputePrecision::Int8;
+            if (sup.fp8) return UpwaysComputePrecision::Fp8;
+        } else {
+            if (sup.fp8) return UpwaysComputePrecision::Fp8;
+            if (sup.int8) return UpwaysComputePrecision::Int8;
+            if (allowFp16 && sup.fp16) return UpwaysComputePrecision::Fp16;
+        }
         throw std::runtime_error(
             allowFp16
                 ? "UpwaysPipeline: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix WMMA support for FP8, INT8, and FP16."

@@ -1265,7 +1265,6 @@ void Engine::initPipelines() {
     createGBufferResources();
 
     if (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration ||
-        m_config.denoiser_mode == DenoiserMode::Reblur ||
         m_config.capture_channels >= 44u) {
         ensureSplitSignalResources();
     }
@@ -1690,6 +1689,11 @@ void Engine::updateMergeDescriptors() {
     mergeParams.mlSkipImage = m_mlSkipImage;
     mergeParams.mlSpecAlbedoImage = m_mlSpecAlbedoImage;
     mergeParams.mlIrradianceImage = m_mlIrradianceImage;
+    mergeParams.mlPrimaryGuideImage = m_mlPrimaryGuideImage;
+    mergeParams.mlSurfaceMvImage = m_mlSurfaceMvImage;
+    mergeParams.mlDiffHitDistImage = m_mlDiffHitDistImage;
+    mergeParams.mlSpecVmvImage = m_mlSpecVmvImage;
+    mergeParams.mlSkipCompactImage = m_mlSkipCompactImage;
     mergeParams.frameImages = m_frameImages;
     mergeParams.width = isCheckerboard ? (maxTilesPerGpuX * tileSize) : renderW;
     mergeParams.height = renderH;
@@ -2079,7 +2083,6 @@ void Engine::renderFrame() {
 
     const bool wantSplitSignals =
         (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration) ||
-        (m_config.denoiser_mode == DenoiserMode::Reblur) ||
         (m_config.capture_channels >= 44u);
     if (wantSplitSignals && (!m_renderTargets || !m_renderTargets->hasSplitSignalResources())) {
         vkDeviceWaitIdle(device);
@@ -2694,8 +2697,7 @@ void Engine::renderFrame() {
                 (UpwaysPipeline::resolveVersion(m_config.upways_version, m_config.upways_weights_path) == UpwaysRuntimeVersion::V5);
         }
     }
-    bool analyticalJitterActive = (m_config.denoiser_mode == DenoiserMode::Reblur ||
-                                   m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
+    bool analyticalJitterActive = (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration);
     bool enableJitter = !isStationaryAccum && (fsrJitterActive || upwaysSuperResActive || upwaysV5JitterActive || analyticalJitterActive);
     uint32_t jitterSeqLen = (m_config.upscaler_mode == UpscalerMode::FSR)
         ? getFsrJitterPhaseCount(renderW, m_config.width)
@@ -2938,11 +2940,8 @@ void Engine::renderFrame() {
                 const bool coupledWithFsr = (m_config.upscaler_mode == UpscalerMode::FSR);
                 m_reblurDenoiser->recordDenoise(
                     cmd, m_currentFrame, resetTemporal,
-                    m_normalDepthImage, m_motionVectorImage, m_mlSpecularMotionImage,
-                    m_mlAlbedoRoughnessImage, m_mlSpecAlbedoImage,
-                    m_mlSkipImage,
-                    m_mlDirectDiffuseImage, m_mlIndirectDiffuseImage,
-                    m_mlDirectSpecularImage, m_mlIndirectSpecularImage,
+                    m_mlIrradianceImage, m_mlPrimaryGuideImage, m_mlSurfaceMvImage,
+                    m_mlDiffHitDistImage, m_mlSpecVmvImage, m_mlSkipCompactImage,
                     buildReblurCameraMatrices(renderW, renderH, coupledWithFsr)
                 );
                 reblurRun = true;
@@ -3239,16 +3238,10 @@ void Engine::renderFrame() {
             ffxRrRun = true;
         } else if (useReblurPipeline && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
             const bool coupledWithFsr = (m_config.upscaler_mode == UpscalerMode::FSR);
-            // In mGPU mode, accum_merge.comp merges raw non-demodulated 2-signal diffuse/specular
-            // radiance (m_mlDiffuseImage / m_mlSpecularImage) plus all guide planes across both GPUs;
-            // pass them with null indirect planes so ReBLUR sees the full merged frame without double-counting.
             m_reblurDenoiser->recordDenoise(
                 activeCmd, m_currentFrame, resetTemporal,
-                m_normalDepthImage, m_motionVectorImage, m_mlSpecularMotionImage,
-                m_mlAlbedoRoughnessImage, m_mlSpecAlbedoImage,
-                m_mlSkipImage,
-                m_mlDiffuseImage, nullptr,
-                m_mlSpecularImage, nullptr,
+                m_mlIrradianceImage, m_mlPrimaryGuideImage, m_mlSurfaceMvImage,
+                m_mlDiffHitDistImage, m_mlSpecVmvImage, m_mlSkipCompactImage,
                 buildReblurCameraMatrices(renderW, renderH, coupledWithFsr)
             );
             reblurRun = true;
@@ -3821,7 +3814,6 @@ void Engine::onResize(uint32_t newWidth, uint32_t newHeight, bool forceRecreate)
     updateUpwaysDescriptors();
     destroySplitSignalResources();
     if (m_config.denoiser_mode == DenoiserMode::FfxRayRegeneration ||
-        m_config.denoiser_mode == DenoiserMode::Reblur ||
         m_config.capture_channels >= 44u) {
         ensureSplitSignalResources();
     }

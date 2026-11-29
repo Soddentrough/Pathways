@@ -200,7 +200,12 @@ void EngineDescriptorManager::updateMergeDescriptors(const MergeDescriptorParams
             params.mlSpecularMotionImage,
             params.mlSkipImage,
             params.mlSpecAlbedoImage,
-            params.mlIrradianceImage
+            params.mlIrradianceImage,
+            params.mlPrimaryGuideImage,
+            params.mlSurfaceMvImage,
+            params.mlDiffHitDistImage,
+            params.mlSpecVmvImage,
+            params.mlSkipCompactImage
         );
     }
 }

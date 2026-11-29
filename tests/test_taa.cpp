@@ -59,6 +59,14 @@ int main() {
         Config cDenNone = Config::parse(3, const_cast<char**>(argvDenNone));
         check_true(cDenNone.denoiser_mode == DenoiserMode::None, "--denoiser none sets None");
 
+        const char* argvInteractive[] = { "pathways" };
+        Config cInteractive = Config::parse(1, const_cast<char**>(argvInteractive));
+        check_true(cInteractive.denoiser_mode == DenoiserMode::Reblur, "Interactive default Config::parse selects Reblur");
+
+        const char* argvHeadless[] = { "pathways", "--headless" };
+        Config cHeadless = Config::parse(2, const_cast<char**>(argvHeadless));
+        check_true(cHeadless.denoiser_mode == DenoiserMode::None, "Headless default Config::parse stays None");
+
         const char* argvDenUpways[] = { "pathways", "--denoiser", "upways" };
         Config cDenUpways = Config::parse(3, const_cast<char**>(argvDenUpways));
         check_true(cDenUpways.denoiser_mode == DenoiserMode::Upways, "--denoiser upways sets Upways");

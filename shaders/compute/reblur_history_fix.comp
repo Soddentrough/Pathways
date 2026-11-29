@@ -1,14 +1,14 @@
 #version 460
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : enable
 
 // =============================================================================
-// ReBLUR Pass 2: Disocclusion Multi-Scale History Fix (N < 4) +
-//                Fused 18x18 Compact-LDS Step-1 A-Trous & 3x3 Variance Pre-Filter
-//   - Eliminates the redundant 40 B/px settled-tile copy into m_pingPong[0]
-//   - Settled tiles (N >= 4) evaluate step=1 3x3 A-Trous + variance pre-filter
-//     entirely from compact FP16-packed LDS (< 11 KB, 6x fewer VRAM reads)
-//   - Disoccluded pixels (N < 4) perform multi-scale bilateral gather (s=4,2,1)
-//     blended by (1 - N/4), seeding spatial variance (mirrors & glass bypassed)
+// ReBLUR v2 Dispatch 2: Disocclusion History Fix (N < 3) +
+//                       Fused 18x18 Pre-Unpacked LDS Step-1 A-Trous
+//   - Unpacks oct32(worldN) ONCE during LDS load into FP16 s_wnd
+//   - Unrolled 3-tap horizontal inner loops in hot Branch A for RDNA 4 VALU/LDS overlap
+//   - Split diffuse/specular imageStore to cut VGPRs for higher wave occupancy
+//   - Calibrated Welford mirrorPolish (varS > 0.0025, phiLumS = 1.85) & phiLumDiff = 4.0
 // =============================================================================
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -16,15 +16,14 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define REBLUR_USE_CAMERA_UBO
 #include "reblur_common.glsl"
 
-layout(set = 0, binding = 1, rgba16f) readonly  uniform image2D uInHistDiff;
-layout(set = 0, binding = 2, rgba16f) readonly  uniform image2D uInHistSpec;
-layout(set = 0, binding = 3, rgba16f) readonly  uniform image2D uInHistMeta;
-layout(set = 0, binding = 4, rgba16f) readonly  uniform image2D uCurrWorldND;
-layout(set = 0, binding = 5, rgba16f) readonly  uniform image2D uAlbedoRoughness;
-layout(set = 0, binding = 6, rg16f)   readonly  uniform image2D uHistHitT;
+layout(set = 0, binding = 1, rgba16f) readonly  uniform image2D  uInHistDiff;
+layout(set = 0, binding = 2, rgba16f) readonly  uniform image2D  uInHistSpec;
+layout(set = 0, binding = 3, rgba8)   readonly  uniform image2D  uInHistMeta;
+layout(set = 0, binding = 4, rg32ui)  readonly  uniform uimage2D uPackedGeom;
+layout(set = 0, binding = 5, r16f)    readonly  uniform image2D  uHistSpecHit;
 
-layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D uOutDiff;
-layout(set = 0, binding = 8, rgba16f) writeonly uniform image2D uOutSpec;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D  uOutDiff;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D  uOutSpec;
 
 layout(push_constant) uniform PushConstants {
     uint width;
@@ -33,33 +32,95 @@ layout(push_constant) uniform PushConstants {
     uint pad1;
 } pc;
 
-// 18x18 compact FP16-packed LDS (~10.9 KB total)
+// 18x18 compact FP16 LDS (4 * 342 * 8 = 10,944 B < 11 KB)
 #define TILE_DIM    18
 #define TILE_STRIDE 19
 
-shared uvec2 s_diff[TILE_DIM][TILE_STRIDE]; // fp16x4: rgb, packedVarD (sign = zeroDiffAlb)
+shared uvec2 s_wnd[TILE_DIM][TILE_STRIDE];  // fp16x4: worldN.xyz, linearDepth
+shared uvec2 s_diff[TILE_DIM][TILE_STRIDE]; // fp16x4: rgb, varD
 shared uvec2 s_spec[TILE_DIM][TILE_STRIDE]; // fp16x4: rgb, varS
-shared uvec2 s_wnd[TILE_DIM][TILE_STRIDE];  // fp16x4: worldN.xyz, depth
-shared uvec2 s_aux[TILE_DIM][TILE_STRIDE];  // fp16x4: rough, diffHitT, packedSpecHitT, nDiff
+shared uvec2 s_meta[TILE_DIM][TILE_STRIDE]; // fp16x4: rough, float(flags: b0=zeroDiff, b1=trans), nDiff, nSpec
 
-void loadTileLDS(ivec2 globalCoord, int lx, int ly) {
-    vec4 wnd = imageLoad(uCurrWorldND, globalCoord);
-    s_wnd[ly][lx] = reblurPackHalf4(wnd);
-    if (reblurIsSky(wnd.w)) {
+float loadTileLDS(ivec2 globalCoord, int lx, int ly) {
+    uvec2 pg = imageLoad(uPackedGeom, globalCoord).xy;
+    float rawD = unpackHalf2x16(pg.y).x;
+    float z = reblurSanitizeScalar(rawD, 10000.0);
+    if (reblurIsSky(z)) {
+        s_wnd[ly][lx]  = reblurPackHalf4(vec4(0.0, 1.0, 0.0, 10000.0));
         s_diff[ly][lx] = uvec2(0u);
         s_spec[ly][lx] = uvec2(0u);
-        s_aux[ly][lx]  = reblurPackHalf4(vec4(1.0, 0.0, 0.0, 32.0));
-        return;
+        s_meta[ly][lx] = reblurPackHalf4(vec4(1.0, 1.0, REBLUR_MAX_DIFF_HIST, REBLUR_MAX_SPEC_HIST));
+        return 0.0;
     }
+
+    vec3  worldN  = reblurUnpackOct32(pg.x);
+    float rough   = float((pg.y >> 16u) & 0x7Fu) * (1.0 / 127.0);
+    uint  flags   = ((pg.y >> 23u) & 3u);
+    float diffHit = reblurDecodeDiffHit7((pg.y >> 25u) & 0x7Fu);
+
     vec4 d  = imageLoad(uInHistDiff, globalCoord);
     vec4 s  = imageLoad(uInHistSpec, globalCoord);
-    vec4 mt = imageLoad(uInHistMeta, globalCoord);
-    vec2 ht = imageLoad(uHistHitT, globalCoord).rg;
-    float r = clamp(reblurSanitizeScalar(imageLoad(uAlbedoRoughness, globalCoord).a, 1.0), 0.0, 1.0);
+    vec4 mt = reblurUnpackMeta(imageLoad(uInHistMeta, globalCoord));
 
+    s_wnd[ly][lx]  = reblurPackHalf4(vec4(worldN, z));
     s_diff[ly][lx] = reblurPackHalf4(d);
     s_spec[ly][lx] = reblurPackHalf4(s);
-    s_aux[ly][lx]  = reblurPackHalf4(vec4(r, ht.x, ht.y, mt.r));
+    s_meta[ly][lx] = reblurPackHalf4(vec4(rough, float(flags), mt.r, mt.g));
+    return diffHit;
+}
+
+void evalLdsStep1Diffuse(
+    int clx, int cly, ivec2 coord, ivec2 imgMax,
+    vec3 cWorldN, float cDepth, bool cZeroDiff, float cDiffHitT, float nDiff,
+    vec3 cDiffRgb, float cVarD, float filtVarD,
+    float scaleX, float scaleY, float bias, float centerPlaneDot, float invDepthTol,
+    out vec3 outDiffRgb, out float outDiffVar)
+{
+    const float centerW = 0.140625; // (3/8)^2
+    float diffHitFactor = (cDiffHitT > 1e-4)
+        ? clamp(cDiffHitT / max(cDiffHitT + cDepth * 0.5, 1e-3), 0.15, 1.0)
+        : 1.0;
+    float effPhiLumD = 4.0 * mix(0.65, 1.15, diffHitFactor) * mix(1.25, 0.85, clamp(nDiff * (1.0 / REBLUR_MAX_DIFF_HIST), 0.0, 1.0));
+    float cLumD = reblurLuminance(cDiffRgb);
+
+    vec3  radAcc = cDiffRgb * centerW;
+    float wAcc   = centerW;
+    float varAcc = (centerW * centerW) * cVarD;
+
+    [[dont_unroll]]
+    for (int dy = -1; dy <= 1; ++dy) {
+        float wKy    = REBLUR_ATROUS_1D[dy + 1];
+        int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
+        float planeY = (float(tapY) + 0.5) * scaleY + bias;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
+            if (reblurIsSky(tWND.w)) continue;
+
+            uint tFlags = uint(round(unpackHalf2x16(s_meta[cly + dy][clx + dx].x).y));
+            if (((tFlags & 1u) != 0u) != cZeroDiff) continue;
+
+            float cosA = max(dot(cWorldN, tWND.xyz), 0.0);
+            if (cosA <= 0.15) continue;
+
+            int   tapX     = clamp(coord.x + dx, 0, imgMax.x);
+            float depthArg = abs(tWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
+            if (depthArg >= 8.0) continue;
+
+            vec4  tapData = reblurUnpackHalf4(s_diff[cly + dy][clx + dx]);
+            vec3  tapRgb  = reblurSanitizeRgb(tapData.rgb);
+            float tapVar  = max(tapData.a, 0.0);
+            float lumArg  = abs(cLumD - reblurLuminance(tapRgb)) / (effPhiLumD * sqrt(max(max(filtVarD, tapVar * 0.5), 1e-5)) + 1e-4);
+
+            float w = (REBLUR_ATROUS_1D[dx + 1] * wKy) * reblurPow32(cosA) * exp2(-(depthArg + lumArg) * REBLUR_LOG2E);
+            radAcc += tapRgb * w;
+            wAcc   += w;
+            varAcc += (w * w) * tapVar;
+        }
+    }
+    float invW = 1.0 / max(wAcc, 1e-4);
+    outDiffRgb = clamp(radAcc * invW, 0.0, REBLUR_MAX_FP16);
+    outDiffVar = clamp(varAcc * invW * invW, 0.0, REBLUR_MAX_FP16);
 }
 
 void main() {
@@ -71,8 +132,8 @@ void main() {
     ivec2 imgMax = ivec2(int(pc.width) - 1, int(pc.height) - 1);
     bool inBounds = (coord.x < int(pc.width)) && (coord.y < int(pc.height));
 
-    // 1. Cooperative 18x18 LDS load (covers both step=1 A-Trous & s=1 of history fix)
-    loadTileLDS(clamp(coord, ivec2(0), imgMax), tx + 1, ty + 1);
+    // 1. Cooperative 18x18 LDS load (oct32 unpacked ONCE per texel!)
+    float cDiffHitT = loadTileLDS(clamp(coord, ivec2(0), imgMax), tx + 1, ty + 1);
     if (linearIdx < 68u) {
         int lx, ly;
         if (linearIdx < 18u) {
@@ -95,27 +156,17 @@ void main() {
     int cly = ty + 1;
 
     vec4 cWND  = reblurUnpackHalf4(s_wnd[cly][clx]);
-    vec4 cDiff = reblurUnpackHalf4(s_diff[cly][clx]);
-    vec4 cSpec = reblurUnpackHalf4(s_spec[cly][clx]);
-    vec4 cAux  = reblurUnpackHalf4(s_aux[cly][clx]);
+    vec4 cMeta = reblurUnpackHalf4(s_meta[cly][clx]);
 
     bool  isSky          = reblurIsSky(cWND.w);
-    float cRough         = cAux.x;
-    float cDiffHitT      = max(cAux.y, 0.0);
-    float cRawSpecHit    = cAux.z;
-    bool  isTransmissive = (!isSky) && (cRawSpecHit < 0.0) && (cRough >= 0.15);
-    bool  isMirror       = (!isSky) && (cRough < 0.02);
-    bool  cZeroDiff      = (cDiff.a < 0.0);
-    float cVarD          = abs(reblurSanitizeScalar(cDiff.a, 0.0));
-    float cVarS          = max(reblurSanitizeScalar(cSpec.a, 0.0), 0.0);
-    vec3  cDiffRgb       = reblurSanitizeRgb(cDiff.rgb);
-    vec3  cSpecRgb       = reblurSanitizeRgb(cSpec.rgb);
+    float cRough         = cMeta.x;
+    uint  cFlags         = uint(round(cMeta.y));
+    bool  cZeroDiff      = (cFlags & 1u) != 0u;
+    bool  isTransmissive = (!isSky) && ((cFlags & 2u) != 0u);
+    bool  isMirror       = (!isSky) && (cRough < 0.02) && !isTransmissive;
+    float nDiff          = cMeta.z;
+    float nSpec          = cMeta.w;
 
-    vec4 meta = inBounds ? imageLoad(uInHistMeta, coord) : vec4(32.0, 16.0, 0.0, 0.0);
-    float nDiff = meta.r;
-    float nSpec = meta.g;
-
-    // Fast-path sky-only subgroup exit
     if (subgroupAll((!inBounds) || isSky)) {
         if (inBounds) {
             imageStore(uOutDiff, coord, vec4(0.0));
@@ -123,7 +174,6 @@ void main() {
         }
         return;
     }
-
     if (!inBounds) {
         return;
     }
@@ -133,42 +183,47 @@ void main() {
         return;
     }
 
-    vec2 res = vec2(float(pc.width), float(pc.height));
-    vec3 cViewPos = reblurUnprojectToView(coord, cWND.w, uCam.tanHalfFovY, uCam.aspectRatio, res);
-    vec3 nVkView  = reblurWorldNormalToVkView(cWND.xyz, uCam.viewToWorld);
+    vec4  cDiff    = reblurUnpackHalf4(s_diff[cly][clx]);
+    float cVarD    = max(reblurSanitizeScalar(cDiff.a, 0.0), 0.0);
+    vec3  cDiffRgb = reblurSanitizeRgb(cDiff.rgb);
 
-    // Precompute linear tangent-plane projection coefficients
-    float kx = uCam.aspectRatio * uCam.tanHalfFovY * nVkView.x;
-    float ky = uCam.tanHalfFovY * nVkView.y;
-    float scaleX = (2.0 * kx) / res.x;
-    float scaleY = (2.0 * ky) / res.y;
-    float bias = nVkView.z - kx - ky;
-    float centerPlaneDot = dot(cViewPos, nVkView);
-    float pixelFootprint = 2.0 * cViewPos.z * uCam.tanHalfFovY / max(res.y, 1.0);
-    float fp16Floor = max(cViewPos.z * 0.0009765625, 1e-4);
+    vec4  cSpec    = reblurUnpackHalf4(s_spec[cly][clx]);
+    float cVarS    = max(reblurSanitizeScalar(cSpec.a, 0.0), 0.0);
+    vec3  cSpecRgb = reblurSanitizeRgb(cSpec.rgb);
 
-    bool needFixDiff = (nDiff < 4.0);
-    bool needFixSpec = (nSpec < 4.0) && (cRough >= 0.04) && !isTransmissive;
+    float scaleX, scaleY, bias, centerPlaneDot;
+    vec2  res = vec2(float(pc.width), float(pc.height));
+    {
+        vec3  nVkView = reblurWorldNormalToVkView(cWND.xyz, uCam.viewToWorld);
+        float kx = uCam.aspectRatio * uCam.tanHalfFovY * nVkView.x;
+        float ky = uCam.tanHalfFovY * nVkView.y;
+        scaleX = (2.0 * kx) / res.x;
+        scaleY = (2.0 * ky) / res.y;
+        bias   = nVkView.z - kx - ky;
+        centerPlaneDot = cWND.w * ((float(coord.x) + 0.5) * scaleX + (float(coord.y) + 0.5) * scaleY + bias);
+    }
+    float pixelFootprint = 2.0 * cWND.w * uCam.tanHalfFovY / max(res.y, 1.0);
+    float fp16Floor      = max(cWND.w * 0.0009765625, 1e-4);
+    float invDepthTol    = 1.0 / max(2.0 * pixelFootprint, fp16Floor);
+
+    bool needFixDiff = (nDiff < 3.0);
+    bool needFixSpec = (nSpec < 3.0) && (cRough >= 0.04) && !isTransmissive;
 
     // =========================================================================
-    // Branch A: Settled tiles (subgroupAll: nDiff >= 4 && nSpec >= 4)
-    //           Fused 18x18 LDS Step-1 3x3 A-Trous + 3x3 Gaussian Variance Pre-Filter
+    // Branch A: Settled tiles (subgroupAll: nDiff >= 3 && nSpec >= 3)
     // =========================================================================
-    bool settledLane = (!needFixDiff && !needFixSpec);
-    if (subgroupAll(settledLane)) {
-        bool skipDiff = (cVarD <= 3e-6);
-        // On smooth mirrors (cRough < 0.02), allow tight edge-stopped 3x3 LDS polish ONLY when
-        // variance is elevated (e.g. lower floor reflection), preserving crisp ceiling-light edges.
-        bool mirrorPolish = isMirror && (cVarS > 0.01);
-        bool skipSpec = (isMirror && !mirrorPolish) || (cVarS <= 1e-6);
+    if (subgroupAll(!needFixDiff && !needFixSpec)) {
+        bool skipDiff     = (cVarD <= 3e-6);
+        bool mirrorPolish = isMirror && (cVarS > 0.002);
+        bool skipSpec     = (isMirror && !mirrorPolish) || (cVarS <= 1e-6);
 
         if (subgroupAll(skipDiff && skipSpec)) {
-            imageStore(uOutDiff, coord, vec4(cDiffRgb, cZeroDiff ? -max(cVarD, 2e-6) : cVarD));
+            imageStore(uOutDiff, coord, vec4(cDiffRgb, cVarD));
             imageStore(uOutSpec, coord, vec4(cSpecRgb, cVarS));
             return;
         }
 
-        // 3x3 Gaussian variance pre-filter straight from LDS
+        // Fast scalar 3x3 Gaussian variance pre-filter straight from LDS .y upper half
         const float GAUSS_1D[3] = float[3](0.25, 0.5, 0.25);
         float filtVarD = cVarD;
         float filtVarS = cVarS;
@@ -178,114 +233,77 @@ void main() {
                 float gy = GAUSS_1D[dy + 1];
                 for (int dx = -1; dx <= 1; ++dx) {
                     float g = GAUSS_1D[dx + 1] * gy;
-                    if (!skipDiff) vAccD += abs(reblurUnpackHalf4(s_diff[cly + dy][clx + dx]).a) * g;
-                    if (!skipSpec) vAccS += max(reblurUnpackHalf4(s_spec[cly + dy][clx + dx]).a, 0.0) * g;
+                    if (!skipDiff) vAccD += max(unpackHalf2x16(s_diff[cly + dy][clx + dx].y).y, 0.0) * g;
+                    if (!skipSpec) vAccS += max(unpackHalf2x16(s_spec[cly + dy][clx + dx].y).y, 0.0) * g;
                 }
             }
             if (!skipDiff) filtVarD = vAccD;
             if (!skipSpec) filtVarS = vAccS;
         }
 
-        const float centerW = 0.140625; // (3/8)^2
-        float invDepthTol = 1.0 / max(2.0 * pixelFootprint, fp16Floor);
-
-        // Diffuse step=1 from LDS
+        // Diffuse step=1 & immediate imageStore (frees diffuse registers before specular!)
         vec3  outDiffRgb = cDiffRgb;
         float outDiffVar = cVarD;
         if (!skipDiff) {
-            float diffHitFactor = (cDiffHitT > 1e-4)
-                ? clamp(cDiffHitT / max(cDiffHitT + cWND.w * 0.5, 1e-3), 0.15, 1.0)
-                : 1.0;
-            float effPhiLumD = 4.0 * mix(0.65, 1.15, diffHitFactor) * mix(1.25, 0.85, clamp(nDiff / 32.0, 0.0, 1.0));
-            float cLumD = reblurLuminance(cDiffRgb);
-
-            vec3  radAcc = cDiffRgb * centerW;
-            float wAcc   = centerW;
-            float varAcc = (centerW * centerW) * cVarD;
-
-            for (int dy = -1; dy <= 1; ++dy) {
-                float wKy = REBLUR_ATROUS_1D[dy + 1];
-                int tapY = clamp(coord.y + dy, 0, imgMax.y);
-                float planeY = (float(tapY) + 0.5) * scaleY + bias;
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) continue;
-                    vec4 tapWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
-                    if (reblurIsSky(tapWND.w)) continue;
-
-                    float cosA = max(dot(cWND.xyz, tapWND.xyz), 0.0);
-                    if (cosA <= 0.15) continue;
-
-                    int tapX = clamp(coord.x + dx, 0, imgMax.x);
-                    float depthArg = abs(tapWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
-                    if (depthArg >= 8.0) continue;
-
-                    vec4 tapData = reblurUnpackHalf4(s_diff[cly + dy][clx + dx]);
-                    if ((tapData.a < 0.0) != cZeroDiff) continue;
-
-                    vec3  tapRgb = reblurSanitizeRgb(tapData.rgb);
-                    float tapVar = abs(tapData.a);
-                    float lumArg = abs(cLumD - reblurLuminance(tapRgb)) / (effPhiLumD * sqrt(max(max(filtVarD, tapVar * 0.5), 1e-5)) + 1e-4);
-
-                    float w = (REBLUR_ATROUS_1D[dx + 1] * wKy) * reblurPow32(cosA) * exp2(-(depthArg + lumArg) * REBLUR_LOG2E);
-                    radAcc += tapRgb * w;
-                    wAcc   += w;
-                    varAcc += (w * w) * tapVar;
-                }
-            }
-            float invW = 1.0 / max(wAcc, 1e-4);
-            outDiffRgb = clamp(radAcc * invW, 0.0, REBLUR_MAX_FP16);
-            outDiffVar = clamp(varAcc * invW * invW, 0.0, REBLUR_MAX_FP16);
+            evalLdsStep1Diffuse(clx, cly, coord, imgMax, cWND.xyz, cWND.w, cZeroDiff, cDiffHitT, nDiff,
+                                cDiffRgb, cVarD, filtVarD, scaleX, scaleY, bias, centerPlaneDot, invDepthTol,
+                                outDiffRgb, outDiffVar);
         }
+        imageStore(uOutDiff, coord, vec4(outDiffRgb, outDiffVar));
 
-        // Specular step=1 from LDS (tight on transmissive glass & noisy smooth-mirror floor)
+        // Specular step=1 (Welford-calibrated mirrorPolish & tight glass polish)
         vec3  outSpecRgb = cSpecRgb;
         float outSpecVar = cVarS;
         if (!subgroupAll(skipSpec) && !skipSpec) {
-            float cSpecHitT   = abs(cRawSpecHit);
-            float effRough    = (isTransmissive || mirrorPolish) ? 0.04 : cRough;
-            float effPhiNSpec = min(32.0 / max(effRough * effRough, 0.05), 256.0);
-            float effPhiLumS  = mirrorPolish ? 1.25 : (isTransmissive ? 1.5 : (3.0 * mix(0.70, 1.35, cRough)));
+            const float centerW = 0.140625;
+            bool  useHitGuard = mirrorPolish || (cRough < 0.10 && !isTransmissive);
+            float cSpecHitT   = useHitGuard ? abs(reblurSanitizeScalar(imageLoad(uHistSpecHit, coord).r, 0.0)) : 0.0;
+            float effRough    = isTransmissive ? 0.04 : cRough;
+            float effPhiNSpec = min(32.0 / max(effRough * effRough, 0.05), 64.0);
+            float effPhiLumS  = mirrorPolish ? 2.8 : (isTransmissive ? 1.5 : (3.2 * mix(0.85, 1.35, cRough)));
             float phiRough    = max(0.08 + 0.15 * cRough, 0.06);
             float cLumS       = reblurLuminance(cSpecRgb);
-            float minCosA     = mirrorPolish ? 0.96 : 0.25;
+            float minCosA     = mirrorPolish ? 0.94 : 0.25;
 
             vec3  specAcc = cSpecRgb * centerW;
             float wAcc    = centerW;
             float varAcc  = (centerW * centerW) * cVarS;
 
+            [[dont_unroll]]
             for (int dy = -1; dy <= 1; ++dy) {
-                float wKy = REBLUR_ATROUS_1D[dy + 1];
-                int tapY = clamp(coord.y + dy, 0, imgMax.y);
+                float wKy    = REBLUR_ATROUS_1D[dy + 1];
+                int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
                 float planeY = (float(tapY) + 0.5) * scaleY + bias;
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
-                    vec4 tapWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
-                    if (reblurIsSky(tapWND.w)) continue;
+                    vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
+                    if (reblurIsSky(tWND.w)) continue;
 
-                    float cosA = max(dot(cWND.xyz, tapWND.xyz), 0.0);
+                    float cosA = max(dot(cWND.xyz, tWND.xyz), 0.0);
                     if (cosA <= minCosA) continue;
 
-                    int tapX = clamp(coord.x + dx, 0, imgMax.x);
-                    float depthArg = abs(tapWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
+                    int   tapX     = clamp(coord.x + dx, 0, imgMax.x);
+                    float depthArg = abs(tWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
                     if (depthArg >= 8.0) continue;
 
-                    vec4  tapAux   = reblurUnpackHalf4(s_aux[cly + dy][clx + dx]);
-                    float tapRough = tapAux.x;
-                    if (mirrorPolish) {
-                        if (tapRough >= 0.05) continue;
-                        float tapHitS = abs(tapAux.z);
+                    vec2  tRF    = unpackHalf2x16(s_meta[cly + dy][clx + dx].x);
+                    float tRough = tRF.x;
+                    uint  tFlags = uint(round(tRF.y));
+                    if (mirrorPolish && (tRough >= 0.05 || (tFlags & 2u) != 0u)) continue;
+                    if (useHitGuard) {
+                        float tapHitS = abs(reblurSanitizeScalar(imageLoad(uHistSpecHit, ivec2(tapX, tapY)).r, 0.0));
                         if (cSpecHitT > 1e-3 && tapHitS > 1e-3) {
                             float relH = abs(cSpecHitT - tapHitS) / max(max(cSpecHitT, tapHitS), 0.1);
-                            if (relH >= 0.15) continue;
+                            if (relH >= (mirrorPolish ? 0.25 : 0.30)) continue;
                         }
                     }
-                    float roughArg = abs(cRough - tapRough) / phiRough;
+                    float roughArg = abs(cRough - tRough) / phiRough;
 
                     vec4  tapData = reblurUnpackHalf4(s_spec[cly + dy][clx + dx]);
                     vec3  tapRgb  = reblurSanitizeRgb(tapData.rgb);
                     float tapVar  = max(tapData.a, 0.0);
                     float lumArg  = abs(cLumS - reblurLuminance(tapRgb)) / (effPhiLumS * sqrt(max(max(filtVarS, tapVar * 0.5), 1e-5)) + 1e-4);
-                    if (mirrorPolish && lumArg >= 3.0) continue;
+                    if (mirrorPolish && lumArg >= 3.5) continue;
 
                     float w = (REBLUR_ATROUS_1D[dx + 1] * wKy) * pow(cosA, effPhiNSpec) * exp2(-(depthArg + roughArg + lumArg) * REBLUR_LOG2E);
                     specAcc += tapRgb * w;
@@ -295,109 +313,213 @@ void main() {
             }
             float invW = 1.0 / max(wAcc, 1e-4);
             float roughFade = mirrorPolish
-                ? (0.65 * smoothstep(0.01, 0.15, cVarS))
-                : (isTransmissive ? 0.5 : smoothstep(0.02, 0.04, cRough));
+                ? (0.85 * smoothstep(0.002, 0.04, cVarS))
+                : (isTransmissive ? 0.5 : smoothstep(0.02, 0.035, cRough));
             outSpecRgb = clamp(mix(cSpecRgb, specAcc * invW, roughFade), 0.0, REBLUR_MAX_FP16);
             outSpecVar = clamp(mix(cVarS, varAcc * invW * invW, roughFade), 0.0, REBLUR_MAX_FP16);
         }
 
-        float packedOutVarD = cZeroDiff ? -max(outDiffVar, 2e-6) : outDiffVar;
-        imageStore(uOutDiff, coord, vec4(outDiffRgb, packedOutVarD));
         imageStore(uOutSpec, coord, vec4(outSpecRgb, outSpecVar));
         return;
     }
 
     // =========================================================================
-    // Branch B: Disoccluded tile (some lanes have N < 4)
-    //           Multi-scale bilateral strided gather (s = 4, 2, 1) for N < 4
-    //           and LDS step=1 for settled lanes in mixed tiles
+    // Branch B: Disoccluded tile (some lanes have N < 3)
+    //           Split Diffuse then Specular to keep VGPRs low!
     // =========================================================================
-    float outDiffVar = cVarD;
-    vec3  outDiffRgb = cDiffRgb;
-    float outSpecVar = cVarS;
-    vec3  outSpecRgb = cSpecRgb;
-
-    if (needFixDiff || needFixSpec) {
-        float phiNSpec = min(32.0 / max(cRough * cRough, 0.08), 128.0);
-        float cDiffLum = reblurLuminance(cDiffRgb);
-        float cSpecLum = reblurLuminance(cSpecRgb);
-
-        vec3  accDiff  = cDiffRgb;
-        float wSumDiff = 1.0;
-        float m1D      = cDiffLum;
-        float m2D      = cDiffLum * cDiffLum;
-
-        vec3  accSpec  = cSpecRgb;
-        float wSumSpec = 1.0;
-        float m1S      = cSpecLum;
-        float m2S      = cSpecLum * cSpecLum;
-
-        const int   STRIDES[3] = int[3](4, 2, 1);
-        const float SCALE_W[3] = float[3](0.35, 0.65, 1.0);
-
-        for (int si = 0; si < 3; ++si) {
-            int s = STRIDES[si];
-            float sWeight = SCALE_W[si];
-            float invDepthTolS = 1.0 / max(2.0 * float(s) * pixelFootprint, fp16Floor);
-
+    // B.1 Diffuse fix (or s=1 LDS polish for settled lanes in mixed tiles) -> immediate store
+    {
+        vec3  outDiffRgb = cDiffRgb;
+        float outDiffVar = cVarD;
+        if (needFixDiff) {
+            float cDiffLum = reblurLuminance(cDiffRgb);
+            float seedW = 1.0, seedM1 = cDiffLum, seedM2 = cDiffLum * cDiffLum;
+            [[dont_unroll]]
             for (int dy = -1; dy <= 1; ++dy) {
+                int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
+                float planeY = (float(tapY) + 0.5) * scaleY + bias;
+                [[dont_unroll]]
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
-                    ivec2 tapCoord = clamp(coord + ivec2(dx * s, dy * s), ivec2(0), imgMax);
-
-                    vec4  tapWND;
-                    vec4  tapDiffData;
-                    vec4  tapSpecData;
-                    float tapRough;
-                    float tapNDiff;
-                    float tapNSpec;
-
-                    if (s == 1) {
-                        tapWND      = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
-                        tapDiffData = reblurUnpackHalf4(s_diff[cly + dy][clx + dx]);
-                        tapSpecData = reblurUnpackHalf4(s_spec[cly + dy][clx + dx]);
-                        vec4 tAux   = reblurUnpackHalf4(s_aux[cly + dy][clx + dx]);
-                        tapRough    = tAux.x;
-                        tapNDiff    = tAux.w;
-                        tapNSpec    = tapNDiff;
-                    } else {
-                        tapWND      = imageLoad(uCurrWorldND, tapCoord);
-                        tapDiffData = imageLoad(uInHistDiff, tapCoord);
-                        tapSpecData = needFixSpec ? imageLoad(uInHistSpec, tapCoord) : vec4(0.0);
-                        tapRough    = needFixSpec ? clamp(reblurSanitizeScalar(imageLoad(uAlbedoRoughness, tapCoord).a, 1.0), 0.0, 1.0) : 1.0;
-                        vec4 tMeta  = imageLoad(uInHistMeta, tapCoord);
-                        tapNDiff    = tMeta.r;
-                        tapNSpec    = tMeta.g;
-                    }
-
-                    if (reblurIsSky(tapWND.w)) continue;
-                    float nDot = max(dot(cWND.xyz, tapWND.xyz), 0.0);
-                    if (nDot <= 0.35) continue;
-
-                    float depthArg = abs(tapWND.w * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
+                    vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
+                    if (reblurIsSky(tWND.w)) continue;
+                    float nDot = max(dot(cWND.xyz, tWND.xyz), 0.0);
+                    if (nDot <= 0.45) continue;
+                    uint tFlags = uint(round(unpackHalf2x16(s_meta[cly + dy][clx + dx].x).y));
+                    if (((tFlags & 1u) != 0u) != cZeroDiff) continue;
+                    int   tapX     = clamp(coord.x + dx, 0, imgMax.x);
+                    float depthArg = abs(tWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
                     if (depthArg >= 4.0) continue;
-                    float wZ = exp2(-depthArg * REBLUR_LOG2E);
+                    float wG = reblurPow32(nDot) * exp2(-depthArg * REBLUR_LOG2E);
+                    float tL = reblurLuminance(reblurSanitizeRgb(reblurUnpackHalf4(s_diff[cly + dy][clx + dx]).rgb));
+                    seedM1 += tL * wG;
+                    seedM2 += (tL * tL) * wG;
+                    seedW  += wG;
+                }
+            }
+            float seedMean = seedM1 / max(seedW, 1e-4);
+            float seedSig  = sqrt(max(0.0, seedM2 / max(seedW, 1e-4) - seedMean * seedMean));
+            float refLumD  = mix(cDiffLum, seedMean, 0.35);
+            float refSigD  = max(max(sqrt(cVarD), seedSig * 0.65), 0.12 * max(refLumD, seedMean) + 0.02);
 
-                    if (needFixDiff && ((tapDiffData.a < 0.0) == cZeroDiff)) {
-                        float histTrust = 0.5 + 0.5 * clamp(tapNDiff * 0.25, 0.0, 1.0);
-                        float w = sWeight * reblurPow32(nDot) * wZ * histTrust;
+            vec3  accDiff  = cDiffRgb;
+            float wSumDiff = 1.0;
+            float m1D      = cDiffLum;
+            float m2D      = cDiffLum * cDiffLum;
+
+            const int   STRIDES[2] = int[2](3, 1);
+            const float SCALE_W[2] = float[2](0.55, 1.0);
+            [[dont_unroll]]
+            for (int si = 0; si < 2; ++si) {
+                int   s            = STRIDES[si];
+                float sWeight      = SCALE_W[si];
+                float invDepthTolS = 1.0 / max(2.0 * float(s) * pixelFootprint, fp16Floor);
+                [[dont_unroll]]
+                for (int dy = -1; dy <= 1; ++dy) {
+                    [[dont_unroll]]
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        ivec2 tapCoord = clamp(coord + ivec2(dx * s, dy * s), ivec2(0), imgMax);
+                        vec3  tWorldN;
+                        float tDepth, tNDiff;
+                        bool  tZeroDiff;
+                        vec3  tDiff;
+                        if (s == 1) {
+                            vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
+                            tWorldN   = tWND.xyz;
+                            tDepth    = tWND.w;
+                            vec4 tM   = reblurUnpackHalf4(s_meta[cly + dy][clx + dx]);
+                            tZeroDiff = (uint(round(tM.y)) & 1u) != 0u;
+                            tNDiff    = tM.z;
+                            tDiff     = reblurSanitizeRgb(reblurUnpackHalf4(s_diff[cly + dy][clx + dx]).rgb);
+                        } else {
+                            uvec2 rawG = imageLoad(uPackedGeom, tapCoord).xy;
+                            tZeroDiff  = (rawG.y & (1u << 23u)) != 0u;
+                            if (tZeroDiff != cZeroDiff) continue;
+                            reblurUnpackGeomND(rawG, tWorldN, tDepth);
+                            tDiff  = reblurSanitizeRgb(imageLoad(uInHistDiff, tapCoord).rgb);
+                            tNDiff = reblurUnpackMeta(imageLoad(uInHistMeta, tapCoord)).r;
+                        }
+                        if (reblurIsSky(tDepth) || tZeroDiff != cZeroDiff) continue;
+                        float nDot = max(dot(cWND.xyz, tWorldN), 0.0);
+                        if (nDot <= 0.35) continue;
+                        float depthArg = abs(tDepth * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
+                        if (depthArg >= 4.0) continue;
+                        float tLum      = reblurLuminance(tDiff);
+                        float lumArgD   = abs(refLumD - tLum) / (2.5 * refSigD);
+                        float histTrust = 0.5 + 0.5 * clamp(tNDiff * (1.0 / 3.0), 0.0, 1.0);
+                        float w         = sWeight * reblurPow32(nDot) * exp2(-(depthArg + min(lumArgD, 8.0)) * REBLUR_LOG2E) * histTrust;
                         if (w > 1e-4) {
-                            vec3 tDiff = reblurSanitizeRgb(tapDiffData.rgb);
-                            float tLum = reblurLuminance(tDiff);
                             accDiff  += tDiff * w;
                             wSumDiff += w;
                             m1D      += tLum * w;
                             m2D      += (tLum * tLum) * w;
                         }
                     }
+                }
+            }
+            float invW    = 1.0 / max(wSumDiff, 1e-4);
+            float meanL   = m1D * invW;
+            float seedVar = max(0.0, m2D * invW - meanL * meanL);
+            float blendD  = clamp(1.0 - nDiff * (1.0 / 3.0), 0.0, 1.0);
+            outDiffRgb    = clamp(mix(cDiffRgb, accDiff * invW, blendD), 0.0, REBLUR_MAX_FP16);
+            outDiffVar    = clamp(mix(cVarD, max(cVarD, seedVar), blendD), 0.0, REBLUR_MAX_FP16);
+        } else if (cVarD > 3e-6) {
+            evalLdsStep1Diffuse(clx, cly, coord, imgMax, cWND.xyz, cWND.w, cZeroDiff, cDiffHitT, nDiff,
+                                cDiffRgb, cVarD, cVarD, scaleX, scaleY, bias, centerPlaneDot, invDepthTol,
+                                outDiffRgb, outDiffVar);
+        }
+        imageStore(uOutDiff, coord, vec4(outDiffRgb, outDiffVar));
+    }
 
-                    if (needFixSpec) {
-                        float wR = exp2(-abs(cRough - tapRough) * (REBLUR_LOG2E / max(0.10 + 0.15 * cRough, 0.08)));
-                        float histTrust = 0.5 + 0.5 * clamp(tapNSpec * 0.25, 0.0, 1.0);
-                        float w = sWeight * pow(nDot, phiNSpec) * wZ * wR * histTrust;
+    // B.2 Specular fix -> immediate store
+    {
+        vec3  outSpecRgb = cSpecRgb;
+        float outSpecVar = cVarS;
+        if (needFixSpec) {
+            float phiNSpec = min(32.0 / max(cRough * cRough, 0.08), 64.0);
+            float cSpecLum = reblurLuminance(cSpecRgb);
+            float seedW = 1.0, seedM1 = cSpecLum, seedM2 = cSpecLum * cSpecLum;
+            [[dont_unroll]]
+            for (int dy = -1; dy <= 1; ++dy) {
+                int   tapY   = clamp(coord.y + dy, 0, imgMax.y);
+                float planeY = (float(tapY) + 0.5) * scaleY + bias;
+                [[dont_unroll]]
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
+                    if (reblurIsSky(tWND.w)) continue;
+                    float nDot = max(dot(cWND.xyz, tWND.xyz), 0.0);
+                    if (nDot <= 0.45) continue;
+                    int   tapX     = clamp(coord.x + dx, 0, imgMax.x);
+                    float depthArg = abs(tWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
+                    if (depthArg >= 4.0) continue;
+                    float tRough = unpackHalf2x16(s_meta[cly + dy][clx + dx].x).x;
+                    float wGS = reblurPow32(nDot) * exp2(-(depthArg + abs(cRough - tRough) / max(0.10 + 0.15 * cRough, 0.08)) * REBLUR_LOG2E);
+                    if (wGS > 1e-4) {
+                        float tL = reblurLuminance(reblurSanitizeRgb(reblurUnpackHalf4(s_spec[cly + dy][clx + dx]).rgb));
+                        seedM1 += tL * wGS;
+                        seedM2 += (tL * tL) * wGS;
+                        seedW  += wGS;
+                    }
+                }
+            }
+            float seedMean = seedM1 / max(seedW, 1e-4);
+            float seedSig  = sqrt(max(0.0, seedM2 / max(seedW, 1e-4) - seedMean * seedMean));
+            float refLumS  = mix(cSpecLum, seedMean, 0.35);
+            float refSigS  = max(max(sqrt(cVarS), seedSig * 0.65), 0.12 * max(refLumS, seedMean) + 0.02);
+
+            vec3  accSpec  = cSpecRgb;
+            float wSumSpec = 1.0;
+            float m1S      = cSpecLum;
+            float m2S      = cSpecLum * cSpecLum;
+
+            const int   STRIDES[2] = int[2](3, 1);
+            const float SCALE_W[2] = float[2](0.55, 1.0);
+            [[dont_unroll]]
+            for (int si = 0; si < 2; ++si) {
+                int   s            = STRIDES[si];
+                float sWeight      = SCALE_W[si];
+                float invDepthTolS = 1.0 / max(2.0 * float(s) * pixelFootprint, fp16Floor);
+                [[dont_unroll]]
+                for (int dy = -1; dy <= 1; ++dy) {
+                    [[dont_unroll]]
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        ivec2 tapCoord = clamp(coord + ivec2(dx * s, dy * s), ivec2(0), imgMax);
+                        vec3  tWorldN;
+                        float tDepth, tRough, tNSpec;
+                        bool  tIsTrans;
+                        vec3  tSpec;
+                        if (s == 1) {
+                            vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
+                            tWorldN   = tWND.xyz;
+                            tDepth    = tWND.w;
+                            vec4 tM   = reblurUnpackHalf4(s_meta[cly + dy][clx + dx]);
+                            tRough    = tM.x;
+                            tIsTrans  = (uint(round(tM.y)) & 2u) != 0u;
+                            tNSpec    = tM.w;
+                            tSpec     = reblurSanitizeRgb(reblurUnpackHalf4(s_spec[cly + dy][clx + dx]).rgb);
+                        } else {
+                            uvec2 rawG = imageLoad(uPackedGeom, tapCoord).xy;
+                            tIsTrans   = (rawG.y & (1u << 24u)) != 0u;
+                            if (tIsTrans) continue;
+                            reblurUnpackGeomND(rawG, tWorldN, tDepth);
+                            tRough = float((rawG.y >> 16u) & 0x7Fu) * (1.0 / 127.0);
+                            tSpec  = reblurSanitizeRgb(imageLoad(uInHistSpec, tapCoord).rgb);
+                            tNSpec = reblurUnpackMeta(imageLoad(uInHistMeta, tapCoord)).g;
+                        }
+                        if (reblurIsSky(tDepth) || tIsTrans) continue;
+                        float nDot = max(dot(cWND.xyz, tWorldN), 0.0);
+                        if (nDot <= 0.35) continue;
+                        float depthArg = abs(tDepth * ((float(tapCoord.x) + 0.5) * scaleX + (float(tapCoord.y) + 0.5) * scaleY + bias) - centerPlaneDot) * invDepthTolS;
+                        if (depthArg >= 4.0) continue;
+                        float tLum      = reblurLuminance(tSpec);
+                        float lumArgS   = abs(refLumS - tLum) / (2.2 * refSigS);
+                        float roughArg  = abs(cRough - tRough) / max(0.10 + 0.15 * cRough, 0.08);
+                        float histTrust = 0.5 + 0.5 * clamp(tNSpec * (1.0 / 3.0), 0.0, 1.0);
+                        float w         = sWeight * pow(nDot, phiNSpec) * exp2(-(depthArg + roughArg + min(lumArgS, 8.0)) * REBLUR_LOG2E) * histTrust;
                         if (w > 1e-4) {
-                            vec3 tSpec = reblurSanitizeRgb(tapSpecData.rgb);
-                            float tLum = reblurLuminance(tSpec);
                             accSpec  += tSpec * w;
                             wSumSpec += w;
                             m1S      += tLum * w;
@@ -406,28 +528,13 @@ void main() {
                     }
                 }
             }
-        }
-
-        if (needFixDiff) {
-            float invW    = 1.0 / max(wSumDiff, 1e-4);
-            float meanL   = m1D * invW;
-            float seedVar = max(0.0, m2D * invW - meanL * meanL);
-            float blendD  = clamp(1.0 - nDiff * 0.25, 0.0, 1.0);
-            outDiffRgb    = clamp(mix(cDiffRgb, accDiff * invW, blendD), 0.0, REBLUR_MAX_FP16);
-            outDiffVar    = clamp(mix(cVarD, max(cVarD, seedVar), blendD), 0.0, REBLUR_MAX_FP16);
-        }
-
-        if (needFixSpec) {
             float invW    = 1.0 / max(wSumSpec, 1e-4);
             float meanL   = m1S * invW;
             float seedVar = max(0.0, m2S * invW - meanL * meanL);
-            float blendS  = clamp(1.0 - nSpec * 0.25, 0.0, 1.0);
+            float blendS  = clamp(1.0 - nSpec * (1.0 / 3.0), 0.0, 1.0);
             outSpecRgb    = clamp(mix(cSpecRgb, accSpec * invW, blendS), 0.0, REBLUR_MAX_FP16);
             outSpecVar    = clamp(mix(cVarS, max(cVarS, seedVar), blendS), 0.0, REBLUR_MAX_FP16);
         }
+        imageStore(uOutSpec, coord, vec4(outSpecRgb, outSpecVar));
     }
-
-    float packedOutVarD = cZeroDiff ? -max(outDiffVar, 2e-6) : outDiffVar;
-    imageStore(uOutDiff, coord, vec4(outDiffRgb, packedOutVarD));
-    imageStore(uOutSpec, coord, vec4(outSpecRgb, outSpecVar));
 }

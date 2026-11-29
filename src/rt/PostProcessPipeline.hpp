@@ -121,7 +121,7 @@ public:
     // grid (null buffers fall back to a dummy — callers should skip the
     // dispatch when ReSTIR is inactive) and the output image to overwrite.
     void updateDebugViewDescriptors(uint32_t slot, Buffer* diReservoirs, Buffer* giReservoirs, Buffer* x1Contexts, Image* outputImage);
-    void updateMergeDescriptors(uint32_t slot, VkBuffer secBuffer, VkDeviceSize curSize, Image* frameImage, Image* mvImage, Image* normDepthImage, uint32_t width, uint32_t height, AccumFormat format, Image* mlDiffuseImage = nullptr, Image* mlSpecularImage = nullptr, Image* mlAlbedoRoughnessImage = nullptr, Image* mlSpecularMotionImage = nullptr, Image* mlSkipImage = nullptr, Image* mlSpecAlbedoImage = nullptr, Image* mlIrradianceImage = nullptr);
+    void updateMergeDescriptors(uint32_t slot, VkBuffer secBuffer, VkDeviceSize curSize, Image* frameImage, Image* mvImage, Image* normDepthImage, uint32_t width, uint32_t height, AccumFormat format, Image* mlDiffuseImage = nullptr, Image* mlSpecularImage = nullptr, Image* mlAlbedoRoughnessImage = nullptr, Image* mlSpecularMotionImage = nullptr, Image* mlSkipImage = nullptr, Image* mlSpecAlbedoImage = nullptr, Image* mlIrradianceImage = nullptr, Image* mlPrimaryGuideImage = nullptr, Image* mlSurfaceMvImage = nullptr, Image* mlDiffHitDistImage = nullptr, Image* mlSpecVmvImage = nullptr, Image* mlSkipCompactImage = nullptr);
 
     // Recording commands
     void recordTonemap(VkCommandBuffer cmd, VkDescriptorSet descSet, uint32_t width, uint32_t height, const TonemapPushConstants& pc);
@@ -200,6 +200,9 @@ private:
     std::unique_ptr<Buffer> m_debugDummyBuffer;
     std::unique_ptr<Buffer> m_dummyTonemapStitchBuffer;
     std::unique_ptr<Image> m_dummyRg32uiImage;
+    std::unique_ptr<Image> m_dummyRgba32uiImage;
+    std::unique_ptr<Image> m_dummyR32uiImage;
+    std::unique_ptr<Image> m_dummyR8Image;
 
     // Pipeline Layouts
     VkPipelineLayout m_tonemapPipelineLayout = VK_NULL_HANDLE;
