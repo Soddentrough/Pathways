@@ -17,7 +17,7 @@ vec3 hash33(vec3 p) {
 }
 
 // 3D Simplex noise with simultaneous analytical gradient
-// Avoids costly finite difference approximations and saves ~15 VGPRs on RDNA 4
+// Sequential corner evaluation minimizes simultaneously live temporaries (saves VGPRs on RDNA 3/4)
 float simplex3D_grad(vec3 p, out vec3 grad) {
     const float F3 = 1.0 / 3.0;
     const float G3 = 1.0 / 6.0;
@@ -31,35 +31,26 @@ float simplex3D_grad(vec3 p, out vec3 grad) {
     vec3 i1 = e * (1.0 - e.zxy);
     vec3 i2 = 1.0 - e.zxy * (1.0 - e.xyz);
 
-    vec3 x1 = x0 - i1 + G3;
-    vec3 x2 = x0 - i2 + 2.0 * G3;
-    vec3 x3 = x0 - 1.0 + 3.0 * G3;
+    // 3. Evaluate the 4 simplex corners sequentially to avoid holding 4 corners live simultaneously
+    float val = 0.0;
+    grad = vec3(0.0);
 
-    // 3. Radial distance kernels: w_i = max(0.6 - |x_i|^2, 0)
-    vec4 w;
-    w.x = max(0.6 - dot(x0, x0), 0.0);
-    w.y = max(0.6 - dot(x1, x1), 0.0);
-    w.z = max(0.6 - dot(x2, x2), 0.0);
-    w.w = max(0.6 - dot(x3, x3), 0.0);
+    for (int corner = 0; corner < 4; ++corner) {
+        vec3 off = (corner == 0) ? vec3(0.0)
+                 : ((corner == 1) ? i1
+                 : ((corner == 2) ? i2 : vec3(1.0)));
+        vec3 xc = x0 - off + float(corner) * G3;
+        float w = max(0.6 - dot(xc, xc), 0.0);
+        float w2 = w * w;
+        float w4 = w2 * w2;
+        vec3 g = hash33(s + off);
+        float gdotx = dot(g, xc);
+        val += w4 * gdotx;
+        grad += g * w4 + xc * ((w * w2) * gdotx * -8.0);
+    }
 
-    vec4 w2 = w * w;
-    vec4 w4 = w2 * w2;
-
-    // 4. Hash pseudo-random gradient vectors at simplex vertices
-    vec3 g0 = hash33(s);
-    vec3 g1 = hash33(s + i1);
-    vec3 g2 = hash33(s + i2);
-    vec3 g3 = hash33(s + 1.0);
-
-    vec4 gdotx = vec4(dot(g0, x0), dot(g1, x1), dot(g2, x2), dot(g3, x3));
-
-    // 5. Analytical gradient: d(w^4 * (g.x))/dx = -8*x * w^3 * (g.x) + w^4 * g
-    vec4 w3_gdotx = (w * w2) * gdotx * -8.0;
-    grad = g0 * w4.x + g1 * w4.y + g2 * w4.z + g3 * w4.w +
-           x0 * w3_gdotx.x + x1 * w3_gdotx.y + x2 * w3_gdotx.z + x3 * w3_gdotx.w;
     grad *= 32.0;
-
-    return 32.0 * dot(w4, gdotx);
+    return 32.0 * val;
 }
 
 // Low-register 2D Voronoi (9-cell neighborhood) for cracks, rock fissures, and pebble patterns
@@ -109,15 +100,17 @@ float fbm3D_grad(vec3 p, int octaves, out vec3 outGrad) {
     const mat3 rotT = transpose(rot);
 
     vec3 currentP = p;
-    mat3 curRotT = mat3(1.0); // Identity for octave 0 (unrotated domain)
 
     for (int i = 0; i < octaves; ++i) {
         vec3 g;
         float n = simplex3D_grad(currentP * frequency, g);
         value += amplitude * n;
-        outGrad += (amplitude * frequency) * (curRotT * g);
+        vec3 gWorld = g;
+        for (int r = 0; r < i; ++r) {
+            gWorld = rotT * gWorld;
+        }
+        outGrad += (amplitude * frequency) * gWorld;
         currentP = rot * currentP;
-        curRotT = curRotT * rotT;
         frequency *= 2.0;
         amplitude *= 0.5;
     }

@@ -501,6 +501,145 @@ void restirDiFreshStream(
     }
 }
 
+void wfDiFreshStreamLite(
+    uint numLights,
+    float envIntensity,
+    bool useLightTree,
+    vec3 hitPoint,
+    vec3 hitNormal,
+    vec3 V,
+    f16vec3 diffColor,
+    f16vec3 F0,
+    float alphaRoughness,
+    float diffTrans,
+    uint M,
+    inout uint seed,
+    out float outWSum,
+    out uint outLightIdx,
+    out uint outDirOct,
+    out float outDist,
+    out vec3 outEmission,
+    out float outSelectPdf,
+    out float outCosLight,
+    out float outTarget,
+    out bool outIsTrans,
+    out bool outHas
+) {
+    float totalWeightSum = 0.0;
+    outHas = false;
+    outLightIdx = 0u;
+    outDirOct = packOct32(vec3(0.0, 1.0, 0.0));
+    outDist = 0.0;
+    outEmission = vec3(0.0);
+    outSelectPdf = 1.0;
+    outCosLight = 1.0;
+    outTarget = 0.0;
+    outIsTrans = false;
+
+    float pEnv = (envNeeActive() && envIntensity > 0.0)
+        ? ((numLights == 0u) ? 1.0 : envNeeSelectProb())
+        : 0.0;
+    if (numLights == 0u && pEnv <= 0.0) {
+        outWSum = 0.0;
+        return;
+    }
+
+    for (uint c = 0u; c < M; ++c) {
+        bool pickEnv = (numLights == 0u) || (pEnv > 0.0 && randFloat(seed) < pEnv);
+        uint lightIdx = RESTIR_LIGHT_IDX_ENV;
+        float lightSelectPdf = pEnv;
+        vec3 lightDir = vec3(0.0);
+        float lightDist = 0.0;
+        float lightPdf = 1.0;
+        vec3 lightEmission = vec3(0.0);
+        bool validLightSample = false;
+        vec2 luv = vec2(0.5);
+        float cosLight = 1.0;
+
+        if (pickEnv) {
+            if (sampleEnvMapImportance(randVec3(seed), lightDir, luv, lightPdf)) {
+                lightDist = 10000.0;
+                lightEmission = textureLod(environmentMap, luv, 0.0).rgb * envIntensity;
+                validLightSample = true;
+            }
+        } else {
+            if (useLightTree && numLights > 1u) {
+                SAMPLE_LIGHT_TREE(numLights, hitPoint, hitNormal, seed, lightIdx, lightSelectPdf);
+            } else {
+                SAMPLE_LIGHT_ALIAS(numLights, seed, lightIdx, lightSelectPdf);
+            }
+            lightSelectPdf *= max(1.0 - pEnv, 1e-20);
+
+            Light light = lights[lightIdx];
+            lightEmission = light.emission.rgb;
+            uint lightType = uint(light.position.w);
+            if (lightType == 0u || lightType == 3u /* AREA QUAD / TRIANGLE */) {
+                luv = randVec2(seed);
+                vec2 uv = luv;
+                if (lightType == 3u) {
+                    float r1 = sqrt(luv.x);
+                    uv = vec2(1.0 - r1, luv.y * r1);
+                }
+                vec3 lightPoint = light.position.xyz + uv.x * light.u.xyz + uv.y * light.v.xyz;
+                vec3 toLight = lightPoint - hitPoint;
+                lightDist = length(toLight);
+                lightDir = toLight / max(lightDist, 1e-4);
+
+                cosLight = dot(-lightDir, light.normal.xyz);
+                if (cosLight > 0.0) {
+                    float area = light.emission.w;
+                    lightPdf = (lightDist * lightDist) / (area * cosLight);
+                    validLightSample = true;
+                }
+            } else if (lightType == 1u /* SPOT */) {
+                vec3 toLight = light.position.xyz - hitPoint;
+                lightDist = length(toLight);
+                lightDir = toLight / max(lightDist, 1e-4);
+
+                float cosSpot = dot(-lightDir, light.normal.xyz);
+                float innerCos = light.u.w;
+                float outerCos = light.v.w;
+                if (cosSpot >= outerCos) {
+                    float spotFactor = clamp((cosSpot - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0);
+                    lightEmission *= spotFactor / max(lightDist * lightDist, 1e-4);
+                    lightPdf = 1.0;
+                    validLightSample = true;
+                }
+            } else if (uint(light.position.w) == 2u /* DIRECTIONAL */) {
+                lightDir = normalize(light.normal.xyz);
+                lightDist = 10000.0;
+                lightPdf = 1.0;
+                validLightSample = true;
+            }
+        }
+
+        float rawNdotL = dot(hitNormal, lightDir);
+        bool isTrans = (rawNdotL < 0.0 && diffTrans > 0.001);
+        float NdotL = isTrans ? -rawNdotL : clamp(rawNdotL, 0.0, 1.0);
+        if (validLightSample && NdotL > 0.0 && (rawNdotL > 0.0 || isTrans)) {
+            float target = restirEvalTargetPdf(lightEmission, lightDir, hitNormal, V,
+                                               diffColor, F0, alphaRoughness, diffTrans, isTrans);
+            float sourcePdf = max(lightPdf * lightSelectPdf, 1e-20);
+            float weight = target / sourcePdf;
+
+            totalWeightSum += weight;
+            if (randFloat(seed) * totalWeightSum < weight) {
+                outLightIdx = lightIdx;
+                outDirOct = packOct32(lightDir);
+                outDist = lightDist;
+                outEmission = lightEmission;
+                outSelectPdf = lightSelectPdf;
+                outCosLight = cosLight;
+                outTarget = target;
+                outIsTrans = isTrans;
+                outHas = true;
+            }
+        }
+    }
+
+    outWSum = outHas ? totalWeightSum : 0.0;
+}
+
 // -----------------------------------------------------------------------------
 // History tap: reconnect a reservoir's light sample at the current shading
 // point, gate on surface similarity + reconnection validity, and stream-combine
