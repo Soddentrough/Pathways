@@ -137,12 +137,11 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         bool isSuperRes = (inW < outW || inH < outH);
 
         if (ver == UpwaysRuntimeVersion::V5) {
-            auto prepCode      = m_shaderLoader(std::string("upways_v5_prep") + ext);
-            auto unetCode      = m_shaderLoader(std::string("upways_v5_unet_wmma") + ext);
-            auto affinityCode  = m_shaderLoader(std::string("upways_v5_affinity") + ext);
-            auto upscalerCode  = m_shaderLoader(std::string("upways_v5_upscaler_wmma") + ext);
-            auto resolveCode   = m_shaderLoader(std::string("upways_v5_resolve") + ext);
-            auto stabilizeCode = m_shaderLoader("upways_v5_stabilize.comp.spv");
+            auto prepCode      = m_shaderLoader("upways_v5t_prep.int8.comp.spv");
+            auto unetCode      = m_shaderLoader("upways_v5t_unet_wmma.int8.comp.spv");
+            auto affinityCode  = m_shaderLoader("upways_v5t_affinity.int8.comp.spv");
+            auto upscalerCode  = m_shaderLoader("upways_v5t_upscaler_wmma.int8.comp.spv");
+            auto resolveCode   = m_shaderLoader("upways_v5t_resolve.int8.comp.spv");
 
             m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
                 m_device,
@@ -161,8 +160,7 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
                 isSuperRes,
                 format,
                 prec,
-                outH,
-                stabilizeCode
+                outH
             );
         } else {
             auto denoisePrepCode    = m_shaderLoader(std::string("upways_denoise_prep") + ext);

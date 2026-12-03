@@ -263,7 +263,7 @@ inline constexpr const char* upwaysVersionName(UpwaysRuntimeVersion version) noe
 }
 
 inline constexpr const char* upwaysVersionDisplayName(UpwaysRuntimeVersion version) noexcept {
-    return (version == UpwaysRuntimeVersion::V5) ? "Upways 5.0 Pure-ML" : "Upways 4.0";
+    return (version == UpwaysRuntimeVersion::V5) ? "Upways 5.0 Turbo" : "Upways 4.0";
 }
 
 inline constexpr const char* upwaysPrecisionName(UpwaysComputePrecision precision) noexcept {

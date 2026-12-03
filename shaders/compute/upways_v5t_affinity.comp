@@ -1,0 +1,778 @@
+#version 460
+#include "upways_v5t_common.glsl"
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+// SPEC_MODE:
+//   0 = L0 temporal blend (H1 4-tap validated) + L0->L1 pool + L1 Neural GRU
+//   1 = Softmax 2x2 quad pool (L1->L2 using kh2[12..15], L2->L3 using kh3[28..31])
+//   2 = Top-down 13-tap L3 affinity reconstruction
+//   3 = Top-down 5-tap L2 cardinal affinity + bilinear L3 blend
+//   4 = L0 5-tap cardinal bilateral tail + remodulation + CleanRad + L1 clean pool + SrAuxL1 (or 1x out)
+layout(constant_id = 0) const uint SPEC_MODE = 0u;
+
+layout(set = 0, binding = 0)  readonly  buffer InPy0Buf      { uvec2 v2[]; }   g_in0;
+layout(set = 0, binding = 1)  readonly  buffer InPy1Buf      { uvec2 v2[]; }   g_in1;
+layout(set = 0, binding = 2)  readonly  buffer KHeadBuf      { uvec2 k2[]; }   g_khead;
+layout(set = 0, binding = 3)  readonly  buffer InFdL0Buf     { uvec2 d[]; }    g_fdL0;
+layout(set = 0, binding = 4)  writeonly buffer OutPy0Buf     { uvec2 v2[]; }   g_out0;
+layout(set = 0, binding = 5)  writeonly buffer OutPy1Buf     { uvec2 v2[]; }   g_out1;
+layout(set = 0, binding = 6)  writeonly buffer BandPackOut   { uint rgb9e5[]; } g_bandPackOut;
+
+layout(set = 0, binding = 7,  rg32ui)   readonly  uniform uimage2D uMlIrradiance;
+layout(set = 0, binding = 8,  rgba32ui) readonly  uniform uimage2D uMlPrimaryGuide;
+layout(set = 0, binding = 9,  r32ui)    readonly  uniform uimage2D uMlSurfaceMv;
+layout(set = 0, binding = 10, rg32ui)   readonly  uniform uimage2D uMlSpecVmv;
+layout(set = 0, binding = 11, r32ui)    readonly  uniform uimage2D uMlSkipCompact;
+
+layout(set = 0, binding = 12, r32ui)    readonly  uniform uimage2D uPrevDiffL0;
+layout(set = 0, binding = 13, r32ui)    readonly  uniform uimage2D uPrevSpecL0;
+layout(set = 0, binding = 14, rgba16f)  readonly  uniform image2D  uPrevGeomL0;
+layout(set = 0, binding = 15, rgba16f)  readonly  uniform image2D  uL1GruState;
+
+layout(set = 0, binding = 16, r32ui)              uniform uimage2D uCurrDiffL0;
+layout(set = 0, binding = 17, r32ui)              uniform uimage2D uCurrSpecL0;
+layout(set = 0, binding = 18, rg16f)    writeonly uniform image2D  uCurrHiddenL1;
+layout(set = 0, binding = 19, r32ui)    writeonly uniform uimage2D uCurrDiffL1;
+layout(set = 0, binding = 20, r32ui)    writeonly uniform uimage2D uCurrSpecL1;
+layout(set = 0, binding = 21, rgba16f)  writeonly uniform image2D  uCleanRadLr;
+layout(set = 0, binding = 22, rgba16f)  writeonly uniform image2D  uOutputColor;
+
+// Max apron in Mode 2 = 22x14 = 308 px * 6 u32 = 1,848 u32 = 7,392 B <= 32 KiB
+shared uint s_tile[2048];
+
+void loadPyPixel(uint pxIdx, bool fromIn1, out vec3 dRgb, out vec3 sRgb, out vec3 eD, out vec3 eS) {
+    uint b = pxIdx * 3u;
+    uvec2 u0 = fromIn1 ? g_in1.v2[b + 0u] : g_in0.v2[b + 0u];
+    uvec2 u1 = fromIn1 ? g_in1.v2[b + 1u] : g_in0.v2[b + 1u];
+    uvec2 u2 = fromIn1 ? g_in1.v2[b + 2u] : g_in0.v2[b + 2u];
+    vec2 h0 = unpackHalf2x16(u0.x);
+    vec2 h1 = unpackHalf2x16(u0.y);
+    vec2 h2 = unpackHalf2x16(u1.x);
+    vec2 h3 = unpackHalf2x16(u1.y);
+    vec2 h4 = unpackHalf2x16(u2.x);
+    vec2 h5 = unpackHalf2x16(u2.y);
+    dRgb = vec3(h0, h1.x);
+    sRgb = vec3(h1.y, h2);
+    eD   = vec3(h3, h4.x);
+    eS   = vec3(h4.y, h5);
+}
+
+void loadPyRadOnly(uint pxIdx, bool fromIn1, out vec3 dRgb, out vec3 sRgb) {
+    uint b = pxIdx * 3u;
+    uvec2 u0 = fromIn1 ? g_in1.v2[b + 0u] : g_in0.v2[b + 0u];
+    uint  w2 = fromIn1 ? g_in1.v2[b + 1u].x : g_in0.v2[b + 1u].x;
+    vec2 h0 = unpackHalf2x16(u0.x);
+    vec2 h1 = unpackHalf2x16(u0.y);
+    vec2 h2 = unpackHalf2x16(w2);
+    dRgb = vec3(h0, h1.x);
+    sRgb = vec3(h1.y, h2);
+}
+
+void storePyPixel(uint pxIdx, bool toOut1, vec3 dRgb, vec3 sRgb, vec3 eD, vec3 eS) {
+    uint b = pxIdx * 3u;
+    uvec2 u0 = uvec2(packHalf2x16(dRgb.xy), packHalf2x16(vec2(dRgb.z, sRgb.x)));
+    uvec2 u1 = uvec2(packHalf2x16(sRgb.yz), packHalf2x16(eD.xy));
+    uvec2 u2 = uvec2(packHalf2x16(vec2(eD.z, eS.x)), packHalf2x16(eS.yz));
+    if (toOut1) {
+        g_out1.v2[b + 0u] = u0;
+        g_out1.v2[b + 1u] = u1;
+        g_out1.v2[b + 2u] = u2;
+    } else {
+        g_out0.v2[b + 0u] = u0;
+        g_out0.v2[b + 1u] = u1;
+        g_out0.v2[b + 2u] = u2;
+    }
+}
+
+void storeTilePy(uint ap, vec3 dRgb, vec3 sRgb, vec3 eD, vec3 eS) {
+    uint b = ap * 6u;
+    s_tile[b + 0u] = packHalf2x16(dRgb.xy);
+    s_tile[b + 1u] = packHalf2x16(vec2(dRgb.z, sRgb.x));
+    s_tile[b + 2u] = packHalf2x16(sRgb.yz);
+    s_tile[b + 3u] = packHalf2x16(eD.xy);
+    s_tile[b + 4u] = packHalf2x16(vec2(eD.z, eS.x));
+    s_tile[b + 5u] = packHalf2x16(eS.yz);
+}
+
+void loadTilePy(uint ap, out vec3 dRgb, out vec3 sRgb, out vec3 eD, out vec3 eS) {
+    uint b = ap * 6u;
+    vec2 h0 = unpackHalf2x16(s_tile[b + 0u]);
+    vec2 h1 = unpackHalf2x16(s_tile[b + 1u]);
+    vec2 h2 = unpackHalf2x16(s_tile[b + 2u]);
+    vec2 h3 = unpackHalf2x16(s_tile[b + 3u]);
+    vec2 h4 = unpackHalf2x16(s_tile[b + 4u]);
+    vec2 h5 = unpackHalf2x16(s_tile[b + 5u]);
+    dRgb = vec3(h0, h1.x);
+    sRgb = vec3(h1.y, h2);
+    eD   = vec3(h3, h4.x);
+    eS   = vec3(h4.y, h5);
+}
+
+vec3 unpackRgb9e5Safe(uint w) {
+    return (w != 0u) ? clampFp16Rgb(unpackRGB9E5(w)) : vec3(0.0);
+}
+
+void loadFdL0(uint pxIdx, out vec3 fdD, out vec3 fdS) {
+    uvec2 p = g_fdL0.d[pxIdx];
+    fdD = unpackRgb9e5Safe(p.x);
+    fdS = unpackRgb9e5Safe(p.y);
+}
+
+void softmax13AndAccum(float rawLogits[13], vec3 vals[13], out vec3 outWeighted) {
+    float meanL = 0.0;
+    for (uint i = 0u; i < 13u; ++i) {
+        meanL += rawLogits[i];
+    }
+    meanL *= (1.0 / 13.0);
+    float maxL = -16.0;
+    float cL[13];
+    for (uint i = 0u; i < 13u; ++i) {
+        cL[i] = clamp(rawLogits[i] - meanL, -16.0, 16.0);
+        maxL  = max(maxL, cL[i]);
+    }
+    float sumExp = 0.0;
+    vec3  acc    = vec3(0.0);
+    for (uint i = 0u; i < 13u; ++i) {
+        float w = exp(cL[i] - maxL);
+        sumExp += w;
+        acc    += w * vals[i];
+    }
+    outWeighted = acc / max(sumExp, 1e-8);
+}
+
+void softmax5AndAccum(float rawLogits[5], vec3 vals[5], out vec3 outWeighted) {
+    float meanL = 0.0;
+    for (uint i = 0u; i < 5u; ++i) {
+        meanL += rawLogits[i];
+    }
+    meanL *= 0.2;
+    float maxL = -16.0;
+    float cL[5];
+    for (uint i = 0u; i < 5u; ++i) {
+        cL[i] = clamp(rawLogits[i] - meanL, -16.0, 16.0);
+        maxL  = max(maxL, cL[i]);
+    }
+    float sumExp = 0.0;
+    vec3  acc    = vec3(0.0);
+    for (uint i = 0u; i < 5u; ++i) {
+        float w = exp(cL[i] - maxL);
+        sumExp += w;
+        acc    += w * vals[i];
+    }
+    outWeighted = acc / max(sumExp, 1e-8);
+}
+
+void main() {
+    uint t     = gl_LocalInvocationIndex; // 0..127
+    uint lx    = gl_LocalInvocationID.x;
+    uint ly    = gl_LocalInvocationID.y;
+    int  gx    = int(gl_GlobalInvocationID.x);
+    int  gy    = int(gl_GlobalInvocationID.y);
+    int  W     = int(pc.outW);
+    int  H     = int(pc.outH);
+    bool reset = (pc.flags & UPWAYS_V5T_FLAG_RESET_HISTORY) != 0u;
+
+    // -------------------------------------------------------------------------
+    // MODE 0: L0 H1 Temporal Blend + L0->L1 Pool + L1 Neural GRU
+    // -------------------------------------------------------------------------
+    if (SPEC_MODE == 0u) {
+        int  W0     = int(pc.lrWidth);
+        int  H0     = int(pc.lrHeight);
+        int  W1     = (W0 + 1) >> 1;
+        int  H1     = (H0 + 1) >> 1;
+        int  wgX    = int(gl_WorkGroupID.x * 16u);
+        int  wgY    = int(gl_WorkGroupID.y * 8u);
+        ivec2 pRaw  = ivec2(wgX + int(lx), wgY + int(ly));
+        ivec2 pCl   = clamp(pRaw, ivec2(0), ivec2(W0 - 1, H0 - 1));
+        bool inImg0 = (pRaw.x < W0 && pRaw.y < H0);
+
+        vec3 fdD, fdS;
+        loadFdL0(uint(pCl.y * W0 + pCl.x), fdD, fdS);
+
+        uvec4 pg         = imageLoad(uMlPrimaryGuide, pCl);
+        vec2  surfMvRaw  = unpackHalf2x16(imageLoad(uMlSurfaceMv, pCl).x);
+        uvec2 specVmvRaw = imageLoad(uMlSpecVmv, pCl).xy;
+
+        vec3  viewNormal, aDiff, aSpec;
+        float linDepth, reactiveMask, roughness, matClass;
+        bool  transBit;
+        unpackCompactPrimary(pg, viewNormal, linDepth, reactiveMask, aDiff, roughness, aSpec, matClass, transBit);
+
+        vec2  surfMv = vec2(sanitizeFloat(surfMvRaw.x, 0.0), sanitizeFloat(surfMvRaw.y, 0.0));
+        bool  isSky  = isSkyOrEmissiveOnly(linDepth, matClass, aDiff, aSpec);
+        vec2  specMv;
+        float specInvZ, specDist;
+        unpackCompactSpecVmv(specVmvRaw, surfMv, linDepth, transBit, isSky, specMv, specInvZ, specDist);
+        bool  isDiel = (!isSky) && (transBit || (specInvZ < -1e-5) || ((matClass > 0.55) && (matClass < 0.79)));
+
+        uint corner  = uint(((pCl.y & 1) << 1) | (pCl.x & 1));
+        uint l1Px    = uint((pCl.y >> 1) * W1 + (pCl.x >> 1));
+        uint n1      = uint(W1 * H1);
+        uvec2 gb     = g_khead.k2[n1 * 4u + l1Px * 2u + (corner >> 1u)];
+        vec2 gam     = unpackHalf2x16(((corner & 1u) == 0u) ? gb.x : gb.y);
+        uvec2 dk2    = g_khead.k2[l1Px * 4u + corner];
+        vec4 d2x     = unpackSnorm4x8(dk2.x); // tanh(0.5*e0_d), betaEnc
+        vec4 d2y     = unpackSnorm4x8(dk2.y); // tanh(0.5*e0_s), gruEnc
+
+        ivec2 prevDims0 = imageSize(uPrevDiffL0);
+        vec2  coordD0, coordS0;
+        bool  inD0 = computeBandWarpCoordV5T(pCl, surfMv, W0, H0, prevDims0, pc.bandLrY0, pc.fullLrHeight, !reset, 1.0, coordD0);
+        bool  inS0 = computeBandWarpCoordV5T(pCl, specMv, W0, H0, prevDims0, pc.bandLrY0, pc.fullLrHeight, !reset, 1.0, coordS0);
+        float expPrevZ0 = computeExpectedPrevZV5T(pCl, W0, H0, pc.bandLrY0, pc.fullLrHeight, linDepth, 1.0);
+        float graz0 = computeGrazingFactorV5T(viewNormal);
+
+        float validSurf0 = 0.0;
+        float validVirt0 = 0.0;
+        vec3  wD0        = vec3(0.0);
+        vec3  wS0Surf    = vec3(0.0);
+        vec3  wS0Virt    = vec3(0.0);
+
+        if (inD0 && !isSky) {
+            BilinearTaps btD = computeBilinearTaps(coordD0, prevDims0);
+            vec4 g00 = imageLoad(uPrevGeomL0, btD.i00);
+            vec4 g10 = imageLoad(uPrevGeomL0, btD.i10);
+            vec4 g01 = imageLoad(uPrevGeomL0, btD.i01);
+            vec4 g11 = imageLoad(uPrevGeomL0, btD.i11);
+            vec3  dummyN;
+            float dummyD;
+            vec4  rwD = evalValidatedSurfWeightsV5T(btD, g00, g10, g01, g11, viewNormal, expPrevZ0, graz0, isDiel, dummyN, dummyD, validSurf0);
+
+            vec3 ps00 = vec3(0.0), ps10 = vec3(0.0), ps01 = vec3(0.0), ps11 = vec3(0.0);
+            if (validSurf0 > 0.5) {
+                vec3 pd00 = unpackRgb9e5Safe(imageLoad(uPrevDiffL0, btD.i00).r);
+                vec3 pd10 = unpackRgb9e5Safe(imageLoad(uPrevDiffL0, btD.i10).r);
+                vec3 pd01 = unpackRgb9e5Safe(imageLoad(uPrevDiffL0, btD.i01).r);
+                vec3 pd11 = unpackRgb9e5Safe(imageLoad(uPrevDiffL0, btD.i11).r);
+                ps00      = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i00).r);
+                ps10      = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i10).r);
+                ps01      = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i01).r);
+                ps11      = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i11).r);
+                wD0     = clampFp16Rgb(rwD.x * pd00 + rwD.y * pd10 + rwD.z * pd01 + rwD.w * pd11);
+                wS0Surf = clampFp16Rgb(rwD.x * ps00 + rwD.y * ps10 + rwD.z * ps01 + rwD.w * ps11);
+            }
+
+            if (inS0 && all(equal(specMv, surfMv))) {
+                vec4 rwS = evalValidatedSpecWeightsV5T(btD, g00, g10, g01, g11, viewNormal, expPrevZ0, graz0, roughness, isDiel, validVirt0);
+                if (validVirt0 > 0.5) {
+                    if (validSurf0 > 0.5) {
+                        wS0Virt = clampFp16Rgb(rwS.x * ps00 + rwS.y * ps10 + rwS.z * ps01 + rwS.w * ps11);
+                    } else {
+                        vec3 vp00 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i00).r);
+                        vec3 vp10 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i10).r);
+                        vec3 vp01 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i01).r);
+                        vec3 vp11 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btD.i11).r);
+                        wS0Virt   = clampFp16Rgb(rwS.x * vp00 + rwS.y * vp10 + rwS.z * vp01 + rwS.w * vp11);
+                    }
+                }
+                inS0 = false;
+            }
+        }
+
+        if (inS0 && !isSky) {
+            BilinearTaps btS = computeBilinearTaps(coordS0, prevDims0);
+            vec4 g00 = imageLoad(uPrevGeomL0, btS.i00);
+            vec4 g10 = imageLoad(uPrevGeomL0, btS.i10);
+            vec4 g01 = imageLoad(uPrevGeomL0, btS.i01);
+            vec4 g11 = imageLoad(uPrevGeomL0, btS.i11);
+            vec4 rwS = evalValidatedSpecWeightsV5T(btS, g00, g10, g01, g11, viewNormal, expPrevZ0, graz0, roughness, isDiel, validVirt0);
+            if (validVirt0 > 0.5) {
+                vec3 vp00 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btS.i00).r);
+                vec3 vp10 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btS.i10).r);
+                vec3 vp01 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btS.i01).r);
+                vec3 vp11 = unpackRgb9e5Safe(imageLoad(uPrevSpecL0, btS.i11).r);
+                wS0Virt   = clampFp16Rgb(rwS.x * vp00 + rwS.y * vp10 + rwS.z * vp01 + rwS.w * vp11);
+            }
+        }
+
+        float betaVirt  = validVirt0 * clamp(d2x.w, 0.0, 1.0);
+        float effValidS = mix(validSurf0, validVirt0, betaVirt);
+        float gD        = validSurf0 * 0.985 * zeroCenteredGate(1.5 * gam.x);
+        float gS        = effValidS  * 0.980 * zeroCenteredGate(1.5 * gam.y);
+        vec3  wSMix     = mix(wS0Surf, wS0Virt, betaVirt);
+
+        vec3  cD  = isSky ? fdD : clampFp16Rgb(mix(fdD, wD0,   gD));
+        vec3  cS  = isSky ? fdS : clampFp16Rgb(mix(fdS, wSMix, gS));
+        vec3  e0D = 3.0 * d2x.xyz;
+        vec3  e0S = 3.0 * d2y.xyz;
+
+        if (inImg0) {
+            imageStore(uCurrDiffL0, pRaw, uvec4(packRGB9E5(cD), 0u, 0u, 0u));
+            imageStore(uCurrSpecL0, pRaw, uvec4(packRGB9E5(cS), 0u, 0u, 0u));
+        }
+
+        storeTilePy(t, cD, cS, e0D, e0S);
+        barrier();
+
+        if ((lx & 1u) != 0u || (ly & 1u) != 0u) {
+            return;
+        }
+        int qx = (wgX >> 1) + int(lx >> 1u);
+        int qy = (wgY >> 1) + int(ly >> 1u);
+        if (qx >= W1 || qy >= H1) {
+            return;
+        }
+
+        uint t00 = ly * 16u + lx;
+        vec3 d0, d1, d2, d3, s0, s1, s2, s3, ed0, ed1, ed2, ed3, es0, es1, es2, es3;
+        loadTilePy(t00,        d0, s0, ed0, es0);
+        loadTilePy(t00 + 1u,   d1, s1, ed1, es1);
+        loadTilePy(t00 + 16u,  d2, s2, ed2, es2);
+        loadTilePy(t00 + 17u,  d3, s3, ed3, es3);
+
+        storePyPixel(
+            uint(qy * W1 + qx), true,
+            0.25 * (d0 + d1 + d2 + d3),
+            0.25 * (s0 + s1 + s2 + s3),
+            0.25 * (ed0 + ed1 + ed2 + ed3),
+            0.25 * (es0 + es1 + es2 + es3)
+        );
+
+        vec4 gruSt   = imageLoad(uL1GruState, ivec2(qx, qy));
+        vec2 wHid1   = gruSt.xy;
+        float vSurf1 = gruSt.z;
+        bool isSky1  = (gruSt.w > 0.5);
+
+        uint qL1 = uint(qy * W1 + qx);
+        vec2 uh = clamp(vec2(
+            unpackSnorm4x8(g_khead.k2[qL1 * 4u + 0u].y).w,
+            unpackSnorm4x8(g_khead.k2[qL1 * 4u + 1u].y).w
+        ), vec2(0.0), vec2(1.0));
+        vec2 ch = 4.0 * vec2(
+            unpackSnorm4x8(g_khead.k2[qL1 * 4u + 2u].y).w,
+            unpackSnorm4x8(g_khead.k2[qL1 * 4u + 3u].y).w
+        );
+        vec2 hNext = isSky1 ? vec2(0.0) : clamp(vSurf1 * (vec2(1.0) - uh) * wHid1 + uh * ch, vec2(-4.0), vec2(4.0));
+        // Match static_int8_ste(h_next, max_abs=4.0) (turbo.py:1034)
+        vec4 hQ    = quantizeStaticInt8Vec4(vec4(hNext, 0.0, 0.0), UPWAYS_V5T_INT8_MAX_HIDDEN);
+        imageStore(uCurrHiddenL1, ivec2(qx, qy), vec4(hQ.xy, 0.0, 0.0));
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 1: Softmax 2x2 Quad Pooling (L1->L2 or L2->L3)
+    // pc.off0 = uvec2 offset within khead pixel of ch[12..15] (3u) or ch[28..31] (7u)
+    // pc.off1 = khead uvec2 stride per pixel (4u for kh2, 8u for kh3)
+    // -------------------------------------------------------------------------
+    if (SPEC_MODE == 1u) {
+        if (gx >= W || gy >= H) {
+            return;
+        }
+        int Wf = int(pc.inW);
+        int Hf = int(pc.inH);
+        int x0 = min(gx * 2,     Wf - 1);
+        int x1 = min(gx * 2 + 1, Wf - 1);
+        int y0 = min(gy * 2,     Hf - 1);
+        int y1 = min(gy * 2 + 1, Hf - 1);
+
+        uint kBase = uint(gy * W + gx) * pc.off1 + pc.off0;
+        vec4 kv = unpackHalf4(g_khead.k2[kBase]);
+        float mL = 0.25 * (kv.x + kv.y + kv.z + kv.w);
+        vec4 w = exp(clamp(3.0 * (kv - vec4(mL)), vec4(-16.0), vec4(16.0)));
+        w /= max(dot(w, vec4(1.0)), 1e-8);
+
+        vec3 d0, d1, d2, d3, s0, s1, s2, s3, ed0, ed1, ed2, ed3, es0, es1, es2, es3;
+        loadPyPixel(uint(y0 * Wf + x0), false, d0, s0, ed0, es0);
+        loadPyPixel(uint(y0 * Wf + x1), false, d1, s1, ed1, es1);
+        loadPyPixel(uint(y1 * Wf + x0), false, d2, s2, ed2, es2);
+        loadPyPixel(uint(y1 * Wf + x1), false, d3, s3, ed3, es3);
+
+        storePyPixel(
+            uint(gy * W + gx), false,
+            w.x * d0  + w.y * d1  + w.z * d2  + w.w * d3,
+            w.x * s0  + w.y * s1  + w.z * s2  + w.w * s3,
+            w.x * ed0 + w.y * ed1 + w.z * ed2 + w.w * ed3,
+            w.x * es0 + w.y * es1 + w.z * es2 + w.w * es3
+        );
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 2: Top-Down L3 13-Tap Affinity Reconstruction (3x3 + 4 cardinal d=3)
+    // -------------------------------------------------------------------------
+    if (SPEC_MODE == 2u) {
+        int  wgX   = int(gl_WorkGroupID.x * 16u);
+        int  wgY   = int(gl_WorkGroupID.y * 8u);
+        uint apW   = 22u;
+        uint apH   = 14u;
+        uint numAp = 308u;
+        for (uint pass = 0u; pass < 3u; ++pass) {
+            uint ap = pass * 128u + t;
+            if (ap < numAp) {
+                uint ay = ap / apW;
+                uint ax = ap - ay * apW;
+                ivec2 gp = clamp(ivec2(wgX + int(ax) - 3, wgY + int(ay) - 3), ivec2(0), ivec2(W - 1, H - 1));
+                vec3 d, s, ed, es;
+                loadPyPixel(uint(gp.y * W + gp.x), false, d, s, ed, es);
+                storeTilePy(ap, d, s, ed, es);
+            }
+        }
+        barrier();
+
+        if (gx >= W || gy >= H) {
+            return;
+        }
+
+        uint kBase = uint(gy * W + gx) * 8u;
+        vec4 kv0 = unpackHalf4(g_khead.k2[kBase + 0u]);
+        vec4 kv1 = unpackHalf4(g_khead.k2[kBase + 1u]);
+        vec4 kv2 = unpackHalf4(g_khead.k2[kBase + 2u]);
+        vec4 kv3 = unpackHalf4(g_khead.k2[kBase + 3u]);
+        vec4 kv4 = unpackHalf4(g_khead.k2[kBase + 4u]);
+        vec4 kv5 = unpackHalf4(g_khead.k2[kBase + 5u]);
+        vec4 kv6 = unpackHalf4(g_khead.k2[kBase + 6u]);
+
+        float pD[13], pS[13];
+        pD[0]=kv0.x; pD[1]=kv0.y; pD[2]=kv0.z;  pD[3]=kv0.w;
+        pD[4]=kv1.x; pD[5]=kv1.y; pD[6]=kv1.z;  pD[7]=kv1.w;
+        pD[8]=kv2.x; pD[9]=kv2.y; pD[10]=kv2.z; pD[11]=kv2.w; pD[12]=kv3.x;
+        float gd = zeroCenteredGate(kv3.y);
+
+        pS[0]=kv3.z; pS[1]=kv3.w; pS[2]=kv4.x;  pS[3]=kv4.y;
+        pS[4]=kv4.z; pS[5]=kv4.w; pS[6]=kv5.x;  pS[7]=kv5.y;
+        pS[8]=kv5.z; pS[9]=kv5.w; pS[10]=kv6.x; pS[11]=kv6.y; pS[12]=kv6.z;
+        float gs = zeroCenteredGate(kv6.w);
+
+        uint cAp = (ly + 3u) * apW + (lx + 3u);
+        vec3 cD, cS, cED, cES;
+        loadTilePy(cAp, cD, cS, cED, cES);
+
+        vec3  dTaps[13], sTaps[13];
+        float lD[13], lS[13];
+        uint  tap = 0u;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                uint nAp = uint(int(cAp) + dy * int(apW) + dx);
+                vec3 nD, nS, nED, nES;
+                loadTilePy(nAp, nD, nS, nED, nES);
+                dTaps[tap] = nD;
+                sTaps[tap] = nS;
+                vec3 dd = nED - cED;
+                vec3 ds = nES - cES;
+                lD[tap] = 3.5 * pD[tap] - 2.0 * dot(dd, dd);
+                lS[tap] = 3.5 * pS[tap] - 2.0 * dot(ds, ds);
+                ++tap;
+            }
+        }
+        int ddx[4] = int[4](-3, 3, 0, 0);
+        int ddy[4] = int[4](0, 0, -3, 3);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint nAp = uint(int(cAp) + ddy[k] * int(apW) + ddx[k]);
+            vec3 nD, nS, nED, nES;
+            loadTilePy(nAp, nD, nS, nED, nES);
+            dTaps[9u + k] = nD;
+            sTaps[9u + k] = nS;
+            vec3 dd = nED - cED;
+            vec3 ds = nES - cES;
+            lD[9u + k] = 3.5 * pD[9u + k] - 2.0 * dot(dd, dd);
+            lS[9u + k] = 3.5 * pS[9u + k] - 2.0 * dot(ds, ds);
+        }
+
+        vec3 wD, wS;
+        softmax13AndAccum(lD, dTaps, wD);
+        softmax13AndAccum(lS, sTaps, wS);
+        vec3 recD3 = clampFp16Rgb(mix(cD, wD, gd));
+        vec3 recS3 = clampFp16Rgb(mix(cS, wS, gs));
+        storePyPixel(uint(gy * W + gx), false, recD3, recS3, cED, cES);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 3: Top-Down L2 5-Tap Cardinal Affinity + Bilinear L3 Blend
+    // -------------------------------------------------------------------------
+    if (SPEC_MODE == 3u) {
+        int  wgX   = int(gl_WorkGroupID.x * 16u);
+        int  wgY   = int(gl_WorkGroupID.y * 8u);
+        uint apW   = 18u;
+        uint numAp = 180u;
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint ap = pass * 128u + t;
+            if (ap < numAp) {
+                uint ay = ap / apW;
+                uint ax = ap - ay * apW;
+                ivec2 gp = clamp(ivec2(wgX + int(ax) - 1, wgY + int(ay) - 1), ivec2(0), ivec2(W - 1, H - 1));
+                vec3 d, s, ed, es;
+                loadPyPixel(uint(gp.y * W + gp.x), false, d, s, ed, es);
+                storeTilePy(ap, d, s, ed, es);
+            }
+        }
+        barrier();
+
+        if (gx >= W || gy >= H) {
+            return;
+        }
+
+        uint kBase = uint(gy * W + gx) * 4u;
+        vec4 kv0 = unpackHalf4(g_khead.k2[kBase + 0u]); // k_d[0..3]
+        vec4 kv1 = unpackHalf4(g_khead.k2[kBase + 1u]); // k_d[4], g_d, k_s[0..1]
+        vec4 kv2 = unpackHalf4(g_khead.k2[kBase + 2u]); // k_s[2..4], g_s
+
+        float pD[5] = float[5](kv0.x, kv0.y, kv0.z, kv0.w, kv1.x);
+        float gd    = zeroCenteredGate(kv1.y);
+        float pS[5] = float[5](kv1.z, kv1.w, kv2.x, kv2.y, kv2.z);
+        float gs    = zeroCenteredGate(kv2.w);
+
+        uint cAp = (ly + 1u) * apW + (lx + 1u);
+        vec3 cD, cS, cED, cES;
+        loadTilePy(cAp, cD, cS, cED, cES);
+
+        int cOffs[5] = int[5](0, -1, 1, -18, 18);
+        vec3  dTaps[5], sTaps[5];
+        float lD[5], lS[5];
+        for (uint k = 0u; k < 5u; ++k) {
+            vec3 nD, nS, nED, nES;
+            loadTilePy(uint(int(cAp) + cOffs[k]), nD, nS, nED, nES);
+            dTaps[k] = nD;
+            sTaps[k] = nS;
+            vec3 dd = nED - cED;
+            vec3 ds = nES - cES;
+            lD[k] = 3.5 * pD[k] - 2.0 * dot(dd, dd);
+            lS[k] = 3.5 * pS[k] - 2.0 * dot(ds, ds);
+        }
+
+        vec3 recD2, recS2;
+        softmax5AndAccum(lD, dTaps, recD2);
+        softmax5AndAccum(lS, sTaps, recS2);
+
+        int Wc = int(pc.inW);
+        int Hc = int(pc.inH);
+        vec2 coord = (vec2(float(gx), float(gy)) + vec2(0.5)) * (vec2(float(Wc), float(Hc)) / vec2(float(W), float(H))) - vec2(0.5);
+        BilinearTaps bt = computeBilinearTaps(coord, ivec2(Wc, Hc));
+        vec3 pD0, pD1, pD2, pD3, pS0, pS1, pS2, pS3;
+        loadPyRadOnly(uint(bt.i00.y * Wc + bt.i00.x), true, pD0, pS0);
+        loadPyRadOnly(uint(bt.i10.y * Wc + bt.i10.x), true, pD1, pS1);
+        loadPyRadOnly(uint(bt.i01.y * Wc + bt.i01.x), true, pD2, pS2);
+        loadPyRadOnly(uint(bt.i11.y * Wc + bt.i11.x), true, pD3, pS3);
+        vec3 uD3 = bt.w.x * pD0 + bt.w.y * pD1 + bt.w.z * pD2 + bt.w.w * pD3;
+        vec3 uS3 = bt.w.x * pS0 + bt.w.y * pS1 + bt.w.z * pS2 + bt.w.w * pS3;
+
+        vec3 coarseD = clampFp16Rgb(mix(recD2, uD3, gd));
+        vec3 coarseS = clampFp16Rgb(mix(recS2, uS3, gs));
+        storePyPixel(uint(gy * W + gx), false, coarseD, coarseS, cED, cES);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 4: L0 5-Tap Cardinal Bilateral Tail + Remod + L1 Clean Pool + SrAuxL1
+    // -------------------------------------------------------------------------
+    int  wgX    = int(gl_WorkGroupID.x * 16u);
+    int  wgY    = int(gl_WorkGroupID.y * 8u);
+    int  W1     = int(pc.inW);
+    int  H1     = int(pc.inH);
+    int  W2     = (W1 + 1) >> 1;
+    int  H2     = (H1 + 1) >> 1;
+    vec2 scale2 = vec2(float(W2), float(H2)) / vec2(float(W), float(H));
+    int  xMin2  = int(floor((float(wgX) + 0.5) * scale2.x - 0.5));
+    int  yMin2  = int(floor((float(wgY) + 0.5) * scale2.y - 0.5));
+
+    uint apW    = 18u;
+    uint numAp  = 180u;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint ap = pass * 128u + t;
+        if (ap < numAp) {
+            uint ay = ap / apW;
+            uint ax = ap - ay * apW;
+            ivec2 gp = clamp(ivec2(wgX + int(ax) - 1, wgY + int(ay) - 1), ivec2(0), ivec2(W - 1, H - 1));
+            vec3 d = unpackRgb9e5Safe(imageLoad(uCurrDiffL0, gp).r);
+            vec3 s = unpackRgb9e5Safe(imageLoad(uCurrSpecL0, gp).r);
+            uint gpCorner = uint(((gp.y & 1) << 1) | (gp.x & 1));
+            uint gpL1Px   = uint((gp.y >> 1) * W1 + (gp.x >> 1));
+            uvec2 gDk2    = g_khead.k2[gpL1Px * 4u + gpCorner];
+            vec3 ed       = 3.0 * unpackSnorm4x8(gDk2.x).xyz;
+            vec3 es       = 3.0 * unpackSnorm4x8(gDk2.y).xyz;
+            storeTilePy(ap, d, s, ed, es);
+        }
+    }
+    if (t < 35u) {
+        uint ty = t / 7u;
+        uint tx = t - ty * 7u;
+        int  cx = clamp(xMin2 + int(tx), 0, W2 - 1);
+        int  cy = clamp(yMin2 + int(ty), 0, H2 - 1);
+        uint cB = uint(cy * W2 + cx) * 3u;
+        uvec2 v0 = g_in1.v2[cB + 0u];
+        uint  w2 = g_in1.v2[cB + 1u].x;
+        uint sb = 1080u + t * 3u;
+        s_tile[sb + 0u] = v0.x;
+        s_tile[sb + 1u] = v0.y;
+        s_tile[sb + 2u] = w2;
+    }
+    barrier();
+
+    ivec2 pRaw = ivec2(wgX + int(lx), wgY + int(ly));
+    ivec2 pCl  = clamp(pRaw, ivec2(0), ivec2(W - 1, H - 1));
+    bool  inImg = (pRaw.x < W && pRaw.y < H);
+
+    uint cAp = (ly + 1u) * apW + (lx + 1u);
+    vec3 cD, cS, cED, cES;
+    loadTilePy(cAp, cD, cS, cED, cES);
+
+    uint  corner   = uint(((pCl.y & 1) << 1) | (pCl.x & 1));
+    uint  l1Px     = uint((pCl.y >> 1) * W1 + (pCl.x >> 1));
+    uint  n1       = uint(W1 * H1);
+    uvec2 gtB      = g_khead.k2[n1 * 6u + l1Px * 2u + (corner >> 1u)];
+    vec2  gates0   = unpackHalf2x16(((corner & 1u) == 0u) ? gtB.x : gtB.y); // gate_d0, gate_s0
+    uvec2 dk1      = g_khead.k2[n1 * 8u + l1Px * 4u + corner];
+    vec2  pDS      = unpackHalf2x16(dk1.x); // p_d, p_s
+    vec2  pC       = unpackHalf2x16(dk1.y); // p_cd, p_cs
+
+    float pD = 3.5 * pDS.x;
+    float pS = 3.5 * pDS.y;
+    vec3  accD  = cD;
+    vec3  accS  = cS;
+    float sumWd = 1.0;
+    float sumWs = 1.0;
+
+    int nbOffs[4] = int[4](-1, 1, -18, 18);
+    for (uint k = 0u; k < 4u; ++k) {
+        vec3 nD, nS, nED, nES;
+        loadTilePy(uint(int(cAp) + nbOffs[k]), nD, nS, nED, nES);
+        vec3 dd = nED - cED;
+        vec3 ds = nES - cES;
+        float dd2 = dot(dd, dd);
+        float ds2 = dot(ds, ds);
+        float wd  = exp2(clamp(pD - 2.88539 * dd2, -16.0, 8.0));
+        float ws  = exp2(clamp(pS - 2.88539 * ds2, -16.0, 8.0));
+        accD  += wd * nD;
+        accS  += ws * nS;
+        sumWd += wd;
+        sumWs += ws;
+    }
+
+    vec2 uCoord = (vec2(float(pCl.x), float(pCl.y)) + vec2(0.5)) * scale2 - vec2(0.5);
+    vec2 uF     = floor(uCoord);
+    vec2 uFrac  = clamp(uCoord - uF, vec2(0.0), vec2(1.0));
+    vec4 uW     = vec4(
+        (1.0 - uFrac.x) * (1.0 - uFrac.y),
+        uFrac.x * (1.0 - uFrac.y),
+        (1.0 - uFrac.x) * uFrac.y,
+        uFrac.x * uFrac.y
+    );
+    int tx0 = clamp(int(uF.x) - xMin2, 0, 6);
+    int tx1 = clamp(tx0 + 1, 0, 6);
+    int ty0 = clamp(int(uF.y) - yMin2, 0, 4);
+    int ty1 = clamp(ty0 + 1, 0, 4);
+
+    vec3 cD0, cD1, cD2, cD3, cS0, cS1, cS2, cS3;
+    {
+        uint sb = 1080u + uint(ty0 * 7 + tx0) * 3u;
+        vec2 h0 = unpackHalf2x16(s_tile[sb + 0u]), h1 = unpackHalf2x16(s_tile[sb + 1u]), h2 = unpackHalf2x16(s_tile[sb + 2u]);
+        cD0 = vec3(h0, h1.x); cS0 = vec3(h1.y, h2);
+        sb = 1080u + uint(ty0 * 7 + tx1) * 3u;
+        h0 = unpackHalf2x16(s_tile[sb + 0u]); h1 = unpackHalf2x16(s_tile[sb + 1u]); h2 = unpackHalf2x16(s_tile[sb + 2u]);
+        cD1 = vec3(h0, h1.x); cS1 = vec3(h1.y, h2);
+        sb = 1080u + uint(ty1 * 7 + tx0) * 3u;
+        h0 = unpackHalf2x16(s_tile[sb + 0u]); h1 = unpackHalf2x16(s_tile[sb + 1u]); h2 = unpackHalf2x16(s_tile[sb + 2u]);
+        cD2 = vec3(h0, h1.x); cS2 = vec3(h1.y, h2);
+        sb = 1080u + uint(ty1 * 7 + tx1) * 3u;
+        h0 = unpackHalf2x16(s_tile[sb + 0u]); h1 = unpackHalf2x16(s_tile[sb + 1u]); h2 = unpackHalf2x16(s_tile[sb + 2u]);
+        cD3 = vec3(h0, h1.x); cS3 = vec3(h1.y, h2);
+    }
+    vec3 coarseD = uW.x * cD0 + uW.y * cD1 + uW.z * cD2 + uW.w * cD3;
+    vec3 coarseS = uW.x * cS0 + uW.y * cS1 + uW.z * cS2 + uW.w * cS3;
+
+    float wCd = exp2(clamp(3.5 * pC.x, -8.0, 4.0));
+    float wCs = exp2(clamp(3.5 * pC.y, -8.0, 4.0));
+    vec3  wFiltD = (accD + wCd * coarseD) / max(sumWd + wCd, 1e-6);
+    vec3  wFiltS = (accS + wCs * coarseS) / max(sumWs + wCs, 1e-6);
+
+    uvec4 pg      = imageLoad(uMlPrimaryGuide, pCl);
+    vec3  viewNormal, aDiff, aSpec;
+    float linDepth, reactiveMask, roughness, matClass;
+    bool  transBit;
+    unpackCompactPrimary(pg, viewNormal, linDepth, reactiveMask, aDiff, roughness, aSpec, matClass, transBit);
+    bool  isSky    = isSkyOrEmissiveOnly(linDepth, matClass, aDiff, aSpec);
+    bool  isDiel   = (!isSky) && (transBit || (matClass > 0.55 && matClass < 0.79));
+    vec3  aDiffEff = (isSky || isDiel) ? vec3(0.0) : aDiff;
+    vec3  aSpecEff = (isSky || isDiel) ? vec3(1.0) : aSpec;
+    vec3  skipEff  = (isSky || isDiel) ? vec3(0.0) : unpackCompactSkip(imageLoad(uMlSkipCompact, pCl).r);
+
+    vec3 eDiffClean = isSky ? cD : clampFp16Rgb(mix(cD, wFiltD, zeroCenteredGate(gates0.x)));
+    vec3 eSpecClean = isSky ? cS : clampFp16Rgb(mix(cS, wFiltS, zeroCenteredGate(gates0.y)));
+    vec3 cleanRad   = isSky ? cS : clampFp16Rgb(aDiffEff * eDiffClean + aSpecEff * eSpecClean + skipEff);
+
+    bool superRes = (pc.flags & UPWAYS_V5T_FLAG_ENABLE_SUPERRES) != 0u;
+    if (inImg) {
+        if (superRes) {
+            imageStore(uCleanRadLr, pRaw, vec4(cleanRad, 1.0));
+        } else {
+            imageStore(uOutputColor, pRaw, vec4(cleanRad, 1.0));
+            if ((pc.flags & UPWAYS_V5T_FLAG_FUSED_BAND_PACK) != 0u
+                && uint(pRaw.y) >= pc.keepHrYStart
+                && uint(pRaw.y) < pc.keepHrYEnd) {
+                uint packIdx = (uint(pRaw.y) - pc.keepHrYStart) * uint(W) + uint(pRaw.x);
+                g_bandPackOut.rgb9e5[packIdx] = packRGB9E5(cleanRad);
+            }
+        }
+    }
+
+    barrier();
+    // Reuse s_tile[0..1023] (128 * 8 u32) for cooperative L1 clean history pooling + sr_aux_l1
+    uint qb = t * 8u;
+    s_tile[qb + 0u] = packHalf2x16(eDiffClean.xy);
+    s_tile[qb + 1u] = packHalf2x16(vec2(eDiffClean.z, eSpecClean.x));
+    s_tile[qb + 2u] = packHalf2x16(eSpecClean.yz);
+    if (superRes) {
+        s_tile[qb + 3u] = packHalf2x16(cleanRad.xy);
+        s_tile[qb + 4u] = packHalf2x16(vec2(cleanRad.z, roughness));
+        s_tile[qb + 5u] = packHalf2x16(vec2(linDepth, 0.0));
+    }
+    barrier();
+
+    if ((lx & 1u) != 0u || (ly & 1u) != 0u) {
+        return;
+    }
+    int qx = (wgX >> 1) + int(lx >> 1u);
+    int qy = (wgY >> 1) + int(ly >> 1u);
+    if (qx >= W1 || qy >= H1) {
+        return;
+    }
+
+    uint q00 = (ly * 16u + lx) * 8u;
+    uint q10 = q00 + 8u;
+    uint q01 = q00 + 128u;
+    uint q11 = q01 + 8u;
+
+    vec2 d00_0 = unpackHalf2x16(s_tile[q00+0u]), d00_1 = unpackHalf2x16(s_tile[q00+1u]), d00_2 = unpackHalf2x16(s_tile[q00+2u]);
+    vec2 d10_0 = unpackHalf2x16(s_tile[q10+0u]), d10_1 = unpackHalf2x16(s_tile[q10+1u]), d10_2 = unpackHalf2x16(s_tile[q10+2u]);
+    vec2 d01_0 = unpackHalf2x16(s_tile[q01+0u]), d01_1 = unpackHalf2x16(s_tile[q01+1u]), d01_2 = unpackHalf2x16(s_tile[q01+2u]);
+    vec2 d11_0 = unpackHalf2x16(s_tile[q11+0u]), d11_1 = unpackHalf2x16(s_tile[q11+1u]), d11_2 = unpackHalf2x16(s_tile[q11+2u]);
+
+    vec3 diffL1 = clampFp16Rgb(0.25 * (vec3(d00_0, d00_1.x) + vec3(d10_0, d10_1.x) + vec3(d01_0, d01_1.x) + vec3(d11_0, d11_1.x)));
+    vec3 specL1 = clampFp16Rgb(0.25 * (vec3(d00_1.y, d00_2) + vec3(d10_1.y, d10_2) + vec3(d01_1.y, d01_2) + vec3(d11_1.y, d11_2)));
+    imageStore(uCurrDiffL1, ivec2(qx, qy), uvec4(packRGB9E5(diffL1), 0u, 0u, 0u));
+    imageStore(uCurrSpecL1, ivec2(qx, qy), uvec4(packRGB9E5(specL1), 0u, 0u, 0u));
+
+    if (superRes) {
+        vec2 c00_3 = unpackHalf2x16(s_tile[q00+3u]), c00_4 = unpackHalf2x16(s_tile[q00+4u]), c00_5 = unpackHalf2x16(s_tile[q00+5u]);
+        vec2 c10_3 = unpackHalf2x16(s_tile[q10+3u]), c10_4 = unpackHalf2x16(s_tile[q10+4u]), c10_5 = unpackHalf2x16(s_tile[q10+5u]);
+        vec2 c01_3 = unpackHalf2x16(s_tile[q01+3u]), c01_4 = unpackHalf2x16(s_tile[q01+4u]), c01_5 = unpackHalf2x16(s_tile[q01+5u]);
+        vec2 c11_3 = unpackHalf2x16(s_tile[q11+3u]), c11_4 = unpackHalf2x16(s_tile[q11+4u]), c11_5 = unpackHalf2x16(s_tile[q11+5u]);
+
+        vec3 l00 = safeLog1p(vec3(c00_3, c00_4.x));
+        vec3 l10 = safeLog1p(vec3(c10_3, c10_4.x));
+        vec3 l01 = safeLog1p(vec3(c01_3, c01_4.x));
+        vec3 l11 = safeLog1p(vec3(c11_3, c11_4.x));
+
+        float avgR = (0.25 * (c00_4.y + c10_4.y + c01_4.y + c11_4.y) - 0.5) * 4.0;
+        float avgZ = safeLog1pF(0.25 * (c00_5.x + c10_5.x + c01_5.x + c11_5.x));
+        float jxf  = (clamp(pc.jitterX, -1.0, 1.0) + 0.5) * 2.0;
+        float jyf  = (clamp(pc.jitterY, -1.0, 1.0) + 0.5) * 2.0;
+
+        vec4 ax0 = vec4(l00, l10.x);
+        vec4 ax1 = vec4(l10.yz, l01.xy);
+        vec4 ax2 = vec4(l01.z, l11);
+        vec4 ax3 = vec4(avgR, avgZ, jxf, jyf);
+
+        float m = max(
+            max(dynInt8AbsMax4(ax0), dynInt8AbsMax4(ax1)),
+            max(max(dynInt8AbsMax4(ax2), dynInt8AbsMax4(ax3)), UPWAYS_V5T_INT8_DYN_FLOOR)
+        );
+        vec4 invS = vec4(127.0 / m);
+        vec4 scV  = vec4(m / 127.0);
+        uint auxB = uint(qy * W1 + qx) * 4u;
+        g_out1.v2[auxB + 0u] = packHalf4(unpackInt8Vec4Scale(packInt8Vec4Inv(ax0, invS), scV));
+        g_out1.v2[auxB + 1u] = packHalf4(unpackInt8Vec4Scale(packInt8Vec4Inv(ax1, invS), scV));
+        g_out1.v2[auxB + 2u] = packHalf4(unpackInt8Vec4Scale(packInt8Vec4Inv(ax2, invS), scV));
+        g_out1.v2[auxB + 3u] = packHalf4(unpackInt8Vec4Scale(packInt8Vec4Inv(ax3, invS), scV));
+    }
+}

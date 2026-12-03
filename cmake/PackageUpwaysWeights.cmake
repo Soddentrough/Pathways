@@ -15,18 +15,22 @@ endif()
 
 set(UPWAYS_PRODUCTION_BIN "${UPWAYS_DIR}/data/models/upways_weights.bin")
 set(UPWAYS_PRODUCTION_INT8_BIN "${UPWAYS_DIR}/data/models/upways_weights_int8.bin")
+set(UPWAYS_V5T_INT8_BIN "${UPWAYS_DIR}/data/models/upways_v5t_weights_int8.bin")
 
 set(PATHWAYS_MODEL_DIR "${PATHWAYS_SOURCE_DIR}/data/models")
 set(PATHWAYS_MODEL_BIN "${PATHWAYS_MODEL_DIR}/upways_weights.bin")
 set(PATHWAYS_MODEL_INT8_BIN "${PATHWAYS_MODEL_DIR}/upways_weights_int8.bin")
 set(PATHWAYS_MODEL_V5_BIN "${PATHWAYS_MODEL_DIR}/upways_v5_weights.bin")
 set(PATHWAYS_MODEL_V5_INT8_BIN "${PATHWAYS_MODEL_DIR}/upways_v5_weights_int8.bin")
+set(PATHWAYS_MODEL_V5T_INT8_BIN "${PATHWAYS_MODEL_DIR}/upways_v5t_weights_int8.bin")
 set(PATHWAYS_WEIGHTS_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_weights.hpp")
 set(PATHWAYS_V5_WEIGHTS_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5_weights.hpp")
+set(PATHWAYS_V5T_WEIGHTS_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5t_weights.hpp")
 set(PATHWAYS_DEFAULT_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_default_weights.hpp")
 set(PATHWAYS_DEFAULT_INT8_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_default_int8_weights.hpp")
 set(PATHWAYS_V5_DEFAULT_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5_default_weights.hpp")
 set(PATHWAYS_V5_DEFAULT_INT8_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5_default_int8_weights.hpp")
+set(PATHWAYS_V5T_DEFAULT_INT8_HPP "${PATHWAYS_SOURCE_DIR}/src/rt/upways_v5t_default_int8_weights.hpp")
 
 set(EXPECTED_WEIGHT_BYTES 0)
 if(EXISTS "${PATHWAYS_WEIGHTS_HPP}")
@@ -41,6 +45,14 @@ if(EXISTS "${PATHWAYS_V5_WEIGHTS_HPP}")
     file(READ "${PATHWAYS_V5_WEIGHTS_HPP}" V5_WEIGHTS_HPP_CONTENT)
     if(V5_WEIGHTS_HPP_CONTENT MATCHES "TOTAL_WEIGHT_BYTES = ([0-9]+)u")
         set(EXPECTED_V5_WEIGHT_BYTES "${CMAKE_MATCH_1}")
+    endif()
+endif()
+
+set(EXPECTED_V5T_WEIGHT_BYTES 66912)
+if(EXISTS "${PATHWAYS_V5T_WEIGHTS_HPP}")
+    file(READ "${PATHWAYS_V5T_WEIGHTS_HPP}" V5T_WEIGHTS_HPP_CONTENT)
+    if(V5T_WEIGHTS_HPP_CONTENT MATCHES "TOTAL_WEIGHT_BYTES = ([0-9]+)u")
+        set(EXPECTED_V5T_WEIGHT_BYTES "${CMAKE_MATCH_1}")
     endif()
 endif()
 
@@ -168,5 +180,16 @@ sync_upways_weight_pair(
     "EMBEDDED_INT8_WEIGHTS_SIZE"
     "DEFAULT_UPWAYS_V5_INT8_WEIGHTS"
     "data/models/upways_v5_weights_int8.bin"
+)
+
+sync_upways_weight_pair(
+    "${UPWAYS_V5T_INT8_BIN}"
+    "${PATHWAYS_MODEL_V5T_INT8_BIN}"
+    "${PATHWAYS_V5T_DEFAULT_INT8_HPP}"
+    "${EXPECTED_V5T_WEIGHT_BYTES}"
+    "upways_v5t"
+    "EMBEDDED_INT8_WEIGHTS_SIZE"
+    "DEFAULT_UPWAYS_V5T_INT8_WEIGHTS"
+    "data/models/upways_v5t_weights_int8.bin"
 )
 

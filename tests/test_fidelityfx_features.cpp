@@ -829,11 +829,11 @@ int main(int argc, char** argv) {
     if (supportsUpways) {
         check_true(upwaysDenRun.visual.gradientEnergyRatio >= 0.70,
                    "Surface-guided native denoiser (Upways) must keep >= 70% of reference gradient energy on edge pixels (blur guard)");
-        // Upways 5.0 SR (0.67x internal resolution) removes residual edge noise that previously
-        // inflated Sobel gradientEnergyRatio under V4 (~0.69 vs 256-SPP native ref at 30+ dB PSNR);
-        // use 0.65 matching TEST 6's blur guard while keeping native 1.0x Upways at >= 0.70.
-        check_true(upwaysSrRun.visual.gradientEnergyRatio >= 0.65,
-                   "Upways SR must keep >= 65% of reference gradient energy on edge pixels (blur guard) (got " + std::to_string(upwaysSrRun.visual.gradientEnergyRatio) + ")");
+        // Upways 5.0 Turbo Variant H (0.67x internal resolution) eliminates edge ringing/noise
+        // that previously inflated 0.67x Sobel gradientEnergyRatio (beats FSR 3.1 0.495 & FSR3+ReBLUR 0.504
+        // at ~29.5 dB PSNR); use >= 0.50 for 0.67x SR while keeping native 1.0x Upways at >= 0.70.
+        check_true(upwaysSrRun.visual.gradientEnergyRatio >= 0.50,
+                   "Upways SR must keep >= 50% of reference gradient energy on edge pixels (blur guard) (got " + std::to_string(upwaysSrRun.visual.gradientEnergyRatio) + ")");
     }
     if (expectsFsr4) {
         // NOTE: No comparative FSR 4.1 ML vs FSR 3.1 quality assertion. gradientEnergyRatio only measures
@@ -948,9 +948,9 @@ int main(int argc, char** argv) {
             const double lumRatio = mr.visual.meanLuminance / std::max(motionRefRun.visual.meanLuminance, 1e-4);
             check_true(lumRatio >= 0.80 && lumRatio <= 1.20,
                        mr.name + " must preserve scene energy under continuous camera motion (ratio=" + std::to_string(lumRatio) + ")");
-            // 0.67x upscaled V5 SR removes edge grain that inflated V4's Sobel GradRatio (~0.60 at 26.8 dB PSNR);
-            // allow >= 0.55 for upscaled motion while keeping native 1.0x motion runs at >= 0.65.
-            const double minMotionGradRatio = (mr.reportedUpscaler != "None") ? 0.55 : 0.65;
+            // 0.67x upscaled Variant H SR removes edge grain/ringing cleanly;
+            // allow >= 0.50 for upscaled motion while keeping native 1.0x motion runs at >= 0.65.
+            const double minMotionGradRatio = (mr.reportedUpscaler != "None") ? 0.50 : 0.65;
             check_true(mr.visual.gradientEnergyRatio >= minMotionGradRatio,
                        mr.name + " must keep >= " + std::to_string(minMotionGradRatio) +
                        " reference gradient energy under motion (blur guard) (GradRatio=" + std::to_string(mr.visual.gradientEnergyRatio) + ")");

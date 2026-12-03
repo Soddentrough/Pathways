@@ -1,0 +1,256 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : require
+#include "upways_v5t_common.glsl"
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+// Variant H Post-SR Upscaler WMMA Stages (all run at L1 W1 x H1):
+//   0 = SR_PW1        (concat u1[32 FP16] + sr_aux_l1[16 FP16] -> 48 -> sr_pw1 -> mid[32 FP16])
+//   1 = SR_DW_PW2_HEAD(sr_dw(mid) -> sr_pw2 + mid -> sr_head[64] -> 2x2 shuffle crop -> srField[16 FP16]@L0)
+layout(constant_id = 0) const uint SPEC_STAGE_ID = 0u;
+
+layout(set = 0, binding = 0) readonly  buffer Weight8Buf    { uint w8[]; }    g_w8;
+layout(set = 0, binding = 1) readonly  buffer WeightFp32Buf { vec4 w32v[]; }  g_w32;
+layout(set = 0, binding = 2) readonly  buffer InAct0Buf     { uvec2 act2[]; } g_in0;
+layout(set = 0, binding = 3) readonly  buffer InAct1Buf     { uvec2 act2[]; } g_in1;
+layout(set = 0, binding = 4) writeonly buffer OutAct0Buf    { uvec2 act2[]; } g_out0;
+
+// Max LDS: 1792*4 + 2304*4 = 16,384 B <= 16 KiB (8+ waves/SIMD)
+shared uint s_buf[1792];
+shared int  s_acc[2304];
+
+void runChunkedDw3x3_32(
+    uint dwWBase4,
+    uint dwBBase4,
+    int  W,
+    int  H,
+    int  wgX,
+    int  wgY,
+    uint lx,
+    uint ly,
+    uint t,
+    out uvec2 outHalf[8]
+) {
+    const uint cw4    = 8u;
+    const uint chunks = 2u; // 2 * 16 ch
+    const uint apW    = 18u;
+    const uint numAp  = 180u;
+
+    [[dont_unroll]] for (uint ch = 0u; ch < chunks; ++ch) {
+        uint cBase4 = ch * 4u;
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint ap = pass * 128u + t;
+            if (ap < numAp) {
+                uint ay = ap / apW;
+                uint ax = ap - ay * apW;
+                ivec2 gp = clamp(ivec2(wgX + int(ax) - 1, wgY + int(ay) - 1), ivec2(0), ivec2(W - 1, H - 1));
+                uint gIdx = uint(gp.y * W + gp.x) * cw4 + cBase4;
+                uint sb   = ap * 8u;
+                for (uint i = 0u; i < 4u; ++i) {
+                    uvec2 h = g_in0.act2[gIdx + i];
+                    s_buf[sb + i * 2u + 0u] = h.x;
+                    s_buf[sb + i * 2u + 1u] = h.y;
+                }
+            }
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint c4 = 0u; c4 < 4u; ++c4) {
+            vec4 acc = g_w32.w32v[dwBBase4 + cBase4 + c4];
+            for (int dy = -1; dy <= 1; ++dy) {
+                int ayp = int(ly) + 1 + dy;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int axp  = int(lx) + 1 + dx;
+                    uint apN = uint(ayp) * apW + uint(axp);
+                    uint sbN = apN * 8u + c4 * 2u;
+                    vec4 x   = unpackHalf4(uvec2(s_buf[sbN + 0u], s_buf[sbN + 1u]));
+                    uint tap = uint((dy + 1) * 3 + (dx + 1));
+                    acc     += x * g_w32.w32v[dwWBase4 + tap * cw4 + cBase4 + c4];
+                }
+            }
+            outHalf[cBase4 + c4] = packHalf4(upwaysLrelu4(acc));
+        }
+        barrier();
+    }
+}
+
+void evalSrPwTile(
+    uint inTiles,
+    uint wBaseU32,
+    uint ob,
+    uint sOff4,
+    uint bOff4,
+    float actScale,
+    out vec4 o0, out vec4 o1, out vec4 o2, out vec4 o3
+) {
+    uint sg      = gl_SubgroupID;
+    uint lane    = gl_SubgroupInvocationID;
+    uint aStride = inTiles * 4u;
+
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+    // Workaround for AMD LLPC 26.11.1 dropping OpConstantComposite zero-init on i32 WMMA accumulators.
+    int32_t zAcc = int32_t(pc.lrWidth == 0xFFFFFFFFu);
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+
+    uint r0 = (sg * 32u) * aStride;
+    uint r1 = (sg * 32u + 16u) * aStride;
+    for (uint ib = 0u; ib < inTiles; ++ib) {
+        coopMatLoad(matA0, s_buf, r0 + ib * 4u, aStride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA1, s_buf, r1 + ib * 4u, aStride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB,  g_w8.w8, wBaseU32 + (ob * inTiles + ib) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
+        acc1 = coopMatMulAdd(matA1, matB, acc1);
+    }
+
+    coopMatStore(acc0, s_acc, sg * 576u,        18u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc1, s_acc, sg * 576u + 288u, 18u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    uint baseAcc = sg * 576u + lane * 18u;
+    vec4 a0 = vec4(s_acc[baseAcc + 0u],  s_acc[baseAcc + 1u],  s_acc[baseAcc + 2u],  s_acc[baseAcc + 3u]);
+    vec4 a1 = vec4(s_acc[baseAcc + 4u],  s_acc[baseAcc + 5u],  s_acc[baseAcc + 6u],  s_acc[baseAcc + 7u]);
+    vec4 a2 = vec4(s_acc[baseAcc + 8u],  s_acc[baseAcc + 9u],  s_acc[baseAcc + 10u], s_acc[baseAcc + 11u]);
+    vec4 a3 = vec4(s_acc[baseAcc + 12u], s_acc[baseAcc + 13u], s_acc[baseAcc + 14u], s_acc[baseAcc + 15u]);
+
+    uint cb  = ob * 4u;
+    o0 = a0 * (g_w32.w32v[sOff4 + cb + 0u] * actScale) + g_w32.w32v[bOff4 + cb + 0u];
+    o1 = a1 * (g_w32.w32v[sOff4 + cb + 1u] * actScale) + g_w32.w32v[bOff4 + cb + 1u];
+    o2 = a2 * (g_w32.w32v[sOff4 + cb + 2u] * actScale) + g_w32.w32v[bOff4 + cb + 2u];
+    o3 = a3 * (g_w32.w32v[sOff4 + cb + 3u] * actScale) + g_w32.w32v[bOff4 + cb + 3u];
+    subgroupBarrier();
+}
+
+void main() {
+    uint t       = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    uint lx      = t & 15u;
+    uint ly      = t >> 4u;
+    int  wgX     = int(gl_WorkGroupID.x * 16u);
+    int  wgY     = int(gl_WorkGroupID.y * 8u);
+    int  gx      = wgX + int(lx);
+    int  gy      = wgY + int(ly);
+    int  W       = int(pc.outW);
+    int  H       = int(pc.outH);
+    bool inImg   = (gx < W && gy < H);
+    uint pxIdx   = inImg ? uint(gy * W + gx) : 0u;
+    bool zeroRes = (pc.flags & UPWAYS_V5T_FLAG_ZERO_RESIDUAL_MODE) != 0u;
+
+    if (SPEC_STAGE_ID == 0u) {
+        // SR_PW1: u1[32 FP16] + sr_aux_l1[16 FP16] -> mid[32 FP16]
+        uvec2 r[12];
+        float actScale = 1.0;
+        if (!inImg) {
+            for (uint i = 0u; i < 12u; ++i) {
+                s_buf[t * 12u + i] = 0u;
+            }
+        } else {
+            uint u1B  = pxIdx * 8u;
+            uint auxB = pxIdx * 4u;
+            float m = UPWAYS_V5T_INT8_DYN_FLOOR;
+            for (uint i = 0u; i < 8u; ++i) {
+                r[i] = g_in0.act2[u1B + i];
+                m = max(m, dynInt8AbsMax4(unpackHalf4(r[i])));
+            }
+            for (uint i = 0u; i < 4u; ++i) {
+                r[8u + i] = g_in1.act2[auxB + i];
+                m = max(m, dynInt8AbsMax4(unpackHalf4(r[8u + i])));
+            }
+            actScale = m * (1.0 / 127.0);
+            vec4 invS = vec4(127.0 / m);
+            for (uint i = 0u; i < 12u; ++i) {
+                s_buf[t * 12u + i] = packInt8Vec4Inv(unpackHalf4(r[i]), invS);
+            }
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint ob = 0u; ob < 2u; ++ob) {
+            vec4 o0, o1, o2, o3;
+            evalSrPwTile(3u, U32_WT_SR_PW1, ob, V4_ST_SR_PW1, V4_BT_OFFSET + V4_ST_SR_PW1, actScale, o0, o1, o2, o3);
+            if (inImg) {
+                uint outB = pxIdx * 8u + ob * 4u;
+                g_out0.act2[outB + 0u] = packHalf4(upwaysLrelu4(o0));
+                g_out0.act2[outB + 1u] = packHalf4(upwaysLrelu4(o1));
+                g_out0.act2[outB + 2u] = packHalf4(upwaysLrelu4(o2));
+                g_out0.act2[outB + 3u] = packHalf4(upwaysLrelu4(o3));
+            }
+        }
+        return;
+    }
+
+    // STAGE 1: SR_DW_PW2_HEAD (sr_dw(mid) -> sr_pw2 + mid -> sr_head[64] -> 2x2 shuffle crop -> srField)
+    uvec2 regs[8];
+    runChunkedDw3x3_32(V4_DWT_SR_W, V4_DWT_SR_B, W, H, wgX, wgY, lx, ly, t, regs);
+
+    float actScale = 1.0;
+    if (!inImg) {
+        for (uint i = 0u; i < 8u; ++i) {
+            s_buf[t * 8u + i] = 0u;
+        }
+    } else {
+        float m = UPWAYS_V5T_INT8_DYN_FLOOR;
+        for (uint i = 0u; i < 8u; ++i) {
+            m = max(m, dynInt8AbsMax4(unpackHalf4(regs[i])));
+        }
+        actScale = m * (1.0 / 127.0);
+        vec4 invS = vec4(127.0 / m);
+        for (uint i = 0u; i < 8u; ++i) {
+            s_buf[t * 8u + i] = packInt8Vec4Inv(unpackHalf4(regs[i]), invS);
+        }
+    }
+    barrier();
+
+    uint skipBase = pxIdx * 8u;
+    [[dont_unroll]] for (uint ob = 0u; ob < 2u; ++ob) {
+        vec4 o0, o1, o2, o3;
+        evalSrPwTile(2u, U32_WT_SR_PW2, ob, V4_ST_SR_PW2, V4_BT_OFFSET + V4_ST_SR_PW2, actScale, o0, o1, o2, o3);
+        if (inImg) {
+            uint cb = ob * 4u;
+            regs[cb + 0u] = packHalf4(upwaysLrelu4(o0 + unpackHalf4(g_in0.act2[skipBase + cb + 0u])));
+            regs[cb + 1u] = packHalf4(upwaysLrelu4(o1 + unpackHalf4(g_in0.act2[skipBase + cb + 1u])));
+            regs[cb + 2u] = packHalf4(upwaysLrelu4(o2 + unpackHalf4(g_in0.act2[skipBase + cb + 2u])));
+            regs[cb + 3u] = packHalf4(upwaysLrelu4(o3 + unpackHalf4(g_in0.act2[skipBase + cb + 3u])));
+        }
+    }
+    barrier();
+
+    if (!inImg) {
+        for (uint i = 0u; i < 8u; ++i) {
+            s_buf[t * 8u + i] = 0u;
+        }
+    } else {
+        float m = UPWAYS_V5T_INT8_DYN_FLOOR;
+        for (uint i = 0u; i < 8u; ++i) {
+            m = max(m, dynInt8AbsMax4(unpackHalf4(regs[i])));
+        }
+        actScale = m * (1.0 / 127.0);
+        vec4 invS = vec4(127.0 / m);
+        for (uint i = 0u; i < 8u; ++i) {
+            s_buf[t * 8u + i] = packInt8Vec4Inv(unpackHalf4(regs[i]), invS);
+        }
+    }
+    barrier();
+
+    int W0 = int(pc.lrWidth);
+    int H0 = int(pc.lrHeight);
+    [[dont_unroll]] for (uint ob = 0u; ob < 4u; ++ob) {
+        vec4 o0, o1, o2, o3;
+        evalSrPwTile(2u, U32_WT_SR_HEAD, ob, V4_ST_SR_HEAD, V4_BT_OFFSET + V4_ST_SR_HEAD, actScale, o0, o1, o2, o3);
+        if (inImg) {
+            int x0 = gx * 2 + int(ob & 1u);
+            int y0 = gy * 2 + int(ob >> 1u);
+            if (x0 < W0 && y0 < H0) {
+                uint dBase = uint(y0 * W0 + x0) * 4u;
+                g_out0.act2[dBase + 0u] = zeroRes ? uvec2(0u) : packHalf4(o0);
+                g_out0.act2[dBase + 1u] = zeroRes ? uvec2(0u) : packHalf4(o1);
+                g_out0.act2[dBase + 2u] = zeroRes ? uvec2(0u) : packHalf4(o2);
+                g_out0.act2[dBase + 3u] = zeroRes ? uvec2(0u) : packHalf4(o3);
+            }
+        }
+    }
+}

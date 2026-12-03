@@ -4,9 +4,8 @@
 #include "rt/upways_weights.hpp"
 #include "rt/upways_default_weights.hpp"
 #include "rt/upways_default_int8_weights.hpp"
-#include "rt/upways_v5_weights.hpp"
-#include "rt/upways_v5_default_weights.hpp"
-#include "rt/upways_v5_default_int8_weights.hpp"
+#include "rt/upways_v5t_weights.hpp"
+#include "rt/upways_v5t_default_int8_weights.hpp"
 #include "core/Config.hpp"
 #include "vulkan/Buffer.hpp"
 #include "vulkan/Image.hpp"
@@ -442,17 +441,15 @@ int runV5ParityCli(int argc, char** argv) {
     const std::string inBinPath = argv[9];
     const std::string outBinPath = argv[10];
 
-    const UpwaysComputePrecision prec = (precStr == "int8")
-        ? UpwaysComputePrecision::Int8
-        : UpwaysComputePrecision::Fp8;
-    const std::string ext = (prec == UpwaysComputePrecision::Int8) ? ".int8.comp.spv" : ".comp.spv";
-    const auto prepSpv = loadSpv("upways_v5_prep" + ext);
-    const auto unetSpv = loadSpv("upways_v5_unet_wmma" + ext);
-    const auto affSpv  = loadSpv("upways_v5_affinity" + ext);
-    const auto upSpv   = loadSpv("upways_v5_upscaler_wmma" + ext);
-    const auto resSpv  = loadSpv("upways_v5_resolve" + ext);
+    const UpwaysComputePrecision prec = UpwaysComputePrecision::Int8;
+    const std::string ext = ".int8.comp.spv";
+    const auto prepSpv = loadSpv("upways_v5t_prep" + ext);
+    const auto unetSpv = loadSpv("upways_v5t_unet_wmma" + ext);
+    const auto affSpv  = loadSpv("upways_v5t_affinity" + ext);
+    const auto upSpv   = loadSpv("upways_v5t_upscaler_wmma" + ext);
+    const auto resSpv  = loadSpv("upways_v5t_resolve" + ext);
     if (prepSpv.empty() || unetSpv.empty() || affSpv.empty() || upSpv.empty() || resSpv.empty()) {
-        std::cerr << "Missing Upways 5.0 SPIR-Vs for precision " << precStr << "\n";
+        std::cerr << "Missing Upways 5.0 Turbo SPIR-Vs for precision " << precStr << "\n";
         return 2;
     }
 
@@ -849,15 +846,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 9. Upways 5.0 Pure-ML Metadata, CLI, Version Resolution & 10 SPIR-Vs
-    std::cout << "[TEST 9] Upways 5.0 Metadata, CLI, resolveVersion & 10 SPIR-Vs..." << std::endl;
-    check_true(upways_v5::FP8_WEIGHT_BYTES == 150016u, "upways_v5::FP8_WEIGHT_BYTES == 150016");
-    check_true(upways_v5::INT8_WEIGHT_BYTES == 150016u, "upways_v5::INT8_WEIGHT_BYTES == 150016");
-    check_true(upways_v5::FP32_WEIGHT_BYTES == 40192u, "upways_v5::FP32_WEIGHT_BYTES == 40192");
-    check_true(upways_v5::TOTAL_WEIGHT_BYTES == 190208u, "upways_v5::TOTAL_WEIGHT_BYTES == 190208");
-    check_true(upways_v5::ACTIVE_PARAMETER_COUNT == 158400u, "upways_v5::ACTIVE_PARAMETER_COUNT == 158400");
-    check_true(sizeof(upways_v5::DEFAULT_UPWAYS_V5_WEIGHTS) == 190208u, "sizeof(DEFAULT_UPWAYS_V5_WEIGHTS) == 190208");
-    check_true(sizeof(upways_v5::DEFAULT_UPWAYS_V5_INT8_WEIGHTS) == 190208u, "sizeof(DEFAULT_UPWAYS_V5_INT8_WEIGHTS) == 190208");
+    // 9. Upways 5.0 Turbo Variant H Metadata, CLI, Version Resolution & 5 INT8 SPIR-Vs
+    std::cout << "[TEST 9] Upways 5.0 Turbo Variant H Metadata, CLI, resolveVersion & 5 INT8 SPIR-Vs..." << std::endl;
+    check_true(upways_v5t::INT8_WEIGHT_BYTES == 48384u, "upways_v5t::INT8_WEIGHT_BYTES == 48384");
+    check_true(upways_v5t::FP32_WEIGHT_BYTES == 18528u, "upways_v5t::FP32_WEIGHT_BYTES == 18528");
+    check_true(upways_v5t::TOTAL_WEIGHT_BYTES == 66912u, "upways_v5t::TOTAL_WEIGHT_BYTES == 66912");
+    check_true(upways_v5t::ACTIVE_PARAMETER_COUNT == 52264u, "upways_v5t::ACTIVE_PARAMETER_COUNT == 52264");
+    check_true(sizeof(upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912u, "sizeof(DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912");
     {
         namespace fs = std::filesystem;
         auto findDataFile = [](const std::string& filename) -> fs::path {
@@ -873,12 +868,9 @@ int main(int argc, char** argv) {
             return {};
         };
         const fs::path v4Path = findDataFile("upways_weights.bin");
-        const fs::path v5Fp8Path = findDataFile("upways_v5_weights.bin");
-        const fs::path v5Int8Path = findDataFile("upways_v5_weights_int8.bin");
-        check_true(!v5Fp8Path.empty() && fs::file_size(v5Fp8Path) == upways_v5::TOTAL_WEIGHT_BYTES,
-                   "upways_v5_weights.bin exists with exact 190,208 B");
-        check_true(!v5Int8Path.empty() && fs::file_size(v5Int8Path) == upways_v5::TOTAL_WEIGHT_BYTES,
-                   "upways_v5_weights_int8.bin exists with exact 190,208 B");
+        const fs::path v5tInt8Path = findDataFile("upways_v5t_weights_int8.bin");
+        check_true(!v5tInt8Path.empty() && fs::file_size(v5tInt8Path) == upways_v5t::TOTAL_WEIGHT_BYTES,
+                   "upways_v5t_weights_int8.bin exists with exact 66,912 B");
 
         Config defV;
         check_true(defV.upways_version == UpwaysVersion::Auto, "Default Config::upways_version == Auto");
@@ -896,33 +888,28 @@ int main(int argc, char** argv) {
         check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::V4, "") == UpwaysRuntimeVersion::V4, "resolveVersion(V4)");
         check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::V5, "") == UpwaysRuntimeVersion::V5, "resolveVersion(V5)");
         check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, "") == UpwaysRuntimeVersion::V5,
-                   "resolveVersion(Auto, '') == V5 when upways_v5_weights*.bin is present");
+                   "resolveVersion(Auto, '') == V5 when upways_v5t_weights_int8.bin is present");
         if (!v4Path.empty()) {
             check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, v4Path.string()) == UpwaysRuntimeVersion::V4,
                        "resolveVersion(Auto, 24064 B V4 bin) == V4");
         }
-        if (!v5Fp8Path.empty()) {
-            check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, v5Fp8Path.string()) == UpwaysRuntimeVersion::V5,
-                       "resolveVersion(Auto, 190208 B V5 bin) == V5");
+        if (!v5tInt8Path.empty()) {
+            check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, v5tInt8Path.string()) == UpwaysRuntimeVersion::V5,
+                       "resolveVersion(Auto, 66912 B V5T bin) == V5");
         }
     }
     {
         const char* v5Shaders[] = {
-            "upways_v5_prep.comp.spv",
-            "upways_v5_unet_wmma.comp.spv",
-            "upways_v5_affinity.comp.spv",
-            "upways_v5_upscaler_wmma.comp.spv",
-            "upways_v5_resolve.comp.spv",
-            "upways_v5_prep.int8.comp.spv",
-            "upways_v5_unet_wmma.int8.comp.spv",
-            "upways_v5_affinity.int8.comp.spv",
-            "upways_v5_upscaler_wmma.int8.comp.spv",
-            "upways_v5_resolve.int8.comp.spv",
+            "upways_v5t_prep.int8.comp.spv",
+            "upways_v5t_unet_wmma.int8.comp.spv",
+            "upways_v5t_affinity.int8.comp.spv",
+            "upways_v5t_upscaler_wmma.int8.comp.spv",
+            "upways_v5t_resolve.int8.comp.spv",
         };
         for (const char* sname : v5Shaders) {
             const auto spv = loadSpv(sname);
             if (!validateSpirv(spv)) {
-                std::cerr << "[FAIL] Invalid/missing V5 SPIR-V: " << sname << std::endl;
+                std::cerr << "[FAIL] Invalid/missing V5T SPIR-V: " << sname << std::endl;
                 ++g_failures;
             }
         }
@@ -1480,29 +1467,34 @@ int main(int argc, char** argv) {
                     std::cout << "    -> Verified V4 precision=" << upwaysPrecisionName(prec) << " on live GPU." << std::endl;
                 }
 
-                // [TEST 10] Upways 5.0 Pure-ML Live GPU Phase G Suite (FP8 & INT8 QAT)
-                std::cout << "[TEST 10] Live GPU Upways 5.0 Pure-ML (Phase G)..." << std::endl;
+                // [TEST 10] Upways 5.0 Turbo Variant H Live GPU Phase G Suite (INT8 QAT)
+                std::cout << "[TEST 10] Live GPU Upways 5.0 Turbo Variant H (Phase G)..." << std::endl;
                 {
                     const UpwaysComputePrecision v5Fp16Fallback = UpwaysPipeline::selectPrecision(
                         vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp16, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
                     );
-                    check_true(v5Fp16Fallback != UpwaysComputePrecision::Fp16,
-                               "Upways 5.0 selectPrecision(Fp16) must fall back to FP8/INT8");
+                    check_true(v5Fp16Fallback == UpwaysComputePrecision::Int8,
+                               "Upways 5.0 selectPrecision(Fp16) must fall back to INT8");
+                    const UpwaysComputePrecision v5Fp8Fallback = UpwaysPipeline::selectPrecision(
+                        vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp8, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
+                    );
+                    check_true(v5Fp8Fallback == UpwaysComputePrecision::Int8,
+                               "Upways 5.0 selectPrecision(Fp8) must fall back to INT8");
                     if (UpwaysPipeline::supportsInt8CoopMatrix(vkCtx.getPhysicalDevice(), vkCtx.getInstance())) {
                         const UpwaysComputePrecision v5AutoPrec = UpwaysPipeline::selectPrecision(
                             vkCtx.getPhysicalDevice(), UpwaysPrecision::Auto, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
                         );
                         check_true(v5AutoPrec == UpwaysComputePrecision::Int8,
-                                   "Upways 5.0 selectPrecision(Auto) must prefer INT8 when supported");
+                                   "Upways 5.0 selectPrecision(Auto) must select INT8");
                     }
 
                     std::vector<UpwaysComputePrecision> v5Precs;
                     for (UpwaysComputePrecision p : supportedPrecisions) {
-                        if (p == UpwaysComputePrecision::Fp8 || p == UpwaysComputePrecision::Int8) {
+                        if (p == UpwaysComputePrecision::Int8) {
                             v5Precs.push_back(p);
                         }
                     }
-                    check_true(!v5Precs.empty(), "At least FP8 or INT8 WMMA must be supported for Upways 5.0");
+                    check_true(!v5Precs.empty(), "INT8 WMMA must be supported for Upways 5.0 Turbo Variant H");
 
                     namespace fs = std::filesystem;
                     struct ScopedTempCleanup {
@@ -1514,16 +1506,16 @@ int main(int argc, char** argv) {
                             }
                         }
                     };
-                    const fs::path zeroV5Path = fs::temp_directory_path() / "pathways_test_zero_v5_weights.bin";
+                    const fs::path zeroV5Path = fs::temp_directory_path() / "pathways_test_zero_v5t_weights.bin";
                     ScopedTempCleanup zeroV5Cleanup{ zeroV5Path };
                     {
-                        std::vector<uint8_t> zeros(upways_v5::TOTAL_WEIGHT_BYTES, 0u);
+                        std::vector<uint8_t> zeros(upways_v5t::TOTAL_WEIGHT_BYTES, 0u);
                         std::ofstream zf(zeroV5Path, std::ios::binary | std::ios::trunc);
-                        check_true(zf.is_open(), "Create pathways_test_zero_v5_weights.bin in temp directory");
+                        check_true(zf.is_open(), "Create pathways_test_zero_v5t_weights.bin in temp directory");
                         zf.write(reinterpret_cast<const char*>(zeros.data()), static_cast<std::streamsize>(zeros.size()));
                     }
                     check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, zeroV5Path.string()) == UpwaysRuntimeVersion::V5,
-                               "resolveVersion(Auto, zero_v5_weights.bin[190208 B]) selects V5");
+                               "resolveVersion(Auto, zero_v5t_weights.bin[66912 B]) selects V5");
 
                     vkResetCommandBuffer(cmd, 0);
                     vkBeginCommandBuffer(cmd, &beginInfo);
@@ -1576,14 +1568,14 @@ int main(int argc, char** argv) {
                     const double rawStd = std::sqrt((varGt.r + varGt.g + varGt.b) / 3.0);
 
                     for (UpwaysComputePrecision prec : v5Precs) {
-                        const std::string ext = (prec == UpwaysComputePrecision::Int8) ? ".int8.comp.spv" : ".comp.spv";
-                        const auto p5 = loadSpv("upways_v5_prep" + ext);
-                        const auto u5 = loadSpv("upways_v5_unet_wmma" + ext);
-                        const auto a5 = loadSpv("upways_v5_affinity" + ext);
-                        const auto s5 = loadSpv("upways_v5_upscaler_wmma" + ext);
-                        const auto r5 = loadSpv("upways_v5_resolve" + ext);
+                        const std::string ext = ".int8.comp.spv";
+                        const auto p5 = loadSpv("upways_v5t_prep" + ext);
+                        const auto u5 = loadSpv("upways_v5t_unet_wmma" + ext);
+                        const auto a5 = loadSpv("upways_v5t_affinity" + ext);
+                        const auto s5 = loadSpv("upways_v5t_upscaler_wmma" + ext);
+                        const auto r5 = loadSpv("upways_v5t_resolve" + ext);
                         check_true(!p5.empty() && !u5.empty() && !a5.empty() && !s5.empty() && !r5.empty(),
-                                   "Upways 5.0 SPIR-V binaries loaded for live GPU Phase G");
+                                   "Upways 5.0 Turbo SPIR-V binaries loaded for live GPU Phase G");
 
                         // G.1: Gate M3 Zero-Weight Identity (1x < 2e-2 & 2x SR hr_std/raw_std >= 0.90)
                         {

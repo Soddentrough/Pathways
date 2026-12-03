@@ -19,9 +19,9 @@ class Buffer;
 class Image;
 
 /**
- * Exact 128-byte push constant layout shared across all five Upways 5.0 compute shaders:
- *   upways_v5_prep.comp, upways_v5_unet_wmma.comp, upways_v5_affinity.comp,
- *   upways_v5_upscaler_wmma.comp, upways_v5_resolve.comp.
+ * Exact 128-byte push constant layout shared across all five Upways 5.0 Turbo Variant H compute shaders:
+ *   upways_v5t_prep.comp, upways_v5t_unet_wmma.comp, upways_v5t_affinity.comp,
+ *   upways_v5t_upscaler_wmma.comp, upways_v5t_resolve.comp.
  */
 struct UpwaysV5PushConstants {
     uint32_t  lrWidth;
@@ -72,16 +72,18 @@ inline constexpr UpwaysV5Dims computeUpwaysV5Dims(uint32_t w0In, uint32_t h0In) 
 }
 
 /**
- * Upways 5.0 Pure-ML (158,400 params, 190,208 B FP8 E4M3fn / INT8 QAT) Vulkan 1.4 Wave32 WMMA Runtime.
- * Bit-faithful with UpwaysDenoiser + UpwaysUpscaler on Pathways' 6-image compact G-buffer (41 B/px)
+ * Upways 5.0 Turbo Variant H (52,264 active params, 66,912 B INT8 QAT, 18 Wave32 Vulkan 1.4 pipelines).
+ * Bit-faithful with Upways/upways/models/turbo.py on Pathways' 6-image compact G-buffer (41 B/px)
  * with native fused mGPU Band-Parallel output and lossless DRS support.
  */
 class UpwaysV5Engine {
 public:
     static constexpr uint32_t MAX_QUERY_SLOTS     = 2u;
     static constexpr uint32_t QUERIES_PER_SLOT    = 5u;
-    static constexpr uint32_t NUM_UNET_STAGES     = 12u;
-    static constexpr uint32_t NUM_UPSCALER_STAGES = 3u;
+    static constexpr uint32_t NUM_PREP_STAGES     = 2u;
+    static constexpr uint32_t NUM_UNET_STAGES     = 8u;
+    static constexpr uint32_t NUM_AFFINITY_MODES  = 5u;
+    static constexpr uint32_t NUM_UPSCALER_STAGES = 2u;
 
     UpwaysV5Engine(
         VkDevice device,
@@ -99,7 +101,7 @@ public:
         const std::string& weightsPath = "",
         bool enableSuperRes = false,
         VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
-        UpwaysComputePrecision precision = UpwaysComputePrecision::Fp8,
+        UpwaysComputePrecision precision = UpwaysComputePrecision::Int8,
         uint32_t outputFullHeight = 0u,
         const std::vector<char>& stabilizeSpv = {}
     );
@@ -158,7 +160,8 @@ public:
     [[nodiscard]] bool isHistoryValid() const { return m_historyValid; }
     [[nodiscard]] UpwaysComputePrecision getPrecision() const { return m_precision; }
     [[nodiscard]] bool isInitialized() const {
-        return m_prepPipeline != VK_NULL_HANDLE &&
+        return m_prepPipelines[0] != VK_NULL_HANDLE &&
+               m_prepPipelines[1] != VK_NULL_HANDLE &&
                m_resolvePipeline != VK_NULL_HANDLE &&
                m_unetPipelines[0] != VK_NULL_HANDLE;
     }
@@ -179,8 +182,7 @@ private:
         const std::vector<char>& unetWmmaSpv,
         const std::vector<char>& affinitySpv,
         const std::vector<char>& upscalerWmmaSpv,
-        const std::vector<char>& resolveSpv,
-        const std::vector<char>& stabilizeSpv
+        const std::vector<char>& resolveSpv
     );
     void collectQueryResults(uint32_t targetSlot, bool waitForResult);
 
@@ -194,33 +196,37 @@ private:
     uint32_t         m_outputHeight = 1u;
     uint32_t         m_outputFullHeight = 1u;
     bool             m_enableSuperRes = false;
-    UpwaysComputePrecision m_precision = UpwaysComputePrecision::Fp8;
+    UpwaysComputePrecision m_precision = UpwaysComputePrecision::Int8;
     VkFormat         m_imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     UpwaysV5Dims     m_dims{};
 
     bool             m_hasSubgroupSizeControl = false;
     bool             m_hasComputeFullSubgroups = false;
 
-    uint32_t               m_pingPongIndex = 0u;
-    bool                   m_historyValid = false;
-    bool                   m_hrTransitioned = false;
-    bool                   m_transientsTransitioned = false;
-    bool                   m_initialLayoutsTransitioned = false;
-    std::array<bool, 2>    m_lrSlotTransitioned = { false, false };
+    uint32_t                m_pingPongIndex = 0u;
+    bool                    m_historyValid = false;
+    bool                    m_hrTransitioned = false;
+    bool                    m_transientsTransitioned = false;
+    bool                    m_initialLayoutsTransitioned = false;
+    std::array<bool, 2>     m_lrSlotTransitioned = { false, false };
     std::array<uint32_t, 2> m_slotWidth = { 0u, 0u };
     std::array<uint32_t, 2> m_slotHeight = { 0u, 0u };
 
-    // Weights (190,208 B total split cleanly for descriptor SSBO bindings)
+    // Weights (66,912 B total: 48,384 B INT8 + 18,528 B FP32)
     std::unique_ptr<Buffer> m_weightBuffer;
 
-    // LR & HR ping-pong history images
-    std::array<std::unique_ptr<Image>, 2> m_diffHist;   // rgba16f
-    std::array<std::unique_ptr<Image>, 2> m_specHist;   // rgba16f
-    std::array<std::unique_ptr<Image>, 2> m_geomHist;   // rgba16f
-    std::array<std::unique_ptr<Image>, 2> m_hiddenHist; // rg16f
-    std::unique_ptr<Image> m_cleanRadLr;                // rgba16f
-    std::array<std::unique_ptr<Image>, 2> m_colorHr;    // rgba16f (.rgb=hr, .a=conf)
-    std::unique_ptr<Image> m_outputImage;               // rgba16f
+    // L0, L1, & HR ping-pong history images
+    std::array<std::unique_ptr<Image>, 2> m_diffHistL0;   // r32ui (RGB9E5)
+    std::array<std::unique_ptr<Image>, 2> m_specHistL0;   // r32ui (RGB9E5)
+    std::array<std::unique_ptr<Image>, 2> m_geomHistL0;   // rgba16f
+    std::array<std::unique_ptr<Image>, 2> m_diffHistL1;   // r32ui (RGB9E5)
+    std::array<std::unique_ptr<Image>, 2> m_specHistL1;   // r32ui (RGB9E5)
+    std::array<std::unique_ptr<Image>, 2> m_geomHistL1;   // rgba16f
+    std::array<std::unique_ptr<Image>, 2> m_hiddenHistL1; // rg16f
+    std::unique_ptr<Image> m_l1GruState;                  // rgba16f
+    std::unique_ptr<Image> m_cleanRadLr;                  // rgba16f
+    std::array<std::unique_ptr<Image>, 2> m_colorHr;      // rgba16f (.rgb=hr, .a=conf)
+    std::unique_ptr<Image> m_outputImage;                 // rgba16f
 
     // Fallbacks
     std::unique_ptr<Image>  m_dummyRgba16fImage;
@@ -235,22 +241,22 @@ private:
     std::array<VkDeviceSize, 2> m_bandPackSize = { 0u, 0u };
 
     // Intermediate SSBO buffers (per-stage, zero read-write hazard)
+    std::unique_ptr<Buffer> m_fdL0Buf;
+    std::unique_ptr<Buffer> m_l1RawBuf;
     std::unique_ptr<Buffer> m_x1Buf;
-    std::unique_ptr<Buffer> m_s1Buf;
-    std::unique_ptr<Buffer> m_s2Buf;
+    std::unique_ptr<Buffer> m_e2Buf;
+    std::unique_ptr<Buffer> m_u1Buf;
     std::unique_ptr<Buffer> m_unetABuf;
     std::unique_ptr<Buffer> m_unetBBuf;
     std::unique_ptr<Buffer> m_k3Buf;
     std::unique_ptr<Buffer> m_k2Buf;
-    std::unique_ptr<Buffer> m_k1Buf;
-    std::unique_ptr<Buffer> m_denL0Buf;
-    std::unique_ptr<Buffer> m_pyr0Buf;
+    std::unique_ptr<Buffer> m_denL1Buf;
     std::unique_ptr<Buffer> m_pyr1Buf;
     std::unique_ptr<Buffer> m_pyr2Buf;
     std::unique_ptr<Buffer> m_pyr3Buf;
-    std::unique_ptr<Buffer> m_hatABuf;
-    std::unique_ptr<Buffer> m_hatBBuf;
-    std::unique_ptr<Buffer> m_srInBuf;
+    std::unique_ptr<Buffer> m_rec3Buf;
+    std::unique_ptr<Buffer> m_coarseL2Buf;
+    std::unique_ptr<Buffer> m_srAuxBuf;
     std::unique_ptr<Buffer> m_srFieldBuf;
 
     // Cached external G-buffer views
@@ -262,24 +268,23 @@ private:
     VkImageView m_cachedMlSkipCompactView = VK_NULL_HANDLE;
 
     // Descriptors & pipelines
-    VkSampler             m_linearSampler = VK_NULL_HANDLE;
     VkDescriptorPool      m_descriptorPool = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_prepDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_unetDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_affinityDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_upscalerDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_resolveDescLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout m_stabilizeDescLayout = VK_NULL_HANDLE;
 
-    std::array<VkDescriptorSet, 2>               m_prepDescSets{};
-    std::array<VkDescriptorSet, NUM_UNET_STAGES> m_unetDescSets{};
-    std::array<VkDescriptorSet, 2>               m_affStage0DescSets{};
-    std::array<VkDescriptorSet, 3>               m_affPoolDescSets{};   // L0->L1, L1->L2, L2->L3
-    std::array<VkDescriptorSet, 3>               m_affReconDescSets{};  // L3, L2, L1
-    std::array<std::array<VkDescriptorSet, 2>, 2> m_affL0DescSets{};    // [curr][pack]
-    std::array<VkDescriptorSet, NUM_UPSCALER_STAGES> m_upscalerDescSets{};
-    std::array<std::array<VkDescriptorSet, 2>, 2>    m_resolveDescSets{};   // [curr][pack]
-    std::array<std::array<VkDescriptorSet, 2>, 2>    m_stabilizeDescSets{}; // [curr][pack]
+    std::array<VkDescriptorSet, 2>                    m_prepDescSets{};
+    std::array<VkDescriptorSet, NUM_UNET_STAGES>      m_unetDescSets{};
+    std::array<VkDescriptorSet, 2>                    m_affMode0DescSets{};
+    VkDescriptorSet                                   m_affPool12DescSet = VK_NULL_HANDLE;
+    VkDescriptorSet                                   m_affPool23DescSet = VK_NULL_HANDLE;
+    VkDescriptorSet                                   m_affRecon3DescSet = VK_NULL_HANDLE;
+    VkDescriptorSet                                   m_affRecon2DescSet = VK_NULL_HANDLE;
+    std::array<std::array<VkDescriptorSet, 2>, 2>     m_affMode4DescSets{};  // [curr][pack]
+    std::array<VkDescriptorSet, NUM_UPSCALER_STAGES>  m_upscalerDescSets{};
+    std::array<std::array<VkDescriptorSet, 2>, 2>     m_resolveDescSets{};   // [curr][pack]
 
     VkPipelineCache  m_pipelineCache = VK_NULL_HANDLE;
     VkPipelineLayout m_prepPipeLayout = VK_NULL_HANDLE;
@@ -287,18 +292,12 @@ private:
     VkPipelineLayout m_affinityPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_upscalerPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_resolvePipeLayout = VK_NULL_HANDLE;
-    VkPipelineLayout m_stabilizePipeLayout = VK_NULL_HANDLE;
 
-    VkPipeline m_prepPipeline = VK_NULL_HANDLE;
+    std::array<VkPipeline, NUM_PREP_STAGES>     m_prepPipelines{};
     std::array<VkPipeline, NUM_UNET_STAGES>     m_unetPipelines{};
-    VkPipeline m_affStage0Pipeline = VK_NULL_HANDLE;
-    VkPipeline m_affPoolPipeline = VK_NULL_HANDLE;
-    VkPipeline m_affReconDil3Pipeline = VK_NULL_HANDLE;
-    VkPipeline m_affReconDil1Pipeline = VK_NULL_HANDLE;
-    VkPipeline m_affStage3Pipeline = VK_NULL_HANDLE;
+    std::array<VkPipeline, NUM_AFFINITY_MODES>  m_affPipelines{};
     std::array<VkPipeline, NUM_UPSCALER_STAGES> m_upscalerPipelines{};
     VkPipeline m_resolvePipeline = VK_NULL_HANDLE;
-    VkPipeline m_stabilizePipeline = VK_NULL_HANDLE;
 
     // Timestamps
     VkQueryPool m_queryPool = VK_NULL_HANDLE;

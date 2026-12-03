@@ -4,7 +4,7 @@
 #include "rt/UpwaysV5Engine.hpp"
 #include "rt/upways_default_int8_weights.hpp"
 #include "rt/upways_default_weights.hpp"
-#include "rt/upways_v5_weights.hpp"
+#include "rt/upways_v5t_weights.hpp"
 #include "rt/upways_weights.hpp"
 #include "vulkan/Buffer.hpp"
 #include "vulkan/Image.hpp"
@@ -247,9 +247,8 @@ CoopMatrixSupport queryCoopMatrixSupport(VkPhysicalDevice physicalDevice, VkInst
 }
 
 bool hasAvailableV5WeightsOnDisk() {
-    constexpr std::array<const char*, 2> kV5WeightNames = {
-        "upways_v5_weights.bin",
-        "upways_v5_weights_int8.bin"
+    constexpr std::array<const char*, 1> kV5WeightNames = {
+        "upways_v5t_weights_int8.bin"
     };
     const std::filesystem::path exeDir = getExecutableDirectory();
     auto checkCandidate = [](const std::filesystem::path& path) -> bool {
@@ -260,7 +259,7 @@ bool hasAvailableV5WeightsOnDisk() {
         if (!f.is_open()) {
             return false;
         }
-        return f.tellg() == static_cast<std::streamsize>(upways_v5::TOTAL_WEIGHT_BYTES);
+        return f.tellg() == static_cast<std::streamsize>(upways_v5t::TOTAL_WEIGHT_BYTES);
     };
 
     for (const char* binName : kV5WeightNames) {
@@ -313,7 +312,7 @@ UpwaysRuntimeVersion UpwaysPipeline::resolveVersion(
         std::ifstream f(weightsPath, std::ios::binary | std::ios::ate);
         if (f.is_open()) {
             const std::streamsize sz = f.tellg();
-            if (sz == static_cast<std::streamsize>(upways_v5::TOTAL_WEIGHT_BYTES)) {
+            if (sz == static_cast<std::streamsize>(upways_v5t::TOTAL_WEIGHT_BYTES)) {
                 return UpwaysRuntimeVersion::V5;
             }
             if (sz == static_cast<std::streamsize>(upways::TOTAL_WEIGHT_BYTES)) {
@@ -334,26 +333,27 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
     UpwaysRuntimeVersion version
 ) {
     const CoopMatrixSupport sup = queryCoopMatrixSupport(physicalDevice, instance);
-    const bool allowFp16 = (version != UpwaysRuntimeVersion::V5);
+    const bool isV5 = (version == UpwaysRuntimeVersion::V5);
+    const bool allowFp16 = !isV5;
+    const bool allowFp8  = !isV5;
     auto pickAuto = [&]() -> UpwaysComputePrecision {
-        if (version == UpwaysRuntimeVersion::V5) {
+        if (isV5) {
             if (sup.int8) return UpwaysComputePrecision::Int8;
-            if (sup.fp8) return UpwaysComputePrecision::Fp8;
         } else {
             if (sup.fp8) return UpwaysComputePrecision::Fp8;
             if (sup.int8) return UpwaysComputePrecision::Int8;
             if (allowFp16 && sup.fp16) return UpwaysComputePrecision::Fp16;
         }
         throw std::runtime_error(
-            allowFp16
-                ? "UpwaysPipeline: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix WMMA support for FP8, INT8, and FP16."
-                : "UpwaysPipeline 5.0: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix WMMA support for FP8 and INT8."
+            isV5
+                ? "UpwaysPipeline 5.0 Turbo: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix INT8 WMMA support."
+                : "UpwaysPipeline: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix WMMA support for FP8, INT8, and FP16."
         );
     };
 
     auto shouldWarnFallback = [&](UpwaysComputePrecision fallback) -> bool {
         static std::atomic<uint32_t> s_warnedMask{ 0u };
-        const uint32_t verIdx = (version == UpwaysRuntimeVersion::V5) ? 1u : 0u;
+        const uint32_t verIdx = isV5 ? 1u : 0u;
         const uint32_t reqIdx = (requested == UpwaysPrecision::Fp8) ? 1u
                               : (requested == UpwaysPrecision::Int8) ? 2u
                               : (requested == UpwaysPrecision::Fp16) ? 3u
@@ -367,12 +367,17 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
 
     switch (requested) {
         case UpwaysPrecision::Fp8:
-            if (sup.fp8) return UpwaysComputePrecision::Fp8;
+            if (allowFp8 && sup.fp8) return UpwaysComputePrecision::Fp8;
             {
                 const UpwaysComputePrecision fallback = pickAuto();
                 if (shouldWarnFallback(fallback)) {
-                    Logger::warn("UpwaysPipeline: Requested precision 'fp8' is unsupported on this GPU; falling back to '{}'.",
-                                 upwaysPrecisionDisplayName(fallback));
+                    if (allowFp8) {
+                        Logger::warn("UpwaysPipeline: Requested precision 'fp8' is unsupported on this GPU; falling back to '{}'.",
+                                     upwaysPrecisionDisplayName(fallback));
+                    } else {
+                        Logger::warn("UpwaysPipeline 5.0 Turbo: Requested precision 'fp8' is unsupported (V5 Turbo Variant H is INT8-only); falling back to '{}' (use --upways-version 4 for FP8).",
+                                     upwaysPrecisionDisplayName(fallback));
+                    }
                 }
                 return fallback;
             }
@@ -395,7 +400,7 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
                         Logger::warn("UpwaysPipeline: Requested precision 'fp16' is unsupported on this GPU; falling back to '{}'.",
                                      upwaysPrecisionDisplayName(fallback));
                     } else {
-                        Logger::warn("UpwaysPipeline 5.0: Requested precision 'fp16' is unsupported (V5 supports FP8/INT8 only); falling back to '{}' (use --upways-version 4 for FP16).",
+                        Logger::warn("UpwaysPipeline 5.0 Turbo: Requested precision 'fp16' is unsupported (V5 Turbo Variant H is INT8-only); falling back to '{}' (use --upways-version 4 for FP16).",
                                      upwaysPrecisionDisplayName(fallback));
                     }
                 }

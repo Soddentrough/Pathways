@@ -2341,11 +2341,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 };
                 const VersionOption verOptions[] = {
                     { UpwaysVersion::Auto, "Auto (Weight-Detected -> 5.0 / 4.0)",
-                      "Uses Upways 5.0 Pure-ML by default when V5 weights are available, falling back to Upways 4.0 if V5 weights are absent or a 24,064 B V4 weights file is selected." },
+                      "Uses Upways 5.0 Turbo Variant H by default when V5T weights are available, falling back to Upways 4.0 if V5T weights are absent or a 24,064 B V4 weights file is selected." },
                     { UpwaysVersion::V4, "4.0 Compact (24,064 B)",
                       "Upways 4.0 compact U-Net + KPN + bicubic/neural SR." },
-                    { UpwaysVersion::V5, "5.0 Pure-ML (190,208 B / 158,400 params)",
-                      "Upways 5.0 Pure-ML U-Net + multi-scale affinity + cooperative HR attention SR (FP8 / INT8)." },
+                    { UpwaysVersion::V5, "5.0 Turbo Variant H (66,912 B / 52,264 params, INT8)",
+                      "Upways 5.0 Turbo Variant H hybrid physics + NSSD U-Net + multi-scale affinity + 5-tap cardinal HR SR (INT8)." },
                 };
                 const char* verPreview = verOptions[0].label;
                 for (const auto& vo : verOptions) {
@@ -2376,10 +2376,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const char* tooltip;
                 };
                 const PrecisionOption options[] = {
-                    { UpwaysPrecision::Auto, "Auto (FP8 -> INT8 -> FP16)", stats.supports_upways_wmma,
-                      "Automatically selects the best supported WMMA tier: FP8 E4M3 -> INT8 QAT (and FP16 on 4.0)." },
-                    { UpwaysPrecision::Fp8, "FP8 E4M3fn", stats.has_fp8_coop_matrix,
-                      "Native FP8 E4M3 cooperative matrix WMMA (RDNA 4 / gfx12+)." },
+                    { UpwaysPrecision::Auto, "Auto (V5: INT8 | V4: FP8 -> INT8 -> FP16)", stats.supports_upways_wmma,
+                      "Automatically selects the best supported WMMA tier: INT8 QAT for 5.0 Turbo, FP8/INT8/FP16 for 4.0." },
+                    { UpwaysPrecision::Fp8, "FP8 E4M3fn (Upways 4.0 only)", stats.has_fp8_coop_matrix && !isV5Active,
+                      "Native FP8 E4M3 cooperative matrix WMMA (RDNA 4 / gfx12+, Upways 4.0 only)." },
                     { UpwaysPrecision::Int8, "INT8 QAT", stats.has_int8_coop_matrix,
                       "Dedicated QAT-trained INT8 cooperative matrix WMMA (primary RDNA 3/3.5 & RDNA 4 tier)." },
                     { UpwaysPrecision::Fp16, "FP16 (Upways 4.0 only)", stats.has_fp16_coop_matrix && !isV5Active,
@@ -2403,8 +2403,8 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         if (!opt.supported) {
                             ImGui::EndDisabled();
                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                                ImGui::SetTooltip("%s", (opt.mode == UpwaysPrecision::Fp16 && isV5Active)
-                                    ? "Unavailable in Upways 5.0 (supports FP8/INT8 only)."
+                                ImGui::SetTooltip("%s", ((opt.mode == UpwaysPrecision::Fp16 || opt.mode == UpwaysPrecision::Fp8) && isV5Active)
+                                    ? "Unavailable in Upways 5.0 Turbo Variant H (INT8 QAT only)."
                                     : "Unavailable on this GPU.");
                             }
                         } else if (ImGui::IsItemHovered()) {

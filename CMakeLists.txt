@@ -321,6 +321,13 @@ add_specialized_wf_shader(upways_v5_affinity.int8.comp upways_v5_affinity.comp -
 add_specialized_wf_shader(upways_v5_upscaler_wmma.int8.comp upways_v5_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_resolve.int8.comp upways_v5_resolve.comp -DUPWAYS_PRECISION_MODE=1)
 
+# Upways 5.0 Turbo Variant H INT8 QAT shaders
+add_specialized_wf_shader(upways_v5t_prep.int8.comp upways_v5t_prep.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v5t_unet_wmma.int8.comp upways_v5t_unet_wmma.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v5t_affinity.int8.comp upways_v5t_affinity.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v5t_upscaler_wmma.int8.comp upways_v5t_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v5t_resolve.int8.comp upways_v5t_resolve.comp -DUPWAYS_PRECISION_MODE=1)
+
 add_custom_target(compile_shaders ALL DEPENDS ${SPV_FILES})
 
 # Engine sources
@@ -644,6 +651,9 @@ add_custom_target(package_upways_weights
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights_int8.bin"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
+        "${CMAKE_BINARY_DIR}/data/models/upways_v5t_weights_int8.bin"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/data/models"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
@@ -657,6 +667,9 @@ add_custom_target(package_upways_weights
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights_int8.bin"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
+        "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5t_weights_int8.bin"
     BYPRODUCTS
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
@@ -664,23 +677,27 @@ add_custom_target(package_upways_weights
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_default_int8_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin"
+        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5_default_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5_default_int8_weights.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5t_default_int8_weights.hpp"
         "${CMAKE_BINARY_DIR}/data/models/upways_weights.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights_int8.bin"
+        "${CMAKE_BINARY_DIR}/data/models/upways_v5t_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights_int8.bin"
+        "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5t_weights_int8.bin"
     COMMENT "Checking and packaging updated Upways 4.0 and 5.0 neural weights"
 )
 
 add_dependencies(pathways_engine_core package_upways_weights)
 
 # Deploy default neural reconstruction weights (4.0 & 5.0) to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_weights.bin upways_weights_int8.bin upways_v5_weights.bin upways_v5_weights_int8.bin)
+foreach(UPWAYS_WEIGHT_FILE upways_weights.bin upways_weights_int8.bin upways_v5_weights.bin upways_v5_weights_int8.bin upways_v5t_weights_int8.bin)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
@@ -783,6 +800,11 @@ add_test(NAME DgcAsyncQueue COMMAND test_dgc_async_queue WORKING_DIRECTORY ${CMA
 add_executable(test_blas_batch tests/test_blas_batch.cpp)
 target_link_libraries(test_blas_batch PRIVATE pathways_engine_core)
 add_test(NAME BlasBatch COMMAND test_blas_batch WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Static-Subset Macro-BLAS Clustering Unit Test Target
+add_executable(test_macro_blas tests/test_macro_blas.cpp)
+target_link_libraries(test_macro_blas PRIVATE pathways_engine_core)
+add_test(NAME MacroBlas COMMAND test_macro_blas WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Hierarchical Light Tree & Emissive Geometry Pipeline Unit Test Target
 add_executable(test_light_tree tests/test_light_tree.cpp)
@@ -927,6 +949,9 @@ if(WIN32)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin" DESTINATION data/models)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin" DESTINATION data/models)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico" DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
@@ -1000,6 +1025,9 @@ else()
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/pathways)

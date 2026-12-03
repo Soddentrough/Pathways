@@ -1,9 +1,8 @@
 #include "UpwaysV5Engine.hpp"
 
 #include "core/Logger.hpp"
-#include "rt/upways_v5_default_int8_weights.hpp"
-#include "rt/upways_v5_default_weights.hpp"
-#include "rt/upways_v5_weights.hpp"
+#include "rt/upways_v5t_default_int8_weights.hpp"
+#include "rt/upways_v5t_weights.hpp"
 #include "vulkan/Buffer.hpp"
 #include "vulkan/Image.hpp"
 
@@ -34,11 +33,10 @@ namespace pathways {
 
 namespace {
 
-constexpr uint32_t UPWAYS_V5_FLAG_RESET_HISTORY      = 1u;
-constexpr uint32_t UPWAYS_V5_FLAG_ENABLE_SUPERRES    = 2u;
-constexpr uint32_t UPWAYS_V5_FLAG_ZERO_RESIDUAL_MODE = 4u;
-constexpr uint32_t UPWAYS_V5_FLAG_FUSED_BAND_PACK    = 8u;
-constexpr uint32_t UPWAYS_V5_FLAG_RUN_STABILIZE      = 16u;
+constexpr uint32_t UPWAYS_V5T_FLAG_RESET_HISTORY      = 1u;
+constexpr uint32_t UPWAYS_V5T_FLAG_ENABLE_SUPERRES    = 2u;
+constexpr uint32_t UPWAYS_V5T_FLAG_ZERO_RESIDUAL_MODE = 4u;
+constexpr uint32_t UPWAYS_V5T_FLAG_FUSED_BAND_PACK    = 8u;
 
 constexpr uint32_t divCeil(uint32_t a, uint32_t b) noexcept {
     return (a + b - 1u) / b;
@@ -123,15 +121,16 @@ UpwaysV5Engine::UpwaysV5Engine(
     , m_outputHeight(std::max(1u, outputHeight))
     , m_outputFullHeight((outputFullHeight > 0u) ? std::max(outputFullHeight, std::max(1u, outputHeight)) : std::max(1u, outputHeight))
     , m_enableSuperRes(enableSuperRes)
-    , m_precision((precision == UpwaysComputePrecision::Int8) ? UpwaysComputePrecision::Int8 : UpwaysComputePrecision::Fp8)
+    , m_precision(UpwaysComputePrecision::Int8)
     , m_imageFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
     , m_dims(computeUpwaysV5Dims(m_inputWidth, m_inputHeight))
 {
-    if (precision == UpwaysComputePrecision::Fp16) {
-        Logger::warn("UpwaysPipeline 5.0 supports FP8/INT8 only; normalizing requested FP16 precision to FP8.");
+    (void)stabilizeSpv;
+    if (precision != UpwaysComputePrecision::Int8) {
+        Logger::warn("UpwaysPipeline 5.0 Turbo Variant H supports INT8 QAT only; normalizing requested precision to INT8 QAT.");
     }
     if (imageFormat != VK_FORMAT_UNDEFINED && imageFormat != VK_FORMAT_R16G16B16A16_SFLOAT) {
-        Logger::info("UpwaysPipeline 5.0: normalizing output format to R16G16B16A16_SFLOAT to match rgba16f shader bindings.");
+        Logger::info("UpwaysPipeline 5.0 Turbo: normalizing output format to R16G16B16A16_SFLOAT to match rgba16f shader bindings.");
     }
 
     VkPhysicalDeviceVulkan13Features vk13Features{
@@ -148,7 +147,7 @@ UpwaysV5Engine::UpwaysV5Engine(
     m_timestampPeriodNs = (props.limits.timestampPeriod > 0.0f) ? props.limits.timestampPeriod : 1.0f;
 
     Logger::info(
-        "UpwaysPipeline 5.0 ({} WMMA) initializing: LR {}x{} -> HR {}x{} (SuperRes: {}, L1 {}x{}, L2 {}x{}, L3 {}x{}).",
+        "UpwaysPipeline 5.0 Turbo Variant H ({} WMMA) initializing: LR {}x{} -> HR {}x{} (SuperRes: {}, L1 {}x{}, L2 {}x{}, L3 {}x{}).",
         upwaysPrecisionDisplayName(m_precision),
         m_inputWidth, m_inputHeight,
         m_outputWidth, m_outputHeight,
@@ -166,35 +165,17 @@ UpwaysV5Engine::UpwaysV5Engine(
         m_queryPool = VK_NULL_HANDLE;
     }
 
-    VkSamplerCreateInfo samplerInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-    samplerInfo.magFilter = VK_FILTER_LINEAR;
-    samplerInfo.minFilter = VK_FILTER_LINEAR;
-    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.anisotropyEnable = VK_FALSE;
-    samplerInfo.maxAnisotropy = 1.0f;
-    samplerInfo.compareEnable = VK_FALSE;
-    samplerInfo.minLod = 0.0f;
-    samplerInfo.maxLod = 0.0f;
-    samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    samplerInfo.unnormalizedCoordinates = VK_FALSE;
-    if (vkCreateSampler(m_device, &samplerInfo, nullptr, &m_linearSampler) != VK_SUCCESS) {
-        throw std::runtime_error("UpwaysV5Engine: Failed to create linear clamp sampler!");
-    }
-
     initWeights(weightsPath);
     initRenderResources(0x3u);
     initDisplayResources();
     createDescriptorSetLayouts();
     allocateDescriptorSets();
     refreshDescriptors();
-    createPipelines(prepSpv, unetWmmaSpv, affinitySpv, upscalerWmmaSpv, resolveSpv, stabilizeSpv);
+    createPipelines(prepSpv, unetWmmaSpv, affinitySpv, upscalerWmmaSpv, resolveSpv);
 
     Logger::info(
-        "UpwaysPipeline 5.0 initialized ({} active params, {} B uploaded {} weights).",
-        upways_v5::ACTIVE_PARAMETER_COUNT,
+        "UpwaysPipeline 5.0 Turbo initialized ({} active params, {} B uploaded {} weights).",
+        upways_v5t::ACTIVE_PARAMETER_COUNT,
         m_weightBuffer->getSize(),
         upwaysPrecisionDisplayName(m_precision)
     );
@@ -224,27 +205,25 @@ UpwaysV5Engine::~UpwaysV5Engine() {
         }
     };
 
-    destroyPipe(m_prepPipeline);
+    for (VkPipeline& p : m_prepPipelines) {
+        destroyPipe(p);
+    }
     for (VkPipeline& p : m_unetPipelines) {
         destroyPipe(p);
     }
-    destroyPipe(m_affStage0Pipeline);
-    destroyPipe(m_affPoolPipeline);
-    destroyPipe(m_affReconDil3Pipeline);
-    destroyPipe(m_affReconDil1Pipeline);
-    destroyPipe(m_affStage3Pipeline);
+    for (VkPipeline& p : m_affPipelines) {
+        destroyPipe(p);
+    }
     for (VkPipeline& p : m_upscalerPipelines) {
         destroyPipe(p);
     }
     destroyPipe(m_resolvePipeline);
-    destroyPipe(m_stabilizePipeline);
 
     destroyPipeLayout(m_prepPipeLayout);
     destroyPipeLayout(m_unetPipeLayout);
     destroyPipeLayout(m_affinityPipeLayout);
     destroyPipeLayout(m_upscalerPipeLayout);
     destroyPipeLayout(m_resolvePipeLayout);
-    destroyPipeLayout(m_stabilizePipeLayout);
 
     if (m_pipelineCache != VK_NULL_HANDLE) {
         vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
@@ -257,12 +236,6 @@ UpwaysV5Engine::~UpwaysV5Engine() {
     destroyDescLayout(m_affinityDescLayout);
     destroyDescLayout(m_upscalerDescLayout);
     destroyDescLayout(m_resolveDescLayout);
-    destroyDescLayout(m_stabilizeDescLayout);
-
-    if (m_linearSampler != VK_NULL_HANDLE) {
-        vkDestroySampler(m_device, m_linearSampler, nullptr);
-        m_linearSampler = VK_NULL_HANDLE;
-    }
 
     if (m_queryPool != VK_NULL_HANDLE) {
         vkDestroyQueryPool(m_device, m_queryPool, nullptr);
@@ -270,13 +243,10 @@ UpwaysV5Engine::~UpwaysV5Engine() {
 }
 
 void UpwaysV5Engine::initWeights(const std::string& weightsPath) {
-    static_assert(sizeof(upways_v5::DEFAULT_UPWAYS_V5_WEIGHTS) == upways_v5::TOTAL_WEIGHT_BYTES,
-                  "EMBEDDED DEFAULT_UPWAYS_V5_WEIGHTS size must equal 190,208 B");
-    static_assert(sizeof(upways_v5::DEFAULT_UPWAYS_V5_INT8_WEIGHTS) == upways_v5::TOTAL_WEIGHT_BYTES,
-                  "EMBEDDED DEFAULT_UPWAYS_V5_INT8_WEIGHTS size must equal 190,208 B");
+    static_assert(sizeof(upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == upways_v5t::TOTAL_WEIGHT_BYTES,
+                  "EMBEDDED DEFAULT_UPWAYS_V5T_INT8_WEIGHTS size must equal 66,912 B");
 
-    const bool isInt8 = (m_precision == UpwaysComputePrecision::Int8);
-    const char* binName = isInt8 ? "upways_v5_weights_int8.bin" : "upways_v5_weights.bin";
+    const char* binName = "upways_v5t_weights_int8.bin";
 
     std::vector<uint8_t> rawWeights;
     std::vector<std::string> candidates;
@@ -306,8 +276,8 @@ void UpwaysV5Engine::initWeights(const std::string& weightsPath) {
             continue;
         }
         const std::streamsize sz = f.tellg();
-        if (sz == static_cast<std::streamsize>(upways_v5::TOTAL_WEIGHT_BYTES)) {
-            rawWeights.resize(upways_v5::TOTAL_WEIGHT_BYTES);
+        if (sz == static_cast<std::streamsize>(upways_v5t::TOTAL_WEIGHT_BYTES)) {
+            rawWeights.resize(upways_v5t::TOTAL_WEIGHT_BYTES);
             f.seekg(0, std::ios::beg);
             if (f.read(reinterpret_cast<char*>(rawWeights.data()), sz)) {
                 loadedFrom = candidate;
@@ -316,18 +286,19 @@ void UpwaysV5Engine::initWeights(const std::string& weightsPath) {
             rawWeights.clear();
         } else {
             Logger::warn(
-                "UpwaysV5Engine: ignoring '{}' (size {} != expected {} B); using embedded weights.",
-                candidate, static_cast<size_t>(sz), upways_v5::TOTAL_WEIGHT_BYTES
+                "UpwaysV5Engine: ignoring '{}' (size {} != expected {} B); using embedded Variant H weights.",
+                candidate, static_cast<size_t>(sz), upways_v5t::TOTAL_WEIGHT_BYTES
             );
         }
     }
 
     if (rawWeights.empty()) {
-        const uint8_t* embedded = isInt8 ? upways_v5::DEFAULT_UPWAYS_V5_INT8_WEIGHTS : upways_v5::DEFAULT_UPWAYS_V5_WEIGHTS;
-        rawWeights.assign(embedded, embedded + upways_v5::TOTAL_WEIGHT_BYTES);
+        rawWeights.assign(
+            upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS,
+            upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS + upways_v5t::TOTAL_WEIGHT_BYTES
+        );
         Logger::info(
-            "UpwaysV5Engine using embedded {} ({} B).",
-            isInt8 ? "DEFAULT_UPWAYS_V5_INT8_WEIGHTS" : "DEFAULT_UPWAYS_V5_WEIGHTS",
+            "UpwaysV5Engine using embedded DEFAULT_UPWAYS_V5T_INT8_WEIGHTS ({} B).",
             rawWeights.size()
         );
     } else {
@@ -358,23 +329,35 @@ void UpwaysV5Engine::initRenderResources(uint32_t slotMask) {
         if ((slotMask & (1u << s)) == 0u) {
             continue;
         }
-        m_diffHist[s] = std::make_unique<Image>(
+        m_diffHistL0[s] = std::make_unique<Image>(
+            m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R32_UINT, kStorageUsage
+        );
+        m_specHistL0[s] = std::make_unique<Image>(
+            m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R32_UINT, kStorageUsage
+        );
+        m_geomHistL0[s] = std::make_unique<Image>(
             m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
         );
-        m_specHist[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+        m_diffHistL1[s] = std::make_unique<Image>(
+            m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R32_UINT, kStorageUsage
         );
-        m_geomHist[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+        m_specHistL1[s] = std::make_unique<Image>(
+            m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R32_UINT, kStorageUsage
         );
-        m_hiddenHist[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16_SFLOAT, kStorageUsage
+        m_geomHistL1[s] = std::make_unique<Image>(
+            m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+        );
+        m_hiddenHistL1[s] = std::make_unique<Image>(
+            m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16_SFLOAT, kStorageUsage
         );
         m_slotWidth[s] = m_inputWidth;
         m_slotHeight[s] = m_inputHeight;
         m_lrSlotTransitioned[s] = false;
     }
 
+    m_l1GruState = std::make_unique<Image>(
+        m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+    );
     m_cleanRadLr = std::make_unique<Image>(
         m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
     );
@@ -384,25 +367,23 @@ void UpwaysV5Engine::initRenderResources(uint32_t slotMask) {
     const VkDeviceSize n2 = static_cast<VkDeviceSize>(m_dims.w2) * m_dims.h2;
     const VkDeviceSize n3 = static_cast<VkDeviceSize>(m_dims.w3) * m_dims.h3;
 
-    m_x1Buf   = makeDeviceSsbo(m_allocator, n1 * 128ULL);
-    m_s1Buf   = makeDeviceSsbo(m_allocator, n1 * 96ULL);
-    m_s2Buf   = makeDeviceSsbo(m_allocator, n2 * 160ULL);
-    m_unetABuf = makeDeviceSsbo(m_allocator, std::max({ n1 * 128ULL, n2 * 192ULL, n3 * 256ULL }));
-    m_unetBBuf = makeDeviceSsbo(m_allocator, std::max({ n1 * 128ULL, n2 * 160ULL, n3 * 256ULL }));
-    m_k3Buf   = makeDeviceSsbo(m_allocator, n3 * 64ULL);
-    m_k2Buf   = makeDeviceSsbo(m_allocator, n2 * 64ULL);
-    m_k1Buf   = makeDeviceSsbo(m_allocator, n1 * 64ULL);
-    m_denL0Buf = makeDeviceSsbo(m_allocator, n0 * 64ULL);
-
-    m_pyr0Buf = makeDeviceSsbo(m_allocator, n0 * 32ULL);
-    m_pyr1Buf = makeDeviceSsbo(m_allocator, n1 * 32ULL);
-    m_pyr2Buf = makeDeviceSsbo(m_allocator, n2 * 32ULL);
-    m_pyr3Buf = makeDeviceSsbo(m_allocator, n3 * 32ULL);
-    m_hatABuf = makeDeviceSsbo(m_allocator, n1 * 32ULL);
-    m_hatBBuf = makeDeviceSsbo(m_allocator, n0 * 32ULL);
-
-    m_srInBuf    = makeDeviceSsbo(m_allocator, n1 * 64ULL);
-    m_srFieldBuf = makeDeviceSsbo(m_allocator, n0 * 48ULL);
+    m_fdL0Buf     = makeDeviceSsbo(m_allocator, n0 * 8ULL);
+    m_l1RawBuf    = makeDeviceSsbo(m_allocator, n1 * 48ULL);
+    m_x1Buf       = makeDeviceSsbo(m_allocator, n1 * 32ULL);
+    m_e2Buf       = makeDeviceSsbo(m_allocator, n2 * 96ULL);
+    m_u1Buf       = makeDeviceSsbo(m_allocator, n1 * 64ULL);
+    m_unetABuf    = makeDeviceSsbo(m_allocator, std::max({ n2 * 96ULL, n3 * 192ULL }));
+    m_unetBBuf    = makeDeviceSsbo(m_allocator, std::max({ n3 * 192ULL, n2 * 96ULL, n1 * 64ULL }));
+    m_k3Buf       = makeDeviceSsbo(m_allocator, n3 * 64ULL);
+    m_k2Buf       = makeDeviceSsbo(m_allocator, n2 * 32ULL);
+    m_denL1Buf    = makeDeviceSsbo(m_allocator, n1 * 96ULL);
+    m_pyr1Buf     = makeDeviceSsbo(m_allocator, n1 * 24ULL);
+    m_pyr2Buf     = makeDeviceSsbo(m_allocator, n2 * 24ULL);
+    m_pyr3Buf     = makeDeviceSsbo(m_allocator, n3 * 24ULL);
+    m_rec3Buf     = makeDeviceSsbo(m_allocator, n3 * 24ULL);
+    m_coarseL2Buf = makeDeviceSsbo(m_allocator, n2 * 24ULL);
+    m_srAuxBuf    = makeDeviceSsbo(m_allocator, n1 * 32ULL);
+    m_srFieldBuf  = makeDeviceSsbo(m_allocator, n0 * 32ULL);
 
     m_transientsTransitioned = false;
     m_initialLayoutsTransitioned = false;
@@ -431,7 +412,7 @@ void UpwaysV5Engine::initDisplayResources() {
     if (!m_dummyBandPackBuffer) {
         m_dummyBandPackBuffer = std::make_unique<Buffer>(
             m_allocator, 256ULL,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
         );
     }
@@ -492,17 +473,26 @@ void UpwaysV5Engine::ensureActiveSlotSized() {
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    m_diffHist[curr] = std::make_unique<Image>(
+    m_diffHistL0[curr] = std::make_unique<Image>(
+        m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R32_UINT, kStorageUsage
+    );
+    m_specHistL0[curr] = std::make_unique<Image>(
+        m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R32_UINT, kStorageUsage
+    );
+    m_geomHistL0[curr] = std::make_unique<Image>(
         m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
     );
-    m_specHist[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+    m_diffHistL1[curr] = std::make_unique<Image>(
+        m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R32_UINT, kStorageUsage
     );
-    m_geomHist[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+    m_specHistL1[curr] = std::make_unique<Image>(
+        m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R32_UINT, kStorageUsage
     );
-    m_hiddenHist[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_inputWidth, m_inputHeight, VK_FORMAT_R16G16_SFLOAT, kStorageUsage
+    m_geomHistL1[curr] = std::make_unique<Image>(
+        m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+    );
+    m_hiddenHistL1[curr] = std::make_unique<Image>(
+        m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16_SFLOAT, kStorageUsage
     );
     m_slotWidth[curr] = m_inputWidth;
     m_slotHeight[curr] = m_inputHeight;
@@ -563,34 +553,38 @@ void UpwaysV5Engine::transitionInitialLayouts(VkCommandBuffer cmd) {
     };
 
     if (!m_transientsTransitioned) {
+        transitionAndClear(m_l1GruState.get());
         transitionAndClear(m_cleanRadLr.get());
         clearSsbo(m_dummySsboBuffer.get());
+        clearSsbo(m_fdL0Buf.get());
+        clearSsbo(m_l1RawBuf.get());
         clearSsbo(m_x1Buf.get());
-        clearSsbo(m_s1Buf.get());
-        clearSsbo(m_s2Buf.get());
+        clearSsbo(m_e2Buf.get());
+        clearSsbo(m_u1Buf.get());
         clearSsbo(m_unetABuf.get());
         clearSsbo(m_unetBBuf.get());
         clearSsbo(m_k3Buf.get());
         clearSsbo(m_k2Buf.get());
-        clearSsbo(m_k1Buf.get());
-        clearSsbo(m_denL0Buf.get());
-        clearSsbo(m_pyr0Buf.get());
+        clearSsbo(m_denL1Buf.get());
         clearSsbo(m_pyr1Buf.get());
         clearSsbo(m_pyr2Buf.get());
         clearSsbo(m_pyr3Buf.get());
-        clearSsbo(m_hatABuf.get());
-        clearSsbo(m_hatBBuf.get());
-        clearSsbo(m_srInBuf.get());
+        clearSsbo(m_rec3Buf.get());
+        clearSsbo(m_coarseL2Buf.get());
+        clearSsbo(m_srAuxBuf.get());
         clearSsbo(m_srFieldBuf.get());
         m_transientsTransitioned = true;
     }
 
     for (int i = 0; i < 2; ++i) {
         if (!m_lrSlotTransitioned[i]) {
-            transitionAndClear(m_diffHist[i].get());
-            transitionAndClear(m_specHist[i].get());
-            transitionAndClear(m_geomHist[i].get());
-            transitionAndClear(m_hiddenHist[i].get());
+            transitionAndClear(m_diffHistL0[i].get());
+            transitionAndClear(m_specHistL0[i].get());
+            transitionAndClear(m_geomHistL0[i].get());
+            transitionAndClear(m_diffHistL1[i].get());
+            transitionAndClear(m_specHistL1[i].get());
+            transitionAndClear(m_geomHistL1[i].get());
+            transitionAndClear(m_hiddenHistL1[i].get());
             m_lrSlotTransitioned[i] = true;
         }
     }
@@ -630,60 +624,43 @@ void UpwaysV5Engine::createDescriptorSetLayouts() {
         return layout;
     };
 
-    // Pass 1 (upways_v5_prep.comp): 0..10 storage images, 11 SSBO (OutX1Buf)
-    std::vector<VkDescriptorType> prepTypes(12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-    prepTypes[11] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    // Pass 1 (upways_v5t_prep.comp): 0..12 storage images, 13..15 SSBOs (fdL0, x1, l1Raw)
+    std::vector<VkDescriptorType> prepTypes(16, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    prepTypes[13] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    prepTypes[14] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    prepTypes[15] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     m_prepDescLayout = createLayout(prepTypes);
 
-    // Pass 2A (upways_v5_unet_wmma.comp): 0..5 SSBOs
+    // Pass 2A (upways_v5t_unet_wmma.comp): 0..5 SSBOs
     m_unetDescLayout = createLayout(std::vector<VkDescriptorType>(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
 
-    // Pass 2B (upways_v5_affinity.comp): 0..4 SSBOs, 5..17 storage images, 18 SSBO (BandPackOut), 19 storage image (uPrevGeomLr)
-    std::vector<VkDescriptorType> affinityTypes(20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-    for (uint32_t i = 0; i < 5u; ++i) {
+    // Pass 2B (upways_v5t_affinity.comp): 0..6 SSBOs, 7..22 storage images
+    std::vector<VkDescriptorType> affinityTypes(23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    for (uint32_t i = 0; i < 7u; ++i) {
         affinityTypes[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     }
-    affinityTypes[18] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    affinityTypes[19] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     m_affinityDescLayout = createLayout(affinityTypes);
 
-    // Pass 3 (upways_v5_upscaler_wmma.comp): 0..3 SSBOs
-    m_upscalerDescLayout = createLayout(std::vector<VkDescriptorType>(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
+    // Pass 3 (upways_v5t_upscaler_wmma.comp): 0..4 SSBOs
+    m_upscalerDescLayout = createLayout(std::vector<VkDescriptorType>(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
 
-    // Pass 4 (upways_v5_resolve.comp): 0..2 SSBOs, 3..8 storage images, 9 SSBO (BandPackOut)
-    std::vector<VkDescriptorType> resolveTypes(10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    // Pass 4 (upways_v5t_resolve.comp): 0..1 SSBOs, 2..7 storage images, 8 SSBO (BandPackOut)
+    std::vector<VkDescriptorType> resolveTypes(9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
     resolveTypes[0] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     resolveTypes[1] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    resolveTypes[2] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    resolveTypes[9] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    resolveTypes[8] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     m_resolveDescLayout = createLayout(resolveTypes);
-
-    // Pass 4 (1.0x upways_v5_stabilize.comp):
-    //   0=uCleanRadLr, 1=uMlPrimaryGuide, 2=uMlSurfaceMv,
-    //   3=uPrevColorHr (combined linear clamp sampler), 4=uCurrColorHr, 5=uOutputColor, 6=g_bandPackOut
-    std::vector<VkDescriptorType> stabilizeTypes = {
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-    };
-    m_stabilizeDescLayout = createLayout(stabilizeTypes);
 }
 
 void UpwaysV5Engine::allocateDescriptorSets() {
-    std::array<VkDescriptorPoolSize, 3> poolSizes{};
+    std::array<VkDescriptorPoolSize, 2> poolSizes{};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    poolSizes[0].descriptorCount = 320u;
+    poolSizes[0].descriptorCount = 256u;
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSizes[1].descriptorCount = 256u;
-    poolSizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[2].descriptorCount = 8u;
+    poolSizes[1].descriptorCount = 192u;
 
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    poolInfo.maxSets = 48u;
+    poolInfo.maxSets = 32u;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
 
@@ -705,20 +682,19 @@ void UpwaysV5Engine::allocateDescriptorSets() {
 
     for (uint32_t i = 0; i < 2u; ++i) {
         m_prepDescSets[i] = allocSet(m_prepDescLayout);
-        m_affStage0DescSets[i] = allocSet(m_affinityDescLayout);
+        m_affMode0DescSets[i] = allocSet(m_affinityDescLayout);
         for (uint32_t p = 0; p < 2u; ++p) {
-            m_affL0DescSets[i][p] = allocSet(m_affinityDescLayout);
+            m_affMode4DescSets[i][p] = allocSet(m_affinityDescLayout);
             m_resolveDescSets[i][p] = allocSet(m_resolveDescLayout);
-            m_stabilizeDescSets[i][p] = allocSet(m_stabilizeDescLayout);
         }
     }
     for (uint32_t s = 0; s < NUM_UNET_STAGES; ++s) {
         m_unetDescSets[s] = allocSet(m_unetDescLayout);
     }
-    for (uint32_t i = 0; i < 3u; ++i) {
-        m_affPoolDescSets[i] = allocSet(m_affinityDescLayout);
-        m_affReconDescSets[i] = allocSet(m_affinityDescLayout);
-    }
+    m_affPool12DescSet = allocSet(m_affinityDescLayout);
+    m_affPool23DescSet = allocSet(m_affinityDescLayout);
+    m_affRecon3DescSet = allocSet(m_affinityDescLayout);
+    m_affRecon2DescSet = allocSet(m_affinityDescLayout);
     for (uint32_t s = 0; s < NUM_UPSCALER_STAGES; ++s) {
         m_upscalerDescSets[s] = allocSet(m_upscalerDescLayout);
     }
@@ -795,12 +771,12 @@ void UpwaysV5Engine::refreshDescriptors() {
     const VkDescriptorBufferInfo w8Bi{
         m_weightBuffer->getBuffer(),
         0u,
-        upways_v5::FP8_WEIGHT_SECTION_BYTES
+        upways_v5t::INT8_WEIGHT_SECTION_BYTES
     };
     const VkDescriptorBufferInfo w32Bi{
         m_weightBuffer->getBuffer(),
-        upways_v5::FP8_WEIGHT_SECTION_BYTES,
-        upways_v5::FP32_WEIGHT_SECTION_BYTES
+        upways_v5t::INT8_WEIGHT_SECTION_BYTES,
+        upways_v5t::FP32_WEIGHT_SECTION_BYTES
     };
     const VkDescriptorBufferInfo dummyBi = bufInfo(m_dummySsboBuffer.get());
     std::array<VkDescriptorBufferInfo, 2> packBi{};
@@ -812,25 +788,30 @@ void UpwaysV5Engine::refreshDescriptors() {
         }
     }
 
-    // 1. Pass 1: upways_v5_prep.comp (0..10 images, 11 SSBO m_x1Buf)
-    const VkDescriptorBufferInfo x1Bi = bufInfo(m_x1Buf.get());
+    // 1. Pass 1: upways_v5t_prep.comp (0..12 images, 13..15 SSBOs)
+    const VkDescriptorBufferInfo fdL0Bi  = bufInfo(m_fdL0Buf.get());
+    const VkDescriptorBufferInfo x1Bi    = bufInfo(m_x1Buf.get());
+    const VkDescriptorBufferInfo l1RawBi = bufInfo(m_l1RawBuf.get());
     for (int curr = 0; curr < 2; ++curr) {
         const int prev = 1 - curr;
-        std::array<VkDescriptorImageInfo, 11> ii{};
+        std::array<VkDescriptorImageInfo, 13> ii{};
         ii[0]  = { VK_NULL_HANDLE, irrView, VK_IMAGE_LAYOUT_GENERAL };
         ii[1]  = { VK_NULL_HANDLE, primGuideView, VK_IMAGE_LAYOUT_GENERAL };
         ii[2]  = { VK_NULL_HANDLE, surfaceMvView, VK_IMAGE_LAYOUT_GENERAL };
         ii[3]  = { VK_NULL_HANDLE, diffHitDistView, VK_IMAGE_LAYOUT_GENERAL };
         ii[4]  = { VK_NULL_HANDLE, specVmvView, VK_IMAGE_LAYOUT_GENERAL };
         ii[5]  = { VK_NULL_HANDLE, skipCompactView, VK_IMAGE_LAYOUT_GENERAL };
-        ii[6]  = { VK_NULL_HANDLE, m_diffHist[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-        ii[7]  = { VK_NULL_HANDLE, m_specHist[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-        ii[8]  = { VK_NULL_HANDLE, m_geomHist[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-        ii[9]  = { VK_NULL_HANDLE, m_hiddenHist[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-        ii[10] = { VK_NULL_HANDLE, m_geomHist[curr]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[6]  = { VK_NULL_HANDLE, m_diffHistL1[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[7]  = { VK_NULL_HANDLE, m_specHistL1[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[8]  = { VK_NULL_HANDLE, m_geomHistL1[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[9]  = { VK_NULL_HANDLE, m_hiddenHistL1[prev]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[10] = { VK_NULL_HANDLE, m_geomHistL0[curr]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[11] = { VK_NULL_HANDLE, m_geomHistL1[curr]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+        ii[12] = { VK_NULL_HANDLE, m_l1GruState->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
 
-        std::array<VkWriteDescriptorSet, 12> writes{};
-        for (uint32_t b = 0; b < 11u; ++b) {
+        std::array<VkDescriptorBufferInfo, 3> pbi = { fdL0Bi, x1Bi, l1RawBi };
+        std::array<VkWriteDescriptorSet, 16> writes{};
+        for (uint32_t b = 0; b < 13u; ++b) {
             writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[b].dstSet = m_prepDescSets[curr];
             writes[b].dstBinding = b;
@@ -838,38 +819,35 @@ void UpwaysV5Engine::refreshDescriptors() {
             writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             writes[b].pImageInfo = &ii[b];
         }
-        writes[11].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[11].dstSet = m_prepDescSets[curr];
-        writes[11].dstBinding = 11u;
-        writes[11].descriptorCount = 1u;
-        writes[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[11].pBufferInfo = &x1Bi;
+        for (uint32_t b = 0; b < 3u; ++b) {
+            writes[13u + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[13u + b].dstSet = m_prepDescSets[curr];
+            writes[13u + b].dstBinding = 13u + b;
+            writes[13u + b].descriptorCount = 1u;
+            writes[13u + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[13u + b].pBufferInfo = &pbi[b];
+        }
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
     }
 
-    // 2. Pass 2A: upways_v5_unet_wmma.comp (12 dedicated stage bindings, zero aliasing)
-    const VkDescriptorBufferInfo s1Bi = bufInfo(m_s1Buf.get());
-    const VkDescriptorBufferInfo s2Bi = bufInfo(m_s2Buf.get());
+    // 2. Pass 2A: upways_v5t_unet_wmma.comp (8 dedicated stage bindings, zero aliasing)
+    const VkDescriptorBufferInfo e2Bi    = bufInfo(m_e2Buf.get());
+    const VkDescriptorBufferInfo u1Bi    = bufInfo(m_u1Buf.get());
     const VkDescriptorBufferInfo unetABi = bufInfo(m_unetABuf.get());
     const VkDescriptorBufferInfo unetBBi = bufInfo(m_unetBBuf.get());
-    const VkDescriptorBufferInfo k3Bi = bufInfo(m_k3Buf.get());
-    const VkDescriptorBufferInfo k2Bi = bufInfo(m_k2Buf.get());
-    const VkDescriptorBufferInfo k1Bi = bufInfo(m_k1Buf.get());
-    const VkDescriptorBufferInfo denL0Bi = bufInfo(m_denL0Buf.get());
+    const VkDescriptorBufferInfo k3Bi    = bufInfo(m_k3Buf.get());
+    const VkDescriptorBufferInfo k2Bi    = bufInfo(m_k2Buf.get());
+    const VkDescriptorBufferInfo denL1Bi = bufInfo(m_denL1Buf.get());
 
     const std::array<std::array<VkDescriptorBufferInfo, 4>, NUM_UNET_STAGES> unetBindings = {{
-        { x1Bi,    dummyBi, unetABi, dummyBi }, // 0  ENC1_PW1
-        { unetABi, dummyBi, s1Bi,    dummyBi }, // 1  ENC1_DW_PW2
-        { s1Bi,    dummyBi, unetABi, dummyBi }, // 2  ENC2_POOL_PW1
-        { unetABi, dummyBi, s2Bi,    dummyBi }, // 3  ENC2_DW_PW2
-        { s2Bi,    dummyBi, unetABi, dummyBi }, // 4  BOT3_POOL_PW1
-        { unetABi, dummyBi, unetBBi, dummyBi }, // 5  BOT3_DW1_PW2
-        { unetBBi, dummyBi, unetABi, dummyBi }, // 6  BOT3_DW2_PW3
-        { unetABi, dummyBi, unetBBi, k3Bi    }, // 7  BOT3_PW4_KHEAD
-        { unetBBi, s2Bi,    unetABi, dummyBi }, // 8  DEC2_UP_CAT_PW1
-        { unetABi, dummyBi, unetBBi, k2Bi    }, // 9  DEC2_DW_PW2_KH
-        { unetBBi, s1Bi,    unetABi, dummyBi }, // 10 DEC1_UP_CAT_PW1
-        { unetABi, dummyBi, k1Bi,    denL0Bi }, // 11 DEC1_DW_PW2_HD
+        { dummyBi, x1Bi,    unetABi, dummyBi }, // 0 ENC2_POOL_SPLIT
+        { unetABi, dummyBi, e2Bi,    dummyBi }, // 1 ENC2_DUAL_DW_PW
+        { e2Bi,    dummyBi, unetABi, dummyBi }, // 2 ENC3_POOL_PW
+        { unetABi, dummyBi, unetBBi, dummyBi }, // 3 BOT_DW1_PW1
+        { unetBBi, dummyBi, unetABi, k3Bi    }, // 4 BOT_DW2_PW2_KH3
+        { unetABi, e2Bi,    unetBBi, dummyBi }, // 5 DEC2_UP_CAT_PW
+        { unetBBi, dummyBi, unetABi, k2Bi    }, // 6 DEC2_DW_PW_KH2
+        { unetABi, x1Bi,    u1Bi,    denL1Bi }, // 7 DEC1_UP_CAT_PW_HEAD
     }};
     for (uint32_t s = 0; s < NUM_UNET_STAGES; ++s) {
         std::array<VkDescriptorBufferInfo, 6> bi = {
@@ -888,68 +866,69 @@ void UpwaysV5Engine::refreshDescriptors() {
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
     }
 
-    // 3. Pass 2B: upways_v5_affinity.comp helper (5 SSBOs + 13 images + 1 pack SSBO)
-    const VkDescriptorBufferInfo pyr0Bi = bufInfo(m_pyr0Buf.get());
-    const VkDescriptorBufferInfo pyr1Bi = bufInfo(m_pyr1Buf.get());
-    const VkDescriptorBufferInfo pyr2Bi = bufInfo(m_pyr2Buf.get());
-    const VkDescriptorBufferInfo pyr3Bi = bufInfo(m_pyr3Buf.get());
-    const VkDescriptorBufferInfo hatABi = bufInfo(m_hatABuf.get());
-    const VkDescriptorBufferInfo hatBBi = bufInfo(m_hatBBuf.get());
-    const VkDescriptorBufferInfo srInBi = bufInfo(m_srInBuf.get());
+    // 3. Pass 2B: upways_v5t_affinity.comp (0..6 SSBOs, 7..22 images)
+    const VkDescriptorBufferInfo pyr1Bi     = bufInfo(m_pyr1Buf.get());
+    const VkDescriptorBufferInfo pyr2Bi     = bufInfo(m_pyr2Buf.get());
+    const VkDescriptorBufferInfo pyr3Bi     = bufInfo(m_pyr3Buf.get());
+    const VkDescriptorBufferInfo rec3Bi     = bufInfo(m_rec3Buf.get());
+    const VkDescriptorBufferInfo coarseL2Bi = bufInfo(m_coarseL2Buf.get());
+    const VkDescriptorBufferInfo srAuxBi    = bufInfo(m_srAuxBuf.get());
 
     auto writeAffinitySet = [&](
         VkDescriptorSet dstSet,
         const VkDescriptorBufferInfo& in0Bi,
         const VkDescriptorBufferInfo& in1Bi,
         const VkDescriptorBufferInfo& khBi,
-        const VkDescriptorBufferInfo& outBi,
-        const VkDescriptorBufferInfo& srOutBi,
+        const VkDescriptorBufferInfo& out0Bi,
+        const VkDescriptorBufferInfo& out1Bi,
         int currSlot,
         bool bindLiveImages,
         const VkDescriptorBufferInfo& packTargetBi
     ) {
-        std::array<VkDescriptorBufferInfo, 5> headBi = { in0Bi, in1Bi, khBi, outBi, srOutBi };
+        std::array<VkDescriptorBufferInfo, 7> headBi = {
+            in0Bi, in1Bi, khBi, fdL0Bi, out0Bi, out1Bi, packTargetBi
+        };
         const int prevSlot = 1 - currSlot;
 
-        std::array<VkDescriptorImageInfo, 13> ii{};
+        std::array<VkDescriptorImageInfo, 16> ii{};
         if (bindLiveImages) {
-            ii[0]  = { VK_NULL_HANDLE, irrView, VK_IMAGE_LAYOUT_GENERAL };
-            ii[1]  = { VK_NULL_HANDLE, primGuideView, VK_IMAGE_LAYOUT_GENERAL };
-            ii[2]  = { VK_NULL_HANDLE, surfaceMvView, VK_IMAGE_LAYOUT_GENERAL };
-            ii[3]  = { VK_NULL_HANDLE, specVmvView, VK_IMAGE_LAYOUT_GENERAL };
-            ii[4]  = { VK_NULL_HANDLE, skipCompactView, VK_IMAGE_LAYOUT_GENERAL };
-            ii[5]  = { VK_NULL_HANDLE, m_diffHist[prevSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[6]  = { VK_NULL_HANDLE, m_specHist[prevSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[7]  = { VK_NULL_HANDLE, m_hiddenHist[prevSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[8]  = { VK_NULL_HANDLE, m_diffHist[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[9]  = { VK_NULL_HANDLE, m_specHist[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[10] = { VK_NULL_HANDLE, m_hiddenHist[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[11] = { VK_NULL_HANDLE, m_cleanRadLr->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            ii[12] = { VK_NULL_HANDLE, m_outputImage->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+            ii[0]  = { VK_NULL_HANDLE, irrView, VK_IMAGE_LAYOUT_GENERAL };                            // 7  uMlIrradiance (rg32ui)
+            ii[1]  = { VK_NULL_HANDLE, primGuideView, VK_IMAGE_LAYOUT_GENERAL };                      // 8  uMlPrimaryGuide (rgba32ui)
+            ii[2]  = { VK_NULL_HANDLE, surfaceMvView, VK_IMAGE_LAYOUT_GENERAL };                      // 9  uMlSurfaceMv (r32ui)
+            ii[3]  = { VK_NULL_HANDLE, specVmvView, VK_IMAGE_LAYOUT_GENERAL };                        // 10 uMlSpecVmv (rg32ui)
+            ii[4]  = { VK_NULL_HANDLE, skipCompactView, VK_IMAGE_LAYOUT_GENERAL };                    // 11 uMlSkipCompact (r32ui)
+            ii[5]  = { VK_NULL_HANDLE, m_diffHistL0[prevSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 12 uPrevDiffL0 (r32ui)
+            ii[6]  = { VK_NULL_HANDLE, m_specHistL0[prevSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 13 uPrevSpecL0 (r32ui)
+            ii[7]  = { VK_NULL_HANDLE, m_geomHistL0[prevSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 14 uPrevGeomL0 (rgba16f)
+            ii[8]  = { VK_NULL_HANDLE, m_l1GruState->getImageView(), VK_IMAGE_LAYOUT_GENERAL };           // 15 uL1GruState (rgba16f)
+            ii[9]  = { VK_NULL_HANDLE, m_diffHistL0[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 16 uCurrDiffL0 (r32ui)
+            ii[10] = { VK_NULL_HANDLE, m_specHistL0[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 17 uCurrSpecL0 (r32ui)
+            ii[11] = { VK_NULL_HANDLE, m_hiddenHistL1[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 18 uCurrHiddenL1 (rg16f)
+            ii[12] = { VK_NULL_HANDLE, m_diffHistL1[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 19 uCurrDiffL1 (r32ui)
+            ii[13] = { VK_NULL_HANDLE, m_specHistL1[currSlot]->getImageView(), VK_IMAGE_LAYOUT_GENERAL }; // 20 uCurrSpecL1 (r32ui)
+            ii[14] = { VK_NULL_HANDLE, m_cleanRadLr->getImageView(), VK_IMAGE_LAYOUT_GENERAL };           // 21 uCleanRadLr (rgba16f)
+            ii[15] = { VK_NULL_HANDLE, m_outputImage->getImageView(), VK_IMAGE_LAYOUT_GENERAL };          // 22 uOutputColor (rgba16f)
         } else {
             ii[0]  = { VK_NULL_HANDLE, fallbackRg32ui, VK_IMAGE_LAYOUT_GENERAL };
             ii[1]  = { VK_NULL_HANDLE, fallbackRgba32ui, VK_IMAGE_LAYOUT_GENERAL };
             ii[2]  = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
             ii[3]  = { VK_NULL_HANDLE, fallbackRg32ui, VK_IMAGE_LAYOUT_GENERAL };
             ii[4]  = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
-            ii[5]  = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
-            ii[6]  = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
-            ii[7]  = { VK_NULL_HANDLE, fallbackRg16f, VK_IMAGE_LAYOUT_GENERAL };
+            ii[5]  = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
+            ii[6]  = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
+            ii[7]  = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
             ii[8]  = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
-            ii[9]  = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
-            ii[10] = { VK_NULL_HANDLE, fallbackRg16f, VK_IMAGE_LAYOUT_GENERAL };
-            ii[11] = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
-            ii[12] = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
+            ii[9]  = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
+            ii[10] = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
+            ii[11] = { VK_NULL_HANDLE, fallbackRg16f, VK_IMAGE_LAYOUT_GENERAL };
+            ii[12] = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
+            ii[13] = { VK_NULL_HANDLE, fallbackR32ui, VK_IMAGE_LAYOUT_GENERAL };
+            ii[14] = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
+            ii[15] = { VK_NULL_HANDLE, fallbackRgba16f, VK_IMAGE_LAYOUT_GENERAL };
         }
 
-        VkDescriptorImageInfo prevGeomIi = {
-            VK_NULL_HANDLE,
-            bindLiveImages ? m_geomHist[prevSlot]->getImageView() : fallbackRgba16f,
-            VK_IMAGE_LAYOUT_GENERAL
-        };
-
-        std::array<VkWriteDescriptorSet, 20> writes{};
-        for (uint32_t b = 0; b < 5u; ++b) {
+        std::array<VkWriteDescriptorSet, 23> writes{};
+        for (uint32_t b = 0; b < 7u; ++b) {
             writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[b].dstSet = dstSet;
             writes[b].dstBinding = b;
@@ -957,55 +936,40 @@ void UpwaysV5Engine::refreshDescriptors() {
             writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[b].pBufferInfo = &headBi[b];
         }
-        for (uint32_t b = 0; b < 13u; ++b) {
-            writes[5u + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[5u + b].dstSet = dstSet;
-            writes[5u + b].dstBinding = 5u + b;
-            writes[5u + b].descriptorCount = 1u;
-            writes[5u + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            writes[5u + b].pImageInfo = &ii[b];
+        for (uint32_t b = 0; b < 16u; ++b) {
+            writes[7u + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[7u + b].dstSet = dstSet;
+            writes[7u + b].dstBinding = 7u + b;
+            writes[7u + b].descriptorCount = 1u;
+            writes[7u + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[7u + b].pImageInfo = &ii[b];
         }
-        writes[18].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[18].dstSet = dstSet;
-        writes[18].dstBinding = 18u;
-        writes[18].descriptorCount = 1u;
-        writes[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[18].pBufferInfo = &packTargetBi;
-
-        writes[19].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[19].dstSet = dstSet;
-        writes[19].dstBinding = 19u;
-        writes[19].descriptorCount = 1u;
-        writes[19].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[19].pImageInfo = &prevGeomIi;
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
     };
 
     for (int curr = 0; curr < 2; ++curr) {
-        writeAffinitySet(m_affStage0DescSets[curr], dummyBi, dummyBi, denL0Bi, pyr0Bi, dummyBi, curr, true, packBi[0]);
+        writeAffinitySet(m_affMode0DescSets[curr], dummyBi, dummyBi, denL1Bi, dummyBi, pyr1Bi, curr, true, packBi[0]);
         for (int p = 0; p < 2; ++p) {
-            writeAffinitySet(m_affL0DescSets[curr][p], pyr0Bi, hatABi, denL0Bi, hatBBi, srInBi, curr, true, packBi[p]);
+            writeAffinitySet(m_affMode4DescSets[curr][p], dummyBi, coarseL2Bi, denL1Bi, dummyBi, srAuxBi, curr, true, packBi[p]);
         }
     }
-    writeAffinitySet(m_affPoolDescSets[0], pyr0Bi, dummyBi, k1Bi, pyr1Bi, dummyBi, 0, false, packBi[0]);
-    writeAffinitySet(m_affPoolDescSets[1], pyr1Bi, dummyBi, k2Bi, pyr2Bi, dummyBi, 0, false, packBi[0]);
-    writeAffinitySet(m_affPoolDescSets[2], pyr2Bi, dummyBi, k3Bi, pyr3Bi, dummyBi, 0, false, packBi[0]);
+    writeAffinitySet(m_affPool12DescSet, pyr1Bi, dummyBi, k2Bi, pyr2Bi,      dummyBi, 0, false, packBi[0]);
+    writeAffinitySet(m_affPool23DescSet, pyr2Bi, dummyBi, k3Bi, pyr3Bi,      dummyBi, 0, false, packBi[0]);
+    writeAffinitySet(m_affRecon3DescSet, pyr3Bi, dummyBi, k3Bi, rec3Bi,      dummyBi, 0, false, packBi[0]);
+    writeAffinitySet(m_affRecon2DescSet, pyr2Bi, rec3Bi,  k2Bi, coarseL2Bi,  dummyBi, 0, false, packBi[0]);
 
-    writeAffinitySet(m_affReconDescSets[0], pyr3Bi, dummyBi, k3Bi, hatABi, dummyBi, 0, false, packBi[0]);
-    writeAffinitySet(m_affReconDescSets[1], pyr2Bi, hatABi,  k2Bi, hatBBi, dummyBi, 0, false, packBi[0]);
-    writeAffinitySet(m_affReconDescSets[2], pyr1Bi, hatBBi,  k1Bi, hatABi, dummyBi, 0, false, packBi[0]);
-
-    // 4. Pass 3: upways_v5_upscaler_wmma.comp (3 stages: srIn -> unetA -> unetB -> srField)
+    // 4. Pass 3: upways_v5t_upscaler_wmma.comp (2 stages @ L1: 0..4 SSBOs)
     const VkDescriptorBufferInfo srFieldBi = bufInfo(m_srFieldBuf.get());
-    const std::array<std::array<VkDescriptorBufferInfo, 2>, NUM_UPSCALER_STAGES> upBindings = {{
-        { srInBi,  unetABi }, // 0 SR_PW1
-        { unetABi, unetBBi }, // 1 SR_DW1_PW2
-        { unetBBi, srFieldBi }, // 2 SR_DW2_PW3_PW4_HEAD
+    const std::array<std::array<VkDescriptorBufferInfo, 3>, NUM_UPSCALER_STAGES> upBindings = {{
+        { u1Bi,    srAuxBi, unetBBi    }, // 0 SR_PW1_CAT
+        { unetBBi, dummyBi, srFieldBi  }, // 1 SR_DW_PW2_HEAD
     }};
     for (uint32_t s = 0; s < NUM_UPSCALER_STAGES; ++s) {
-        std::array<VkDescriptorBufferInfo, 4> bi = { w8Bi, w32Bi, upBindings[s][0], upBindings[s][1] };
-        std::array<VkWriteDescriptorSet, 4> writes{};
-        for (uint32_t b = 0; b < 4u; ++b) {
+        std::array<VkDescriptorBufferInfo, 5> bi = {
+            w8Bi, w32Bi, upBindings[s][0], upBindings[s][1], upBindings[s][2]
+        };
+        std::array<VkWriteDescriptorSet, 5> writes{};
+        for (uint32_t b = 0; b < 5u; ++b) {
             writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[b].dstSet = m_upscalerDescSets[s];
             writes[b].dstBinding = b;
@@ -1016,7 +980,7 @@ void UpwaysV5Engine::refreshDescriptors() {
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
     }
 
-    // 5. Pass 4: upways_v5_resolve.comp (0..2 SSBOs, 3..8 storage images, 9 SSBO BandPackOut)
+    // 5. Pass 4: upways_v5t_resolve.comp (0..1 SSBOs, 2..7 storage images, 8 SSBO BandPackOut)
     for (int curr = 0; curr < 2; ++curr) {
         const int prev = 1 - curr;
         std::array<VkDescriptorImageInfo, 6> ii{};
@@ -1028,9 +992,9 @@ void UpwaysV5Engine::refreshDescriptors() {
         ii[5] = { VK_NULL_HANDLE, m_outputImage->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
 
         for (int p = 0; p < 2; ++p) {
-            std::array<VkWriteDescriptorSet, 10> writes{};
-            std::array<VkDescriptorBufferInfo, 3> headBi = { w8Bi, w32Bi, srFieldBi };
-            for (uint32_t b = 0; b < 3u; ++b) {
+            std::array<VkWriteDescriptorSet, 9> writes{};
+            std::array<VkDescriptorBufferInfo, 2> headBi = { w32Bi, srFieldBi };
+            for (uint32_t b = 0; b < 2u; ++b) {
                 writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[b].dstSet = m_resolveDescSets[curr][p];
                 writes[b].dstBinding = b;
@@ -1039,58 +1003,20 @@ void UpwaysV5Engine::refreshDescriptors() {
                 writes[b].pBufferInfo = &headBi[b];
             }
             for (uint32_t b = 0; b < 6u; ++b) {
-                writes[3u + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[3u + b].dstSet = m_resolveDescSets[curr][p];
-                writes[3u + b].dstBinding = 3u + b;
-                writes[3u + b].descriptorCount = 1u;
-                writes[3u + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                writes[3u + b].pImageInfo = &ii[b];
+                writes[2u + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[2u + b].dstSet = m_resolveDescSets[curr][p];
+                writes[2u + b].dstBinding = 2u + b;
+                writes[2u + b].descriptorCount = 1u;
+                writes[2u + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                writes[2u + b].pImageInfo = &ii[b];
             }
-            writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[9].dstSet = m_resolveDescSets[curr][p];
-            writes[9].dstBinding = 9u;
-            writes[9].descriptorCount = 1u;
-            writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[9].pBufferInfo = &packBi[p];
+            writes[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[8].dstSet = m_resolveDescSets[curr][p];
+            writes[8].dstBinding = 8u;
+            writes[8].descriptorCount = 1u;
+            writes[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[8].pBufferInfo = &packBi[p];
             vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
-        }
-    }
-
-    // 6. Pass 4 (1.0x): upways_v5_stabilize.comp
-    //    0=uCleanRadLr, 1=uMlPrimaryGuide, 2=uMlSurfaceMv,
-    //    3=uPrevColorHr (combined linear clamp sampler, SHADER_READ_ONLY_OPTIMAL),
-    //    4=uCurrColorHr, 5=uOutputColor, 6=g_bandPackOut
-    if (m_linearSampler != VK_NULL_HANDLE) {
-        for (int curr = 0; curr < 2; ++curr) {
-            const int prev = 1 - curr;
-            std::array<VkDescriptorImageInfo, 6> sii{};
-            sii[0] = { VK_NULL_HANDLE, m_cleanRadLr->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            sii[1] = { VK_NULL_HANDLE, primGuideView, VK_IMAGE_LAYOUT_GENERAL };
-            sii[2] = { VK_NULL_HANDLE, surfaceMvView, VK_IMAGE_LAYOUT_GENERAL };
-            sii[3] = { m_linearSampler, m_colorHr[prev]->getImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            sii[4] = { VK_NULL_HANDLE, m_colorHr[curr]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-            sii[5] = { VK_NULL_HANDLE, m_outputImage->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
-
-            for (int p = 0; p < 2; ++p) {
-                std::array<VkWriteDescriptorSet, 7> writes{};
-                for (uint32_t b = 0; b < 6u; ++b) {
-                    writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    writes[b].dstSet = m_stabilizeDescSets[curr][p];
-                    writes[b].dstBinding = b;
-                    writes[b].descriptorCount = 1u;
-                    writes[b].descriptorType = (b == 3u)
-                        ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                        : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                    writes[b].pImageInfo = &sii[b];
-                }
-                writes[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[6].dstSet = m_stabilizeDescSets[curr][p];
-                writes[6].dstBinding = 6u;
-                writes[6].descriptorCount = 1u;
-                writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                writes[6].pBufferInfo = &packBi[p];
-                vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
-            }
         }
     }
 }
@@ -1115,8 +1041,7 @@ void UpwaysV5Engine::createPipelines(
     const std::vector<char>& unetWmmaSpv,
     const std::vector<char>& affinitySpv,
     const std::vector<char>& upscalerWmmaSpv,
-    const std::vector<char>& resolveSpv,
-    const std::vector<char>& stabilizeSpv
+    const std::vector<char>& resolveSpv
 ) {
     auto createPipeLayout = [this](VkDescriptorSetLayout descLayout) {
         VkPushConstantRange pcRange{};
@@ -1165,7 +1090,7 @@ void UpwaysV5Engine::createPipelines(
         std::filesystem::create_directories(cacheDir, ec);
         if (!ec) {
             cachePath = cacheDir / std::format(
-                "upways_v5_vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
+                "upways_v5t_vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
                 props.vendorID,
                 props.deviceID,
                 upwaysPrecisionName(m_precision)
@@ -1201,14 +1126,12 @@ void UpwaysV5Engine::createPipelines(
     m_affinityPipeLayout = createPipeLayout(m_affinityDescLayout);
     m_upscalerPipeLayout = createPipeLayout(m_upscalerDescLayout);
     m_resolvePipeLayout = createPipeLayout(m_resolveDescLayout);
-    m_stabilizePipeLayout = createPipeLayout(m_stabilizeDescLayout);
 
     VkShaderModule prepMod = createShaderModule(prepSpv);
     VkShaderModule unetMod = createShaderModule(unetWmmaSpv);
     VkShaderModule affMod  = createShaderModule(affinitySpv);
     VkShaderModule upMod   = createShaderModule(upscalerWmmaSpv);
     VkShaderModule resMod  = createShaderModule(resolveSpv);
-    VkShaderModule stabMod = !stabilizeSpv.empty() ? createShaderModule(stabilizeSpv) : VK_NULL_HANDLE;
 
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup32Info{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
@@ -1248,21 +1171,13 @@ void UpwaysV5Engine::createPipelines(
         return outPipe;
     };
 
-    auto makeAffPipe = [&](uint32_t stageId, uint32_t dil) {
-        const std::array<uint32_t, 2> vals = { stageId, dil };
-        const std::array<VkSpecializationMapEntry, 2> entries = {{
-            { 0u, 0u,               sizeof(uint32_t) },
-            { 1u, sizeof(uint32_t), sizeof(uint32_t) }
-        }};
-        const VkSpecializationInfo specInfo{
-            static_cast<uint32_t>(entries.size()), entries.data(),
-            sizeof(vals), vals.data()
-        };
-        return createComputePipe(affMod, m_affinityPipeLayout, true, false, &specInfo);
-    };
-
     try {
-        m_prepPipeline = createComputePipe(prepMod, m_prepPipeLayout, true, false, nullptr);
+        for (uint32_t s = 0; s < NUM_PREP_STAGES; ++s) {
+            const uint32_t stageId = s;
+            const VkSpecializationMapEntry entry{ 0u, 0u, sizeof(uint32_t) };
+            const VkSpecializationInfo specInfo{ 1u, &entry, sizeof(uint32_t), &stageId };
+            m_prepPipelines[s] = createComputePipe(prepMod, m_prepPipeLayout, true, false, &specInfo);
+        }
 
         for (uint32_t s = 0; s < NUM_UNET_STAGES; ++s) {
             const uint32_t stageId = s;
@@ -1271,11 +1186,12 @@ void UpwaysV5Engine::createPipelines(
             m_unetPipelines[s] = createComputePipe(unetMod, m_unetPipeLayout, true, true, &specInfo);
         }
 
-        m_affStage0Pipeline    = makeAffPipe(0u, 1u);
-        m_affPoolPipeline      = makeAffPipe(1u, 1u);
-        m_affReconDil3Pipeline = makeAffPipe(2u, 3u);
-        m_affReconDil1Pipeline = makeAffPipe(2u, 1u);
-        m_affStage3Pipeline    = makeAffPipe(3u, 1u);
+        for (uint32_t m = 0; m < NUM_AFFINITY_MODES; ++m) {
+            const uint32_t modeId = m;
+            const VkSpecializationMapEntry entry{ 0u, 0u, sizeof(uint32_t) };
+            const VkSpecializationInfo specInfo{ 1u, &entry, sizeof(uint32_t), &modeId };
+            m_affPipelines[m] = createComputePipe(affMod, m_affinityPipeLayout, true, false, &specInfo);
+        }
 
         for (uint32_t s = 0; s < NUM_UPSCALER_STAGES; ++s) {
             const uint32_t stageId = s;
@@ -1284,19 +1200,13 @@ void UpwaysV5Engine::createPipelines(
             m_upscalerPipelines[s] = createComputePipe(upMod, m_upscalerPipeLayout, true, true, &specInfo);
         }
 
-        m_resolvePipeline = createComputePipe(resMod, m_resolvePipeLayout, true, true, nullptr);
-        if (stabMod != VK_NULL_HANDLE) {
-            m_stabilizePipeline = createComputePipe(stabMod, m_stabilizePipeLayout, true, false, nullptr);
-        }
+        m_resolvePipeline = createComputePipe(resMod, m_resolvePipeLayout, true, false, nullptr);
     } catch (...) {
         vkDestroyShaderModule(m_device, prepMod, nullptr);
         vkDestroyShaderModule(m_device, unetMod, nullptr);
         vkDestroyShaderModule(m_device, affMod, nullptr);
         vkDestroyShaderModule(m_device, upMod, nullptr);
         vkDestroyShaderModule(m_device, resMod, nullptr);
-        if (stabMod != VK_NULL_HANDLE) {
-            vkDestroyShaderModule(m_device, stabMod, nullptr);
-        }
         throw;
     }
 
@@ -1305,9 +1215,6 @@ void UpwaysV5Engine::createPipelines(
     vkDestroyShaderModule(m_device, affMod, nullptr);
     vkDestroyShaderModule(m_device, upMod, nullptr);
     vkDestroyShaderModule(m_device, resMod, nullptr);
-    if (stabMod != VK_NULL_HANDLE) {
-        vkDestroyShaderModule(m_device, stabMod, nullptr);
-    }
 
     if (m_pipelineCache != VK_NULL_HANDLE && !cachePath.empty()) {
         size_t cacheBytes = 0u;
@@ -1315,7 +1222,7 @@ void UpwaysV5Engine::createPipelines(
             std::vector<uint8_t> outCache(cacheBytes);
             if (vkGetPipelineCacheData(m_device, m_pipelineCache, &cacheBytes, outCache.data()) == VK_SUCCESS) {
                 std::filesystem::path tmpPath = cacheDir / std::format(
-                    "upways_v5_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
+                    "upways_v5t_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
                     props.vendorID,
                     props.deviceID,
                     static_cast<unsigned long>(std::chrono::steady_clock::now().time_since_epoch().count())
@@ -1338,8 +1245,7 @@ void UpwaysV5Engine::createPipelines(
         std::chrono::steady_clock::now() - tCompileStart
     ).count();
     Logger::info(
-        "UpwaysPipeline 5.0 compiled {} compute pipelines in {:.1f} ms (disk cache: {}).",
-        (m_stabilizePipeline != VK_NULL_HANDLE) ? 23u : 22u,
+        "UpwaysPipeline 5.0 Turbo compiled 18 compute pipelines in {:.1f} ms (disk cache: {}).",
         compileMs,
         cachePath.empty() ? "none" : cachePath.filename().string()
     );
@@ -1391,7 +1297,7 @@ void UpwaysV5Engine::resize(
         initRenderResources(1u << curr);
         refreshDescriptors();
         Logger::info(
-            "UpwaysPipeline 5.0 lossless DRS resize: LR {}x{} (L1 {}x{}, L2 {}x{}, L3 {}x{}), HR {}x{} preserved (SuperRes: {}).",
+            "UpwaysPipeline 5.0 Turbo lossless DRS resize: LR {}x{} (L1 {}x{}, L2 {}x{}, L3 {}x{}), HR {}x{} preserved (SuperRes: {}).",
             m_inputWidth, m_inputHeight,
             m_dims.w1, m_dims.h1,
             m_dims.w2, m_dims.h2,
@@ -1411,7 +1317,7 @@ void UpwaysV5Engine::resize(
     refreshDescriptors();
 
     Logger::info(
-        "UpwaysPipeline 5.0 resized: LR {}x{} (L1 {}x{}, L2 {}x{}, L3 {}x{}), HR {}x{} (SuperRes: {}).",
+        "UpwaysPipeline 5.0 Turbo resized: LR {}x{} (L1 {}x{}, L2 {}x{}, L3 {}x{}), HR {}x{} (SuperRes: {}).",
         m_inputWidth, m_inputHeight,
         m_dims.w1, m_dims.h1,
         m_dims.w2, m_dims.h2,
@@ -1488,14 +1394,10 @@ void UpwaysV5Engine::recordFrame(
     transitionInitialLayouts(cmd);
 
     const uint32_t curr = m_pingPongIndex & 1u;
-    const uint32_t prev = 1u - curr;
     const bool doReset = resetHistory || !m_historyValid;
     const bool runSuperRes =
         (m_enableSuperRes || m_inputWidth != m_outputWidth || m_inputHeight != m_outputHeight) &&
         !coupledWithExternalUpscaler;
-    // Standalone 1x V5 outputs crisp zero-smear remodulated radiance directly from
-    // upways_v5_affinity.comp without a post-remodulation TAA stabilize pass.
-    const bool runStabilize = false;
 
     UpwaysV5PushConstants pc{};
     pc.lrWidth = m_inputWidth;
@@ -1507,21 +1409,18 @@ void UpwaysV5Engine::recordFrame(
     pc.frameIndex = frameIndex;
     pc.flags = 0u;
     if (doReset) {
-        pc.flags |= UPWAYS_V5_FLAG_RESET_HISTORY;
+        pc.flags |= UPWAYS_V5T_FLAG_RESET_HISTORY;
     }
     if (runSuperRes) {
-        pc.flags |= UPWAYS_V5_FLAG_ENABLE_SUPERRES;
+        pc.flags |= UPWAYS_V5T_FLAG_ENABLE_SUPERRES;
     }
     if (zeroResidualMode) {
-        pc.flags |= UPWAYS_V5_FLAG_ZERO_RESIDUAL_MODE;
+        pc.flags |= UPWAYS_V5T_FLAG_ZERO_RESIDUAL_MODE;
     }
     const bool useFusedPack = band.fusedBandPack;
     const uint32_t packSlot = useFusedPack ? (band.bandPackSlot & 1u) : 0u;
     if (useFusedPack) {
-        pc.flags |= UPWAYS_V5_FLAG_FUSED_BAND_PACK;
-    }
-    if (runStabilize) {
-        pc.flags |= UPWAYS_V5_FLAG_RUN_STABILIZE;
+        pc.flags |= UPWAYS_V5T_FLAG_FUSED_BAND_PACK;
     }
     pc.bandLrY0 = band.bandLrY0;
     pc.bandHrY0 = band.bandHrY0;
@@ -1545,79 +1444,103 @@ void UpwaysV5Engine::recordFrame(
         VkPipelineLayout layout,
         VkDescriptorSet set,
         uint32_t inW, uint32_t inH,
-        uint32_t outW, uint32_t outH
+        uint32_t outW, uint32_t outH,
+        uint32_t dispW, uint32_t dispH,
+        uint32_t off0 = 0u,
+        uint32_t off1 = 0u
     ) {
         pc.inW = inW;
         pc.inH = inH;
         pc.outW = outW;
         pc.outH = outH;
+        pc.off0 = off0;
+        pc.off1 = off1;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0u, 1u, &set, 0u, nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(UpwaysV5PushConstants), &pc);
-        vkCmdDispatch(cmd, divCeil(outW, 16u), divCeil(outH, 8u), 1u);
+        vkCmdDispatch(cmd, divCeil(dispW, 16u), divCeil(dispH, 8u), 1u);
         emitComputeBarrier(cmd);
     };
 
-    // Pass 1: upways_v5_prep.comp @ L0 (writes X1 @ L1)
-    {
-        pc.inW = m_dims.w0;
-        pc.inH = m_dims.h0;
-        pc.outW = m_dims.w1;
-        pc.outH = m_dims.h1;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_prepPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_prepPipeLayout, 0u, 1u, &m_prepDescSets[curr], 0u, nullptr);
-        vkCmdPushConstants(cmd, m_prepPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(UpwaysV5PushConstants), &pc);
-        vkCmdDispatch(cmd, divCeil(m_dims.w0, 16u), divCeil(m_dims.h0, 8u), 1u);
-        emitComputeBarrier(cmd);
-    }
+    // Pass 1: upways_v5t_prep.comp (L0 unpack + H2 firefly diffusion -> L1 H1 temporal + X1)
+    dispatchStage(
+        m_prepPipelines[0], m_prepPipeLayout, m_prepDescSets[curr],
+        m_dims.w0, m_dims.h0, m_dims.w1, m_dims.h1,
+        m_dims.w0, m_dims.h0
+    );
+    dispatchStage(
+        m_prepPipelines[1], m_prepPipeLayout, m_prepDescSets[curr],
+        m_dims.w0, m_dims.h0, m_dims.w1, m_dims.h1,
+        m_dims.w1, m_dims.h1
+    );
 
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 1u);
     }
 
-    // Pass 2A: upways_v5_unet_wmma.comp (12 Wave32 WMMA stages)
+    // Pass 2A: upways_v5t_unet_wmma.comp (8 Wave32 INT8 WMMA stages)
     struct StageShape { uint32_t inW, inH, outW, outH; };
     const std::array<StageShape, NUM_UNET_STAGES> unetShapes = {{
-        { m_dims.w1, m_dims.h1, m_dims.w1, m_dims.h1 }, // 0  ENC1_PW1
-        { m_dims.w1, m_dims.h1, m_dims.w1, m_dims.h1 }, // 1  ENC1_DW_PW2
-        { m_dims.w1, m_dims.h1, m_dims.w2, m_dims.h2 }, // 2  ENC2_POOL_PW1
-        { m_dims.w2, m_dims.h2, m_dims.w2, m_dims.h2 }, // 3  ENC2_DW_PW2
-        { m_dims.w2, m_dims.h2, m_dims.w3, m_dims.h3 }, // 4  BOT3_POOL_PW1
-        { m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3 }, // 5  BOT3_DW1_PW2
-        { m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3 }, // 6  BOT3_DW2_PW3
-        { m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3 }, // 7  BOT3_PW4_KHEAD
-        { m_dims.w3, m_dims.h3, m_dims.w2, m_dims.h2 }, // 8  DEC2_UP_CAT_PW1
-        { m_dims.w2, m_dims.h2, m_dims.w2, m_dims.h2 }, // 9  DEC2_DW_PW2_KH
-        { m_dims.w2, m_dims.h2, m_dims.w1, m_dims.h1 }, // 10 DEC1_UP_CAT_PW1
-        { m_dims.w1, m_dims.h1, m_dims.w1, m_dims.h1 }, // 11 DEC1_DW_PW2_HD
+        { m_dims.w1, m_dims.h1, m_dims.w2, m_dims.h2 }, // 0 ENC2_POOL_SPLIT
+        { m_dims.w2, m_dims.h2, m_dims.w2, m_dims.h2 }, // 1 ENC2_DUAL_DW_PW
+        { m_dims.w2, m_dims.h2, m_dims.w3, m_dims.h3 }, // 2 ENC3_POOL_PW
+        { m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3 }, // 3 BOT_DW1_PW1
+        { m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3 }, // 4 BOT_DW2_PW2_KH3
+        { m_dims.w3, m_dims.h3, m_dims.w2, m_dims.h2 }, // 5 DEC2_UP_CAT_PW
+        { m_dims.w2, m_dims.h2, m_dims.w2, m_dims.h2 }, // 6 DEC2_DW_PW_KH2
+        { m_dims.w2, m_dims.h2, m_dims.w1, m_dims.h1 }, // 7 DEC1_UP_CAT_PW_HEAD
     }};
     for (uint32_t s = 0; s < NUM_UNET_STAGES; ++s) {
         dispatchStage(
             m_unetPipelines[s], m_unetPipeLayout, m_unetDescSets[s],
-            unetShapes[s].inW, unetShapes[s].inH, unetShapes[s].outW, unetShapes[s].outH
+            unetShapes[s].inW, unetShapes[s].inH, unetShapes[s].outW, unetShapes[s].outH,
+            unetShapes[s].outW, unetShapes[s].outH
         );
     }
 
-    // Pass 2B: upways_v5_affinity.comp (8 multi-scale affinity passes)
-    dispatchStage(m_affStage0Pipeline,    m_affinityPipeLayout, m_affStage0DescSets[curr],        m_dims.w0, m_dims.h0, m_dims.w0, m_dims.h0);
-    dispatchStage(m_affPoolPipeline,      m_affinityPipeLayout, m_affPoolDescSets[0],             m_dims.w0, m_dims.h0, m_dims.w1, m_dims.h1);
-    dispatchStage(m_affPoolPipeline,      m_affinityPipeLayout, m_affPoolDescSets[1],             m_dims.w1, m_dims.h1, m_dims.w2, m_dims.h2);
-    dispatchStage(m_affPoolPipeline,      m_affinityPipeLayout, m_affPoolDescSets[2],             m_dims.w2, m_dims.h2, m_dims.w3, m_dims.h3);
-    dispatchStage(m_affReconDil3Pipeline, m_affinityPipeLayout, m_affReconDescSets[0],            m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3);
-    dispatchStage(m_affReconDil1Pipeline, m_affinityPipeLayout, m_affReconDescSets[1],            m_dims.w3, m_dims.h3, m_dims.w2, m_dims.h2);
-    dispatchStage(m_affReconDil1Pipeline, m_affinityPipeLayout, m_affReconDescSets[2],            m_dims.w2, m_dims.h2, m_dims.w1, m_dims.h1);
-    dispatchStage(m_affStage3Pipeline,    m_affinityPipeLayout, m_affL0DescSets[curr][packSlot],  m_dims.w1, m_dims.h1, m_dims.w0, m_dims.h0);
+    // Pass 2B: upways_v5t_affinity.comp (6 multi-scale affinity passes)
+    dispatchStage(
+        m_affPipelines[0], m_affinityPipeLayout, m_affMode0DescSets[curr],
+        m_dims.w0, m_dims.h0, m_dims.w0, m_dims.h0,
+        m_dims.w0, m_dims.h0
+    );
+    dispatchStage(
+        m_affPipelines[1], m_affinityPipeLayout, m_affPool12DescSet,
+        m_dims.w1, m_dims.h1, m_dims.w2, m_dims.h2,
+        m_dims.w2, m_dims.h2, 3u, 4u
+    );
+    dispatchStage(
+        m_affPipelines[1], m_affinityPipeLayout, m_affPool23DescSet,
+        m_dims.w2, m_dims.h2, m_dims.w3, m_dims.h3,
+        m_dims.w3, m_dims.h3, 7u, 8u
+    );
+    dispatchStage(
+        m_affPipelines[2], m_affinityPipeLayout, m_affRecon3DescSet,
+        m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3,
+        m_dims.w3, m_dims.h3
+    );
+    dispatchStage(
+        m_affPipelines[3], m_affinityPipeLayout, m_affRecon2DescSet,
+        m_dims.w3, m_dims.h3, m_dims.w2, m_dims.h2,
+        m_dims.w2, m_dims.h2
+    );
+    dispatchStage(
+        m_affPipelines[4], m_affinityPipeLayout, m_affMode4DescSets[curr][packSlot],
+        m_dims.w1, m_dims.h1, m_dims.w0, m_dims.h0,
+        m_dims.w0, m_dims.h0
+    );
 
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 2u);
     }
 
     if (runSuperRes) {
-        // Pass 3: upways_v5_upscaler_wmma.comp (3 Wave32 stages @ L1)
+        // Pass 3: upways_v5t_upscaler_wmma.comp (2 Wave32 INT8 stages @ L1)
         for (uint32_t s = 0; s < NUM_UPSCALER_STAGES; ++s) {
             dispatchStage(
                 m_upscalerPipelines[s], m_upscalerPipeLayout, m_upscalerDescSets[s],
-                m_dims.w1, m_dims.h1, m_dims.w1, m_dims.h1
+                m_dims.w1, m_dims.h1, m_dims.w1, m_dims.h1,
+                m_dims.w1, m_dims.h1
             );
         }
 
@@ -1625,52 +1548,11 @@ void UpwaysV5Engine::recordFrame(
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 3u);
         }
 
-        // Pass 4: upways_v5_resolve.comp (16x8 HR tile, Wave32 cooperative MLP + warp + 9-tap recon)
+        // Pass 4: upways_v5t_resolve.comp (5-tap cardinal attention + HR temporal gate MLP)
         dispatchStage(
             m_resolvePipeline, m_resolvePipeLayout, m_resolveDescSets[curr][packSlot],
-            m_dims.w0, m_dims.h0, m_outputWidth, m_outputHeight
-        );
-
-        if (m_queryPool != VK_NULL_HANDLE) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 4u);
-        }
-    } else if (runStabilize) {
-        if (m_queryPool != VK_NULL_HANDLE) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 3u);
-        }
-
-        // Transition m_colorHr[prev] GENERAL -> SHADER_READ_ONLY_OPTIMAL for linear sampled Catmull-Rom read.
-        // m_cleanRadLr write->read visibility was already established by emitComputeBarrier() after Stage 3.
-        m_colorHr[prev]->transitionLayout(
-            cmd,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
-        );
-
-        // Pass 4 (1.0x): upways_v5_stabilize.comp (16x16 workgroup)
-        pc.inW = m_dims.w0;
-        pc.inH = m_dims.h0;
-        pc.outW = m_outputWidth;
-        pc.outH = m_outputHeight;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stabilizePipeline);
-        vkCmdBindDescriptorSets(
-            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stabilizePipeLayout,
-            0u, 1u, &m_stabilizeDescSets[curr][packSlot], 0u, nullptr
-        );
-        vkCmdPushConstants(cmd, m_stabilizePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(UpwaysV5PushConstants), &pc);
-        vkCmdDispatch(cmd, divCeil(m_outputWidth, 16u), divCeil(m_outputHeight, 16u), 1u);
-
-        // Transition m_colorHr[prev] back SHADER_READ_ONLY_OPTIMAL -> GENERAL so next frame / SR resolve sees GENERAL
-        m_colorHr[prev]->transitionLayout(
-            cmd,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            m_dims.w0, m_dims.h0, m_outputWidth, m_outputHeight,
+            m_outputWidth, m_outputHeight
         );
 
         if (m_queryPool != VK_NULL_HANDLE) {

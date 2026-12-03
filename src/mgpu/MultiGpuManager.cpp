@@ -2983,17 +2983,16 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
                     packet.upwaysBand.botLrH,
                     packet.displayWidth,
                     packet.upwaysBand.botHrH,
-                    loadShaderSPIRV(std::string("upways_v5_prep") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_unet_wmma") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_affinity") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_upscaler_wmma") + ext),
-                    loadShaderSPIRV(std::string("upways_v5_resolve") + ext),
+                    loadShaderSPIRV("upways_v5t_prep.int8.comp.spv"),
+                    loadShaderSPIRV("upways_v5t_unet_wmma.int8.comp.spv"),
+                    loadShaderSPIRV("upways_v5t_affinity.int8.comp.spv"),
+                    loadShaderSPIRV("upways_v5t_upscaler_wmma.int8.comp.spv"),
+                    loadShaderSPIRV("upways_v5t_resolve.int8.comp.spv"),
                     m_config.upways_weights_path,
                     isSuperRes,
                     upwaysFmt,
                     targetPrec,
-                    packet.upwaysBand.botHrH,
-                    loadShaderSPIRV("upways_v5_stabilize.comp.spv")
+                    packet.upwaysBand.botHrH
                 );
             } else {
                 node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
