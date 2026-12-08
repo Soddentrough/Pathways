@@ -80,7 +80,7 @@ void evalLdsStep1Diffuse(
     float diffHitFactor = (cDiffHitT > 1e-4)
         ? clamp(cDiffHitT / max(cDiffHitT + cDepth * 0.5, 1e-3), 0.15, 1.0)
         : 1.0;
-    float effPhiLumD = 4.0 * mix(0.65, 1.15, diffHitFactor) * mix(1.25, 0.85, clamp(nDiff * (1.0 / REBLUR_MAX_DIFF_HIST), 0.0, 1.0));
+    float effPhiLumD = 4.0 * mix(0.65, 1.15, diffHitFactor) * mix(1.25, 0.85, clamp(nDiff * (1.0 / 32.0), 0.0, 1.0));
     float cLumD = reblurLuminance(cDiffRgb);
 
     vec3  radAcc = cDiffRgb * centerW;
@@ -261,7 +261,7 @@ void main() {
             float cSpecHitT   = useHitGuard ? abs(reblurSanitizeScalar(imageLoad(uHistSpecHit, coord).r, 0.0)) : 0.0;
             float effRough    = isTransmissive ? 0.04 : cRough;
             float effPhiNSpec = min(32.0 / max(effRough * effRough, 0.05), 64.0);
-            float effPhiLumS  = mirrorPolish ? 2.8 : (isTransmissive ? 1.5 : (3.2 * mix(0.85, 1.35, cRough)));
+            float effPhiLumS  = mirrorPolish ? 2.8 : (isTransmissive ? 2.0 : (3.2 * mix(0.85, 1.35, cRough)));
             float phiRough    = max(0.08 + 0.15 * cRough, 0.06);
             float cLumS       = reblurLuminance(cSpecRgb);
             float minCosA     = mirrorPolish ? 0.94 : 0.25;
@@ -277,36 +277,48 @@ void main() {
                 float planeY = (float(tapY + bandY0) + 0.5) * scaleY + bias;
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
+                    vec2  tRF      = unpackHalf2x16(s_meta[cly + dy][clx + dx].x);
+                    float tRough   = tRF.x;
+                    uint  tFlags   = uint(round(tRF.y));
+                    bool  tIsTrans = (tFlags & 2u) != 0u;
+                    if (tIsTrans != isTransmissive) continue;
+
                     vec4 tWND = reblurUnpackHalf4(s_wnd[cly + dy][clx + dx]);
                     if (reblurIsSky(tWND.w)) continue;
 
-                    float cosA = max(dot(cWND.xyz, tWND.xyz), 0.0);
-                    if (cosA <= minCosA) continue;
+                    float cosA     = 1.0;
+                    float depthArg = 0.0;
+                    float roughArg = 0.0;
+                    if (!isTransmissive) {
+                        cosA = max(dot(cWND.xyz, tWND.xyz), 0.0);
+                        if (cosA <= minCosA) continue;
 
-                    int   tapX     = clamp(coord.x + dx, 0, imgMax.x);
-                    float depthArg = abs(tWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
-                    if (depthArg >= 8.0) continue;
+                        int tapX = clamp(coord.x + dx, 0, imgMax.x);
+                        depthArg = abs(tWND.w * ((float(tapX) + 0.5) * scaleX + planeY) - centerPlaneDot) * invDepthTol;
+                        if (depthArg >= 8.0) continue;
 
-                    vec2  tRF    = unpackHalf2x16(s_meta[cly + dy][clx + dx].x);
-                    float tRough = tRF.x;
-                    uint  tFlags = uint(round(tRF.y));
-                    if (mirrorPolish && (tRough >= 0.05 || (tFlags & 2u) != 0u)) continue;
-                    if (useHitGuard) {
-                        float tapHitS = abs(reblurSanitizeScalar(imageLoad(uHistSpecHit, ivec2(tapX, tapY)).r, 0.0));
-                        if (cSpecHitT > 1e-3 && tapHitS > 1e-3) {
-                            float relH = abs(cSpecHitT - tapHitS) / max(max(cSpecHitT, tapHitS), 0.1);
-                            if (relH >= (mirrorPolish ? 0.25 : 0.30)) continue;
+                        if (mirrorPolish && (tRough >= 0.05 || (tFlags & 2u) != 0u)) continue;
+                        if (useHitGuard) {
+                            float tapHitS = abs(reblurSanitizeScalar(imageLoad(uHistSpecHit, ivec2(tapX, tapY)).r, 0.0));
+                            if (cSpecHitT > 1e-3 && tapHitS > 1e-3) {
+                                float relH = abs(cSpecHitT - tapHitS) / max(max(cSpecHitT, tapHitS), 0.1);
+                                if (relH >= (mirrorPolish ? 0.25 : 0.30)) continue;
+                            }
                         }
+                        roughArg = abs(cRough - tRough) / phiRough;
                     }
-                    float roughArg = abs(cRough - tRough) / phiRough;
 
                     vec4  tapData = reblurUnpackHalf4(s_spec[cly + dy][clx + dx]);
                     vec3  tapRgb  = reblurSanitizeRgb(tapData.rgb);
                     float tapVar  = max(tapData.a, 0.0);
-                    float lumArg  = abs(cLumS - reblurLuminance(tapRgb)) / (effPhiLumS * sqrt(max(max(filtVarS, tapVar * 0.5), 1e-5)) + 1e-4);
+                    float tLumS   = reblurLuminance(tapRgb);
+                    if (isTransmissive && abs(cLumS - tLumS) > max(2.5, 2.5 * min(cLumS, tLumS))) continue;
+                    float lumArg  = abs(cLumS - tLumS) / (effPhiLumS * sqrt(max(max(filtVarS, tapVar * 0.5), 1e-5)) + 1e-4);
                     if (mirrorPolish && lumArg >= 3.5) continue;
 
-                    float w = (REBLUR_ATROUS_1D[dx + 1] * wKy) * pow(cosA, effPhiNSpec) * exp2(-(depthArg + roughArg + lumArg) * REBLUR_LOG2E);
+                    float w = (REBLUR_ATROUS_1D[dx + 1] * wKy)
+                            * (isTransmissive ? 1.0 : pow(cosA, effPhiNSpec))
+                            * exp2(-(depthArg + roughArg + lumArg) * REBLUR_LOG2E);
                     specAcc += tapRgb * w;
                     wAcc    += w;
                     varAcc  += (w * w) * tapVar;
@@ -315,7 +327,7 @@ void main() {
             float invW = 1.0 / max(wAcc, 1e-4);
             float roughFade = mirrorPolish
                 ? (0.85 * smoothstep(0.002, 0.04, cVarS))
-                : (isTransmissive ? 0.5 : smoothstep(0.02, 0.035, cRough));
+                : (isTransmissive ? 0.85 : smoothstep(0.02, 0.035, cRough));
             outSpecRgb = clamp(mix(cSpecRgb, specAcc * invW, roughFade), 0.0, REBLUR_MAX_FP16);
             outSpecVar = clamp(mix(cVarS, varAcc * invW * invW, roughFade), 0.0, REBLUR_MAX_FP16);
         }

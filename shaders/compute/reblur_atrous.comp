@@ -119,7 +119,7 @@ void main() {
             : max(2, int(round(float(pc.stepSize) * mix(0.55, 1.0, diffHitFactor))));
         float effPhiLumD = pc.phiLumDiff
             * mix(0.65, 1.15, diffHitFactor)
-            * mix(1.20, 0.85, clamp(nDiff * (1.0 / REBLUR_MAX_DIFF_HIST), 0.0, 1.0));
+            * mix(1.20, 0.85, clamp(nDiff * (1.0 / 32.0), 0.0, 1.0));
         float invDepthTolD = 1.0 / max(pc.phiPlaneDepth * float(effDiffStep) * pixelFootprint, fp16Floor);
         float cLumD = reblurLuminance(cDiffRgb);
 

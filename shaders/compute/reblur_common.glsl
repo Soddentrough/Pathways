@@ -11,8 +11,8 @@ const float REBLUR_SKY_DEPTH     = 9999.0;
 const float REBLUR_ALBEDO_FLOOR  = 0.02;
 const float REBLUR_MAX_FP16      = 65000.0;
 const float REBLUR_LOG2E         = 1.4426950408889634;
-const float REBLUR_MAX_DIFF_HIST = 32.0;
-const float REBLUR_MAX_SPEC_HIST = 16.0;
+const float REBLUR_MAX_DIFF_HIST = 128.0;
+const float REBLUR_MAX_SPEC_HIST = 96.0;
 
 // Shared Camera UBO (std140, 224 bytes, set 0 binding 0)
 #ifdef REBLUR_USE_CAMERA_UBO
@@ -229,7 +229,7 @@ void reblurUnpackGeomND(uvec2 packed, out vec3 worldN, out float depth) {
     worldN = reblurUnpackOct32(packed.x);
 }
 
-// Compact 4 B/px RGBA8_UNORM history meta: (nDiff/32, nSpec/16, log2(1+fastD)/16, log2(1+fastS)/16)
+// Compact 4 B/px RGBA8_UNORM history meta: (nDiff/128, nSpec/96, log2(1+fastD)/16, log2(1+fastS)/16)
 vec4 reblurPackMeta(float nDiff, float nSpec, float fastDiffLum, float fastSpecLum) {
     return vec4(
         clamp(nDiff * (1.0 / REBLUR_MAX_DIFF_HIST), 0.0, 1.0),
