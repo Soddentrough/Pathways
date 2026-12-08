@@ -39,6 +39,10 @@ private:
     float m_choreoInitialYaw = 0.0f;
     float m_choreoInitialPitch = 0.0f;
     float m_choreoInitialFov = 45.0f;
+
+    bool m_hasPrevCapturePose = false;
+    glm::mat4 m_prevCaptureView{1.0f};
+    glm::vec2 m_prevCaptureJitterPx{0.0f};
 };
 
 } // namespace pathways

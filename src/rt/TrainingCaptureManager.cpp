@@ -15,6 +15,7 @@
 
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <cmath>
 #include <algorithm>
 #include <vector>
@@ -35,6 +36,9 @@ void TrainingCaptureManager::resetChoreography() {
     m_choreoInitialYaw = 0.0f;
     m_choreoInitialPitch = 0.0f;
     m_choreoInitialFov = 45.0f;
+    m_hasPrevCapturePose = false;
+    m_prevCaptureView = glm::mat4(1.0f);
+    m_prevCaptureJitterPx = glm::vec2(0.0f);
 }
 
 void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isReference, uint32_t spp) {
@@ -437,6 +441,14 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         }
 
         // 2. Set camera UBO (advances m_prevViewProj to track true velocity; enables Halton subpixel jitter for SR / V4)
+        const glm::mat4 currView = m_engine->m_camera->getViewMatrix();
+        const glm::mat4 prevView = (m_hasPrevCapturePose && frameIdx > 0u) ? m_prevCaptureView : currView;
+        const float fov = m_engine->m_camera->getFov();
+        const float aspect = (m_engine->m_camera->getAspect() > 1e-4f)
+            ? m_engine->m_camera->getAspect()
+            : ((height > 0u) ? (static_cast<float>(width) / static_cast<float>(height)) : 1.0f);
+        const float tanHalfFovY = std::tan(0.5f * glm::radians(fov));
+
         const uint32_t inputSpp = std::max(1u, spp);
         const bool enableInputJitter = (m_engine->m_config.capture_halton_length > 1u) &&
                                        (outChannels >= 32u || width < m_engine->m_config.width || height < m_engine->m_config.height);
@@ -444,6 +456,10 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                                                      enableInputJitter, width, height, 0, /*updatePrev=*/true,
                                                      m_engine->m_config.capture_halton_length);
         m_engine->m_cameraUBOs[captureSlot]->copyFrom(&ubo, sizeof(CameraUniform));
+
+        const glm::vec2 currJitterPx(ubo.jitterOffset.x, ubo.jitterOffset.y);
+        const glm::vec2 prevJitterPx = (m_hasPrevCapturePose && frameIdx > 0u) ? m_prevCaptureJitterPx : currJitterPx;
+        const UpwaysCameraMotion camMotion = makeUpwaysCameraMotion(currView, prevView, tanHalfFovY, aspect, prevJitterPx);
 
         // 3. Dispatch inputSpp with captureMlData
         WavefrontSceneData wfSceneData{};
@@ -980,10 +996,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         }
 
         glm::vec3 camPos = m_engine->m_camera ? m_engine->m_camera->getPosition() : glm::vec3(0.0f);
-        float fov = m_engine->m_camera ? m_engine->m_camera->getFov() : 45.0f;
-        float aspect = m_engine->m_camera ? m_engine->m_camera->getAspect() : (static_cast<float>(width) / height);
         float camPosArr[3] = { camPos.x, camPos.y, camPos.z };
-        float jitterArr[2] = { ubo.jitterOffset.x, ubo.jitterOffset.y };
+        float jitterArr[2] = { currJitterPx.x, currJitterPx.y };
 
         std::string inpPath = std::format("{}/frame_{:05d}_input.bin", m_engine->m_config.capture_training_data_dir, frameIdx);
         ImageDumper::savePTTD(inpPath, width, height, outChannels, 0 /* Float16 */,
@@ -992,6 +1006,51 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                               (outChannels >= 23 || enableInputJitter) ? jitterArr : nullptr);
         Logger::info("  -> Saved input    : {} ({} channels, {} SPP, jitter=({:.4f}, {:.4f}))",
                      inpPath, outChannels, inputSpp, jitterArr[0], jitterArr[1]);
+
+        {
+            auto finiteOrZero = [](float v) -> float {
+                return std::isfinite(v) ? v : 0.0f;
+            };
+            const std::string camPath = std::format("{}/frame_{:05d}_cam.json", m_engine->m_config.capture_training_data_dir, frameIdx);
+            std::ofstream camOut(camPath);
+            if (camOut.is_open()) {
+                const bool camMotionValid = (camMotion.camMotionParams.y > 0.5f);
+                camOut << "{\n"
+                       << "  \"version\": 5,\n"
+                       << std::format("  \"frame_index\": {},\n", frameIdx)
+                       << std::format("  \"lr_width\": {},\n", width)
+                       << std::format("  \"lr_height\": {},\n", height)
+                       << std::format("  \"compact_41b_capture\": {},\n", useCompactCapture ? "true" : "false")
+                       << std::format("  \"fov_deg\": {:.9g},\n", finiteOrZero(fov))
+                       << std::format("  \"aspect_ratio\": {:.9g},\n", finiteOrZero(aspect))
+                       << std::format("  \"cam_pos\": [{:.9g}, {:.9g}, {:.9g}],\n",
+                                      finiteOrZero(camPos.x), finiteOrZero(camPos.y), finiteOrZero(camPos.z))
+                       << std::format("  \"jitter_xy\": [{:.9g}, {:.9g}],\n",
+                                      finiteOrZero(currJitterPx.x), finiteOrZero(currJitterPx.y))
+                       << std::format("  \"prev_jitter_xy\": [{:.9g}, {:.9g}],\n",
+                                      finiteOrZero(camMotion.camMotionParams.z), finiteOrZero(camMotion.camMotionParams.w))
+                       << std::format("  \"prev_to_curr_view_quat\": [{:.9g}, {:.9g}, {:.9g}, {:.9g}],\n",
+                                      finiteOrZero(camMotion.prevToCurrViewQuat.x),
+                                      finiteOrZero(camMotion.prevToCurrViewQuat.y),
+                                      finiteOrZero(camMotion.prevToCurrViewQuat.z),
+                                      finiteOrZero(camMotion.prevToCurrViewQuat.w))
+                       << std::format("  \"curr_to_prev_trans_view\": [{:.9g}, {:.9g}, {:.9g}],\n",
+                                      finiteOrZero(camMotion.currToPrevTransView.x),
+                                      finiteOrZero(camMotion.currToPrevTransView.y),
+                                      finiteOrZero(camMotion.currToPrevTransView.z))
+                       << std::format("  \"tan_half_fov_y\": {:.9g},\n", finiteOrZero(camMotion.currToPrevTransView.w))
+                       << std::format("  \"cam_motion_valid\": {}\n", camMotionValid ? "true" : "false")
+                       << "}\n";
+                camOut.close();
+                Logger::info("  -> Saved cam pose : {} (compact41B={}, motionValid={})",
+                             camPath, useCompactCapture ? "true" : "false", camMotionValid ? "true" : "false");
+            } else {
+                Logger::error("Failed to open camera pose JSON for writing: {}", camPath);
+            }
+            m_prevCaptureView = currView;
+            m_prevCaptureJitterPx = currJitterPx;
+            m_hasPrevCapturePose = true;
+        }
 
         if (outChannels >= 32u) {
             // Unbiased dual-seed LR demodulated target (ReSTIR/NRC OFF, exact same Halton jitter & resolution)
@@ -1430,9 +1489,10 @@ void TrainingCaptureManager::run() {
     std::filesystem::create_directories(m_engine->m_config.capture_training_data_dir);
 
     // Warm up camera & reset choreography state
-    m_choreoInitialized = false;
+    resetChoreography();
     if (m_engine->m_camera) {
         m_engine->m_camera->resetMoved();
+        m_engine->m_camera->resetPrevViewProj();
     }
 
     for (uint32_t f = 0; f < m_engine->m_config.capture_frames; ++f) {
