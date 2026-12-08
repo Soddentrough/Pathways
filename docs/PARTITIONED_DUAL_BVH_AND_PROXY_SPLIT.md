@@ -110,14 +110,18 @@ Measured on **AMD Radeon RX 7900 XTX** (Vulkan 1.4.359, `--headless --open-world
 
 ### 5.3 Multi-Resolution & Upscaled Performance Scaling (Config D, 1 SPP, 4 Bounces)
 
-| Mode / Resolution | Internal Render | Avg Time | Min Time | FPS | GPU RT + SR/Denoise + Tonemap |
+| Mode / Resolution | Internal Render | Avg Time | Min Time | FPS | GPU RT + SR + Tonemap |
 |---|---:|---:|---:|---:|---|
 | **720p Native Pure MC** | `1280x720` | `1.788 ms` | `1.616 ms` | **`559.3 FPS`** | RT `1.769 ms` + Tonemap `0.019 ms` |
 | **1080p Native Pure MC** | `1920x1080` | `3.619 ms` | `3.333 ms` | **`276.3 FPS`** | RT `3.581 ms` + Tonemap `0.039 ms` |
 | **1440p Native Pure MC** | `2560x1440` | `6.285 ms` | `5.817 ms` | **`159.1 FPS`** | RT `6.213 ms` + Tonemap `0.073 ms` |
 | **4K Native Pure MC** | `3840x2160` | `14.062 ms` | `13.513 ms` | **`71.1 FPS`** | RT `13.846 ms` + Tonemap `0.216 ms` |
-| **4K Upways Performance** | `1920x1080 -> 3840x2160` | `11.120 ms` | `10.685 ms` | **`89.9 FPS`** | RT `3.780 ms` + Upways `7.216 ms` + Tonemap `0.125 ms` |
-| **4K FSR 3.1 Performance** | `1920x1080 -> 3840x2160` | `4.422 ms` | `4.132 ms` | **`226.1 FPS`** | RT `3.662 ms` + FSR `0.641 ms` + Tonemap `0.120 ms` |
+| **4K FSR 3.1.6 Performance** | `1920x1080 -> 3840x2160` | `4.422 ms` | `4.132 ms` | **`226.1 FPS`** | RT `3.662 ms` + FSR `0.641 ms` + Tonemap `0.120 ms` |
+| **4K FSR 4.1.2 ML Performance** | `1920x1080 -> 3840x2160` | `8.688 ms` | `8.236 ms` | **`115.1 FPS`** | RT `3.708 ms` + FSR4 `4.859 ms` + Tonemap `0.120 ms` |
+| **4K FSR 4.1.2 ML Balanced** | `2259x1271 -> 3840x2160` | `10.066 ms` | `9.563 ms` | **`99.3 FPS`** | RT `5.005 ms` + FSR4 `4.941 ms` + Tonemap `0.120 ms` |
+| **4K FSR 4.1.2 ML Quality** | `2560x1440 -> 3840x2160` | `11.457 ms` | `11.138 ms` | **`87.3 FPS`** | RT `6.318 ms` + FSR4 `5.018 ms` + Tonemap `0.121 ms` |
+
+- FSR 4.1.2 ML executes on RDNA 3 via INT8 Cooperative Matrix WMMA (`4.86–5.02 ms` fixed 4K ML pass, `462–536 MB` FSR VRAM, `Validation Errors: 0`) and is expected to drop significantly on RDNA 4 with native FP8 WMMA.
 
 ### 5.4 Automated Verification, 4K `--spp 4` Parity & CTest Gates
 
