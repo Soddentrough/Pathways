@@ -177,8 +177,11 @@ struct alignas(16) InstanceGPU {
     uint32_t flags = 0;              // Flags / metadata
     glm::mat4 transform = glm::mat4(1.0f);    // Instance transform to world space
     glm::mat4 invTransform = glm::mat4(1.0f); // Previous-frame object-to-world transform M_{t-1} for motion vectors
+    uint64_t triangleBufferAddress = 0;       // 64-bit BDA of TriangleShadeGPU[] for this mesh
+    uint32_t meshId = 0;                      // MeshHandle index / prototype ID
+    uint32_t pad0 = 0;                        // 16-byte std430 alignment padding
 };
-static_assert(sizeof(InstanceGPU) == 144, "InstanceGPU must be 144 bytes (std430 aligned)");
+static_assert(sizeof(InstanceGPU) == 160, "InstanceGPU must be 160 bytes (std430 aligned)");
 
 struct BlasGeometryRange {
     uint32_t firstTriangle = 0;

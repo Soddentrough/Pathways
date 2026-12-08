@@ -75,13 +75,7 @@ enum class UpwaysPrecision : uint8_t {
     Auto = 0, // Highest-speed supported tier: FP8 -> INT8 QAT -> FP16
     Fp8  = 1, // RDNA 4 FP8 E4M3fn WMMA
     Int8 = 2, // RDNA 3/3.5/4 INT8 QAT WMMA
-    Fp16 = 3  // IEEE FP16 WMMA fallback
-};
-
-enum class UpwaysVersion : uint8_t {
-    Auto = 0, // Resolve V5 when 190,208 B V5 weights are available (else V4; respects explicit 24,064 B V4 file)
-    V4   = 4, // Upways 4.0 (24,064 B compact U-Net + KPN)
-    V5   = 5  // Upways 5.0 Pure-ML (190,208 B, 158,400 params)
+    Fp16 = 3  // IEEE FP16 WMMA fallback (Upways 5.0 expands FP8 weights to FP16 on host)
 };
 
 // Post-mortem visualization overlays written directly over the output image
@@ -224,8 +218,7 @@ struct Config {
     bool upways_superres = false;         // Upways Continuous Super-Resolution (e.g. 1080p -> 4K)
     bool upways_heuristic_fallback = false; // Debug bypass: force analytical temporal/spatial heuristic instead of WMMA U-Net + KPN
     std::string upways_weights_path = ""; // Custom path to upways_weights.bin
-    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (V5: INT8->FP8; V4: FP8->INT8->FP16), Fp8, Int8, Fp16
-    UpwaysVersion upways_version = UpwaysVersion::Auto; // Runtime model version: Auto (5.0 when V5 weights present, else 4.0), V4, V5
+    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (INT8->FP8->FP16), Fp8, Int8, Fp16
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]
     UpscalerMode upscaler_mode = UpscalerMode::None; // Super-resolution upscaler [Default: None, opt-in via --upscaler]
@@ -313,6 +306,20 @@ struct Config {
     // Asset Ingestion & Point Instancing
     float instance_density = 1.0f; // Scale factor for point instancing (0.0 to 1.0, default: 1.0)
     float cull_distance = 0.0f;    // Max distance in meters from camera to cull instances (0 = disabled)
+
+    // Open-World Streaming Mode (Procedural or OpenUSD Payload sectors)
+    bool open_world = false;             // Enable interactive open-world streaming mode (--open-world)
+    std::string usd_world_path = "";     // Optional root OpenUSD stage with /World/Sector_<x>_<z> payloads (--usd-world <path>)
+    int32_t world_load_radius = 2;       // Sector load radius in sectors (2 -> 5x5 = 25 sectors around camera)
+    float world_sector_size = 160.0f;    // Sector width/depth in meters (default: 160.0 m)
+    uint32_t world_horizon_cascades = 6; // Cascaded horizon LOD rings beyond LOD 0 (default: 6 -> ~25+ km draw distance, 0 = disabled)
+    uint32_t world_vram_budget_mb = 0;   // Optional soft streaming VRAM budget in MB (0 = unlimited)
+    bool world_aerial_perspective = true; // Physical Rayleigh/Mie aerial perspective in open-world mode
+    bool world_stochastic_lod = true;     // Hardware 6-bit stochastic RT LOD cross-fade in open-world mode
+    float world_lod_error_px = 1.0f;      // Target screen-space geometric error threshold (px) for GPU DAG cut
+    uint32_t world_cluster_debug_mode = 0u; // 0 = Off, 1 = DAG LOD Levels, 2 = Cluster IDs
+    bool world_proxy_bvh = true;          // Dual-TLAS Detail/Proxy BVH split for bounce >= 1 & distant shadow rays
+    bool world_partitioned_cell_bvh = true; // Grounded per-tile spatial cell forest BLASes for close/midground rings
 
     static Config parse(int argc, char* argv[]);
     static void printUsage(const char* progName);

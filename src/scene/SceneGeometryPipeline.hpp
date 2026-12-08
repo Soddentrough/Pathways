@@ -13,9 +13,12 @@
 
 namespace pathways {
 
+class TransferManager;
+
 class SceneGeometryPipeline {
 public:
-    SceneGeometryPipeline(VkDevice device, VkQueue queue, VmaAllocator allocator, VkCommandPool commandPool);
+    SceneGeometryPipeline(VkDevice device, VkQueue queue, VmaAllocator allocator, VkCommandPool commandPool,
+                          TransferManager* transferManager = nullptr);
     ~SceneGeometryPipeline() = default;
 
     SceneGeometryPipeline(const SceneGeometryPipeline&) = delete;
@@ -42,6 +45,7 @@ private:
     VkQueue m_queue = VK_NULL_HANDLE;
     VmaAllocator m_allocator = VK_NULL_HANDLE;
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
+    TransferManager* m_transferManager = nullptr;
 };
 
 } // namespace pathways

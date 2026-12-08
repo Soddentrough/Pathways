@@ -636,6 +636,98 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
         ImGui::Separator();
 
+        if (stats.open_world.active) {
+            if (ImGui::CollapsingHeader("Open-World Streaming Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
+                const auto& ow = stats.open_world;
+                ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "Source: %s", ow.world_source.c_str());
+                const bool showKm = (std::abs(ow.cam_world_pos[0]) > 1000.0 || std::abs(ow.cam_world_pos[2]) > 1000.0);
+                if (showKm) {
+                    ImGui::Text("World Pos: (%.2f km, %.1f m, %.2f km)",
+                                ow.cam_world_pos[0] * 0.001, ow.cam_world_pos[1], ow.cam_world_pos[2] * 0.001);
+                } else {
+                    ImGui::Text("World Pos: (%.1f, %.1f, %.1f) m",
+                                ow.cam_world_pos[0], ow.cam_world_pos[1], ow.cam_world_pos[2]);
+                }
+                ImGui::Text("Origin:    (%.1f, %.1f, %.1f) m | Sector (%d, %d)",
+                            ow.world_origin[0], ow.world_origin[1], ow.world_origin[2],
+                            ow.cam_sector[0], ow.cam_sector[1]);
+                ImGui::Text("Sectors:   %u/%u Res (%u Str / %u Gen) | HiRes: %u",
+                            ow.resident_sectors, ow.active_sectors, ow.streaming_sectors, ow.generating_sectors,
+                            ow.high_res_sectors);
+                if (ow.active_horizon_tiles > 0 || ow.horizon_draw_dist_km > 0.5) {
+                    ImGui::Text("Horizon:   %.1f km | %u/%u Res (%u Drawn) | Swaps %llu",
+                                ow.horizon_draw_dist_km, ow.resident_horizon_tiles, ow.active_horizon_tiles,
+                                ow.visible_horizon_tiles, static_cast<unsigned long long>(ow.horizon_swaps_total));
+                    ImGui::Text("           Fades %u active (%llu done)",
+                                ow.active_cross_fades, static_cast<unsigned long long>(ow.cross_fades_completed));
+                }
+                if (ImGui::Checkbox("Aerial Perspective", &config.world_aerial_perspective)) {
+                    settingsChanged = true;
+                    if (actions) actions->resetAccumulation = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Stochastic LOD Fade", &config.world_stochastic_lod)) {
+                    settingsChanged = true;
+                    if (actions) actions->resetAccumulation = true;
+                }
+                if (ImGui::SliderFloat("DAG Error (px)", &config.world_lod_error_px, 0.25f, 4.0f, "%.2f px")) {
+                    settingsChanged = true;
+                    if (actions) actions->resetAccumulation = true;
+                }
+                const char* clusterViewItems[] = { "Off", "DAG LOD Levels", "Cluster IDs" };
+                int clusterViewIdx = static_cast<int>(std::min<uint32_t>(config.world_cluster_debug_mode, 2u));
+                if (ImGui::Combo("Cluster View", &clusterViewIdx, clusterViewItems, 3)) {
+                    config.world_cluster_debug_mode = static_cast<uint32_t>(clusterViewIdx);
+                    settingsChanged = true;
+                    if (actions) actions->resetAccumulation = true;
+                }
+                ImGui::Text("History:   Loaded %llu | Unloaded %llu | Rebases %llu",
+                            static_cast<unsigned long long>(ow.sectors_loaded_total),
+                            static_cast<unsigned long long>(ow.sectors_unloaded_total),
+                            static_cast<unsigned long long>(ow.origin_rebases_total));
+                ImGui::Text("ClusterDAG: %u Nodes (%u Shared BLAS) | Legacy %u Groups",
+                            ow.active_dag_nodes, ow.shared_prototype_blases, ow.active_cluster_groups);
+                ImGui::Text("Meshes:    %u Res / %u Flight / %u Queued (Evict %llu)",
+                            ow.meshes_resident, ow.meshes_in_flight, ow.meshes_queued,
+                            static_cast<unsigned long long>(ow.meshes_evicted_total));
+                ImGui::Text("Textures:  %u Res / %u Flight / %u Queued (Evict %llu)",
+                            ow.textures_resident, ow.textures_in_flight, ow.textures_queued,
+                            static_cast<unsigned long long>(ow.textures_evicted_total));
+                if (ow.soft_vram_budget_mb > 0.0) {
+                    ImGui::Text("StreamVRAM: %.1f / %.0f MB", ow.tracked_vram_mb, ow.soft_vram_budget_mb);
+                } else {
+                    ImGui::Text("StreamVRAM: %.1f MB (Unlimited)", ow.tracked_vram_mb);
+                }
+
+                ImGui::PushID("OpenWorldTeleportBar");
+                if (ImGui::SmallButton("+5 km Jump")) {
+                    if (actions) {
+                        actions->openWorldTeleportAction = 1;
+                        actions->resetAccumulation = true;
+                    }
+                    settingsChanged = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+50 km Teleport")) {
+                    if (actions) {
+                        actions->openWorldTeleportAction = 2;
+                        actions->resetAccumulation = true;
+                    }
+                    settingsChanged = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Origin (0,0)")) {
+                    if (actions) {
+                        actions->openWorldTeleportAction = 3;
+                        actions->resetAccumulation = true;
+                    }
+                    settingsChanged = true;
+                }
+                ImGui::PopID();
+            }
+            ImGui::Separator();
+        }
+
         // 3. Multi-GPU Subsystem Telemetry
         if (ImGui::CollapsingHeader("Multi-GPU Subsystem Telemetry", (stats.is_mgpu_active || !stats.secondary_gpu_name.empty()) ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
             ImGui::Text("Active Topology: %s", stats.topology_name.c_str());
@@ -2166,9 +2258,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 { UpscalerChoiceId::Fsr3, "AMD FSR 3.1 (SDK Super-Resolution)",
                   isFsr3ComboSelected, stats.supports_fsr3,
                   "Unavailable: Requires AMD FidelityFX Upscaler Vulkan provider (amd_fidelityfx_upscaler_vk)." },
-                { UpscalerChoiceId::UpwaysSr, "Upways 4.0 SR (WMMA Neural Subpixel Super-Resolution)",
+                { UpscalerChoiceId::UpwaysSr, "Upways 5.0 Turbo SR (WMMA Neural Super-Resolution)",
                   config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways_wmma,
-                  "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 WMMA support (FP8, INT8, or FP16)." }
+                  "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 INT8 WMMA support." }
             };
             const char* curUpscalerLabel = upscalerItems[0].label;
             for (const auto& item : upscalerItems) {
@@ -2334,41 +2426,6 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             }
 
             if (config.denoiser_mode == DenoiserMode::Upways || config.upscaler_mode == UpscalerMode::Upways) {
-                struct VersionOption {
-                    UpwaysVersion ver;
-                    const char* label;
-                    const char* tooltip;
-                };
-                const VersionOption verOptions[] = {
-                    { UpwaysVersion::Auto, "Auto (Weight-Detected -> 5.0 / 4.0)",
-                      "Uses Upways 5.0 Turbo Variant H by default when V5T weights are available, falling back to Upways 4.0 if V5T weights are absent or a 24,064 B V4 weights file is selected." },
-                    { UpwaysVersion::V4, "4.0 Compact (24,064 B)",
-                      "Upways 4.0 compact U-Net + KPN + bicubic/neural SR." },
-                    { UpwaysVersion::V5, "5.0 Turbo Variant H (66,912 B / 52,264 params, INT8)",
-                      "Upways 5.0 Turbo Variant H hybrid physics + NSSD U-Net + multi-scale affinity + 5-tap cardinal HR SR (INT8)." },
-                };
-                const char* verPreview = verOptions[0].label;
-                for (const auto& vo : verOptions) {
-                    if (vo.ver == config.upways_version) {
-                        verPreview = vo.label;
-                        break;
-                    }
-                }
-                if (ImGui::BeginCombo("Upways Model Version", verPreview)) {
-                    for (const auto& vo : verOptions) {
-                        const bool isSelected = (config.upways_version == vo.ver);
-                        if (ImGui::Selectable(vo.label, isSelected)) {
-                            config.upways_version = vo.ver;
-                        }
-                        if (isSelected) ImGui::SetItemDefaultFocus();
-                        if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip("%s", vo.tooltip);
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-
-                const bool isV5Active = (stats.upways_version_str == "5.0" || config.upways_version == UpwaysVersion::V5);
                 struct PrecisionOption {
                     UpwaysPrecision mode;
                     const char* label;
@@ -2376,14 +2433,14 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const char* tooltip;
                 };
                 const PrecisionOption options[] = {
-                    { UpwaysPrecision::Auto, "Auto (V5: INT8 | V4: FP8 -> INT8 -> FP16)", stats.supports_upways_wmma,
-                      "Automatically selects the best supported WMMA tier: INT8 QAT for 5.0 Turbo, FP8/INT8/FP16 for 4.0." },
-                    { UpwaysPrecision::Fp8, "FP8 E4M3fn (Upways 4.0 only)", stats.has_fp8_coop_matrix && !isV5Active,
-                      "Native FP8 E4M3 cooperative matrix WMMA (RDNA 4 / gfx12+, Upways 4.0 only)." },
+                    { UpwaysPrecision::Auto, "Auto (INT8 QAT)", stats.has_int8_coop_matrix,
+                      "Automatically selects INT8 QAT cooperative matrix WMMA for Upways 5.0 Turbo Variant H." },
+                    { UpwaysPrecision::Fp8, "FP8 E4M3fn (Unsupported in V5 Turbo)", false,
+                      "Unavailable in Upways 5.0 Turbo Variant H (INT8 QAT only)." },
                     { UpwaysPrecision::Int8, "INT8 QAT", stats.has_int8_coop_matrix,
                       "Dedicated QAT-trained INT8 cooperative matrix WMMA (primary RDNA 3/3.5 & RDNA 4 tier)." },
-                    { UpwaysPrecision::Fp16, "FP16 (Upways 4.0 only)", stats.has_fp16_coop_matrix && !isV5Active,
-                      "FP16 cooperative matrix WMMA fallback with host-expanded weights (Upways 4.0 only)." },
+                    { UpwaysPrecision::Fp16, "FP16 (Unsupported in V5 Turbo)", false,
+                      "Unavailable in Upways 5.0 Turbo Variant H (INT8 QAT only)." },
                 };
                 const char* previewLabel = options[0].label;
                 for (const auto& opt : options) {
@@ -2403,9 +2460,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         if (!opt.supported) {
                             ImGui::EndDisabled();
                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                                ImGui::SetTooltip("%s", ((opt.mode == UpwaysPrecision::Fp16 || opt.mode == UpwaysPrecision::Fp8) && isV5Active)
-                                    ? "Unavailable in Upways 5.0 Turbo Variant H (INT8 QAT only)."
-                                    : "Unavailable on this GPU.");
+                                ImGui::SetTooltip("%s",
+                                    (opt.mode == UpwaysPrecision::Fp8 || opt.mode == UpwaysPrecision::Fp16)
+                                        ? opt.tooltip
+                                        : "Unavailable on this GPU.");
                             }
                         } else if (ImGui::IsItemHovered()) {
                             ImGui::SetTooltip("%s", opt.tooltip);

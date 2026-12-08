@@ -18,11 +18,12 @@
 #endif
 
 #ifndef SHADING_CORE_SKIP_SCENE_HIT
-void traceClosestSceneHit(
+void traceClosestSceneHitMasked(
     vec3 origin,
     vec3 dir,
     float tMin,
     float tMax,
+    uint rayMask,
     out float closestT,
     out int closestTri,
     out vec2 closestBary,
@@ -40,6 +41,127 @@ void traceClosestSceneHit(
     hitW2o = mat4x3(1.0);
 
     rayQueryEXT rq;
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+    const bool useProxyBvh = (ubo.flags & UBO_FLAG_PROXY_BVH) != 0u;
+#endif
+#if ENABLE_ALPHA_MASK
+    bool hasAlphaMask = (ubo.flags & (1u << 10)) != 0u;
+    if (!hasAlphaMask) {
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+        if (useProxyBvh) {
+            rayQueryInitializeEXT(rq, proxyTopLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+        } else {
+            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+        }
+#else
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+#endif
+        rayQueryProceedEXT(rq);
+    } else {
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+        if (useProxyBvh) {
+            rayQueryInitializeEXT(rq, proxyTopLevelAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
+        } else {
+            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
+        }
+#else
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
+#endif
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint cInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint cGeomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                InstanceGPU cInst = instances[cInstIdx];
+                uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
+                Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
+                uint cMatId = cTri.materialId + cInst.materialOffset;
+                ShadeMaterial sm = shadeMaterials[cMatId];
+                if (smGetAlphaMode(sm) == 1u /* ALPHA_MODE_MASK */) {
+                    vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    float cw = 1.0 - cBary.x - cBary.y;
+                    vec2 cUv = cw * vec2(cTri.uv0x, cTri.uv0y)
+                             + cBary.x * vec2(cTri.uv1x, cTri.uv1y)
+                             + cBary.y * vec2(cTri.uv2x, cTri.uv2y);
+                    float cAlpha = sm.albedo.a;
+                    uint albTex = smGetAlbedoTex(sm);
+                    if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                        cAlpha *= SAMPLE_SCENE_TEXTURE(albTex, cUv).a;
+                    }
+                    if (cAlpha < smGetAlphaCutoff(sm)) {
+                        continue;
+                    }
+                }
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+#else
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+    if (useProxyBvh) {
+        rayQueryInitializeEXT(rq, proxyTopLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+    } else {
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+    }
+#else
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+#endif
+    rayQueryProceedEXT(rq);
+#endif
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        closestT = rayQueryGetIntersectionTEXT(rq, true);
+        hitInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        InstanceGPU inst = instances[hitInstIdx];
+        hitInstMatOffset = inst.materialOffset;
+        closestTri = int(inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles)));
+        closestBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        hitO2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        hitW2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+    }
+
+}
+
+void traceClosestSceneHit(
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    out float closestT,
+    out int closestTri,
+    out vec2 closestBary,
+    out uint hitInstIdx,
+    out uint hitInstMatOffset,
+    out mat4x3 hitO2w,
+    out mat4x3 hitW2o
+) {
+    traceClosestSceneHitMasked(
+        origin, dir, tMin, tMax, RAY_MASK_ALL,
+        closestT, closestTri, closestBary,
+        hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
+    );
+}
+
+void traceClosestSceneHitCompact(
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    out float closestT,
+    out int closestTri,
+    out vec2 closestBary,
+    out uint hitInstIdx,
+    out uint hitInstMatOffset
+) {
+    closestT = tMax;
+    closestTri = -1;
+    closestBary = vec2(0.0);
+    hitInstIdx = 0u;
+    hitInstMatOffset = 0u;
+
+    rayQueryEXT rq;
 #if ENABLE_ALPHA_MASK
     bool hasAlphaMask = (ubo.flags & (1u << 10)) != 0u;
     if (!hasAlphaMask) {
@@ -54,17 +176,18 @@ void traceClosestSceneHit(
                 uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                 InstanceGPU cInst = instances[cInstIdx];
                 uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
-                uint cMatId = triangles[cTriIdx].materialId + cInst.materialOffset;
+                Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
+                uint cMatId = cTri.materialId + cInst.materialOffset;
                 ShadeMaterial sm = shadeMaterials[cMatId];
                 if (smGetAlphaMode(sm) == 1u /* ALPHA_MODE_MASK */) {
                     vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                     float cw = 1.0 - cBary.x - cBary.y;
-                    vec2 cUv = cw * vec2(triangles[cTriIdx].uv0x, triangles[cTriIdx].uv0y)
-                             + cBary.x * vec2(triangles[cTriIdx].uv1x, triangles[cTriIdx].uv1y)
-                             + cBary.y * vec2(triangles[cTriIdx].uv2x, triangles[cTriIdx].uv2y);
+                    vec2 cUv = cw * vec2(cTri.uv0x, cTri.uv0y)
+                             + cBary.x * vec2(cTri.uv1x, cTri.uv1y)
+                             + cBary.y * vec2(cTri.uv2x, cTri.uv2y);
                     float cAlpha = sm.albedo.a;
                     uint albTex = smGetAlbedoTex(sm);
-                    if (albTex > 0u && albTex <= 512u) {
+                    if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                         cAlpha *= SAMPLE_SCENE_TEXTURE(albTex, cUv).a;
                     }
                     if (cAlpha < smGetAlphaCutoff(sm)) {
@@ -89,10 +212,86 @@ void traceClosestSceneHit(
         hitInstMatOffset = inst.materialOffset;
         closestTri = int(inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles)));
         closestBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-        hitO2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
-        hitW2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
     }
+}
 
+void traceClosestSceneHitWithMotion(
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    out float closestT,
+    out int closestTri,
+    out vec2 closestBary,
+    out uint hitInstIdx,
+    out uint hitInstMatOffset,
+    out vec3 outWorldMotion
+) {
+    closestT = tMax;
+    closestTri = -1;
+    closestBary = vec2(0.0);
+    hitInstIdx = 0u;
+    hitInstMatOffset = 0u;
+    outWorldMotion = vec3(0.0);
+
+    rayQueryEXT rq;
+#if ENABLE_ALPHA_MASK
+    bool hasAlphaMask = (ubo.flags & (1u << 10)) != 0u;
+    if (!hasAlphaMask) {
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, RAY_MASK_ALL, origin, tMin, dir, closestT);
+        rayQueryProceedEXT(rq);
+    } else {
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, RAY_MASK_ALL, origin, tMin, dir, closestT);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint cInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint cGeomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                InstanceGPU cInst = instances[cInstIdx];
+                uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
+                Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
+                uint cMatId = cTri.materialId + cInst.materialOffset;
+                ShadeMaterial sm = shadeMaterials[cMatId];
+                if (smGetAlphaMode(sm) == 1u /* ALPHA_MODE_MASK */) {
+                    vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    float cw = 1.0 - cBary.x - cBary.y;
+                    vec2 cUv = cw * vec2(cTri.uv0x, cTri.uv0y)
+                             + cBary.x * vec2(cTri.uv1x, cTri.uv1y)
+                             + cBary.y * vec2(cTri.uv2x, cTri.uv2y);
+                    float cAlpha = sm.albedo.a;
+                    uint albTex = smGetAlbedoTex(sm);
+                    if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                        cAlpha *= SAMPLE_SCENE_TEXTURE(albTex, cUv).a;
+                    }
+                    if (cAlpha < smGetAlphaCutoff(sm)) {
+                        continue;
+                    }
+                }
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+#else
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, RAY_MASK_ALL, origin, tMin, dir, closestT);
+    rayQueryProceedEXT(rq);
+#endif
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        closestT = rayQueryGetIntersectionTEXT(rq, true);
+        hitInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        InstanceGPU inst = instances[hitInstIdx];
+        hitInstMatOffset = inst.materialOffset;
+        closestTri = int(inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles)));
+        closestBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        if (inst.transform != inst.invTransform) {
+            vec3 hitPt = origin + closestT * dir;
+            mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+            vec3 localPos = w2o * vec4(hitPt, 1.0);
+            outWorldMotion = (inst.invTransform * vec4(localPos, 1.0)).xyz - hitPt;
+        }
+    }
 }
 #endif // SHADING_CORE_SKIP_SCENE_HIT
 
@@ -133,7 +332,6 @@ bool evalStandardDirectNEEScaled(
     vec3 selSpecScaled = vec3(0.0);
     vec3 selDir = vec3(0.0);
     float selDist = 0.0;
-    vec3 selOrigin = vec3(0.0);
 
     for (uint c = 0u; c < M; ++c) {
         bool pickEnv = (numLights == 0u) || (pEnv > 0.0 && randFloat(seed) < pEnv);
@@ -231,14 +429,13 @@ bool evalStandardDirectNEEScaled(
             selSpecScaled = candSpec;
             selDir = lightDir;
             selDist = lightDist;
-            vec3 nOff = (dot(hitNormal, lightDir) >= 0.0) ? hitNormal : -hitNormal;
-            selOrigin = offsetRayOrigin(hitPoint, nOff);
         }
     }
 
     if (selTarget <= 0.0 || wSum <= 0.0) return false;
     float risScale = wSum / (float(M) * selTarget);
-    outShadowOrigin = selOrigin;
+    vec3 nOff = (dot(hitNormal, selDir) >= 0.0) ? hitNormal : -hitNormal;
+    outShadowOrigin = offsetRayOrigin(hitPoint, nOff);
     outLightDir = selDir;
     outLightDist = selDist;
     outDiffContrib = selDiffScaled * risScale;

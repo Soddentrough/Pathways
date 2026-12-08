@@ -84,6 +84,7 @@ struct MultiGpuPlanParams {
     WavefrontSortMode effectiveWavefrontSortMode = WavefrontSortMode::None;
     bool envNeeEnabled = false;
     ReblurDenoiserPipeline::CameraMatrices reblurCameraMatrices{};
+    UpwaysCameraMotion upwaysCameraMotion{};
 };
 
 class MultiGpuCoordinator {

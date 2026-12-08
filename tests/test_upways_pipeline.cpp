@@ -1,9 +1,6 @@
 #include "rt/UpwaysPipeline.hpp"
 #include "rt/UpwaysV5Engine.hpp"
 #include "rt/PostProcessPipeline.hpp"
-#include "rt/upways_weights.hpp"
-#include "rt/upways_default_weights.hpp"
-#include "rt/upways_default_int8_weights.hpp"
 #include "rt/upways_v5t_weights.hpp"
 #include "rt/upways_v5t_default_int8_weights.hpp"
 #include "core/Config.hpp"
@@ -426,9 +423,9 @@ uint32_t countHardwareVulkan14Gpus() {
 }
 
 int runV5ParityCli(int argc, char** argv) {
-    // --v5-parity <weights_path> <fp8|int8> <inW> <inH> <outW> <outH> <frames> <in_bin> <out_bin>
+    // --v5-parity <weights_path> <fp8|int8|fp16> <inW> <inH> <outW> <outH> <frames> <in_bin> <out_bin>
     if (argc < 11) {
-        std::cerr << "Usage: --v5-parity <weights_path> <fp8|int8> <inW> <inH> <outW> <outH> <frames> <in_bin> <out_bin>\n";
+        std::cerr << "Usage: --v5-parity <weights_path> <fp8|int8|fp16> <inW> <inH> <outW> <outH> <frames> <in_bin> <out_bin>\n";
         return 2;
     }
     const std::string weightsPath = argv[2];
@@ -595,36 +592,20 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "==========================================================" << std::endl;
-    std::cout << "  Pathways: Upways 4.0/5.0 Pipeline Unit & GPU Test       " << std::endl;
+    std::cout << "  Pathways: Upways 5.0 Turbo Pipeline Unit & GPU Test   " << std::endl;
     std::cout << "==========================================================" << std::endl;
 
     // 1. Push Constant Layout & Flags (128 B ABI with camera-rotation/depth-delta motion fields)
-    std::cout << "[TEST 1] UpwaysPushConstants & UpwaysV5PushConstants ABI (128 B) & Flags..." << std::endl;
-    check_true(sizeof(UpwaysPushConstants) == 128, "UpwaysPushConstants must be 128 bytes");
+    std::cout << "[TEST 1] UpwaysV5PushConstants ABI (128 B) & Flags..." << std::endl;
     check_true(sizeof(UpwaysV5PushConstants) == 128, "UpwaysV5PushConstants must be 128 bytes");
-    check_true(offsetof(UpwaysPushConstants, lrWidth) == 0, "lrWidth offset == 0");
-    check_true(offsetof(UpwaysPushConstants, lrHeight) == 4, "lrHeight offset == 4");
-    check_true(offsetof(UpwaysPushConstants, hrWidth) == 8, "hrWidth offset == 8");
-    check_true(offsetof(UpwaysPushConstants, hrHeight) == 12, "hrHeight offset == 12");
-    check_true(offsetof(UpwaysPushConstants, jitterX) == 16, "jitterX offset == 16");
-    check_true(offsetof(UpwaysPushConstants, jitterY) == 20, "jitterY offset == 20");
-    check_true(offsetof(UpwaysPushConstants, frameIndex) == 24, "frameIndex offset == 24");
-    check_true(offsetof(UpwaysPushConstants, flags) == 28, "flags offset == 28");
-    check_true(offsetof(UpwaysPushConstants, offX0) == 32, "offX0 offset == 32");
-    check_true(offsetof(UpwaysPushConstants, offHw0) == 36, "offHw0 offset == 36");
-    check_true(offsetof(UpwaysPushConstants, offS0) == 40, "offS0 offset == 40");
-    check_true(offsetof(UpwaysPushConstants, offB1) == 44, "offB1 offset == 44");
-    check_true(offsetof(UpwaysPushConstants, offB2) == 48, "offB2 offset == 48");
-    check_true(offsetof(UpwaysPushConstants, exposureScale) == 52, "exposureScale offset == 52");
-    check_true(offsetof(UpwaysPushConstants, bandLrY0) == 56, "bandLrY0 offset == 56");
-    check_true(offsetof(UpwaysPushConstants, bandHrY0) == 60, "bandHrY0 offset == 60");
-    check_true(offsetof(UpwaysPushConstants, fullLrHeight) == 64, "fullLrHeight offset == 64");
-    check_true(offsetof(UpwaysPushConstants, fullHrHeight) == 68, "fullHrHeight offset == 68");
-    check_true(offsetof(UpwaysPushConstants, keepHrYStart) == 72, "keepHrYStart offset == 72");
-    check_true(offsetof(UpwaysPushConstants, keepHrYEnd) == 76, "keepHrYEnd offset == 76");
-    check_true(offsetof(UpwaysPushConstants, prevToCurrViewQuat) == 80, "prevToCurrViewQuat offset == 80");
-    check_true(offsetof(UpwaysPushConstants, currToPrevTransView) == 96, "currToPrevTransView offset == 96");
-    check_true(offsetof(UpwaysPushConstants, camMotionParams) == 112, "camMotionParams offset == 112");
+    check_true(offsetof(UpwaysV5PushConstants, lrWidth) == 0, "lrWidth offset == 0");
+    check_true(offsetof(UpwaysV5PushConstants, lrHeight) == 4, "lrHeight offset == 4");
+    check_true(offsetof(UpwaysV5PushConstants, hrWidth) == 8, "hrWidth offset == 8");
+    check_true(offsetof(UpwaysV5PushConstants, hrHeight) == 12, "hrHeight offset == 12");
+    check_true(offsetof(UpwaysV5PushConstants, jitterX) == 16, "jitterX offset == 16");
+    check_true(offsetof(UpwaysV5PushConstants, jitterY) == 20, "jitterY offset == 20");
+    check_true(offsetof(UpwaysV5PushConstants, frameIndex) == 24, "frameIndex offset == 24");
+    check_true(offsetof(UpwaysV5PushConstants, flags) == 28, "flags offset == 28");
     check_true(offsetof(UpwaysV5PushConstants, prevToCurrViewQuat) == 80, "V5 prevToCurrViewQuat offset == 80");
     check_true(offsetof(UpwaysV5PushConstants, currToPrevTransView) == 96, "V5 currToPrevTransView offset == 96");
     check_true(offsetof(UpwaysV5PushConstants, camMotionParams) == 112, "V5 camMotionParams offset == 112");
@@ -632,29 +613,12 @@ int main(int argc, char** argv) {
     check_true(UPWAYS_FLAG_ENABLE_SUPERRES == 2u, "UPWAYS_FLAG_ENABLE_SUPERRES == 2");
     check_true(UPWAYS_FLAG_ZERO_RESIDUAL_MODE == 4u, "UPWAYS_FLAG_ZERO_RESIDUAL_MODE == 4");
     check_true(UPWAYS_FLAG_FUSED_BAND_PACK == 8u, "UPWAYS_FLAG_FUSED_BAND_PACK == 8");
+    check_true(UPWAYS_FLAG_RUN_STABILIZE == 16u, "UPWAYS_FLAG_RUN_STABILIZE == 16");
     check_true(UPWAYS_DEFAULT_BAND_HALO_LR == 24u, "UPWAYS_DEFAULT_BAND_HALO_LR == 24");
 
-    // 2. Log1p/Expm1, Demodulation/Remodulation, RGB9E5 Roundtrip & BandSplit Invariants
-    std::cout << "[TEST 2] safeLog1p / safeExpm1, RGB9E5 Roundtrip & BandSplit..." << std::endl;
+    // 2. RGB9E5 Roundtrip & BandSplit Invariants
+    std::cout << "[TEST 2] RGB9E5 Roundtrip & BandSplit..." << std::endl;
     {
-        for (float v : { 0.0f, 0.01f, 0.25f, 1.0f, 12.5f, 500.0f, 5000.0f }) {
-            const float rt = upwaysSafeExpm1(upwaysSafeLog1p(v));
-            check_true(std::abs(rt - v) <= 1e-3f * (1.0f + v), "safeLog1p/safeExpm1 roundtrip mismatch");
-        }
-        check_true(upwaysSafeLog1p(-5.0f) == 0.0f, "safeLog1p clamps negative inputs to 0");
-        check_true(upwaysSafeExpm1(-5.0f) == 0.0f, "safeExpm1 clamps negative inputs to 0");
-        check_true(std::abs(upwaysSafeLog1p(1e6f) - std::log1p(65504.0f)) < 1e-4f,
-                   "safeLog1p upper clamp matches FP16 max (65504)");
-
-        const glm::vec3 diffAlb(0.6f, 0.4f, 0.2f);
-        const glm::vec3 specAlb(0.08f, 0.08f, 0.12f);
-        const glm::vec3 diffIrr = upwaysDemodulate(glm::vec3(1.2f, 0.8f, 0.4f), diffAlb);
-        const glm::vec3 specIrr(0.5f, 0.25f, 0.1f);
-        const glm::vec3 skip(0.1f, 0.05f, 0.02f);
-        const glm::vec3 remod = upwaysRemodulate(diffAlb, specAlb, diffIrr, specIrr, skip);
-        const glm::vec3 expected(1.2f + 0.08f * 0.5f + 0.1f, 0.8f + 0.08f * 0.25f + 0.05f, 0.4f + 0.12f * 0.1f + 0.02f);
-        check_true(glm::length(remod - expected) < 1e-5f, "upwaysDemodulate/upwaysRemodulate must conserve radiance");
-
         check_true(packRGB9E5Cpu(glm::vec3(0.0f)) == 0u, "packRGB9E5 zero -> 0");
         check_true(packRGB9E5Cpu(glm::vec3(-1.0f, std::numeric_limits<float>::quiet_NaN(), -0.5f)) == 0u,
                    "packRGB9E5 sanitizes NaN/negative to 0");
@@ -690,80 +654,43 @@ int main(int argc, char** argv) {
                    "topFraction clamps safely to [0.25, 0.75]");
     }
 
-    // 3. Immutable 24,064-B Weight Contract (C++ Headers + On-Disk Binary)
-    std::cout << "[TEST 3] Upways 4.0 Weight Contract (24,064 B / 17,392 params)..." << std::endl;
-    check_true(upways::FP8_WEIGHT_BYTES == 15616u, "FP8_WEIGHT_BYTES == 15616");
-    check_true(upways::FP32_WEIGHT_BYTES == 8448u, "FP32_WEIGHT_BYTES == 8448");
-    check_true(upways::TOTAL_WEIGHT_BYTES == 24064u, "TOTAL_WEIGHT_BYTES == 24064");
-    check_true(upways::TOTAL_WEIGHT_BUFFER_SIZE == 24064u, "TOTAL_WEIGHT_BUFFER_SIZE == 24064");
-    check_true(upways::ACTIVE_PARAMETER_COUNT == 17392u, "ACTIVE_PARAMETER_COUNT == 17392");
-    check_true(sizeof(upways::DEFAULT_WEIGHTS) == 24064u, "sizeof(DEFAULT_WEIGHTS) == 24064");
-    check_true(upways::EMBEDDED_WEIGHTS_SIZE == 24064u, "EMBEDDED_WEIGHTS_SIZE == 24064");
-    check_true(sizeof(upways::DEFAULT_UPWAYS_WEIGHTS) == 24064u, "sizeof(DEFAULT_UPWAYS_WEIGHTS) == 24064");
-    check_true(upways::EMBEDDED_INT8_WEIGHTS_SIZE == 24064u, "EMBEDDED_INT8_WEIGHTS_SIZE == 24064");
-    check_true(sizeof(upways::DEFAULT_UPWAYS_INT8_WEIGHTS) == 24064u, "sizeof(DEFAULT_UPWAYS_INT8_WEIGHTS) == 24064");
+    // 3. Upways 5.0 Turbo Variant H Weight Contract, Pyramid Dimensions & Stage Counts
+    std::cout << "[TEST 3] Upways 5.0 Turbo Variant H Weight Contract (66,912 B / 52,264 params)..." << std::endl;
+    check_true(upways_v5t::INT8_WEIGHT_BYTES == 48384u, "upways_v5t::INT8_WEIGHT_BYTES == 48384");
+    check_true(upways_v5t::FP32_WEIGHT_BYTES == 18528u, "upways_v5t::FP32_WEIGHT_BYTES == 18528");
+    check_true(upways_v5t::TOTAL_WEIGHT_BYTES == 66912u, "upways_v5t::TOTAL_WEIGHT_BYTES == 66912");
+    check_true(upways_v5t::ACTIVE_PARAMETER_COUNT == 52264u, "upways_v5t::ACTIVE_PARAMETER_COUNT == 52264");
+    check_true(sizeof(upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912u, "sizeof(DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912");
+    {
+        const UpwaysV5Dims v5d = computeUpwaysV5Dims(960u, 540u);
+        check_true(v5d.w1 == 480u && v5d.h1 == 270u && v5d.w2 == 240u && v5d.h2 == 135u && v5d.w3 == 120u && v5d.h3 == 68u,
+                   "960x540 V5 pyramid dims match 480x270 / 240x135 / 120x68");
+    }
+
+    static_assert(UpwaysV5Engine::MAX_QUERY_SLOTS == 2, "MAX_QUERY_SLOTS == 2");
+    static_assert(UpwaysV5Engine::QUERIES_PER_SLOT == 5, "QUERIES_PER_SLOT == 5");
+    static_assert(UpwaysV5Engine::NUM_PREP_STAGES == 2, "NUM_PREP_STAGES == 2");
+    static_assert(UpwaysV5Engine::NUM_UNET_STAGES == 8, "NUM_UNET_STAGES == 8");
+    static_assert(UpwaysV5Engine::NUM_AFFINITY_MODES == 5, "NUM_AFFINITY_MODES == 5");
+    static_assert(UpwaysV5Engine::NUM_UPSCALER_STAGES == 2, "NUM_UPSCALER_STAGES == 2");
+
     {
         namespace fs = std::filesystem;
-        auto checkWeightFile = [](const std::string& filename, const char* errMsg) {
-            const std::vector<fs::path> weightCandidates = {
+        auto findDataFile = [](const std::string& filename) -> fs::path {
+            const std::vector<fs::path> candidates = {
                 fs::path("data/models") / filename,
                 fs::path("../data/models") / filename,
                 fs::path("../../data/models") / filename,
                 fs::path("../../../data/models") / filename,
             };
-            bool foundWeightFile = false;
-            for (const auto& wp : weightCandidates) {
-                if (fs::exists(wp)) {
-                    foundWeightFile = true;
-                    check_true(fs::file_size(wp) == upways::TOTAL_WEIGHT_BYTES, errMsg);
-                    break;
-                }
+            for (const auto& p : candidates) {
+                if (fs::exists(p)) return p;
             }
-            check_true(foundWeightFile, (filename + " found in expected data/models path").c_str());
+            return {};
         };
-        checkWeightFile("upways_weights.bin", "On-disk upways_weights.bin must be exactly 24,064 bytes");
-        checkWeightFile("upways_weights_int8.bin", "On-disk upways_weights_int8.bin must be exactly 24,064 bytes");
-    }
-
-    // 4. U-Net Pyramid Dimensions & 256-B Alignment
-    std::cout << "[TEST 4] U-Net Pyramid Dimensions & 256-B Buffer Offsets..." << std::endl;
-    {
-        auto p540 = computeUpwaysPyramidDims(960u, 540u);
-        check_true(p540.w0 == 960u && p540.h0 == 540u, "960x540 level 0");
-        check_true(p540.w1 == 480u && p540.h1 == 270u, "960x540 level 1 == 480x270");
-        check_true(p540.w2 == 240u && p540.h2 == 135u, "960x540 level 2 == 240x135");
-        check_true((p540.offX0 % 64u) == 0u && (p540.offHw0 % 64u) == 0u &&
-                   (p540.offS0 % 64u) == 0u && (p540.offB1 % 64u) == 0u &&
-                   (p540.offB2 % 64u) == 0u && (p540.totalUints % 64u) == 0u,
-                   "All pyramid activation offsets must be 256-B (64-uint) aligned");
-
-        auto p1080 = computeUpwaysPyramidDims(1920u, 1080u);
-        check_true(p1080.w1 == 960u && p1080.h1 == 540u && p1080.w2 == 480u && p1080.h2 == 270u,
-                   "1920x1080 pyramid dims");
-
-        auto pOdd = computeUpwaysPyramidDims(240u, 135u);
-        check_true(pOdd.w1 == 120u && pOdd.h1 == 68u, "240x135 ceil half level 1 == 120x68");
-        check_true(pOdd.w2 == 60u && pOdd.h2 == 34u, "240x135 ceil half level 2 == 60x34");
-    }
-
-    // 5. Pipeline Constants & LDS Budgets
-    std::cout << "[TEST 5] Pipeline Constants & LDS Budgets..." << std::endl;
-    static_assert(UpwaysPipeline::MAX_QUERY_SLOTS == 2, "MAX_QUERY_SLOTS == 2");
-    static_assert(UpwaysPipeline::QUERIES_PER_SLOT == 5, "QUERIES_PER_SLOT == 5");
-    static_assert(UpwaysPipeline::NUM_DENOISER_STAGES == 4, "NUM_DENOISER_STAGES == 4");
-    static_assert(UpwaysPipeline::BASE_ANCHOR_LAYERS == 4, "BASE_ANCHOR_LAYERS == 4");
-    {
-        const uint32_t ldsPrep = 5u * 180u * 8u;                  // s_diff, s_spec, s_nrmDep, s_logDiff, s_logSpec
-        const uint32_t ldsDenoiser8Bit = (3072u + 1024u) * 4u;    // s_buf + s_acc (FP8 / INT8)
-        const uint32_t ldsDenoiserFp16 = (6144u + 1024u) * 4u;    // s_buf + s_acc (FP16)
-        const uint32_t ldsUpscaler8Bit = 1024u * 8u + 1024u * 4u + 1024u * 4u;
-        const uint32_t ldsUpscalerFp16 = 1024u * 8u + 2048u * 4u + 1024u * 4u;
-
-        check_true(ldsPrep == 7200u && ldsPrep <= 32768u, "denoise_prep LDS == 7,200 B <= 32 KiB");
-        check_true(ldsDenoiser8Bit == 16384u && ldsDenoiser8Bit <= 32768u, "denoiser_wmma 8-bit LDS == 16,384 B <= 32 KiB");
-        check_true(ldsDenoiserFp16 == 28672u && ldsDenoiserFp16 <= 32768u, "denoiser_wmma FP16 LDS == 28,672 B <= 32 KiB");
-        check_true(ldsUpscaler8Bit == 16384u && ldsUpscaler8Bit <= 32768u, "upscaler_wmma 8-bit LDS == 16,384 B <= 32 KiB");
-        check_true(ldsUpscalerFp16 == 20480u && ldsUpscalerFp16 <= 32768u, "upscaler_wmma FP16 LDS == 20,480 B <= 32 KiB");
+        const fs::path v5tInt8Path = findDataFile("upways_v5t_weights_int8.bin");
+        check_true(!v5tInt8Path.empty() && fs::file_size(v5tInt8Path) == upways_v5t::TOTAL_WEIGHT_BYTES,
+                   "upways_v5t_weights_int8.bin exists with exact 66,912 B");
     }
 
     // 6. Config CLI Parsing
@@ -817,87 +744,28 @@ int main(int argc, char** argv) {
         const char* argv7[] = { "pathways", "--denoiser", "upways", "--scaler", "fsr", "quality" };
         Config c7 = Config::parse(6, const_cast<char**>(argv7));
         check_true(!c7.isUpwaysSuperResActive(), "--denoiser upways --scaler fsr quality sets isUpwaysSuperResActive false");
+
+        bool versionFlagRejected = false;
+        try {
+            const char* avVer[] = { "pathways", "--upways-version", "4" };
+            (void)Config::parse(3, const_cast<char**>(avVer));
+        } catch (const std::exception&) {
+            versionFlagRejected = true;
+        }
+        check_true(versionFlagRejected, "--upways-version is rejected after V4 removal");
+
+        bool versionEqRejected = false;
+        try {
+            const char* avVerEq[] = { "pathways", "--upways-version=5" };
+            (void)Config::parse(2, const_cast<char**>(avVerEq));
+        } catch (const std::exception&) {
+            versionEqRejected = true;
+        }
+        check_true(versionEqRejected, "--upways-version=... is rejected after V4 removal");
     }
 
-    // 7. SPIR-V Shader Validation (FP8 + INT8 + FP16 + Band-Parallel / Fused Tonemap Variants)
-    std::cout << "[TEST 7] SPIR-V Header Verification (15 Shaders)..." << std::endl;
-    const char* shaderNames[] = {
-        "upways_denoise_prep.comp.spv",
-        "upways_denoiser_wmma.comp.spv",
-        "upways_upscaler_wmma.comp.spv",
-        "upways_upscale_resolve.comp.spv",
-        "upways_denoise_prep.int8.comp.spv",
-        "upways_denoiser_wmma.int8.comp.spv",
-        "upways_upscaler_wmma.int8.comp.spv",
-        "upways_upscale_resolve.int8.comp.spv",
-        "upways_denoise_prep.fp16.comp.spv",
-        "upways_denoiser_wmma.fp16.comp.spv",
-        "upways_upscaler_wmma.fp16.comp.spv",
-        "upways_upscale_resolve.fp16.comp.spv",
-        "upways_band_pack.comp.spv",
-        "upways_band_stitch.comp.spv",
-        "tonemap_aces.comp.spv",
-    };
-    for (const char* sname : shaderNames) {
-        const auto spv = loadSpv(sname);
-        if (!validateSpirv(spv)) {
-            std::cerr << "[FAIL] Invalid/missing SPIR-V: " << sname << std::endl;
-            ++g_failures;
-        }
-    }
-
-    // 9. Upways 5.0 Turbo Variant H Metadata, CLI, Version Resolution & 5 INT8 SPIR-Vs
-    std::cout << "[TEST 9] Upways 5.0 Turbo Variant H Metadata, CLI, resolveVersion & 5 INT8 SPIR-Vs..." << std::endl;
-    check_true(upways_v5t::INT8_WEIGHT_BYTES == 48384u, "upways_v5t::INT8_WEIGHT_BYTES == 48384");
-    check_true(upways_v5t::FP32_WEIGHT_BYTES == 18528u, "upways_v5t::FP32_WEIGHT_BYTES == 18528");
-    check_true(upways_v5t::TOTAL_WEIGHT_BYTES == 66912u, "upways_v5t::TOTAL_WEIGHT_BYTES == 66912");
-    check_true(upways_v5t::ACTIVE_PARAMETER_COUNT == 52264u, "upways_v5t::ACTIVE_PARAMETER_COUNT == 52264");
-    check_true(sizeof(upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912u, "sizeof(DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912");
-    {
-        namespace fs = std::filesystem;
-        auto findDataFile = [](const std::string& filename) -> fs::path {
-            const std::vector<fs::path> candidates = {
-                fs::path("data/models") / filename,
-                fs::path("../data/models") / filename,
-                fs::path("../../data/models") / filename,
-                fs::path("../../../data/models") / filename,
-            };
-            for (const auto& p : candidates) {
-                if (fs::exists(p)) return p;
-            }
-            return {};
-        };
-        const fs::path v4Path = findDataFile("upways_weights.bin");
-        const fs::path v5tInt8Path = findDataFile("upways_v5t_weights_int8.bin");
-        check_true(!v5tInt8Path.empty() && fs::file_size(v5tInt8Path) == upways_v5t::TOTAL_WEIGHT_BYTES,
-                   "upways_v5t_weights_int8.bin exists with exact 66,912 B");
-
-        Config defV;
-        check_true(defV.upways_version == UpwaysVersion::Auto, "Default Config::upways_version == Auto");
-        const char* avAuto[] = { "pathways", "--upways-version", "auto" };
-        const char* av4[]    = { "pathways", "--upways-version", "4" };
-        const char* avV4[]   = { "pathways", "--upways-version=v4" };
-        const char* av5[]    = { "pathways", "--upways-version", "5" };
-        const char* avV5[]   = { "pathways", "--upways-version=v5" };
-        check_true(Config::parse(3, const_cast<char**>(avAuto)).upways_version == UpwaysVersion::Auto, "--upways-version auto");
-        check_true(Config::parse(3, const_cast<char**>(av4)).upways_version == UpwaysVersion::V4, "--upways-version 4");
-        check_true(Config::parse(2, const_cast<char**>(avV4)).upways_version == UpwaysVersion::V4, "--upways-version=v4");
-        check_true(Config::parse(3, const_cast<char**>(av5)).upways_version == UpwaysVersion::V5, "--upways-version 5");
-        check_true(Config::parse(2, const_cast<char**>(avV5)).upways_version == UpwaysVersion::V5, "--upways-version=v5");
-
-        check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::V4, "") == UpwaysRuntimeVersion::V4, "resolveVersion(V4)");
-        check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::V5, "") == UpwaysRuntimeVersion::V5, "resolveVersion(V5)");
-        check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, "") == UpwaysRuntimeVersion::V5,
-                   "resolveVersion(Auto, '') == V5 when upways_v5t_weights_int8.bin is present");
-        if (!v4Path.empty()) {
-            check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, v4Path.string()) == UpwaysRuntimeVersion::V4,
-                       "resolveVersion(Auto, 24064 B V4 bin) == V4");
-        }
-        if (!v5tInt8Path.empty()) {
-            check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, v5tInt8Path.string()) == UpwaysRuntimeVersion::V5,
-                       "resolveVersion(Auto, 66912 B V5T bin) == V5");
-        }
-    }
+    // 7. SPIR-V Shader Validation (V5 Turbo Variant H INT8 + Band-Parallel / Fused Tonemap Variants)
+    std::cout << "[TEST 7] SPIR-V Header Verification (8 V5T & Shared Shaders)..." << std::endl;
     {
         const char* v5Shaders[] = {
             "upways_v5t_prep.int8.comp.spv",
@@ -905,6 +773,9 @@ int main(int argc, char** argv) {
             "upways_v5t_affinity.int8.comp.spv",
             "upways_v5t_upscaler_wmma.int8.comp.spv",
             "upways_v5t_resolve.int8.comp.spv",
+            "upways_band_pack.comp.spv",
+            "upways_band_stitch.comp.spv",
+            "tonemap_aces.comp.spv",
         };
         for (const char* sname : v5Shaders) {
             const auto spv = loadSpv(sname);
@@ -915,18 +786,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 8. Live Headless GPU Execution, Lossless DRS, Resize & Native 1.0x
+    // 8. Live Headless GPU Execution (Upways 5.0 Turbo Variant H Phase G INT8 QAT)
     {
         const uint32_t hwGpuCount = countHardwareVulkan14Gpus();
 
         if (hwGpuCount > 0) {
-            std::cout << "[TEST 8] Live GPU Upways 4.0 Pipeline, Lossless DRS & Native 1.0x..." << std::endl;
+            std::cout << "[TEST 8] Live GPU Upways 5.0 Turbo Variant H (Phase G)..." << std::endl;
             Config cfg;
             cfg.headless = true;
             cfg.validation_layers = true;
             cfg.gpu_index = (hwGpuCount >= 2) ? 1u : 0u;
 
-            VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Upways 4.0 GPU Test");
+            VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Upways 5.0 GPU Test");
             VkDevice device = vkCtx.getDevice();
             VmaAllocator allocator = vkCtx.getAllocator();
             VkQueue queue = vkCtx.getGraphicsQueue();
@@ -1234,267 +1105,34 @@ int main(int argc, char** argv) {
                     vkDeviceWaitIdle(device);
                 };
 
-            for (UpwaysComputePrecision prec : supportedPrecisions) {
-                const std::string suffix = (prec == UpwaysComputePrecision::Fp8)
-                    ? ".comp.spv"
-                    : (prec == UpwaysComputePrecision::Int8 ? ".int8.comp.spv" : ".fp16.comp.spv");
-                const auto prepSpv = loadSpv("upways_denoise_prep" + suffix);
-                const auto denSpv = loadSpv("upways_denoiser_wmma" + suffix);
-                const auto upSpv = loadSpv("upways_upscaler_wmma" + suffix);
-                const auto resSpv = loadSpv("upways_upscale_resolve" + suffix);
-                check_true(!prepSpv.empty() && !denSpv.empty() && !upSpv.empty() && !resSpv.empty(),
-                           "Upways 4.0 SPIR-V binaries loaded for live GPU test");
-
-                UpwaysPipeline upw(
-                    device, vkCtx.getPhysicalDevice(), allocator,
-                    64u, 64u, 128u, 128u,
-                    prepSpv, denSpv, upSpv, resSpv,
-                    "", true, VK_FORMAT_R16G16B16A16_SFLOAT, prec
-                );
-                check_true(upw.isInitialized(), "UpwaysPipeline 4.0 must initialize on GPU");
-                check_true(upw.getPrecision() == prec, "UpwaysPipeline::getPrecision matches requested tier");
-                check_true(upw.usesFp8CoopMatrix() == (prec == UpwaysComputePrecision::Fp8),
-                           "usesFp8CoopMatrix reflects active precision tier");
-                bindGbuf(upw, g64);
-
-                // Phase A: 2x Super-Resolution (64x64 -> 128x128), zero-residual + neural passes
-                submitFrame(upw, 0u, true, { 0.0f, 0.0f }, true, false);
-                submitFrame(upw, 1u, false, { 0.25f, -0.25f }, false, false);
-                submitFrame(upw, 2u, false, { -0.25f, 0.25f }, false, true);
-                check_true(upw.isHistoryValid(), "History must be valid after initial SR frames");
-                check_true(upw.getLastPassTimings().valid, "VkQueryPool timings valid after >= 3 frames");
-
                 {
-                    readbackBuf.invalidate();
-                    const uint16_t* halfPtr = static_cast<const uint16_t*>(readbackBuf.map());
-                    check_true(halfPtr != nullptr, "Map 128x128 SR readback");
-                    if (halfPtr) {
-                        bool allFinitePos = true;
-                        const size_t nPix = 128ULL * 128ULL;
-                        for (size_t i = 0; i < nPix; ++i) {
-                            const float r = glm::unpackHalf1x16(halfPtr[i * 4 + 0]);
-                            const float g = glm::unpackHalf1x16(halfPtr[i * 4 + 1]);
-                            const float b = glm::unpackHalf1x16(halfPtr[i * 4 + 2]);
-                            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || r <= 0.0f) {
-                                allFinitePos = false;
-                                break;
-                            }
-                        }
-                        readbackBuf.unmap();
-                        check_true(allFinitePos, "All 128x128 SR output pixels must be finite and positive");
-                    }
-                }
-
-                // Phase B: Lossless DRS resize (64x64 -> 96x96 @ 128x128)
-                Image* preDrsOutput = upw.getOutputImage();
-                upw.resize(96u, 96u, 128u, 128u, true);
-                check_true(upw.getOutputImage() == preDrsOutput, "Lossless DRS preserves display output image");
-                check_true(upw.isHistoryValid(), "Lossless DRS preserves temporal HR history validity");
-                bindGbuf(upw, g96);
-                submitFrame(upw, 3u, false, { 0.125f, 0.125f }, false, false);
-                submitFrame(upw, 4u, false, { -0.125f, -0.125f }, false, false);
-                check_true(upw.isHistoryValid(), "History remains valid across DRS dispatches");
-
-                // Phase C: Display resize (96x96 -> 160x160) resets & recovers history
-                upw.resize(96u, 96u, 160u, 160u, true);
-                check_true(!upw.isHistoryValid(), "Display resize resets HR temporal history");
-                check_true(upw.getOutputWidth() == 160u && upw.getOutputHeight() == 160u,
-                           "Display resize updates output dimensions to 160x160");
-                submitFrame(upw, 5u, true, { 0.0f, 0.0f }, false, false);
-                check_true(upw.isHistoryValid(), "History recovers cleanly after display resize");
-
-                // Phase D: Native 1.0x Denoiser-only mode (64x64 -> 64x64, zero-residual identity check)
-                upw.resize(64u, 64u, 64u, 64u, false);
-                check_true(!upw.isSuperResEnabled(), "Native 1.0x resize disables SuperRes");
-                bindGbuf(upw, g64);
-                submitFrame(upw, 6u, true, { 0.0f, 0.0f }, true, false);
-                submitFrame(upw, 7u, false, { 0.0f, 0.0f }, true, true);
-
-                {
-                    readbackBuf.invalidate();
-                    const uint16_t* halfPtr = static_cast<const uint16_t*>(readbackBuf.map());
-                    check_true(halfPtr != nullptr, "Map 64x64 native zero-residual readback");
-                    if (halfPtr) {
-                        bool energyExact = true;
-                        const size_t nPix = 64ULL * 64ULL;
-                        for (size_t i = 0; i < nPix; ++i) {
-                            const float r = glm::unpackHalf1x16(halfPtr[i * 4 + 0]);
-                            const float g = glm::unpackHalf1x16(halfPtr[i * 4 + 1]);
-                            const float b = glm::unpackHalf1x16(halfPtr[i * 4 + 2]);
-                            if (!std::isfinite(r) || std::abs(r - 0.865f) > 0.02f ||
-                                std::abs(g - 0.865f) > 0.02f || std::abs(b - 0.865f) > 0.02f) {
-                                energyExact = false;
-                                break;
-                            }
-                        }
-                        readbackBuf.unmap();
-                        check_true(energyExact, "Native 1.0x zero-residual output matches remodulated 0.865 radiance");
-                    }
-                }
-                    vkDeviceWaitIdle(device);
-
-                    // Phase E: Fused Band-Parallel (fused RGB9E5 pack + fused tonemap stitch) vs Full-Screen parity (2x SR + 1x)
-                    {
-                        const VkDeviceSize packedBytes = 512ULL * (512ULL - bandSplit.splitHrY) * 4ULL;
-                        Buffer packedBuf(
-                            allocator, packedBytes,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
-                        );
-
-                        UpwaysPipeline fullPipe(
-                            device, vkCtx.getPhysicalDevice(), allocator,
-                            256u, 256u, 512u, 512u,
-                            prepSpv, denSpv, upSpv, resSpv,
-                            "", true, VK_FORMAT_R16G16B16A16_SFLOAT, prec, 512u
-                        );
-                        UpwaysPipeline topPipe(
-                            device, vkCtx.getPhysicalDevice(), allocator,
-                            256u, bandSplit.topLrH, 512u, bandSplit.topHrH,
-                            prepSpv, denSpv, upSpv, resSpv,
-                            "", true, VK_FORMAT_R16G16B16A16_SFLOAT, prec, 512u
-                        );
-                        UpwaysPipeline botPipe(
-                            device, vkCtx.getPhysicalDevice(), allocator,
-                            256u, bandSplit.botLrH, 512u, bandSplit.botHrH,
-                            prepSpv, denSpv, upSpv, resSpv,
-                            "", true, VK_FORMAT_R16G16B16A16_SFLOAT, prec, bandSplit.botHrH
-                        );
-                        bindGbuf(fullPipe, g256Full);
-                        bindGbuf(topPipe, g256Top);
-                        bindGbuf(botPipe, g256Bot);
-                        botPipe.setBandPackTargets(packedBuf.getBuffer(), packedBytes);
-
-                        // E.1: 2x Super-Resolution (256x256 -> 512x512, fused pack in upways_upscale_resolve)
-                        const UpwaysBandParams topBandSr{ 0u, 0u, 256u, 512u, 0u, bandSplit.splitHrY, false, 0u };
-                        const UpwaysBandParams botBandSr{
-                            bandSplit.botLrY0, bandSplit.botHrY0, 256u, 512u,
-                            bandSplit.splitHrY - bandSplit.botHrY0, bandSplit.botHrH, true, 0u
-                        };
-                        submitFrame(fullPipe, 0u, true,  {  0.0f,   0.0f }, false, false);
-                        submitFrame(fullPipe, 1u, false, {  0.25f, -0.25f }, false, false);
-                        submitFrame(fullPipe, 2u, false, { -0.25f,  0.25f }, false, false);
-
-                        submitFrame(topPipe, 0u, true,  {  0.0f,   0.0f }, false, false, topBandSr);
-                        submitFrame(topPipe, 1u, false, {  0.25f, -0.25f }, false, false, topBandSr);
-                        submitFrame(topPipe, 2u, false, { -0.25f,  0.25f }, false, false, topBandSr);
-
-                        submitFrame(botPipe, 0u, true,  {  0.0f,   0.0f }, false, false, botBandSr);
-                        submitFrame(botPipe, 1u, false, {  0.25f, -0.25f }, false, false, botBandSr);
-                        submitFrame(botPipe, 2u, false, { -0.25f,  0.25f }, false, false, botBandSr);
-                        verifyFusedTonemapParity(fullPipe, topPipe, packedBuf, packedBytes, 512u, 512u, bandSplit.splitHrY, "V4 2x SR", 0.015f);
-
-                        // E.2: 1x Native (256x256 -> 256x256, fused pack in upways_denoiser_wmma Stage 3)
-                        fullPipe.resize(256u, 256u, 256u, 256u, false, 256u);
-                        topPipe.resize(256u, bandSplit1x.topLrH, 256u, bandSplit1x.topHrH, false, 256u);
-                        botPipe.resize(256u, bandSplit1x.botLrH, 256u, bandSplit1x.botHrH, false, bandSplit1x.botHrH);
-                        bindGbuf(fullPipe, g256Full);
-                        bindGbuf(topPipe, g256Top);
-                        bindGbuf(botPipe, g256Bot);
-
-                        const UpwaysBandParams topBand1x{ 0u, 0u, 256u, 256u, 0u, bandSplit1x.splitHrY, false, 0u };
-                        const UpwaysBandParams botBand1x{
-                            bandSplit1x.botLrY0, bandSplit1x.botHrY0, 256u, 256u,
-                            bandSplit1x.splitHrY - bandSplit1x.botHrY0, bandSplit1x.botHrH, true, 0u
-                        };
-                        submitFrame(fullPipe, 3u, true,  { 0.0f, 0.0f }, false, false);
-                        submitFrame(fullPipe, 4u, false, { 0.0f, 0.0f }, false, false);
-
-                        submitFrame(topPipe, 3u, true,  { 0.0f, 0.0f }, false, false, topBand1x);
-                        submitFrame(topPipe, 4u, false, { 0.0f, 0.0f }, false, false, topBand1x);
-
-                        submitFrame(botPipe, 3u, true,  { 0.0f, 0.0f }, false, false, botBand1x);
-                        submitFrame(botPipe, 4u, false, { 0.0f, 0.0f }, false, false, botBand1x);
-                        verifyFusedTonemapParity(fullPipe, topPipe, packedBuf, packedBytes, 256u, 256u, bandSplit1x.splitHrY, "V4 1x Native", 0.015f);
-                    }
-
-                    // Phase F: Separated compact guide edge cases:
-                    // (1) sky uMlSkipCompact still loads when isSky == true
-                    // (2) specVmv.y == 0 fallback + primaryTransmissive bit 16 in pg.y produce finite exact radiance
-                    {
-                        const glm::vec3 skyRgb(0.2f, 0.4f, 0.8f);
-                        GpuGbufferSet gEdge = createSkyDielectricEdgeGbufferSet(device, allocator, queue, cmd, skyRgb);
-
-                        UpwaysPipeline edgePipe(
-                            device, vkCtx.getPhysicalDevice(), allocator,
-                            64u, 64u, 64u, 64u,
-                            prepSpv, denSpv, upSpv, resSpv,
-                            "", false, VK_FORMAT_R16G16B16A16_SFLOAT, prec
-                        );
-                        bindGbuf(edgePipe, gEdge);
-                        submitFrame(edgePipe, 0u, true, { 0.0f, 0.0f }, true, false);
-                        submitFrame(edgePipe, 1u, false, { 0.0f, 0.0f }, true, true);
-
-                        readbackBuf.invalidate();
-                        const uint16_t* edgeH = static_cast<const uint16_t*>(readbackBuf.map());
-                        check_true(edgeH != nullptr, "Map Phase F edge readback");
-                        if (edgeH) {
-                            bool allEdgeFinite = true;
-                            bool skyPassOk = true;
-                            bool dielBit16Ok = true;
-                            for (uint32_t y = 0; y < 64u; ++y) {
-                                for (uint32_t x = 0; x < 64u; ++x) {
-                                    const size_t idx = (static_cast<size_t>(y) * 64u + x) * 4u;
-                                    const float r = glm::unpackHalf1x16(edgeH[idx + 0]);
-                                    const float g = glm::unpackHalf1x16(edgeH[idx + 1]);
-                                    const float b = glm::unpackHalf1x16(edgeH[idx + 2]);
-                                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
-                                        allEdgeFinite = false;
-                                    }
-                                    if (y >= 4u && y < 28u && x >= 4u && x < 60u) {
-                                        if (std::abs(r - skyRgb.r) > 0.02f ||
-                                            std::abs(g - skyRgb.g) > 0.02f ||
-                                            std::abs(b - skyRgb.b) > 0.02f) {
-                                            skyPassOk = false;
-                                        }
-                                    }
-                                    if (y >= 36u && y < 60u && x >= 4u && x < 60u) {
-                                        if (std::abs(r - 0.62f) > 0.025f ||
-                                            std::abs(g - 0.62f) > 0.025f ||
-                                            std::abs(b - 0.62f) > 0.025f) {
-                                            dielBit16Ok = false;
-                                        }
-                                    }
-                                }
-                            }
-                            readbackBuf.unmap();
-                            check_true(allEdgeFinite, "Separated compact edge-case output has zero NaN/Inf");
-                            check_true(skyPassOk, "Sky pixels still read uMlSkipCompact cleanly");
-                            check_true(dielBit16Ok, "specVmv.y==0 fallback & primaryTrans bit 16 match exact dielectric radiance");
-                        }
-                        vkDeviceWaitIdle(device);
-                    }
-                    std::cout << "    -> Verified V4 precision=" << upwaysPrecisionName(prec) << " on live GPU." << std::endl;
-                }
-
-                // [TEST 10] Upways 5.0 Turbo Variant H Live GPU Phase G Suite (INT8 QAT)
-                std::cout << "[TEST 10] Live GPU Upways 5.0 Turbo Variant H (Phase G)..." << std::endl;
-                {
-                    const UpwaysComputePrecision v5Fp16Fallback = UpwaysPipeline::selectPrecision(
-                        vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp16, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
-                    );
-                    check_true(v5Fp16Fallback == UpwaysComputePrecision::Int8,
-                               "Upways 5.0 selectPrecision(Fp16) must fall back to INT8");
-                    const UpwaysComputePrecision v5Fp8Fallback = UpwaysPipeline::selectPrecision(
-                        vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp8, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
-                    );
-                    check_true(v5Fp8Fallback == UpwaysComputePrecision::Int8,
-                               "Upways 5.0 selectPrecision(Fp8) must fall back to INT8");
                     if (UpwaysPipeline::supportsInt8CoopMatrix(vkCtx.getPhysicalDevice(), vkCtx.getInstance())) {
-                        const UpwaysComputePrecision v5AutoPrec = UpwaysPipeline::selectPrecision(
-                            vkCtx.getPhysicalDevice(), UpwaysPrecision::Auto, vkCtx.getInstance(), UpwaysRuntimeVersion::V5
+                        check_true(
+                            UpwaysPipeline::selectPrecision(
+                                vkCtx.getPhysicalDevice(), UpwaysPrecision::Auto, vkCtx.getInstance()
+                            ) == UpwaysComputePrecision::Int8,
+                            "Upways 5.0 Turbo selectPrecision(Auto) selects INT8"
                         );
-                        check_true(v5AutoPrec == UpwaysComputePrecision::Int8,
-                                   "Upways 5.0 selectPrecision(Auto) must select INT8");
+                        check_true(
+                            UpwaysPipeline::selectPrecision(
+                                vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp8, vkCtx.getInstance()
+                            ) == UpwaysComputePrecision::Int8,
+                            "Upways 5.0 Turbo selectPrecision(Fp8) falls back to INT8"
+                        );
+                        check_true(
+                            UpwaysPipeline::selectPrecision(
+                                vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp16, vkCtx.getInstance()
+                            ) == UpwaysComputePrecision::Int8,
+                            "Upways 5.0 Turbo selectPrecision(Fp16) falls back to INT8"
+                        );
                     }
-
-                    std::vector<UpwaysComputePrecision> v5Precs;
+                    std::vector<UpwaysComputePrecision> v5tPrecs;
                     for (UpwaysComputePrecision p : supportedPrecisions) {
                         if (p == UpwaysComputePrecision::Int8) {
-                            v5Precs.push_back(p);
+                            v5tPrecs.push_back(p);
                         }
                     }
-                    check_true(!v5Precs.empty(), "INT8 WMMA must be supported for Upways 5.0 Turbo Variant H");
+                    check_true(!v5tPrecs.empty(), "INT8 WMMA must be supported for Upways 5.0 Turbo Variant H");
 
                     namespace fs = std::filesystem;
                     struct ScopedTempCleanup {
@@ -1514,8 +1152,6 @@ int main(int argc, char** argv) {
                         check_true(zf.is_open(), "Create pathways_test_zero_v5t_weights.bin in temp directory");
                         zf.write(reinterpret_cast<const char*>(zeros.data()), static_cast<std::streamsize>(zeros.size()));
                     }
-                    check_true(UpwaysPipeline::resolveVersion(UpwaysVersion::Auto, zeroV5Path.string()) == UpwaysRuntimeVersion::V5,
-                               "resolveVersion(Auto, zero_v5t_weights.bin[66912 B]) selects V5");
 
                     vkResetCommandBuffer(cmd, 0);
                     vkBeginCommandBuffer(cmd, &beginInfo);
@@ -1567,7 +1203,7 @@ int main(int argc, char** argv) {
                     const glm::dvec3 varGt = glm::max(sumSqGt / n64 - meanGt * meanGt, glm::dvec3(0.0));
                     const double rawStd = std::sqrt((varGt.r + varGt.g + varGt.b) / 3.0);
 
-                    for (UpwaysComputePrecision prec : v5Precs) {
+                    for (UpwaysComputePrecision prec : v5tPrecs) {
                         const std::string ext = ".int8.comp.spv";
                         const auto p5 = loadSpv("upways_v5t_prep" + ext);
                         const auto u5 = loadSpv("upways_v5t_unet_wmma" + ext);
@@ -1585,7 +1221,9 @@ int main(int argc, char** argv) {
                                 p5, u5, a5, s5, r5,
                                 zeroV5Path.string(), false, VK_FORMAT_R16G16B16A16_SFLOAT, prec
                             );
-                            check_true(zeroPipe.getVersion() == UpwaysRuntimeVersion::V5, "zeroPipe.getVersion() == V5");
+                            check_true(zeroPipe.getPrecision() == prec, "zeroPipe.getPrecision() matches requested tier");
+                            check_true(zeroPipe.usesFp8CoopMatrix() == (prec == UpwaysComputePrecision::Fp8),
+                                       "usesFp8CoopMatrix reflects active precision tier");
                             check_true(zeroPipe.isInitialized(), "V5 zeroPipe initialized");
                             bindGbuf(zeroPipe, g64Tex);
                             submitFrame(zeroPipe, 0u, true, { 0.0f, 0.0f }, false, false);
@@ -1656,7 +1294,7 @@ int main(int argc, char** argv) {
                                 p5, u5, a5, s5, r5,
                                 "", true, VK_FORMAT_R16G16B16A16_SFLOAT, prec
                             );
-                            check_true(v5Pipe.getVersion() == UpwaysRuntimeVersion::V5 && v5Pipe.isInitialized(),
+                            check_true(v5Pipe.isInitialized(),
                                        "V5 trained pipeline initialized");
                             bindGbuf(v5Pipe, g64Tex);
                             submitFrame(v5Pipe, 0u, true,  {  0.0f,   0.0f  }, false, false);
@@ -1814,8 +1452,8 @@ int main(int argc, char** argv) {
             }
 
             vkDestroyCommandPool(device, cmdPool, nullptr);
-            check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors during Upways 4.0/5.0 GPU tests");
-            std::cout << "  -> Live GPU Upways 4.0 & 5.0 verified, 0 validation errors." << std::endl;
+            check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors during Upways 5.0 GPU tests");
+            std::cout << "  -> Live GPU Upways 5.0 verified, 0 validation errors." << std::endl;
         } else {
             std::cout << "[TEST 8] Skipped (no Vulkan 1.4 hardware GPU available)." << std::endl;
         }
@@ -1825,6 +1463,6 @@ int main(int argc, char** argv) {
         std::cerr << "\n[RESULT] " << g_failures << " check(s) FAILED" << std::endl;
         return 1;
     }
-    std::cout << "\n[RESULT] All Upways 4.0/5.0 pipeline checks PASSED" << std::endl;
+    std::cout << "\n[RESULT] All Upways 5.0 pipeline checks PASSED" << std::endl;
     return 0;
 }

@@ -53,13 +53,14 @@ void nrcEmitSelfTrainingRecord(
             uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(tailRq, false);
             InstanceGPU cInst = instances[cInstIdx];
             uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
-            ShadeMaterial cMat = shadeMaterials[triangles[cTriIdx].materialId + cInst.materialOffset];
+            Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
+            ShadeMaterial cMat = shadeMaterials[cTri.materialId + cInst.materialOffset];
             if (smGetAlphaMode(cMat) == 1u) {
                 vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(tailRq, false);
-                vec2 cUv = getTriangleUV(triangles[cTriIdx], cBary);
+                vec2 cUv = getTriangleUV(cTri, cBary);
                 float cAlpha = cMat.albedo.a;
                 uint cAlbTex = smGetAlbedoTex(cMat);
-                if (cAlbTex > 0u && cAlbTex <= 512u) {
+                if (cAlbTex > 0u && cAlbTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                     cAlpha *= SAMPLE_SCENE_TEXTURE_LOD(cAlbTex, cUv, 4.0).a;
                 }
                 if (cAlpha < smGetAlphaCutoff(cMat)) {
@@ -93,7 +94,7 @@ void nrcEmitSelfTrainingRecord(
 
         InstanceGPU inst = instances[instIdx];
         uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
-        Triangle tri = triangles[triIdx];
+        Triangle tri = fetchInstanceTriangle(inst, triIdx);
         tMatId = tri.materialId + inst.materialOffset;
         tMat = shadeMaterials[tMatId];
         tType = smGetTypeFlags(tMat);
@@ -106,12 +107,12 @@ void nrcEmitSelfTrainingRecord(
 
         tAlb = tMat.albedo.rgb;
         uint tAlbTex = smGetAlbedoTex(tMat);
-        if (tAlbTex > 0u && tAlbTex <= 512u) {
+        if (tAlbTex > 0u && tAlbTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             tAlb *= SAMPLE_SCENE_TEXTURE_LOD(tAlbTex, tUv, 4.0).rgb;
         }
         tEmit = tMat.emissive_spec.rgb;
         uint tEmTex = smGetEmissiveTex(tMat);
-        if (tEmTex > 0u && tEmTex <= 512u && (tType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
+        if (tEmTex > 0u && tEmTex <= PATHWAYS_MAX_SCENE_TEXTURES && (tType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
             tEmit *= SAMPLE_SCENE_TEXTURE_LOD(tEmTex, tUv, 4.0).rgb;
         }
         // Balance-heuristic MIS partition on front-facing emitter hits along x_1 -> x_2,

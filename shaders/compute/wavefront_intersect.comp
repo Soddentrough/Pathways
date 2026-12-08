@@ -38,6 +38,8 @@ layout(std430, binding = 4) readonly buffer MaterialsBuffer {
 #endif
 
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_PROXY_TLAS 1
+layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 #if ENABLE_ALPHA_MASK
 DECLARE_SCENE_TEXTURES_BINDING(8)
 #endif
@@ -115,8 +117,10 @@ void main() {
     uint hitInstIdx = 0u;
 
     if (expectEXT(inRange, true)) {
-        traceClosestSceneHit(
-            origin, direction, EPSILON, closestT,
+        uint secHash = rayIdx ^ (ubo.frameIndex * 1664525u + pc.currentBounce * 1013904223u + pc.sppSampleIndex * 2654435761u);
+        uint secRayMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, secHash);
+        traceClosestSceneHitMasked(
+            origin, direction, EPSILON, closestT, secRayMask,
             closestT, closestTri, closestBary,
             hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
         );
@@ -127,7 +131,7 @@ void main() {
     if (expectEXT(inRange, true)) {
         if (expectEXT(closestTri >= 0, true)) {
             uint triIdx = uint(closestTri);
-            uint matId = triangles[triIdx].materialId + hitInstMatOffset;
+            uint matId = fetchInstanceTriangle(instances[hitInstIdx], triIdx).materialId + hitInstMatOffset;
             archetype = (matId < pc.numMaterials) ? materialArchetypes[matId] : MATERIAL_ARCHETYPE_DIFFUSE;
             hit = packRayHitGeom(closestT, hitInstIdx, triIdx, closestBary);
         } else {

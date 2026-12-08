@@ -22,7 +22,9 @@ public:
 
     VkImage getImage() const { return m_image; }
     VkImageView getImageView() const { return m_imageView; }
+    [[nodiscard]] VkImageViewCreateInfo getImageViewCreateInfo() const noexcept;
     VkFormat getFormat() const { return m_format; }
+    VmaAllocation getAllocation() const noexcept { return m_allocation; }
     uint32_t getWidth() const { return m_width; }
     uint32_t getHeight() const { return m_height; }
     uint32_t getMipLevels() const { return m_mipLevels; }

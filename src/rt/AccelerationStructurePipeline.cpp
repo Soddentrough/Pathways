@@ -29,7 +29,8 @@ void AccelerationStructurePipeline::build(
     uint32_t numTriangles,
     uint32_t numOpaqueTriangles,
     Buffer* positionBuffer,
-    SceneGeometryPipeline* geomPipeline
+    SceneGeometryPipeline* geomPipeline,
+    VkDeviceAddress defaultTriangleBufferAddress
 ) {
     reset();
 
@@ -103,6 +104,14 @@ void AccelerationStructurePipeline::build(
             inst.materialOffset = 0;
             inst.flags = 0;
             instanceUpload.push_back(inst);
+        }
+    }
+
+    if (defaultTriangleBufferAddress != 0) {
+        for (auto& inst : instanceUpload) {
+            if (inst.triangleBufferAddress == 0) {
+                inst.triangleBufferAddress = defaultTriangleBufferAddress;
+            }
         }
     }
 

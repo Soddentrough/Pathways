@@ -153,6 +153,7 @@ public:
     );
 
     void collectQueryResults();
+    void collectQueryResultsForSlot(uint32_t slot);
     [[nodiscard]] const std::array<double, NUM_PASSES>& getPassTimingsMs() const { return m_lastPassTimingsMs; }
     [[nodiscard]] Image* getDenoisedImage() const { return m_denoisedImage.get(); }
     [[nodiscard]] VkDescriptorSet getTonemapDescSet(uint32_t frameSlot = 0) const {
@@ -180,7 +181,6 @@ private:
     void ensureGeneralLayout(VkCommandBuffer cmd, Image* img);
     void clearAndTransitionInternalImages(VkCommandBuffer cmd);
     void clearAndTransitionFallbackImages(VkCommandBuffer cmd);
-    void collectQueryResultsForSlot(uint32_t slot);
 
     VkDevice m_device = VK_NULL_HANDLE;
     VkPhysicalDevice m_physDevice = VK_NULL_HANDLE;

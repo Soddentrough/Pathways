@@ -198,7 +198,7 @@ void main() {
         vec3 origin = ubo.position.xyz;
         vec3 direction = normalize(rayDirWorld.xyz);
 
-        float closestT = 1e4;
+        float closestT = max(1e4, ubo.viewParams.w);
         int closestTri = -1;
         vec2 closestBary = vec2(0.0);
         mat4x3 hitW2o = mat4x3(1.0);
@@ -206,8 +206,9 @@ void main() {
         uint hitInstMatOffset = 0u;
         uint hitInstIdx = 0u;
 
-        traceClosestSceneHit(
-            origin, direction, EPSILON, closestT,
+        uint primaryRayMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, seed);
+        traceClosestSceneHitMasked(
+            origin, direction, EPSILON, closestT, primaryRayMask,
             closestT, closestTri, closestBary,
             hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
         );
@@ -281,7 +282,7 @@ void main() {
 
             archetype = MATERIAL_ARCHETYPE_DIFFUSE;
 
-            Triangle tri = triangles[closestTri];
+            Triangle tri = fetchInstanceTriangle(instances[hitInstIdx], uint(closestTri));
             matId = tri.materialId + hitInstMatOffset;
             archetype = (matId < pc.numMaterials) ? materialArchetypes[matId] : MATERIAL_ARCHETYPE_DIFFUSE;
 
@@ -311,7 +312,28 @@ void main() {
                     }
                 }
             }
-            state = packRayState(f16vec3(1.0), seed, pixelIndex, isSpecular, false, 0u, 0u, isSpecular, isPrimaryTrans);
+            // Physical single-scattering Rayleigh/Mie aerial perspective for long-range open-world horizons
+            vec3 aerialTransmittance = vec3(1.0);
+            vec3 aerialInscatter = vec3(0.0);
+            if ((ubo.flags & UBO_FLAG_AERIAL_PERSPECTIVE) != 0u) {
+                float dist = max(closestT, 0.0);
+                float avgH = max(0.5 * (origin.y + (origin.y + direction.y * dist)), 0.0);
+                float atmDensity = exp(-avgH / 2200.0);
+                float dEff = dist * atmDensity;
+                vec3 betaExt = vec3(2.2e-5, 4.8e-5, 1.05e-4) + vec3(2.8e-5);
+                aerialTransmittance = exp(-betaExt * dEff);
+
+                vec3 horizonDir = normalize(vec3(direction.x, max(direction.y, 0.025), direction.z));
+                vec3 horizonSky = (pc.hasEnvMap == 1u)
+                    ? (textureLod(environmentMap, directionToEquirectangular(horizonDir), 0.0).rgb * pc.envMapIntensity)
+                    : vec3(0.45, 0.62, 0.88);
+                float cosSun = max(dot(direction, normalize(vec3(0.45, 0.72, 0.52))), 0.0);
+                float mieGlow = pow(cosSun, 8.0) * 0.32 * pc.envMapIntensity;
+                aerialInscatter = (vec3(1.0) - aerialTransmittance) * (horizonSky + vec3(1.0, 0.90, 0.72) * mieGlow);
+            }
+            bool wroteAerialToAccum = false;
+
+            state = packRayState(f16vec3(aerialTransmittance), seed, pixelIndex, isSpecular, false, 0u, 0u, isSpecular, isPrimaryTrans);
 
             if (pc.sppSampleIndex == 0u) {
                 const bool compactMlOnly = ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
@@ -352,7 +374,8 @@ void main() {
                     primaryDepth = max(dot(primaryHitPoint - ubo.position.xyz, camForward), 0.0);
                 }
                 if (packDepthInAlpha && isLocalTile && (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u)) {
-                    imageStore(uAccumImage, storeCoord, vec4(0.0, 0.0, 0.0, -min(primaryDepth, 65000.0)));
+                    imageStore(uAccumImage, storeCoord, vec4(aerialInscatter * invSpp, -min(primaryDepth, 65000.0)));
+                    wroteAerialToAccum = true;
                 }
 
                 if (needNormals || needNdStore || isCenterPixel || pc.captureMlData != 0u) {
@@ -374,7 +397,7 @@ void main() {
                 if (needNormals) {
                     if (hasValidMat) {
                         uint nTex = smGetNormalTex(smHit);
-                        if (nTex > 0u && nTex <= 512u) {
+                        if (nTex > 0u && nTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                             vec3 normalMap = SAMPLE_SCENE_TEXTURE_LOD(nTex, quantUv, rayConeBaseLod).rgb * 2.0 - 1.0;
                             normalMap.xy *= smGetNormalScale(smHit);
                             normalMap = normalize(normalMap);
@@ -407,7 +430,7 @@ void main() {
                         bool needPrimaryGuidesForEmissive = ((pc.captureMlData & (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u) ||
                                                             (archetype != MATERIAL_ARCHETYPE_EMISSIVE);
                         vec4 baseColor = mat.albedo;
-                        if (mat.albedoTex > 0u && mat.albedoTex <= 512u &&
+                        if (mat.albedoTex > 0u && mat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES &&
                             (needPrimaryGuidesForEmissive || mat.alphaMode != 0u)) {
                             baseColor *= SAMPLE_SCENE_TEXTURE_LOD(mat.albedoTex, quantUv, rayConeBaseLod);
                         }
@@ -421,7 +444,7 @@ void main() {
                         if ((pc.captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u &&
                             archetype != MATERIAL_ARCHETYPE_EMISSIVE) {
                             emissiveVal = mat.emissive.rgb;
-                            if (mat.emissiveTex > 0u && mat.emissiveTex <= 512u) {
+                            if (mat.emissiveTex > 0u && mat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                                 emissiveVal *= SAMPLE_SCENE_TEXTURE_LOD(mat.emissiveTex, quantUv, rayConeBaseLod).rgb;
                             }
                             if (mat.emissiveTex > 0u) {
@@ -431,7 +454,7 @@ void main() {
                         roughnessVal = mat.roughness;
                         metallicVal = mat.metallic;
                         transmissionVal = mat.transmission;
-                        if (mat.mrTex > 0u && mat.mrTex <= 512u) {
+                        if (mat.mrTex > 0u && mat.mrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                             vec4 mrSample = SAMPLE_SCENE_TEXTURE_LOD(mat.mrTex, quantUv, rayConeBaseLod);
                             roughnessVal *= mrSample.g;
                             metallicVal *= mrSample.b;
@@ -443,11 +466,11 @@ void main() {
                             transmissionVal = max(transmissionVal, 1.0);
                         }
                         clearcoatVal = clamp(mat.clearcoat, 0.0, 1.0);
-                        if (mat.clearcoatTex > 0u && mat.clearcoatTex <= 512u) {
+                        if (mat.clearcoatTex > 0u && mat.clearcoatTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                             clearcoatVal *= SAMPLE_SCENE_TEXTURE_LOD(mat.clearcoatTex, quantUv, rayConeBaseLod).r;
                         }
                         clearcoatRoughnessVal = clamp(mat.clearcoatRoughness, 0.0, 1.0);
-                        if (mat.clearcoatRoughnessTex > 0u && mat.clearcoatRoughnessTex <= 512u) {
+                        if (mat.clearcoatRoughnessTex > 0u && mat.clearcoatRoughnessTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                             clearcoatRoughnessVal *= SAMPLE_SCENE_TEXTURE_LOD(mat.clearcoatRoughnessTex, quantUv, rayConeBaseLod).g;
                         }
                     }
@@ -526,6 +549,25 @@ void main() {
                         imageStore(uMlSpecularMotionImage, storeCoord, vec4(vSurface, (transmissionVal >= 0.5) ? -dSpec : dSpec, 0.0));
                         if (isPrimaryEmissive > 0.0) imageStore(uMlDiffuseImage, storeCoord, vec4(0.0, 0.0, 0.0, isPrimaryEmissive));
                         if (clampedMet > 0.0) imageStore(uMlSpecularImage, storeCoord, vec4(0.0, 0.0, 0.0, clampedMet));
+                    }
+                }
+            }
+
+            if (isLocalTile && (ubo.flags & UBO_FLAG_AERIAL_PERSPECTIVE) != 0u && any(greaterThan(aerialInscatter, vec3(1e-6)))) {
+                vec3 inscatterScaled = aerialInscatter * invSpp;
+                if (!wroteAerialToAccum && (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u)) {
+                    vec4 prev = imageLoad(uAccumImage, storeCoord);
+                    imageStore(uAccumImage, storeCoord, vec4(addFp16Stochastic(prev.rgb, inscatterScaled, seed), prev.a));
+                }
+                if (pc.captureMlData != 0u) {
+                    if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                        wfAddCompactMlSkip(storeCoord, inscatterScaled);
+                    } else if ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
+                        vec4 prevSkip = imageLoad(uMlSkipImage, storeCoord);
+                        imageStore(uMlSkipImage, storeCoord, vec4(addFp16Stochastic(prevSkip.rgb, inscatterScaled, seed), prevSkip.a));
+                    } else {
+                        vec4 prevDiff = imageLoad(uMlDiffuseImage, storeCoord);
+                        imageStore(uMlDiffuseImage, storeCoord, vec4(addFp16Stochastic(prevDiff.rgb, inscatterScaled, seed), prevDiff.a));
                     }
                 }
             }

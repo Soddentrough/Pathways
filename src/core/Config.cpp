@@ -333,12 +333,11 @@ void Config::printUsage(const char* progName) {
               << "  --restir-m-cap <int>    ReSTIR PT temporal reuse M-cap (default: 60)\n"
               << "  --debug-view <name>     Reservoir debug overlay (requires --restir): restir-m | restir-w |\n"
               << "                          restir-light | restir-indirect-m | restir-indirect-w | restir-coverage | none\n"
-              << "  --denoiser <mode>       Real-time denoiser: 'reblur' (Analytical 6-pass NRD ReBLUR), 'upways' (Wave32 WMMA), 'rayregen' (FFX 1.2.1), or 'none' [default: reblur interactive, none headless/reference]\n"
+              << "  --denoiser <mode>       Real-time denoiser: 'reblur' (Analytical 6-pass NRD ReBLUR), 'upways' (Wave32 WMMA), 'rayregen' (FFX 1.2.1), or 'none' [default: none]\n"
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
-              << "  --upways-version <v>    Upways runtime version: 'auto' [default] (5.0 when V5 weights present, else 4.0), '4'/'v4', or '5'/'v5'\n"
-              << "  --upways-precision <m>  Upways WMMA compute precision: 'auto' [default] (V5: int8->fp8; V4: fp8->int8->fp16), 'fp8', 'int8', or 'fp16'\n"
+              << "  --upways-precision <m>  Upways 5.0 WMMA compute precision: 'auto' [default] (int8->fp8->fp16), 'fp8', 'int8', or 'fp16'\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
               << "  --no-upways-band-balance Disable dynamic band load balancing (fixed 50/50 split)\n\n"
@@ -393,6 +392,19 @@ void Config::printUsage(const char* progName) {
               << "Asset Ingestion & Point Instancing:\n"
               << "  --instance-density <float> Scale factor for point instancing (default: 1.0, alias: --density)\n"
               << "  --cull-distance <float> Max camera distance in meters to cull instances (default: 0 = disabled, alias: --cull-dist)\n\n"
+              << "Open-World Streaming:\n"
+              << "  --open-world            Launch interactive procedural open-world sector streaming mode\n"
+              << "  --usd-world <path.usda> Launch interactive OpenUSD Payload open-world streaming mode (/World/Sector_<x>_<z>)\n"
+              << "  --world-radius <int>    Sector streaming radius around camera [1..8] (default: 2 -> 5x5 sectors)\n"
+              << "  --world-sector-size <m> Sector width/depth in meters [32..1000] (default: 160.0)\n"
+              << "  --world-cascades <0..8> Cascaded horizon LOD rings (default: 6 -> ~25+ km draw distance, 0 = off)\n"
+              << "  --world-vram-budget-mb <int> Optional soft streaming VRAM budget in MB (default: 0 = unlimited)\n"
+              << "  --no-world-aerial       Disable physical Rayleigh/Mie aerial perspective in open-world mode\n"
+              << "  --no-world-stochastic-lod Disable 6-bit stochastic RT LOD cross-fade in open-world mode\n"
+              << "  --world-lod-error <px>  Target GPU Cluster-DAG screen-space error threshold in px (default: 1.0)\n"
+              << "  --world-cluster-debug <0|1|2> Cluster visualization: 0=off, 1=DAG LOD levels, 2=cluster IDs\n"
+              << "  --no-world-proxy-bvh    Disable Dual-TLAS Detail/Proxy BVH split in open-world mode\n"
+              << "  --no-world-cell-bvh     Disable Partitioned Spatial Cell Forest BLASes in open-world mode\n\n"
               << "Camera & Navigation:\n"
               << "  --adaptive-speed        Enable distance-adaptive camera speed (smooth approach) [default: enabled]\n"
               << "  --no-adaptive-speed     Disable distance-adaptive camera speed (constant velocity)\n"
@@ -432,7 +444,6 @@ Config Config::parse(int argc, char* argv[]) {
 
     bool fullscreen_explicit = false;
     bool frame_time_explicit = false;
-    bool explicit_denoiser = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -872,7 +883,6 @@ Config Config::parse(int argc, char* argv[]) {
             } else {
                 throw std::runtime_error("Unsupported denoiser mode '" + mode + "'. Expected reblur, upways, rayregen, or none.");
             }
-            explicit_denoiser = true;
             continue;
         }
         if (arg.starts_with("--denoiser=")) {
@@ -900,7 +910,6 @@ Config Config::parse(int argc, char* argv[]) {
             } else {
                 throw std::runtime_error("Unsupported denoiser mode '" + mode + "'. Expected reblur, upways, rayregen, or none.");
             }
-            explicit_denoiser = true;
             continue;
         }
         // Consolidated Scaler / Upscaler CLI flag:
@@ -927,7 +936,6 @@ Config Config::parse(int argc, char* argv[]) {
                 }
             }
             applyScaler(cfg, algo, param);
-            if (cfg.denoiser_mode != DenoiserMode::None) explicit_denoiser = true;
             continue;
         }
         if (arg.starts_with("--scaler=") || arg.starts_with("--upscaler=")) {
@@ -950,7 +958,6 @@ Config Config::parse(int argc, char* argv[]) {
                 }
             }
             applyScaler(cfg, algo, param);
-            if (cfg.denoiser_mode != DenoiserMode::None) explicit_denoiser = true;
             continue;
         }
 
@@ -980,12 +987,10 @@ Config Config::parse(int argc, char* argv[]) {
         // Standalone shortcuts:
         if (arg == "--reblur") {
             cfg.denoiser_mode = DenoiserMode::Reblur;
-            explicit_denoiser = true;
             continue;
         }
         if (arg == "--upways") {
             cfg.denoiser_mode = DenoiserMode::Upways;
-            explicit_denoiser = true;
             continue;
         }
         if (arg == "--upways-heuristic") {
@@ -994,12 +999,10 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--ray-regeneration" || arg == "--ffx-denoiser" || arg == "--fsr-ray-regeneration" || arg == "--ffx-rr") {
             cfg.denoiser_mode = DenoiserMode::FfxRayRegeneration;
-            explicit_denoiser = true;
             continue;
         }
         if (arg == "--upways-sr" || arg == "--upways-superres") {
             applyScaler(cfg, "upways");
-            explicit_denoiser = true;
             continue;
         }
         if (arg == "--fsr") {
@@ -1073,23 +1076,7 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.upways_precision = parseUpwaysPrecision(arg.substr(arg.find('=') + 1));
             continue;
         }
-        auto parseUpwaysVersion = [](const std::string& raw) -> UpwaysVersion {
-            std::string v = raw;
-            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            if (v == "4" || v == "v4" || v == "4.0") return UpwaysVersion::V4;
-            if (v == "5" || v == "v5" || v == "5.0") return UpwaysVersion::V5;
-            return UpwaysVersion::Auto;
-        };
-        if (arg == "--upways-version" && i + 1 < argc) {
-            cfg.upways_version = parseUpwaysVersion(argv[++i]);
-            continue;
-        }
-        if (arg.starts_with("--upways-version=")) {
-            cfg.upways_version = parseUpwaysVersion(arg.substr(arg.find('=') + 1));
-            continue;
-        }
+        // --upways-version was removed with Upways 4.0; handled in the removed-flags reject list below.
         auto parseUpwaysBandHalo = [](const std::string& raw, uint32_t fallback) -> uint32_t {
             try {
                 int parsed = std::stoi(raw);
@@ -1808,6 +1795,93 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.reference_mode = true;
             continue;
         }
+        if (arg == "--open-world") {
+            cfg.open_world = true;
+            continue;
+        }
+        if (arg == "--usd-world" && i + 1 < argc) {
+            cfg.open_world = true;
+            cfg.usd_world_path = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--usd-world=")) {
+            cfg.open_world = true;
+            cfg.usd_world_path = arg.substr(arg.find('=') + 1);
+            continue;
+        }
+        if (arg == "--world-radius" && i + 1 < argc) {
+            cfg.world_load_radius = std::clamp(std::stoi(argv[++i]), 1, 8);
+            continue;
+        }
+        if (arg.starts_with("--world-radius=")) {
+            cfg.world_load_radius = std::clamp(std::stoi(arg.substr(arg.find('=') + 1)), 1, 8);
+            continue;
+        }
+        if (arg == "--world-sector-size" && i + 1 < argc) {
+            cfg.world_sector_size = std::clamp(std::stof(argv[++i]), 32.0f, 1000.0f);
+            continue;
+        }
+        if (arg.starts_with("--world-sector-size=")) {
+            cfg.world_sector_size = std::clamp(std::stof(arg.substr(arg.find('=') + 1)), 32.0f, 1000.0f);
+            continue;
+        }
+        if (arg == "--world-cascades" && i + 1 < argc) {
+            cfg.world_horizon_cascades = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 8u);
+            continue;
+        }
+        if (arg.starts_with("--world-cascades=")) {
+            cfg.world_horizon_cascades = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 8u);
+            continue;
+        }
+        if (arg == "--world-vram-budget-mb" && i + 1 < argc) {
+            cfg.world_vram_budget_mb = static_cast<uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg.starts_with("--world-vram-budget-mb=")) {
+            cfg.world_vram_budget_mb = static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1)));
+            continue;
+        }
+        if (arg == "--no-world-aerial") {
+            cfg.world_aerial_perspective = false;
+            continue;
+        }
+        if (arg == "--no-world-stochastic-lod") {
+            cfg.world_stochastic_lod = false;
+            continue;
+        }
+        if (arg == "--world-lod-error" && i + 1 < argc) {
+            cfg.world_lod_error_px = std::clamp(std::stof(argv[++i]), 0.0f, 8.0f);
+            continue;
+        }
+        if (arg.starts_with("--world-lod-error=")) {
+            cfg.world_lod_error_px = std::clamp(std::stof(arg.substr(arg.find('=') + 1)), 0.0f, 8.0f);
+            continue;
+        }
+        if (arg == "--world-cluster-debug" && i + 1 < argc) {
+            cfg.world_cluster_debug_mode = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 2u);
+            continue;
+        }
+        if (arg.starts_with("--world-cluster-debug=")) {
+            cfg.world_cluster_debug_mode = std::min<uint32_t>(
+                static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 2u);
+            continue;
+        }
+        if (arg == "--no-world-proxy-bvh") {
+            cfg.world_proxy_bvh = false;
+            continue;
+        }
+        if (arg == "--world-proxy-bvh") {
+            cfg.world_proxy_bvh = true;
+            continue;
+        }
+        if (arg == "--no-world-cell-bvh") {
+            cfg.world_partitioned_cell_bvh = false;
+            continue;
+        }
+        if (arg == "--world-cell-bvh") {
+            cfg.world_partitioned_cell_bvh = true;
+            continue;
+        }
         if (arg == "--transparent-shadows") {
             cfg.transparent_shadows = true;
             continue;
@@ -1855,7 +1929,8 @@ Config Config::parse(int argc, char* argv[]) {
         if (arg == "--svgf" || arg == "--esvgf" ||
             arg == "--relax" || arg == "--asvgf" || arg == "--gateway" || arg == "--gateway-sr" ||
             arg == "--fsr1" || arg == "--fsr2" || arg == "--fsr5" || arg == "--taa" ||
-            arg == "--restir-di" || arg == "--restir-gi") {
+            arg == "--restir-di" || arg == "--restir-gi" ||
+            arg == "--upways-version" || arg.starts_with("--upways-version=")) {
             throw std::runtime_error("Unsupported or removed CLI flag '" + arg + "'");
         }
 
@@ -1915,12 +1990,6 @@ Config Config::parse(int argc, char* argv[]) {
     } else if (cfg.headless && cfg.frame_limit == 0) {
         // In headless mode, default to 1 frame unless explicitly told to run more
         cfg.frame_limit = 1;
-    }
-
-    if (!cfg.headless && !cfg.reference_mode && cfg.capture_training_data_dir.empty() &&
-        !explicit_denoiser && cfg.denoiser_mode == DenoiserMode::None) {
-        cfg.denoiser_mode = DenoiserMode::Reblur;
-        Logger::info("Config: Interactive viewport default denoiser -> ReBLUR (pass --denoiser none for raw Monte Carlo).");
     }
 
     // Multi-GPU accumulation format defaults to RGBA16_SFLOAT (FP16) for seamless precision across devices.

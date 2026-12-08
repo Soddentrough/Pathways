@@ -7,6 +7,10 @@
 #include "vulkan/Buffer.hpp"
 #include "vulkan/Image.hpp"
 #include "vulkan/Swapchain.hpp"
+#include "vulkan/DeletionQueue.hpp"
+#include "vulkan/SamplerCache.hpp"
+#include "vulkan/TransferManager.hpp"
+#include "vulkan/DescriptorHeap.hpp"
 #include "scene/Camera.hpp"
 #include "scene/CameraPath.hpp"
 #include "scene/ProceduralScene.hpp"
@@ -41,6 +45,10 @@
 #include "core/QualityGovernor.hpp"
 #include "vulkan/EngineDescriptorManager.hpp"
 #include "mgpu/MultiGpuCoordinator.hpp"
+#include "scene/DynamicSceneRegistry.hpp"
+#include "streaming/WorldStreamer.hpp"
+#include "streaming/ProceduralWorldGenerator.hpp"
+#include "streaming/UsdPayloadSectorSource.hpp"
 
 #include <memory>
 #include <vector>
@@ -115,6 +123,10 @@ public:
     SceneManager* getSceneManager() const { return m_sceneManager.get(); }
     AccelerationStructurePipeline* getAsPipeline() const { return m_asPipeline.get(); }
     EngineDescriptorManager* getDescriptorManager() const { return m_descriptorManager.get(); }
+    DeletionQueue* getDeletionQueue() const { return m_deletionQueue.get(); }
+    SamplerCache* getSamplerCache() const { return m_samplerCache.get(); }
+    TransferManager* getTransferManager() const { return m_transferManager.get(); }
+    DescriptorHeap* getDescriptorHeap() const { return m_descriptorHeap.get(); }
     MultiGpuCoordinator* getMgpuCoordinator() const { return m_mgpuCoordinator.get(); }
     void refreshPciStatus();
 
@@ -123,6 +135,7 @@ public:
     void requestScreenshot() noexcept { m_pendingScreenshot = true; }
     void setBatchCount(uint32_t count) noexcept { m_config.batch_count = count; }
     void setBatchPixels(uint32_t pixels) noexcept { m_config.batch_pixels = pixels; }
+    [[nodiscard]] bool isOpenWorldActive() const noexcept { return m_dynamicScene != nullptr && m_worldStreamer != nullptr; }
     Config& getMutableConfig() noexcept { return m_config; }
     const Config& getConfig() const noexcept { return m_config; }
     void requestAccumulationReset() noexcept { m_resetAccumulation = true; }
@@ -151,6 +164,10 @@ private:
     Config m_config;
     std::unique_ptr<Window> m_window;
     std::unique_ptr<VulkanContext> m_context;
+    std::unique_ptr<DeletionQueue> m_deletionQueue;
+    std::unique_ptr<SamplerCache> m_samplerCache;
+    std::unique_ptr<TransferManager> m_transferManager;
+    std::unique_ptr<DescriptorHeap> m_descriptorHeap;
     std::unique_ptr<PresentationManager> m_presentation;
     Swapchain* m_swapchain = nullptr;
     Buffer* m_uiDumpBuffer = nullptr;
@@ -201,7 +218,7 @@ private:
     void uploadToDeviceBuffer(Buffer& dstBuffer, const void* srcData, VkDeviceSize dataSize);
 
     // Textures & Environment Map (Observing pointers to resources owned by SceneManager)
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    static constexpr uint32_t MAX_SCENE_TEXTURES = PATHWAYS_MAX_SCENE_TEXTURES;
     Texture* m_dummyWhite = nullptr;
     Texture* m_dummyNormal = nullptr;
     Texture* m_blueNoiseTexture = nullptr;
@@ -282,7 +299,32 @@ private:
     void updateMergeDescriptors();
     void updateAllImageDescriptors();
     void updateSceneDescriptors();
-    void updateWavefrontSceneDescriptors();
+    void updateWavefrontSceneDescriptors(int32_t singleFrameSlot = -1);
+
+    // Open-World Streaming Subsystem (optional mode: --open-world or --usd-world)
+    void initOpenWorldScene();
+    void syncOpenWorldScenePointers();
+    void updateOpenWorldStreaming(uint64_t completedTimeline, uint64_t currentTimeline, float deltaTimeSec);
+    void teleportOpenWorld(int action);
+    std::unique_ptr<TransferManager> m_asyncTransferManager;
+    std::unique_ptr<AccelerationStructureManager> m_openWorldAsManager;
+    std::unique_ptr<AccelerationStructureManager> m_asyncAsManager;
+    std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldProxyTlasUpdate;
+    std::unique_ptr<DynamicSceneRegistry> m_dynamicScene;
+    std::unique_ptr<IWorldSectorSource> m_worldSectorSource;
+    std::unique_ptr<WorldStreamer> m_worldStreamer;
+    std::unique_ptr<Texture> m_openWorldEnvMap;
+    std::unique_ptr<Buffer> m_openWorldEnvImportanceBuffer;
+    std::unique_ptr<Texture> m_openWorldDummyNormal;
+    std::unique_ptr<Texture> m_openWorldBlueNoise;
+    LightHandle m_openWorldSunLight{};
+    glm::dvec3 m_openWorldOrigin{0.0, 0.0, 0.0};
+    VkAccelerationStructureKHR m_openWorldLastTlasHandle = VK_NULL_HANDLE;
+    VkAccelerationStructureKHR m_openWorldLastProxyTlasHandle = VK_NULL_HANDLE;
+    size_t m_openWorldLastTexCount = 0u;
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> m_openWorldDescriptorsDirtySlots = { true, true };
+    uint64_t m_openWorldLastSceneMutationCount = 0u;
+    int m_pendingOpenWorldTeleport = 0;
 
     // Post-Processing Subsystem (ACES Tonemap, Fused Accum/Tonemap, Running Avg, Blend4K, Multi-GPU Merge)
     std::unique_ptr<PostProcessPipeline> m_postProcess;

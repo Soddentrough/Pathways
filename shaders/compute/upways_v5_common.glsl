@@ -10,6 +10,7 @@
 
 #define UPWAYS_IS_FP8  (UPWAYS_PRECISION_MODE == 0)
 #define UPWAYS_IS_INT8 (UPWAYS_PRECISION_MODE == 1)
+#define UPWAYS_IS_FP16 (UPWAYS_PRECISION_MODE == 2)
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_memory_scope_semantics : require

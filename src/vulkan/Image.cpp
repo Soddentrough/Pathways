@@ -39,16 +39,7 @@ Image::Image(VkDevice device, VmaAllocator allocator, uint32_t width, uint32_t h
         throw std::runtime_error("Failed to allocate image via VMA! Error: " + std::to_string(res));
     }
 
-    VkImageViewCreateInfo viewInfo{};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = m_image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = format;
-    viewInfo.subresourceRange.aspectMask = aspectFlags;
-    viewInfo.subresourceRange.baseMipLevel = 0;
-    viewInfo.subresourceRange.levelCount = m_mipLevels;
-    viewInfo.subresourceRange.baseArrayLayer = 0;
-    viewInfo.subresourceRange.layerCount = 1;
+    VkImageViewCreateInfo viewInfo = getImageViewCreateInfo();
 
     res = vkCreateImageView(m_device, &viewInfo, nullptr, &m_imageView);
     if (res != VK_SUCCESS) {
@@ -115,6 +106,20 @@ void Image::release() {
         m_image = VK_NULL_HANDLE;
         m_allocation = VK_NULL_HANDLE;
     }
+}
+
+VkImageViewCreateInfo Image::getImageViewCreateInfo() const noexcept {
+    VkImageViewCreateInfo viewInfo{};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = m_image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = m_format;
+    viewInfo.subresourceRange.aspectMask = m_aspectFlags;
+    viewInfo.subresourceRange.baseMipLevel = 0;
+    viewInfo.subresourceRange.levelCount = m_mipLevels;
+    viewInfo.subresourceRange.baseArrayLayer = 0;
+    viewInfo.subresourceRange.layerCount = 1;
+    return viewInfo;
 }
 
 void Image::transitionLayout(VkCommandBuffer cmd, VkImageLayout newLayout,

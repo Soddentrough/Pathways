@@ -4,6 +4,8 @@
 // Shared C++ / GLSL ABI definitions for Wavefront Path Tracing (inspired by NoGraphicsAPI)
 // Eliminates manual uint32_t pc[N] index marshaling and C++/GLSL struct drift.
 
+#define PATHWAYS_MAX_SCENE_TEXTURES 4095u
+
 #ifdef __cplusplus
 #include <cstdint>
 #include <cstddef>

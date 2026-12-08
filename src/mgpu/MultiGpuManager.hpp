@@ -75,8 +75,8 @@ struct GpuDeviceNode {
     std::vector<std::unique_ptr<AccelerationStructure>> blases;
     std::unique_ptr<AccelerationStructure> tlas;
 
-    // Secondary Textures & Environment Map (Bindings 7 & 8)
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    // Secondary Textures & Environment Map (Set 0 binding 7 & Set 1 bindless binding 0)
+    static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
     std::unique_ptr<Texture> dummyWhite;
     std::unique_ptr<Texture> dummyNormal;
     std::unique_ptr<Texture> environmentMap;
@@ -172,7 +172,7 @@ struct GpuDeviceNode {
 
 class MultiGpuManager {
 public:
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
     MultiGpuManager(const Config& config, VulkanContext* primaryContext, const SceneData& scene);
     ~MultiGpuManager();
 
@@ -238,7 +238,8 @@ public:
                              bool upwaysResetHistory = false,
                              float upwaysExposureScale = 1.0f,
                              bool isReblurBandParallel = false,
-                             const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices = {});
+                             const ReblurDenoiserPipeline::CameraMatrices& reblurCameraMatrices = {},
+                             UpwaysCameraMotion upwaysCameraMotion = {});
 
     // Wait for secondary GPU completion and copy data to destination host buffer
     void syncAndTransfer(uint32_t slot = 0, void* dstHostPtr = nullptr, size_t byteSize = 0);
@@ -341,6 +342,7 @@ private:
         bool upwaysResetHistory = false;
         float upwaysExposureScale = 1.0f;
         ReblurDenoiserPipeline::CameraMatrices reblurCameraMatrices{};
+        UpwaysCameraMotion upwaysCameraMotion{};
         uint64_t timelineValue = 0;
         bool valid = false;
     };

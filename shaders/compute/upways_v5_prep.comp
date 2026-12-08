@@ -348,6 +348,68 @@ void main() {
     vec4 c6 = vec4(dhd * 4.0, specInvEnc, specDistEnc, mvSrEnc);
     vec4 c7 = vec4(validSurf * wHid, dzEdge, structEdge);
 
+    // 4. Space-to-depth 2x2 L1 write (128 ch/L1px) + odd-edge replicate padding
+    int  W1     = (W + 1) >> 1;
+    int  qx     = p.x >> 1;
+    int  qy     = p.y >> 1;
+    uint corner = uint(((p.y & 1) << 1) | (p.x & 1));
+#if UPWAYS_IS_FP16
+    uint l1Base = (pc.off0 >> 1u) + uint(qy * W1 + qx) * 32u;
+    uvec2 h0 = packHalf4(c0);
+    uvec2 h1 = packHalf4(c1);
+    uvec2 h2 = packHalf4(c2);
+    uvec2 h3 = packHalf4(c3);
+    uvec2 h4 = packHalf4(c4);
+    uvec2 h5 = packHalf4(c5);
+    uvec2 h6 = packHalf4(c6);
+    uvec2 h7 = packHalf4(c7);
+
+    uint bC = l1Base + corner * 8u;
+    g_x1.act2[bC + 0u] = h0;
+    g_x1.act2[bC + 1u] = h1;
+    g_x1.act2[bC + 2u] = h2;
+    g_x1.act2[bC + 3u] = h3;
+    g_x1.act2[bC + 4u] = h4;
+    g_x1.act2[bC + 5u] = h5;
+    g_x1.act2[bC + 6u] = h6;
+    g_x1.act2[bC + 7u] = h7;
+
+    bool repX = (p.x == W - 1) && ((W & 1) != 0);
+    bool repY = (p.y == H - 1) && ((H & 1) != 0);
+    if (repX) {
+        uint bX = l1Base + (corner | 1u) * 8u;
+        g_x1.act2[bX + 0u] = h0;
+        g_x1.act2[bX + 1u] = h1;
+        g_x1.act2[bX + 2u] = h2;
+        g_x1.act2[bX + 3u] = h3;
+        g_x1.act2[bX + 4u] = h4;
+        g_x1.act2[bX + 5u] = h5;
+        g_x1.act2[bX + 6u] = h6;
+        g_x1.act2[bX + 7u] = h7;
+    }
+    if (repY) {
+        uint bY = l1Base + (corner | 2u) * 8u;
+        g_x1.act2[bY + 0u] = h0;
+        g_x1.act2[bY + 1u] = h1;
+        g_x1.act2[bY + 2u] = h2;
+        g_x1.act2[bY + 3u] = h3;
+        g_x1.act2[bY + 4u] = h4;
+        g_x1.act2[bY + 5u] = h5;
+        g_x1.act2[bY + 6u] = h6;
+        g_x1.act2[bY + 7u] = h7;
+    }
+    if (repX && repY) {
+        uint bXY = l1Base + 3u * 8u;
+        g_x1.act2[bXY + 0u] = h0;
+        g_x1.act2[bXY + 1u] = h1;
+        g_x1.act2[bXY + 2u] = h2;
+        g_x1.act2[bXY + 3u] = h3;
+        g_x1.act2[bXY + 4u] = h4;
+        g_x1.act2[bXY + 5u] = h5;
+        g_x1.act2[bXY + 6u] = h6;
+        g_x1.act2[bXY + 7u] = h7;
+    }
+#else
     uvec4 p03 = uvec4(
         encodeX0Vec4(c0, V5_X0_INT8_MAX_0),
         encodeX0Vec4(c1, V5_X0_INT8_MAX_1),
@@ -361,11 +423,6 @@ void main() {
         encodeX0Vec4(c7, V5_X0_INT8_MAX_7)
     );
 
-    // 4. Space-to-depth 2x2 L1 write (128 ch/L1px) + odd-edge replicate padding
-    int  W1     = (W + 1) >> 1;
-    int  qx     = p.x >> 1;
-    int  qy     = p.y >> 1;
-    uint corner = uint(((p.y & 1) << 1) | (p.x & 1));
     uint l1Base = (pc.off0 >> 1u) + uint(qy * W1 + qx) * 16u;
 
     uint bC = l1Base + corner * 4u;
@@ -397,4 +454,5 @@ void main() {
         g_x1.act2[bXY + 2u] = p47.xy;
         g_x1.act2[bXY + 3u] = p47.zw;
     }
+#endif
 }

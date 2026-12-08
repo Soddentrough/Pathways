@@ -60,7 +60,8 @@ struct WavefrontSceneData {
 
 class WavefrontPipeline {
 public:
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    static constexpr uint32_t MAX_SCENE_TEXTURES = PATHWAYS_MAX_SCENE_TEXTURES;
+    static_assert(MAX_SCENE_TEXTURES == PATHWAYS_MAX_SCENE_TEXTURES, "MAX_SCENE_TEXTURES must match shader constant");
     static constexpr uint32_t MAX_WAVEFRONT_TIMESTAMP_QUERIES = 2048;
 
     WavefrontPipeline(VkDevice device, VmaAllocator allocator,
@@ -133,7 +134,11 @@ public:
                                 VkImageView mlSpecVmvImageView = VK_NULL_HANDLE,
                                 VkImageView mlSkipCompactImageView = VK_NULL_HANDLE,
                                 VkBuffer envImportanceBuffer = VK_NULL_HANDLE,
-                                VkDeviceSize envImportanceSize = 0);
+                                VkDeviceSize envImportanceSize = 0,
+                                VkAccelerationStructureKHR proxyTlas = VK_NULL_HANDLE);
+
+    /// Updates a single bindless scene texture slot live using UPDATE_AFTER_BIND.
+    void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo);
 
     void resize(uint32_t width, uint32_t height, uint32_t maxBatchPixels = 0);
     uint32_t getMaxCapacity() const { return m_maxCapacity; }
@@ -338,7 +343,9 @@ private:
     // Descriptors
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_descSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_bindlessTexSetLayout = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_descSetsEven = { VK_NULL_HANDLE, VK_NULL_HANDLE }; // Unified descriptor set per frame slot
+    VkDescriptorSet m_bindlessTexSet = VK_NULL_HANDLE; // Set 1: Unbounded UPDATE_AFTER_BIND sceneTextures[]
 
     // Pipelines
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;

@@ -521,6 +521,17 @@ int main() {
             check_true(threw, msg);
         };
 
+        // Default interactive config uses Pure Monte Carlo (ReBLUR is opt-in, never on by default)
+        Config def = parseArgs({ "pathways" });
+        check_true(!def.headless && def.denoiser_mode == DenoiserMode::None,
+                   "Default interactive config disables denoiser (ReBLUR off by default)");
+        Config reblurFlag = parseArgs({ "pathways", "--reblur" });
+        check_true(reblurFlag.denoiser_mode == DenoiserMode::Reblur,
+                   "--reblur explicitly selects Analytical ReBLUR");
+        Config reblurOpt = parseArgs({ "pathways", "--denoiser", "reblur" });
+        check_true(reblurOpt.denoiser_mode == DenoiserMode::Reblur,
+                   "--denoiser reblur explicitly selects Analytical ReBLUR");
+
         // --reference mode disables all biased shortcuts and selects RGBA32_SFLOAT
         Config ref = parseArgs({ "pathways", "--reference" });
         check_true(ref.reference_mode && ref.indirect_clamp == 0.0f &&

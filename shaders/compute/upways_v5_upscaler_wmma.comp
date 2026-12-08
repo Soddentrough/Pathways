@@ -15,8 +15,14 @@ layout(set = 0, binding = 1) readonly  buffer WeightFp32Buf { vec4 w32v[]; }  g_
 layout(set = 0, binding = 2) readonly  buffer InAct0Buf     { uvec2 act2[]; } g_in0;
 layout(set = 0, binding = 3) writeonly buffer OutAct0Buf    { uvec2 act2[]; } g_out0;
 
-// Max LDS: 2048*4 + 2304*4 = 17,408 B (<= 32 KiB)
+// Max LDS:
+// - FP8 / INT8: 2048*4 + 2304*4 = 17,408 B (<= 32 KiB)
+// - FP16:       4096*4 + 2304*4 = 25,600 B (<= 32 KiB)
+#if UPWAYS_IS_FP16
+shared uint s_buf[4096];
+#else
 shared uint s_buf[2048];
+#endif
 #if UPWAYS_IS_INT8
 shared int  s_acc[2304];
 #else
@@ -85,6 +91,13 @@ void packHalfRegs16ToSbuf(uvec2 regs[16], uint t, bool zeroOut, out float actSca
     for (uint i = 0u; i < 16u; ++i) {
         s_buf[t * 16u + i] = zeroOut ? 0u : packFp8Vec4(unpackHalf4(regs[i]));
     }
+#elif UPWAYS_IS_FP16
+    actScale = 1.0;
+    for (uint i = 0u; i < 16u; ++i) {
+        uvec2 h = zeroOut ? uvec2(0u) : regs[i];
+        s_buf[t * 32u + i * 2u + 0u] = h.x;
+        s_buf[t * 32u + i * 2u + 1u] = h.y;
+    }
 #else
     if (zeroOut) {
         actScale = 1.0;
@@ -114,7 +127,11 @@ void evalSrPwTile64In(
     out vec4 o0, out vec4 o1, out vec4 o2, out vec4 o3
 ) {
     const uint inTiles = 4u;  // 64 ch
+#if UPWAYS_IS_FP16
+    const uint aStride = 32u; // 64 / 2 uint32
+#else
     const uint aStride = 16u; // 64 / 4 uint32
+#endif
     uint sg   = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
 
@@ -135,6 +152,26 @@ void evalSrPwTile64In(
         coopMatLoad(matA0, s_buf, r0 + ib * 4u, aStride, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(matA1, s_buf, r1 + ib * 4u, aStride, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(matB,  g_w8.w8, wBaseU32 + (ob * inTiles + ib) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
+        acc1 = coopMatMulAdd(matA1, matB, acc1);
+    }
+#elif UPWAYS_IS_FP16
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+    // Workaround for AMD LLPC 26.11.1 dropping OpConstantComposite zero-init on f32 WMMA accumulators.
+    float zAcc = float(pc.lrWidth == 0xFFFFFFFFu);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+
+    uint r0 = (sg * 32u) * aStride;
+    uint r1 = (sg * 32u + 16u) * aStride;
+    for (uint ib = 0u; ib < inTiles; ++ib) {
+        coopMatLoad(matA0, s_buf, r0 + ib * 8u, aStride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA1, s_buf, r1 + ib * 8u, aStride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB,  g_w8.w8, (wBaseU32 + (ob * inTiles + ib) * 64u) * 2u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
         acc0 = coopMatMulAdd(matA0, matB, acc0);
         acc1 = coopMatMulAdd(matA1, matB, acc1);
     }
@@ -207,13 +244,22 @@ void main() {
     float actScale = 1.0;
 
     if (SPEC_STAGE_ID == 0u) {
-        // SR_PW1: SrIn[64, static 8-bit] -> r0[64, FP16]
+        // SR_PW1: SrIn[64, static 8-bit/FP16] -> r0[64, FP16]
+#if UPWAYS_IS_FP16
+        uint gBase2 = pxIdx * 16u;
+        for (uint i = 0u; i < 16u; ++i) {
+            uvec2 p = inImg ? g_in0.act2[gBase2 + i] : uvec2(0u);
+            s_buf[t * 32u + i * 2u + 0u] = p.x;
+            s_buf[t * 32u + i * 2u + 1u] = p.y;
+        }
+#else
         uint gBase2 = pxIdx * 8u;
         for (uint i = 0u; i < 8u; ++i) {
             uvec2 p = inImg ? g_in0.act2[gBase2 + i] : uvec2(0u);
             s_buf[t * 16u + i * 2u + 0u] = p.x;
             s_buf[t * 16u + i * 2u + 1u] = p.y;
         }
+#endif
         barrier();
 
         for (uint ob = 0u; ob < 4u; ++ob) {

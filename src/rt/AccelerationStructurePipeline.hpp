@@ -27,7 +27,8 @@ public:
         uint32_t numTriangles,
         uint32_t numOpaqueTriangles,
         Buffer* positionBuffer,
-        SceneGeometryPipeline* geomPipeline
+        SceneGeometryPipeline* geomPipeline,
+        VkDeviceAddress defaultTriangleBufferAddress = 0
     );
 
     /// Resets all acceleration structures and buffers.

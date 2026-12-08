@@ -52,12 +52,32 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
     VkDescriptorImageInfo envInfo = params.environmentMap ? params.environmentMap->getDescriptorInfo() : 
                                     (params.dummyWhite ? params.dummyWhite->getDescriptorInfo() : VkDescriptorImageInfo{});
 
-    std::vector<VkDescriptorImageInfo> texInfos(MAX_SCENE_TEXTURES);
-    for (size_t i = 0; i < MAX_SCENE_TEXTURES; ++i) {
-        if (params.sceneTextures && i < params.sceneTextures->size() && (*params.sceneTextures)[i]) {
-            texInfos[i] = (*params.sceneTextures)[i]->getDescriptorInfo();
+    std::vector<VkDescriptorImageInfo> texInfos;
+    if (params.sceneTextureInfosOverride != nullptr) {
+        const size_t activeTexCount = std::min<size_t>(params.sceneTextureInfosOverride->size(), MAX_SCENE_TEXTURES);
+        if (activeTexCount > 0) {
+            texInfos.assign(
+                params.sceneTextureInfosOverride->begin(),
+                params.sceneTextureInfosOverride->begin() + static_cast<std::ptrdiff_t>(activeTexCount)
+            );
         } else if (params.dummyWhite) {
-            texInfos[i] = params.dummyWhite->getDescriptorInfo();
+            texInfos.push_back(params.dummyWhite->getDescriptorInfo());
+        }
+    } else {
+        const size_t activeTexCount = params.sceneTextures
+            ? std::min<size_t>(params.sceneTextures->size(), MAX_SCENE_TEXTURES)
+            : 0u;
+        if (activeTexCount > 0) {
+            texInfos.resize(activeTexCount);
+            for (size_t i = 0; i < activeTexCount; ++i) {
+                if ((*params.sceneTextures)[i]) {
+                    texInfos[i] = (*params.sceneTextures)[i]->getDescriptorInfo();
+                } else if (params.dummyWhite) {
+                    texInfos[i] = params.dummyWhite->getDescriptorInfo();
+                }
+            }
+        } else if (params.dummyWhite) {
+            texInfos.push_back(params.dummyWhite->getDescriptorInfo());
         }
     }
 
@@ -65,7 +85,12 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
     VkBuffer nrcTrainBuf = params.nrcManager ? params.nrcManager->getTrainQueue()->getBuffer() : VK_NULL_HANDLE;
     VkBuffer nrcCountBuf = params.nrcManager ? params.nrcManager->getCounters()->getBuffer() : VK_NULL_HANDLE;
 
-    for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; ++slot) {
+    const uint32_t startSlot = (params.singleFrameSlot >= 0 && params.singleFrameSlot < static_cast<int32_t>(MAX_FRAMES_IN_FLIGHT))
+        ? static_cast<uint32_t>(params.singleFrameSlot) : 0u;
+    const uint32_t endSlot = (params.singleFrameSlot >= 0 && params.singleFrameSlot < static_cast<int32_t>(MAX_FRAMES_IN_FLIGHT))
+        ? (startSlot + 1u) : MAX_FRAMES_IN_FLIGHT;
+
+    for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
         if (!params.cameraUBOs || !(*params.cameraUBOs)[slot] || !params.frameImages[slot]) continue;
         Buffer* restirCurrBuf = params.restirManager ? params.restirManager->getReservoirBuffer(slot) : nullptr;
         Buffer* restirPrevBuf = params.restirManager ? params.restirManager->getReservoirBuffer(1 - slot) : nullptr;
@@ -121,7 +146,8 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
             params.mlSpecVmvImage ? params.mlSpecVmvImage->getImageView() : VK_NULL_HANDLE,
             params.mlSkipCompactImage ? params.mlSkipCompactImage->getImageView() : VK_NULL_HANDLE,
             params.envImportanceBuffer ? params.envImportanceBuffer->getBuffer() : VK_NULL_HANDLE,
-            params.envImportanceBuffer ? params.envImportanceBuffer->getSize() : 0
+            params.envImportanceBuffer ? params.envImportanceBuffer->getSize() : 0,
+            params.proxyTlasHandle
         );
     }
 
@@ -133,7 +159,7 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
         VkImageView mlIndDiffView = params.mlIndirectDiffuseImage ? params.mlIndirectDiffuseImage->getImageView() : VK_NULL_HANDLE;
         VkImageView mlIndSpecView = params.mlIndirectSpecularImage ? params.mlIndirectSpecularImage->getImageView() : VK_NULL_HANDLE;
         VkImageView mlIrrView = params.mlIrradianceImage ? params.mlIrradianceImage->getImageView() : VK_NULL_HANDLE;
-        for (uint32_t slot = 0; slot < 2; ++slot) {
+        for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
             if (params.frameImages[slot]) {
                 params.nrcManager->updateDescriptors(
                     slot,

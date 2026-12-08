@@ -49,7 +49,6 @@ public:
                 PostProcessPipeline* postProcess, VkCommandBuffer cmd,
                 FsrVersion fsrVersion = FsrVersion::Auto,
                 UpwaysPrecision upwaysPrecision = UpwaysPrecision::Auto,
-                UpwaysVersion upwaysVersion = UpwaysVersion::Auto,
                 const std::string& upwaysWeightsPath = "");
 
     void updateDescriptors(PostProcessPipeline* postProcess,

@@ -157,13 +157,13 @@ void main() {
                 uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                 InstanceGPU cInst = instances[cInstIdx];
                 uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
-                Triangle cTri = triangles[cTriIdx];
+                Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
                 Material cMat = materials[cTri.materialId + cInst.materialOffset];
                 if (cMat.alphaMode == 1u) {
                     vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                     vec2 cUv = getTriangleUV(cTri, cBary);
                     float cAlpha = cMat.albedo.a;
-                    if (cMat.albedoTex > 0u && cMat.albedoTex <= 512u) {
+                    if (cMat.albedoTex > 0u && cMat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                         cAlpha *= SAMPLE_SCENE_TEXTURE(cMat.albedoTex, cUv).a;
                     }
                     if (cAlpha < cMat.alphaCutoff) {
@@ -184,7 +184,8 @@ void main() {
         uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
         InstanceGPU inst = instances[instIdx];
         uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
-        uint matId = triangles[triIdx].materialId + inst.materialOffset;
+        Triangle tri = fetchInstanceTriangle(inst, triIdx);
+        uint matId = tri.materialId + inst.materialOffset;
         Material mat = materials[matId];
 
         bool isDielectric = ((mat.type & 0xFFu) == 2u /* MATERIAL_DIELECTRIC */ || mat.transmission > 0.05f);
@@ -196,7 +197,6 @@ void main() {
         vec3 hitPoint = rayOrigin + rayDir * hitT;
 
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-        Triangle tri = triangles[triIdx];
         vec3 localNormal = getTriangleNormal(tri, bary);
         vec3 hitNormal = normalize(transpose(mat3(hitW2o)) * localNormal);
 

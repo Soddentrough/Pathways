@@ -319,6 +319,54 @@ struct FrameStats {
     double sec_tlas_build_time_ms = 0.0;
     double sec_tlas_size_kb = 0.0;
     uint32_t tlas_gpu_updates = 0;
+
+    // Open-World Streaming Telemetry
+    struct OpenWorldStreamingTelemetry {
+        bool active = false;
+        std::string world_source = "";
+        double cam_world_pos[3] = {0.0, 0.0, 0.0};
+        double world_origin[3] = {0.0, 0.0, 0.0};
+        int32_t cam_sector[2] = {0, 0};
+        uint32_t active_sectors = 0;
+        uint32_t generating_sectors = 0;
+        uint32_t streaming_sectors = 0;
+        uint32_t resident_sectors = 0;
+        uint32_t high_res_sectors = 0;
+        uint32_t active_horizon_tiles = 0;
+        uint32_t resident_horizon_tiles = 0;
+        uint32_t visible_horizon_tiles = 0;
+        uint64_t horizon_swaps_total = 0;
+        uint32_t active_cross_fades = 0;
+        uint64_t cross_fades_completed = 0;
+        double horizon_draw_dist_km = 0.0;
+        uint32_t active_cluster_groups = 0;
+        uint32_t fine_clusters_resident = 0;
+        uint64_t cluster_promotions = 0;
+        uint64_t cluster_demotions = 0;
+        uint32_t active_dag_nodes = 0;
+        uint32_t shared_prototype_blases = 0;
+        uint32_t shared_grove_blases = 0;
+        uint32_t detail_cell_blases = 0;
+        uint32_t proxy_cell_blases = 0;
+        uint32_t proxy_tlas_instances = 0;
+        uint32_t forest_grove_instances = 0;
+        uint64_t visible_trees = 0;
+        uint64_t viewport_trees = 0;
+        uint64_t sectors_loaded_total = 0;
+        uint64_t sectors_unloaded_total = 0;
+        uint64_t origin_rebases_total = 0;
+        uint32_t meshes_queued = 0;
+        uint32_t meshes_in_flight = 0;
+        uint32_t meshes_resident = 0;
+        uint32_t textures_queued = 0;
+        uint32_t textures_in_flight = 0;
+        uint32_t textures_resident = 0;
+        uint64_t meshes_evicted_total = 0;
+        uint64_t textures_evicted_total = 0;
+        double tracked_vram_mb = 0.0;
+        double soft_vram_budget_mb = 0.0;
+    };
+    OpenWorldStreamingTelemetry open_world;
 };
 
 class ImageDumper {

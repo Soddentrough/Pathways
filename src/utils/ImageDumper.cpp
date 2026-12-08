@@ -488,8 +488,33 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
         << std::format("      \"secondary_tlas_build_time_ms\": {:.3f},\n", stats.sec_tlas_build_time_ms)
         << std::format("      \"secondary_tlas_size_kb\": {:.2f},\n", stats.sec_tlas_size_kb)
         << std::format("      \"tlas_gpu_updates\": {}\n", stats.tlas_gpu_updates)
-        << "    },\n"
-        << std::format("    \"total_frames\": {},\n", stats.total_frames)
+        << "    },\n";
+
+    if (stats.open_world.active) {
+        const auto& ow = stats.open_world;
+        out << "    \"open_world\": {\n"
+            << std::format("      \"world_source\": \"{}\",\n", ow.world_source)
+            << std::format("      \"active_sectors\": {},\n", ow.active_sectors)
+            << std::format("      \"resident_sectors\": {},\n", ow.resident_sectors)
+            << std::format("      \"active_horizon_tiles\": {},\n", ow.active_horizon_tiles)
+            << std::format("      \"visible_horizon_tiles\": {},\n", ow.visible_horizon_tiles)
+            << std::format("      \"horizon_draw_dist_km\": {:.2f},\n", ow.horizon_draw_dist_km)
+            << std::format("      \"active_cluster_groups\": {},\n", ow.active_cluster_groups)
+            << std::format("      \"active_dag_nodes\": {},\n", ow.active_dag_nodes)
+            << std::format("      \"shared_prototype_blases\": {},\n", ow.shared_prototype_blases)
+            << std::format("      \"shared_grove_blases\": {},\n", ow.shared_grove_blases)
+            << std::format("      \"detail_cell_blases\": {},\n", ow.detail_cell_blases)
+            << std::format("      \"proxy_cell_blases\": {},\n", ow.proxy_cell_blases)
+            << std::format("      \"proxy_tlas_instances\": {},\n", ow.proxy_tlas_instances)
+            << std::format("      \"forest_grove_instances\": {},\n", ow.forest_grove_instances)
+            << std::format("      \"visible_trees\": {},\n", ow.visible_trees)
+            << std::format("      \"viewport_trees\": {},\n", ow.viewport_trees)
+            << std::format("      \"meshes_resident\": {},\n", ow.meshes_resident)
+            << std::format("      \"tracked_vram_mb\": {:.2f}\n", ow.tracked_vram_mb)
+            << "    },\n";
+    }
+
+    out << std::format("    \"total_frames\": {},\n", stats.total_frames)
         << std::format("    \"total_accumulated_samples\": {},\n", stats.total_samples)
         << std::format("    \"max_accum_frames\": {},\n", stats.max_accum_frames)
         << std::format("    \"accumulation_complete\": {},\n", stats.accumulation_complete ? "true" : "false")

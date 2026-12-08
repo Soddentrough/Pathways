@@ -189,6 +189,7 @@ WavefrontPipeline::~WavefrontPipeline() {
     if (m_pipelineLayout) vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
 
     if (m_descriptorPool) vkDestroyDescriptorPool(m_device, m_descriptorPool, nullptr);
+    if (m_bindlessTexSetLayout) vkDestroyDescriptorSetLayout(m_device, m_bindlessTexSetLayout, nullptr);
     if (m_descSetLayout) vkDestroyDescriptorSetLayout(m_device, m_descSetLayout, nullptr);
 }
 
@@ -214,7 +215,6 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // LightsBuffer
         { 6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },// topLevelAS
         { 7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },    // environmentMap
-        { 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },   // sceneTextures[512]
         { 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // InRayStateQueue[2] (ping-pong)
         { 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },           // OutRayStateQueue[2] (ping-pong)
         { 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },           // QueueCounters
@@ -261,7 +261,8 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 52, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },             // uMlSkipCompactImage (r32ui)
         { 53, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortMetaBuffer
         { 54, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortKeysBuffer
-        { 55, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // CoherenceSortedIndicesBuffer
+        { 55, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortedIndicesBuffer
+        { 56, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr } // proxyTopLevelAS
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -272,6 +273,37 @@ void WavefrontPipeline::createDescriptorLayout() {
     if (vkCreateDescriptorSetLayout(m_device, &layoutInfo, nullptr, &m_descSetLayout) != VK_SUCCESS) {
         throw std::runtime_error("WavefrontPipeline: Failed to create descriptor set layout!");
     }
+
+    // Set 1: Unbounded UPDATE_AFTER_BIND bindless scene texture table (replaces static binding 8 array)
+    VkDescriptorSetLayoutBinding bindlessBinding{};
+    bindlessBinding.binding = 0;
+    bindlessBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindlessBinding.descriptorCount = MAX_SCENE_TEXTURES;
+    bindlessBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorBindingFlags bindlessFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+
+    VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+    };
+    flagsInfo.bindingCount = 1;
+    flagsInfo.pBindingFlags = &bindlessFlags;
+
+    VkDescriptorSetLayoutCreateInfo bindlessLayoutInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    };
+    bindlessLayoutInfo.pNext = &flagsInfo;
+    bindlessLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+    bindlessLayoutInfo.bindingCount = 1;
+    bindlessLayoutInfo.pBindings = &bindlessBinding;
+
+    if (vkCreateDescriptorSetLayout(m_device, &bindlessLayoutInfo, nullptr, &m_bindlessTexSetLayout) != VK_SUCCESS) {
+        throw std::runtime_error("WavefrontPipeline: Failed to create bindless texture descriptor set layout!");
+    }
 }
 
 void WavefrontPipeline::allocateDescriptorSets() {
@@ -280,11 +312,12 @@ void WavefrontPipeline::allocateDescriptorSets() {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 },
         { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16 },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096 }
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES + 16 }
     };
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
     poolInfo.maxSets = 16;
@@ -304,6 +337,25 @@ void WavefrontPipeline::allocateDescriptorSets() {
 
     if (vkAllocateDescriptorSets(m_device, &allocInfo, m_descSetsEven.data()) != VK_SUCCESS) {
         throw std::runtime_error("WavefrontPipeline: Failed to allocate descriptor sets!");
+    }
+
+    uint32_t varDescCount = MAX_SCENE_TEXTURES;
+    VkDescriptorSetVariableDescriptorCountAllocateInfo varCountInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+    };
+    varCountInfo.descriptorSetCount = 1;
+    varCountInfo.pDescriptorCounts = &varDescCount;
+
+    VkDescriptorSetAllocateInfo bindlessAllocInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    };
+    bindlessAllocInfo.pNext = &varCountInfo;
+    bindlessAllocInfo.descriptorPool = m_descriptorPool;
+    bindlessAllocInfo.descriptorSetCount = 1;
+    bindlessAllocInfo.pSetLayouts = &m_bindlessTexSetLayout;
+
+    if (vkAllocateDescriptorSets(m_device, &bindlessAllocInfo, &m_bindlessTexSet) != VK_SUCCESS) {
+        throw std::runtime_error("WavefrontPipeline: Failed to allocate bindless texture descriptor set!");
     }
 }
 
@@ -421,6 +473,17 @@ void WavefrontPipeline::updateQueueDescriptors() {
     }
 }
 
+void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo) {
+    if (m_bindlessTexSet == VK_NULL_HANDLE || slotIndex >= MAX_SCENE_TEXTURES || texInfo.imageView == VK_NULL_HANDLE) {
+        return;
+    }
+    VkWriteDescriptorSet write{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSet,
+        0, slotIndex, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &texInfo, nullptr, nullptr
+    };
+    vkUpdateDescriptorSets(m_device, 1, &write, 0, nullptr);
+}
+
 void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
                                              VkImageView accumImageView,
                                              VkBuffer cameraUBO,
@@ -467,7 +530,8 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
                                                VkImageView mlSpecVmvImageView,
                                                VkImageView mlSkipCompactImageView,
                                                VkBuffer envImportanceBuffer,
-                                               VkDeviceSize envImportanceSize) {
+                                               VkDeviceSize envImportanceSize,
+                                               VkAccelerationStructureKHR proxyTlas) {
     if (frameSlot >= 2) frameSlot = 0;
     if (accumImageView == VK_NULL_HANDLE) return;
 
@@ -567,10 +631,16 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
     VkBuffer actualGiHistory = (giHistoryReservoirBuffer != VK_NULL_HANDLE) ? giHistoryReservoirBuffer : actualGi;
     VkDescriptorBufferInfo giHistoryInfo{ actualGiHistory, 0, VK_WHOLE_SIZE };
 
+    VkAccelerationStructureKHR actualProxyTlas = (proxyTlas != VK_NULL_HANDLE) ? proxyTlas : tlas;
     VkWriteDescriptorSetAccelerationStructureKHR asInfo{};
     asInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
     asInfo.accelerationStructureCount = 1;
     asInfo.pAccelerationStructures = &tlas;
+
+    VkWriteDescriptorSetAccelerationStructureKHR proxyAsInfo{};
+    proxyAsInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+    proxyAsInfo.accelerationStructureCount = 1;
+    proxyAsInfo.pAccelerationStructures = &actualProxyTlas;
 
     VkDescriptorSet dset = m_descSetsEven[frameSlot];
     {
@@ -585,6 +655,8 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
         if (tlas != VK_NULL_HANDLE) {
             VkWriteDescriptorSet asWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asInfo, dset, 6, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr };
             writes.push_back(asWrite);
+            VkWriteDescriptorSet proxyAsWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &proxyAsInfo, dset, 56, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr };
+            writes.push_back(proxyAsWrite);
         }
 
         if (envMapInfo.imageView != VK_NULL_HANDLE) {
@@ -592,8 +664,12 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
             writes.push_back(envWrite);
         }
 
-        if (!sceneTexInfos.empty()) {
-            VkWriteDescriptorSet texWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 8, 0, static_cast<uint32_t>(sceneTexInfos.size()), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneTexInfos.data(), nullptr, nullptr };
+        if (!sceneTexInfos.empty() && m_bindlessTexSet != VK_NULL_HANDLE) {
+            uint32_t texCount = std::min<uint32_t>(static_cast<uint32_t>(sceneTexInfos.size()), MAX_SCENE_TEXTURES);
+            VkWriteDescriptorSet texWrite{
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSet,
+                0, 0, texCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneTexInfos.data(), nullptr, nullptr
+            };
             writes.push_back(texWrite);
         }
 
@@ -712,10 +788,11 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
     pcRange.offset = 0;
     pcRange.size = 128;
 
+    std::array<VkDescriptorSetLayout, 2> setLayouts = { m_descSetLayout, m_bindlessTexSetLayout };
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &m_descSetLayout;
+    layoutInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
+    layoutInfo.pSetLayouts = setLayouts.data();
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pcRange;
 
@@ -1314,8 +1391,9 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
     uint32_t batchBaseH = height / numBatchesY;
     uint32_t batchRemH  = height % numBatchesY;
 
-    // Bind the unified descriptor set ONCE for the entire frame (queue ping-ponging uses 64-bit BDA GPU pointers)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1, &m_descSetsEven[frameSlot], 0, nullptr);
+    // Bind unified Set 0 (buffers/images/TLAS) and Set 1 (unbounded bindless sceneTextures[]) ONCE for the frame
+    std::array<VkDescriptorSet, 2> wfSets = { m_descSetsEven[frameSlot], m_bindlessTexSet };
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, static_cast<uint32_t>(wfSets.size()), wfSets.data(), 0, nullptr);
 
     uint32_t effectiveSpp = (m_warmupSppOverride > 0) ? m_warmupSppOverride : spp;
     uint32_t dgcMatDispatchOrdinal = 0;
@@ -1398,7 +1476,8 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
             if (sampleIdx == 0 && batch == 0 && m_postClassifyCallback) {
                 m_postClassifyCallback(cmd, frameSlot);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1, &m_descSetsEven[frameSlot], 0, nullptr);
+                std::array<VkDescriptorSet, 2> wfRebindSets = { m_descSetsEven[frameSlot], m_bindlessTexSet };
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, static_cast<uint32_t>(wfRebindSets.size()), wfRebindSets.data(), 0, nullptr);
             }
 
         bool useMaterialSort = (sceneData.sortMode != 0 && m_shadeDiffusePipeline != VK_NULL_HANDLE && !m_primaryMatPipelines.empty());

@@ -114,8 +114,6 @@ include_directories(SYSTEM
     ${THIRD_PARTY_DIR}/cgltf
     ${THIRD_PARTY_DIR}/stb
     ${THIRD_PARTY_DIR}/tinyexr
-    ${THIRD_PARTY_DIR}/imgui
-    ${THIRD_PARTY_DIR}/imgui/backends
 )
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -159,10 +157,6 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/nrc_encode_infer.comp
     ${SHADER_DIR}/compute/nrc_train.comp
     ${SHADER_DIR}/compute/nrc_resolve.comp
-    ${SHADER_DIR}/compute/upways_denoise_prep.comp
-    ${SHADER_DIR}/compute/upways_denoiser_wmma.comp
-    ${SHADER_DIR}/compute/upways_upscaler_wmma.comp
-    ${SHADER_DIR}/compute/upways_upscale_resolve.comp
     ${SHADER_DIR}/compute/upways_band_pack.comp
     ${SHADER_DIR}/compute/upways_band_stitch.comp
     ${SHADER_DIR}/compute/upways_v5_prep.comp
@@ -303,23 +297,18 @@ add_specialized_wf_shader(wavefront_shade_dielectric_restir.comp wavefront_shade
 add_specialized_wf_shader(wavefront_shade_dielectric_sec_restir.comp wavefront_shade_dielectric.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1 -DENABLE_NRC=1)
 add_specialized_wf_shader(wavefront_shade_emissive_restir.comp wavefront_shade_emissive.comp -DENABLE_RESTIR_PT=1)
 
-# Upways 4.0 INT8 QAT & FP16 WMMA variants
-add_specialized_wf_shader(upways_denoise_prep.int8.comp upways_denoise_prep.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_denoiser_wmma.int8.comp upways_denoiser_wmma.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_upscaler_wmma.int8.comp upways_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_upscale_resolve.int8.comp upways_upscale_resolve.comp -DUPWAYS_PRECISION_MODE=1)
-
-add_specialized_wf_shader(upways_denoise_prep.fp16.comp upways_denoise_prep.comp -DUPWAYS_PRECISION_MODE=2)
-add_specialized_wf_shader(upways_denoiser_wmma.fp16.comp upways_denoiser_wmma.comp -DUPWAYS_PRECISION_MODE=2)
-add_specialized_wf_shader(upways_upscaler_wmma.fp16.comp upways_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=2)
-add_specialized_wf_shader(upways_upscale_resolve.fp16.comp upways_upscale_resolve.comp -DUPWAYS_PRECISION_MODE=2)
-
-# Upways 5.0 Pure-ML INT8 QAT variants (FP8 E4M3fn is default UPWAYS_PRECISION_MODE=0)
+# Upways 5.0 Pure-ML INT8 QAT & FP16 WMMA variants (FP8 E4M3fn is default UPWAYS_PRECISION_MODE=0)
 add_specialized_wf_shader(upways_v5_prep.int8.comp upways_v5_prep.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_unet_wmma.int8.comp upways_v5_unet_wmma.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_affinity.int8.comp upways_v5_affinity.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_upscaler_wmma.int8.comp upways_v5_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5_resolve.int8.comp upways_v5_resolve.comp -DUPWAYS_PRECISION_MODE=1)
+
+add_specialized_wf_shader(upways_v5_prep.fp16.comp upways_v5_prep.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_unet_wmma.fp16.comp upways_v5_unet_wmma.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_affinity.fp16.comp upways_v5_affinity.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_upscaler_wmma.fp16.comp upways_v5_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=2)
+add_specialized_wf_shader(upways_v5_resolve.fp16.comp upways_v5_resolve.comp -DUPWAYS_PRECISION_MODE=2)
 
 # Upways 5.0 Turbo Variant H INT8 QAT shaders
 add_specialized_wf_shader(upways_v5t_prep.int8.comp upways_v5t_prep.comp -DUPWAYS_PRECISION_MODE=1)
@@ -345,48 +334,74 @@ if(WIN32)
     )
 endif()
 
-# Engine core static library (shared across pathways executable and all CTests)
-set(ENGINE_CORE_SOURCES ${SRC_FILES})
-list(REMOVE_ITEM ENGINE_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-list(APPEND ENGINE_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/ReblurDenoiserPipeline.cpp")
-list(REMOVE_DUPLICATES ENGINE_CORE_SOURCES)
-
-add_library(pathways_engine_core STATIC
-    ${ENGINE_CORE_SOURCES}
-    ${IMGUI_SOURCES}
+# Split pure embeddable core (no SDL3 / no ImGui / no swapchain windowing) from app shell
+set(APP_SHELL_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/Engine.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/InputController.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/TelemetryReporter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/Window.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/GuiManager.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/PresentationManager.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/Swapchain.cpp"
 )
 
-add_dependencies(pathways_engine_core compile_shaders)
+set(PATHWAYS_CORE_SOURCES ${SRC_FILES})
+list(REMOVE_ITEM PATHWAYS_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+list(REMOVE_ITEM PATHWAYS_CORE_SOURCES ${APP_SHELL_SOURCES})
+list(APPEND PATHWAYS_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/ReblurDenoiserPipeline.cpp")
+list(REMOVE_DUPLICATES PATHWAYS_CORE_SOURCES)
 
-target_link_libraries(pathways_engine_core
+add_library(pathways_core STATIC
+    ${PATHWAYS_CORE_SOURCES}
+)
+
+add_dependencies(pathways_core compile_shaders)
+
+target_link_libraries(pathways_core
     PUBLIC
     Vulkan::Vulkan
-    SDL3::SDL3
     Threads::Threads
     ZLIB::ZLIB
 )
 
 if(FFMPEG_FOUND)
-    target_link_libraries(pathways_engine_core PUBLIC PkgConfig::FFMPEG)
+    target_link_libraries(pathways_core PUBLIC PkgConfig::FFMPEG)
 endif()
 
 if(WIN32)
-    target_link_libraries(pathways_engine_core PUBLIC dxgi)
+    target_link_libraries(pathways_core PUBLIC dxgi)
 endif()
 
 if(UNIX)
-    target_link_libraries(pathways_engine_core PUBLIC m ${CMAKE_DL_LIBS})
+    target_link_libraries(pathways_core PUBLIC m ${CMAKE_DL_LIBS})
 endif()
 
-target_include_directories(pathways_engine_core PUBLIC
+target_include_directories(pathways_core PUBLIC
     ${Vulkan_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${SPV_OUTPUT_DIR}
     ${BIN_SPV_DIR}
 )
 
-target_compile_definitions(pathways_engine_core PUBLIC
+target_compile_definitions(pathways_core PUBLIC
     SHADER_DIR="${SPV_OUTPUT_DIR}"
+)
+
+# Standalone application shell library (adds SDL3 windowing, ImGui, Swapchain & Engine host)
+add_library(pathways_engine_core STATIC
+    ${APP_SHELL_SOURCES}
+    ${IMGUI_SOURCES}
+)
+
+target_link_libraries(pathways_engine_core
+    PUBLIC
+    pathways_core
+    SDL3::SDL3
+)
+
+target_include_directories(pathways_engine_core SYSTEM PUBLIC
+    ${THIRD_PARTY_DIR}/imgui
+    ${THIRD_PARTY_DIR}/imgui/backends
 )
 
 # Executable target
@@ -434,8 +449,8 @@ if(EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
         "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/radiancecache/include"
         "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/framegeneration/include"
     )
-    target_include_directories(pathways_engine_core SYSTEM PUBLIC ${FFX_SDK_INCLUDE_DIRS})
-    target_compile_definitions(pathways_engine_core PUBLIC
+    target_include_directories(pathways_core SYSTEM PUBLIC ${FFX_SDK_INCLUDE_DIRS})
+    target_compile_definitions(pathways_core PUBLIC
         PATHWAYS_HAS_FFX_SDK=1
         PATHWAYS_FFX_SDK_ROOT_DIR="${PATHWAYS_FFX_SDK_DIR}"
     )
@@ -469,7 +484,7 @@ if(EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
             COMMENT "Building native Linux FidelityFX Upscaler 3.1.6 Vulkan provider (libamd_fidelityfx_upscaler_vk.so)"
         )
         add_custom_target(ffx_upscaler_vk_linux ALL DEPENDS "${FFX_UPSCALER_VK_SO}")
-        add_dependencies(pathways_engine_core ffx_upscaler_vk_linux)
+        add_dependencies(pathways_core ffx_upscaler_vk_linux)
     endif()
 else()
     message(FATAL_ERROR "AMD FidelityFX SDK 2.4.0+ is mandatory for FSR 3.1 / FSR 4.1 ML support, but was not found at ${PATHWAYS_FFX_SDK_DIR}.")
@@ -534,27 +549,27 @@ if(WIN32 OR PATHWAYS_HAS_PYTHON_MATERIALX)
             set(PATHWAYS_USD_LIBS arch tf gf plug vt ar sdf pcp usd usdGeom usdShade usdLux)
         endif()
         find_package(Python3 COMPONENTS Development QUIET)
-        target_compile_definitions(pathways_engine_core PUBLIC
+        target_compile_definitions(pathways_core PUBLIC
             PATHWAYS_ENABLE_USD=1
             TBB_SUPPRESS_DEPRECATED_MESSAGES=1
             TBB_INTERFACE_VERSION_MAJOR=12
         )
-        target_link_libraries(pathways_engine_core PUBLIC ${PATHWAYS_USD_LIBS})
+        target_link_libraries(pathways_core PUBLIC ${PATHWAYS_USD_LIBS})
         if(TARGET TBB::tbb)
-            target_link_libraries(pathways_engine_core PUBLIC TBB::tbb)
+            target_link_libraries(pathways_core PUBLIC TBB::tbb)
         elseif(EXISTS "/usr/lib64/libtbb.so.12")
-            target_link_libraries(pathways_engine_core PUBLIC /usr/lib64/libtbb.so.12)
+            target_link_libraries(pathways_core PUBLIC /usr/lib64/libtbb.so.12)
         elseif(EXISTS "/usr/lib64/libtbb.so")
-            target_link_libraries(pathways_engine_core PUBLIC /usr/lib64/libtbb.so)
+            target_link_libraries(pathways_core PUBLIC /usr/lib64/libtbb.so)
         endif()
         if(TARGET Python3::Python)
-            target_link_libraries(pathways_engine_core PUBLIC Python3::Python)
-            target_include_directories(pathways_engine_core SYSTEM PUBLIC ${Python3_INCLUDE_DIRS})
+            target_link_libraries(pathways_core PUBLIC Python3::Python)
+            target_include_directories(pathways_core SYSTEM PUBLIC ${Python3_INCLUDE_DIRS})
         endif()
         if(UNIX AND EXISTS "${USD_FALLBACK_DEPS}/include")
-            target_include_directories(pathways_engine_core SYSTEM BEFORE PUBLIC "${USD_FALLBACK_DEPS}/include")
+            target_include_directories(pathways_core SYSTEM BEFORE PUBLIC "${USD_FALLBACK_DEPS}/include")
         endif()
-        target_include_directories(pathways_engine_core SYSTEM PUBLIC ${PXR_INCLUDE_DIRS})
+        target_include_directories(pathways_core SYSTEM PUBLIC ${PXR_INCLUDE_DIRS})
     endif()
 else()
     message(STATUS "OpenUSD prerequisites not fully installed (requires usd-devel, imath-devel, python3-materialx, libXt-devel). Building without native OpenUSD support.")
@@ -640,12 +655,6 @@ add_custom_target(package_upways_weights
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PackageUpwaysWeights.cmake"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/data/models"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights_int8.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights.bin"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -656,12 +665,6 @@ add_custom_target(package_upways_weights
         "${CMAKE_BINARY_DIR}/data/models/upways_v5t_weights_int8.bin"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/data/models"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights_int8.bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights.bin"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -671,33 +674,25 @@ add_custom_target(package_upways_weights
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5t_weights_int8.bin"
     BYPRODUCTS
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_default_weights.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_default_int8_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5_default_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5_default_int8_weights.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5t_default_int8_weights.hpp"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/data/models/upways_v5t_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5_weights_int8.bin"
         "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5t_weights_int8.bin"
-    COMMENT "Checking and packaging updated Upways 4.0 and 5.0 neural weights"
+    COMMENT "Checking and packaging updated Upways 5.0 and 5.0 Turbo neural weights"
 )
 
-add_dependencies(pathways_engine_core package_upways_weights)
+add_dependencies(pathways_core package_upways_weights)
 
-# Deploy default neural reconstruction weights (4.0 & 5.0) to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_weights.bin upways_weights_int8.bin upways_v5_weights.bin upways_v5_weights_int8.bin upways_v5t_weights_int8.bin)
+# Deploy default neural reconstruction weights (5.0 & 5.0 Turbo) to build tree
+foreach(UPWAYS_WEIGHT_FILE upways_v5_weights.bin upways_v5_weights_int8.bin upways_v5t_weights_int8.bin)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
@@ -771,9 +766,9 @@ add_executable(test_mgpu_frame_pacing tests/test_mgpu_frame_pacing.cpp)
 target_link_libraries(test_mgpu_frame_pacing PRIVATE pathways_engine_core)
 add_test(NAME MgpuFramePacing COMMAND test_mgpu_frame_pacing WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-# Tier 3 GPU TLAS Refit & GpuTlasUpdatePipeline Unit Test Target
+# Tier 3 GPU TLAS Refit & GpuTlasUpdatePipeline Unit Test Target (pure pathways_core, zero SDL3/ImGui)
 add_executable(test_tlas_gpu_refit tests/test_tlas_gpu_refit.cpp)
-target_link_libraries(test_tlas_gpu_refit PRIVATE pathways_engine_core)
+target_link_libraries(test_tlas_gpu_refit PRIVATE pathways_core)
 add_test(NAME TlasGpuRefit COMMAND test_tlas_gpu_refit WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Tier 4 Neural Radiance Caching (NRC) Wave32 WMMA Unit Test Target
@@ -796,15 +791,45 @@ add_executable(test_dgc_async_queue tests/test_dgc_async_queue.cpp)
 target_link_libraries(test_dgc_async_queue PRIVATE pathways_engine_core)
 add_test(NAME DgcAsyncQueue COMMAND test_dgc_async_queue WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-# Batched BLAS Builds & Compaction Unit Test Target
+# Batched BLAS Builds & Compaction Unit Test Target (pure pathways_core, zero SDL3/ImGui)
 add_executable(test_blas_batch tests/test_blas_batch.cpp)
-target_link_libraries(test_blas_batch PRIVATE pathways_engine_core)
+target_link_libraries(test_blas_batch PRIVATE pathways_core)
 add_test(NAME BlasBatch COMMAND test_blas_batch WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-# Static-Subset Macro-BLAS Clustering Unit Test Target
-add_executable(test_macro_blas tests/test_macro_blas.cpp)
-target_link_libraries(test_macro_blas PRIVATE pathways_engine_core)
-add_test(NAME MacroBlas COMMAND test_macro_blas WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# Vulkan 1.4+ Resource Layer (TransferManager, SamplerCache, DeletionQueue, DescriptorHeap) Unit Test Target (pure pathways_core)
+add_executable(test_resource_layer tests/test_resource_layer.cpp)
+target_link_libraries(test_resource_layer PRIVATE pathways_core)
+add_test(NAME ResourceLayer COMMAND test_resource_layer WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Dynamic Streaming Scene Registry & BDA Geometry Integration Test Target (pure pathways_core)
+add_executable(test_dynamic_scene_streaming tests/test_dynamic_scene_streaming.cpp)
+target_link_libraries(test_dynamic_scene_streaming PRIVATE pathways_core)
+add_test(NAME DynamicSceneStreaming COMMAND test_dynamic_scene_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Host-Engine Embed API Integration Test Target (pure pathways_core, external VkInstance/VkDevice/VkImage)
+add_executable(test_core_embed_api tests/test_core_embed_api.cpp)
+target_link_libraries(test_core_embed_api PRIVATE pathways_core)
+add_test(NAME CoreEmbedApi COMMAND test_core_embed_api WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Async Cross-Queue Streaming, VRAM LRU Eviction & Floating-Origin Test Target (pure pathways_core)
+add_executable(test_async_streaming tests/test_async_streaming.cpp)
+target_link_libraries(test_async_streaming PRIVATE pathways_core)
+add_test(NAME AsyncStreaming COMMAND test_async_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Standalone Multi-Speed Open-World Sector Streaming Benchmark & Correctness Test (pure pathways_core)
+add_executable(test_open_world_streaming tests/test_open_world_streaming.cpp)
+target_link_libraries(test_open_world_streaming PRIVATE pathways_core)
+add_test(NAME OpenWorldStreaming COMMAND test_open_world_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Virtualized Meshlet-Cluster LOD & OpenUSD Payload Sector Streaming Test (pure pathways_core)
+add_executable(test_virtualized_geometry_streaming tests/test_virtualized_geometry_streaming.cpp)
+target_link_libraries(test_virtualized_geometry_streaming PRIVATE pathways_core)
+add_test(NAME VirtualizedGeometryStreaming COMMAND test_virtualized_geometry_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Boundary-Locked QEM Cluster DAG + GPU-Driven < 1 px TLAS Cut Test (pure pathways_core)
+add_executable(test_cluster_dag_virtualized tests/test_cluster_dag_virtualized.cpp)
+target_link_libraries(test_cluster_dag_virtualized PRIVATE pathways_core)
+add_test(NAME ClusterDagVirtualized COMMAND test_cluster_dag_virtualized WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Hierarchical Light Tree & Emissive Geometry Pipeline Unit Test Target
 add_executable(test_light_tree tests/test_light_tree.cpp)
@@ -937,12 +962,6 @@ if(WIN32)
         install(FILES ${ROOT_HDR_MP4_SCENES} DESTINATION scenes)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin" DESTINATION data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin" DESTINATION data/models)
-    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin" DESTINATION data/models)
     endif()
@@ -1013,12 +1032,6 @@ else()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/1024x1024/apps)
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/pixmaps)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5_weights.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)

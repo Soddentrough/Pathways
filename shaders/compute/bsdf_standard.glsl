@@ -106,11 +106,11 @@ StdBsdf makeStdBsdf(vec3 diffuseColor, vec3 F0, float alpha, float diffTrans, fl
 void stdBsdfSetLayers(inout StdBsdf b, bool specEnabled, vec3 Nc, float clearcoat, float ccAlpha,
                       vec3 sheenColor, float sheenRoughness) {
     b.specEnabled = specEnabled;
+    b.Nc = Nc;
     if (!specEnabled) {
         b.specProb = 0.0;
     }
     if (specEnabled && clearcoat > 0.001) {
-        b.Nc = Nc;
         b.clearcoat = clearcoat;
         b.ccAlpha = max(ccAlpha, STD_BSDF_MIN_ALPHA);
         b.ccProb = clearcoat * 0.25;
