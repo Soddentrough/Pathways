@@ -61,7 +61,7 @@ int main() {
 
         const char* argvInteractive[] = { "pathways" };
         Config cInteractive = Config::parse(1, const_cast<char**>(argvInteractive));
-        check_true(cInteractive.denoiser_mode == DenoiserMode::Reblur, "Interactive default Config::parse selects Reblur");
+        check_true(cInteractive.denoiser_mode == DenoiserMode::None, "Interactive default Config::parse stays None");
 
         const char* argvHeadless[] = { "pathways", "--headless" };
         Config cHeadless = Config::parse(2, const_cast<char**>(argvHeadless));
