@@ -36,6 +36,17 @@ VAL_ERR_RE = re.compile(r"Validation\s+Errors?\s*:\s*(\d+)", re.IGNORECASE)
 
 LOD_BUCKET_NAMES = ("L0_green", "L1_cyan", "L2_yellow", "L3_orange", "L4plus_magenta")
 
+GPU_INDEX: int | None = None
+
+
+def detect_default_exe() -> Path:
+    if sys.platform == "win32":
+        return Path("build/windows-clang-release/bin/pathways.exe")
+    for candidate in (Path("build/linux-release/bin/pathways"), Path("build/bin/pathways")):
+        if candidate.exists():
+            return candidate
+    return Path("build/linux-release/bin/pathways")
+
 
 @dataclass
 class RunResult:
@@ -55,6 +66,8 @@ def run_pathways(
     timeout_sec: int = 180,
 ) -> RunResult:
     cmd = [str(exe_path), "--headless", "--open-world", *extra_args]
+    if GPU_INDEX is not None and "--gpu" not in extra_args:
+        cmd.extend(["--gpu", str(GPU_INDEX)])
     if dump_frame is not None:
         dump_frame.parent.mkdir(parents=True, exist_ok=True)
         cmd.extend(["--dump-frame", str(dump_frame), "--dump-8bit"])
@@ -626,12 +639,19 @@ def build_triage_sheet(
 
 
 def main() -> int:
+    global GPU_INDEX
     parser = argparse.ArgumentParser(description="Pathways Virtual Geometry Automated Evaluation Harness")
     parser.add_argument(
         "--exe",
         type=Path,
-        default=Path("build/windows-clang-release/bin/pathways.exe"),
-        help="Path to pathways.exe binary",
+        default=detect_default_exe(),
+        help="Path to pathways binary",
+    )
+    parser.add_argument(
+        "--gpu",
+        type=int,
+        default=(0 if sys.platform == "win32" else 1),
+        help="Vulkan GPU index (default: 0 on Windows, 1 on Linux)",
     )
     parser.add_argument(
         "--out-dir",
@@ -642,6 +662,7 @@ def main() -> int:
     parser.add_argument("--quick", action="store_true", help="Run fewer camera poses for faster iteration")
     parser.add_argument("--skip-perf", action="store_true", help="Skip 1280x720 multi-radius perf/instancing suite")
     args = parser.parse_args()
+    GPU_INDEX = args.gpu
 
     exe = args.exe.resolve()
     if not exe.exists():
