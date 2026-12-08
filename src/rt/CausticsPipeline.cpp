@@ -55,8 +55,9 @@ CausticsPipeline::~CausticsPipeline() {
 
     if (m_descPool) { vkDestroyDescriptorPool(m_device, m_descPool, nullptr); m_descPool = VK_NULL_HANDLE; }
 
-    if (m_traceDescLayout)  { vkDestroyDescriptorSetLayout(m_device, m_traceDescLayout, nullptr); m_traceDescLayout = VK_NULL_HANDLE; }
-    if (m_splatDescLayout)  { vkDestroyDescriptorSetLayout(m_device, m_splatDescLayout, nullptr); m_splatDescLayout = VK_NULL_HANDLE; }
+    if (m_traceDescLayout)    { vkDestroyDescriptorSetLayout(m_device, m_traceDescLayout, nullptr); m_traceDescLayout = VK_NULL_HANDLE; }
+    if (m_bindlessTexSetLayout) { vkDestroyDescriptorSetLayout(m_device, m_bindlessTexSetLayout, nullptr); m_bindlessTexSetLayout = VK_NULL_HANDLE; }
+    if (m_splatDescLayout)    { vkDestroyDescriptorSetLayout(m_device, m_splatDescLayout, nullptr); m_splatDescLayout = VK_NULL_HANDLE; }
     if (m_filterDescLayout) { vkDestroyDescriptorSetLayout(m_device, m_filterDescLayout, nullptr); m_filterDescLayout = VK_NULL_HANDLE; }
 }
 
@@ -74,13 +75,12 @@ VkShaderModule CausticsPipeline::createShaderModule(const std::vector<char>& cod
 }
 
 void CausticsPipeline::createDescriptorLayouts() {
-    // 1a. Trace Layout: Triangles(2), Materials(4), Lights(5), TLAS(6), Textures(8), Photons(20), Instances(30)
+    // 1a. Trace Layout (Set 0): Triangles(2), Materials(4), Lights(5), TLAS(6), Photons(20), Instances(30)
     std::vector<VkDescriptorSetLayoutBinding> traceBindings = {
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 6, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-        { 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
     };
@@ -89,6 +89,36 @@ void CausticsPipeline::createDescriptorLayouts() {
     traceLayoutInfo.pBindings = traceBindings.data();
     if (vkCreateDescriptorSetLayout(m_device, &traceLayoutInfo, nullptr, &m_traceDescLayout) != VK_SUCCESS) {
         throw std::runtime_error("Failed to create caustic trace descriptor set layout");
+    }
+
+    // 1a-ii. Set 1: Unbounded UPDATE_AFTER_BIND bindless sceneTextures[]
+    VkDescriptorSetLayoutBinding bindlessBinding{};
+    bindlessBinding.binding = 0;
+    bindlessBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindlessBinding.descriptorCount = MAX_SCENE_TEXTURES;
+    bindlessBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorBindingFlags bindlessFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+
+    VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+    };
+    flagsInfo.bindingCount = 1;
+    flagsInfo.pBindingFlags = &bindlessFlags;
+
+    VkDescriptorSetLayoutCreateInfo bindlessLayoutInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    };
+    bindlessLayoutInfo.pNext = &flagsInfo;
+    bindlessLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+    bindlessLayoutInfo.bindingCount = 1;
+    bindlessLayoutInfo.pBindings = &bindlessBinding;
+    if (vkCreateDescriptorSetLayout(m_device, &bindlessLayoutInfo, nullptr, &m_bindlessTexSetLayout) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create caustic trace bindless texture descriptor set layout");
     }
 
     // 1b. Splat Layout: CameraUBO(1), NormalDepth(12), Photons(20), AtomicBuffer(21)
@@ -127,11 +157,12 @@ void CausticsPipeline::allocateDescriptorSets() {
     std::vector<VkDescriptorPoolSize> poolSizes = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 },
         { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8 },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES + 16 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32 }
     };
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.maxSets = 16;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
@@ -159,6 +190,22 @@ void CausticsPipeline::allocateDescriptorSets() {
             throw std::runtime_error("Failed to allocate caustic filter descriptor set");
         }
     }
+
+    uint32_t varDescCount = MAX_SCENE_TEXTURES;
+    VkDescriptorSetVariableDescriptorCountAllocateInfo varCountInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+    };
+    varCountInfo.descriptorSetCount = 1;
+    varCountInfo.pDescriptorCounts = &varDescCount;
+
+    VkDescriptorSetAllocateInfo bindlessAllocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    bindlessAllocInfo.pNext = &varCountInfo;
+    bindlessAllocInfo.descriptorPool = m_descPool;
+    bindlessAllocInfo.descriptorSetCount = 1;
+    bindlessAllocInfo.pSetLayouts = &m_bindlessTexSetLayout;
+    if (vkAllocateDescriptorSets(m_device, &bindlessAllocInfo, &m_bindlessTexSet) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to allocate caustic bindless texture descriptor set");
+    }
 }
 
 void CausticsPipeline::createPipelines(const std::vector<char>& traceSpv,
@@ -169,9 +216,10 @@ void CausticsPipeline::createPipelines(const std::vector<char>& traceSpv,
     tracePCRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     tracePCRange.offset = 0;
     tracePCRange.size = sizeof(uint32_t) * 8 + sizeof(float) * 8; // 64 bytes
+    std::array<VkDescriptorSetLayout, 2> traceSetLayouts = { m_traceDescLayout, m_bindlessTexSetLayout };
     VkPipelineLayoutCreateInfo tracePipeLayoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    tracePipeLayoutInfo.setLayoutCount = 1;
-    tracePipeLayoutInfo.pSetLayouts = &m_traceDescLayout;
+    tracePipeLayoutInfo.setLayoutCount = static_cast<uint32_t>(traceSetLayouts.size());
+    tracePipeLayoutInfo.pSetLayouts = traceSetLayouts.data();
     tracePipeLayoutInfo.pushConstantRangeCount = 1;
     tracePipeLayoutInfo.pPushConstantRanges = &tracePCRange;
     if (vkCreatePipelineLayout(m_device, &tracePipeLayoutInfo, nullptr, &m_tracePipelineLayout) != VK_SUCCESS) {
@@ -339,13 +387,19 @@ void CausticsPipeline::updateDescriptors(
     asInfo.accelerationStructureCount = 1;
     asInfo.pAccelerationStructures = &tlasHandle;
 
-    std::vector<VkDescriptorImageInfo> texInfos(MAX_SCENE_TEXTURES);
-    for (size_t i = 0; i < MAX_SCENE_TEXTURES; ++i) {
-        if (i < sceneTextures.size() && sceneTextures[i]) {
-            texInfos[i] = sceneTextures[i]->getDescriptorInfo();
-        } else if (dummyWhite) {
-            texInfos[i] = dummyWhite->getDescriptorInfo();
+    const size_t activeTexCount = std::min<size_t>(sceneTextures.size(), MAX_SCENE_TEXTURES);
+    std::vector<VkDescriptorImageInfo> texInfos;
+    if (activeTexCount > 0) {
+        texInfos.resize(activeTexCount);
+        for (size_t i = 0; i < activeTexCount; ++i) {
+            if (sceneTextures[i]) {
+                texInfos[i] = sceneTextures[i]->getDescriptorInfo();
+            } else if (dummyWhite) {
+                texInfos[i] = dummyWhite->getDescriptorInfo();
+            }
         }
+    } else if (dummyWhite) {
+        texInfos.push_back(dummyWhite->getDescriptorInfo());
     }
 
     VkDescriptorBufferInfo photonBufInfo{ m_causticPhotonBuffer->getBuffer(), 0, m_causticPhotonBuffer->getSize() };
@@ -364,13 +418,20 @@ void CausticsPipeline::updateDescriptors(
     VkDeviceSize actualInstanceSize = (instanceBuffer && instanceBuffer->getSize() > 0) ? instanceBuffer->getSize() : triangleBuffer->getSize();
 
     std::vector<VkWriteDescriptorSet> writes;
+    if (!texInfos.empty() && m_bindlessTexSet != VK_NULL_HANDLE) {
+        writes.push_back({
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSet,
+            0, 0, static_cast<uint32_t>(texInfos.size()), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            texInfos.data(), nullptr, nullptr
+        });
+    }
 
     for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; ++slot) {
         if (!cameraUBOs[slot]) continue;
         camInfos[slot] = { cameraUBOs[slot]->getBuffer(), 0, sizeof(CameraUniform) };
         instanceInfos[slot] = { actualInstanceBuffer, 0, actualInstanceSize };
 
-        // 1. Caustic Trace Set
+        // 1. Caustic Trace Set (Set 0)
         VkDescriptorSet traceSet = m_traceDescSets[slot];
         writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, traceSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &triInfo, nullptr });
         writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, traceSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &matInfo, nullptr });
@@ -378,7 +439,6 @@ void CausticsPipeline::updateDescriptors(
         if (tlasHandle != VK_NULL_HANDLE) {
             writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asInfo, traceSet, 6, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr });
         }
-        writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, traceSet, 8, 0, MAX_SCENE_TEXTURES, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texInfos.data(), nullptr, nullptr });
         writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, traceSet, 20, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &photonBufInfo, nullptr });
         writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, traceSet, 30, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &instanceInfos[slot], nullptr });
 
@@ -405,6 +465,17 @@ void CausticsPipeline::updateDescriptors(
     }
 }
 
+void CausticsPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo) {
+    if (m_bindlessTexSet == VK_NULL_HANDLE || slotIndex >= MAX_SCENE_TEXTURES || texInfo.imageView == VK_NULL_HANDLE) {
+        return;
+    }
+    VkWriteDescriptorSet write{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSet,
+        0, slotIndex, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &texInfo, nullptr, nullptr
+    };
+    vkUpdateDescriptorSets(m_device, 1, &write, 0, nullptr);
+}
+
 void CausticsPipeline::recordTrace(
     VkCommandBuffer cmd,
     uint32_t frameSlot,
@@ -420,7 +491,8 @@ void CausticsPipeline::recordTrace(
     if (!m_tracePipeline || !m_causticPhotonBuffer || numLights == 0) return;
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_tracePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_tracePipelineLayout, 0, 1, &m_traceDescSets[frameSlot], 0, nullptr);
+    std::array<VkDescriptorSet, 2> traceSets = { m_traceDescSets[frameSlot], m_bindlessTexSet };
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_tracePipelineLayout, 0, static_cast<uint32_t>(traceSets.size()), traceSets.data(), 0, nullptr);
 
     struct CausticTracePC {
         uint32_t numTriangles;

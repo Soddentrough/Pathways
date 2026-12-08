@@ -39,6 +39,8 @@ layout(std430, binding = 2) readonly buffer TrianglesBuffer {
 #endif
 
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_PROXY_TLAS 1
+layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 #if !SIMPLE_OPAQUE_SHADOW
 DECLARE_SCENE_TEXTURES_BINDING(8)
 #endif
@@ -106,31 +108,54 @@ void main() {
     // transparent-shadow mode, dielectric instances are culled via RAY_MASK_OPAQUE (0x01)
     // when caustics are off or the ray is on a specular transmission path.
     // Fast path: opaque-only shadow traversal (zero candidate loop, zero triangle/texture VGPRs)
+    uint shadowLodHash = pixelIndex ^ (pc.frameIndex * 1664525u + pc.sppSampleIndex * 2654435761u);
+    uint baseShadowMask = (transparentShadows && hasNonOpaque) ? RAY_MASK_OPAQUE : RAY_MASK_ALL;
+    uint effShadowMask = computeStochasticLodRayMask(baseShadowMask, ubo.flags, shadowLodHash);
 #if SIMPLE_OPAQUE_SHADOW
     {
         rayQueryEXT rq;
-        rayQueryInitializeEXT(rq, topLevelAS,
-                              gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-                              (transparentShadows && hasNonOpaque) ? RAY_MASK_OPAQUE : RAY_MASK_ALL,
-                              origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+            rayQueryInitializeEXT(rq, proxyTopLevelAS,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                  effShadowMask,
+                                  origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        } else {
+            rayQueryInitializeEXT(rq, topLevelAS,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                  effShadowMask,
+                                  origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        }
         rayQueryProceedEXT(rq);
         occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
     }
 #else
     if (!hasAlphaShadow && (!transparentShadows || !enableCaustics || isSpecularPath)) {
         rayQueryEXT rq;
-        rayQueryInitializeEXT(rq, topLevelAS,
-                              gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-                              (transparentShadows && hasNonOpaque) ? RAY_MASK_OPAQUE : RAY_MASK_ALL,
-                              origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+            rayQueryInitializeEXT(rq, proxyTopLevelAS,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                  effShadowMask,
+                                  origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        } else {
+            rayQueryInitializeEXT(rq, topLevelAS,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                  effShadowMask,
+                                  origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        }
         rayQueryProceedEXT(rq);
         occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
     } else {
         rayQueryEXT rq;
         uint rqFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT
                      | (transparentShadows ? gl_RayFlagsNoOpaqueEXT : 0u);
-        rayQueryInitializeEXT(rq, topLevelAS, rqFlags,
-                              RAY_MASK_ALL, origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        uint alphaShadowMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, shadowLodHash);
+        if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+            rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags,
+                                  alphaShadowMask, origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        } else {
+            rayQueryInitializeEXT(rq, topLevelAS, rqFlags,
+                                  alphaShadowMask, origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+        }
         while (rayQueryProceedEXT(rq)) {
             if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                 uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -138,7 +163,8 @@ void main() {
                 uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                 InstanceGPU inst = instances[instIdx];
                 uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
-                uint matId = triangles[triIdx].materialId + inst.materialOffset;
+                Triangle candTri = fetchInstanceTriangle(inst, triIdx);
+                uint matId = candTri.materialId + inst.materialOffset;
                 uint arch = materialArchetypes[matId];
                 ShadeMaterial sm = shadeMaterials[matId];
                 if (transparentShadows) {
@@ -156,12 +182,12 @@ void main() {
                 if (alphaMode != 0u /* ALPHA_MODE_OPAQUE */) {
                     vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                     float cw = 1.0 - bary.x - bary.y;
-                    vec2 cuv = cw * vec2(triangles[triIdx].uv0x, triangles[triIdx].uv0y)
-                             + bary.x * vec2(triangles[triIdx].uv1x, triangles[triIdx].uv1y)
-                             + bary.y * vec2(triangles[triIdx].uv2x, triangles[triIdx].uv2y);
+                    vec2 cuv = cw * vec2(candTri.uv0x, candTri.uv0y)
+                             + bary.x * vec2(candTri.uv1x, candTri.uv1y)
+                             + bary.y * vec2(candTri.uv2x, candTri.uv2y);
                     float calpha = sm.albedo.a;
                     uint albTex = smGetAlbedoTex(sm);
-                    if (albTex > 0u && albTex <= 512u) {
+                    if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                         calpha *= SAMPLE_SCENE_TEXTURE(albTex, cuv).a;
                     }
                     float cutoff = (alphaMode == 1u) ? smGetAlphaCutoff(sm) : 0.5;

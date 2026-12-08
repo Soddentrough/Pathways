@@ -595,7 +595,9 @@ FrameStats TelemetryReporter::getStats() const {
     stats.num_spheres = 0;
     stats.num_materials = m_engine->m_numMaterials;
     stats.num_lights = m_engine->m_numLights;
-    stats.num_textures = static_cast<uint32_t>(m_engine->getSceneTextures().size());
+    stats.num_textures = m_engine->isOpenWorldActive()
+        ? static_cast<uint32_t>(m_engine->m_dynamicScene->aliveTextureCount())
+        : static_cast<uint32_t>(m_engine->getSceneTextures().size());
     stats.width = m_engine->m_config.width;
     stats.height = m_engine->m_config.height;
     stats.spp = m_engine->m_config.spp;
@@ -752,9 +754,10 @@ FrameStats TelemetryReporter::getStats() const {
 
     // 4. Hardware Support Levels (all values derived from queried device state;
     //    no capability may be reported as a hardcoded literal)
-    stats.has_hw_rt = (m_engine->m_tlas != nullptr);
+    const bool openWorldAsReady = m_engine->isOpenWorldActive() && (m_engine->m_dynamicScene->getTlasHandle() != VK_NULL_HANDLE);
+    stats.has_hw_rt = m_engine->isOpenWorldActive() ? true : (m_engine->m_tlas != nullptr);
     stats.has_ray_query = m_engine->m_context->hasRayQueryFeature();
-    stats.has_as = (m_engine->m_tlas != nullptr);
+    stats.has_as = (m_engine->m_tlas != nullptr) || openWorldAsReady;
     stats.has_bda = m_engine->m_context->hasBufferDeviceAddress();
     stats.has_dho = m_engine->m_context->hasDeferredHostOps();
     stats.has_rt_pipeline = false;
@@ -873,7 +876,9 @@ FrameStats TelemetryReporter::getStats() const {
     }
     stats.hdr_peak_nits = m_engine->m_config.hdr_peak_nits;
     stats.hdr_paper_white_nits = m_engine->m_config.hdr_paper_white_nits;
-    stats.scene_path = m_engine->m_config.scene_path.empty() ? "Cornell Box + Specular/Refraction Spheres" : m_engine->m_config.scene_path;
+    stats.scene_path = m_engine->isOpenWorldActive()
+        ? m_engine->getActiveSceneName()
+        : (m_engine->m_config.scene_path.empty() ? "Cornell Box + Specular/Refraction Spheres" : m_engine->m_config.scene_path);
     stats.hdri_path = m_engine->m_config.hdri_path;
 
     // Scene Authoring Metadata & Fallback Tracking
@@ -895,6 +900,70 @@ FrameStats TelemetryReporter::getStats() const {
         stats.cam_yaw = m_engine->m_camera->getYaw();
         stats.cam_pitch = m_engine->m_camera->getPitch();
         stats.cam_fov = m_engine->m_camera->getFov();
+    }
+
+    if (m_engine->isOpenWorldActive()) {
+        const auto& wsStats = m_engine->m_worldStreamer->stats();
+        const auto& dsStats = m_engine->m_dynamicScene->getStreamingStats();
+        const glm::vec3 relPos = m_engine->m_camera ? m_engine->m_camera->getPosition() : glm::vec3(0.0f);
+        const glm::dvec3 worldPos = m_engine->m_openWorldOrigin + glm::dvec3(relPos);
+
+        stats.open_world.active = true;
+        stats.open_world.world_source = m_engine->getActiveSceneName();
+        stats.open_world.cam_world_pos[0] = worldPos.x;
+        stats.open_world.cam_world_pos[1] = worldPos.y;
+        stats.open_world.cam_world_pos[2] = worldPos.z;
+        stats.open_world.world_origin[0] = m_engine->m_openWorldOrigin.x;
+        stats.open_world.world_origin[1] = m_engine->m_openWorldOrigin.y;
+        stats.open_world.world_origin[2] = m_engine->m_openWorldOrigin.z;
+        stats.open_world.cam_sector[0] = wsStats.currentCameraSector.x;
+        stats.open_world.cam_sector[1] = wsStats.currentCameraSector.z;
+        stats.open_world.active_sectors = wsStats.activeSectors;
+        stats.open_world.generating_sectors = wsStats.generatingSectors;
+        stats.open_world.streaming_sectors = wsStats.streamingSectors;
+        stats.open_world.resident_sectors = wsStats.residentSectors;
+        stats.open_world.high_res_sectors = wsStats.highResUpgradedSectors;
+        stats.open_world.active_horizon_tiles = wsStats.activeHorizonTiles;
+        stats.open_world.resident_horizon_tiles = wsStats.residentHorizonTiles;
+        stats.open_world.visible_horizon_tiles = wsStats.visibleHorizonTiles;
+        stats.open_world.horizon_swaps_total = wsStats.horizonSwapsTotal;
+        stats.open_world.active_cross_fades = wsStats.activeCrossFades;
+        stats.open_world.cross_fades_completed = wsStats.crossFadesCompletedTotal;
+        stats.open_world.horizon_draw_dist_km = wsStats.horizonDrawDistanceMeters * 0.001;
+        stats.open_world.active_cluster_groups = wsStats.activeClusterGroups;
+        stats.open_world.fine_clusters_resident = wsStats.fineClustersResident;
+        stats.open_world.cluster_promotions = wsStats.clusterPromotionsTotal;
+        stats.open_world.cluster_demotions = wsStats.clusterDemotionsTotal;
+        stats.open_world.active_dag_nodes = wsStats.activeDagNodes;
+        stats.open_world.shared_prototype_blases = wsStats.sharedPrototypeBlasCount;
+        stats.open_world.shared_grove_blases = wsStats.sharedGroveBlasCount;
+        stats.open_world.detail_cell_blases = wsStats.detailCellBlasCount;
+        stats.open_world.proxy_cell_blases = wsStats.proxyCellBlasCount;
+        stats.open_world.proxy_tlas_instances = m_engine->m_dynamicScene->getProxyTlasInstanceCount();
+        stats.open_world.forest_grove_instances = wsStats.forestGroveInstances;
+        stats.open_world.visible_trees = wsStats.visibleTrees;
+        stats.open_world.viewport_trees = m_engine->m_camera
+            ? m_engine->m_worldStreamer->countTreesInFrustum(
+                  worldPos,
+                  m_engine->m_camera->getFront(),
+                  m_engine->m_camera->getRight(),
+                  m_engine->m_camera->getUp(),
+                  m_engine->m_camera->getFov(),
+                  m_engine->m_camera->getAspect())
+            : wsStats.visibleTrees;
+        stats.open_world.sectors_loaded_total = wsStats.sectorsLoadedTotal;
+        stats.open_world.sectors_unloaded_total = wsStats.sectorsUnloadedTotal;
+        stats.open_world.origin_rebases_total = wsStats.originRebasesTotal;
+        stats.open_world.meshes_queued = dsStats.meshesQueued;
+        stats.open_world.meshes_in_flight = dsStats.meshesInFlight;
+        stats.open_world.meshes_resident = dsStats.meshesResident;
+        stats.open_world.textures_queued = dsStats.texturesQueued;
+        stats.open_world.textures_in_flight = dsStats.texturesInFlight;
+        stats.open_world.textures_resident = dsStats.texturesResident;
+        stats.open_world.meshes_evicted_total = dsStats.meshesEvictedTotal;
+        stats.open_world.textures_evicted_total = dsStats.texturesEvictedTotal;
+        stats.open_world.tracked_vram_mb = static_cast<double>(dsStats.trackedTotalVramBytes) / (1024.0 * 1024.0);
+        stats.open_world.soft_vram_budget_mb = static_cast<double>(m_engine->m_dynamicScene->getStreamingBudget().softVramBudgetBytes) / (1024.0 * 1024.0);
     }
 
     for (const auto& tally : m_configTallies) {

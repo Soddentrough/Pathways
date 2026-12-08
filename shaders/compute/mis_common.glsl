@@ -228,7 +228,7 @@ float emitterHitMisWeightScaled(uint hitType, uint primId, uint instId, vec3 ori
     if (hitType != 0u || pdfCode == 0u) return 1.0;
     if ((ubo.flags & UBO_FLAG_DBG_NO_BSDF_EMIT) != 0u) return 0.0;
     if ((ubo.flags & UBO_FLAG_DIRECT_LIGHT) == 0u || numLights == 0u) return 1.0;
-    uint m = triangles[primId].padding0;
+    uint m = fetchInstanceTriangle(instances[instId], primId).padding0;
     if (m == TRI_LIGHT_NONE) return 1.0;
     if (m == TRI_LIGHT_NEE_ONLY) return 0.0;
     uint li;

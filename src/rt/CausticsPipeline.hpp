@@ -18,7 +18,7 @@ namespace pathways {
 class CausticsPipeline {
 public:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
 
     using ImmediateSubmitFn = std::function<void(const std::function<void(VkCommandBuffer)>&)>;
 
@@ -53,6 +53,7 @@ public:
         Image* motionVectorImage,
         Image* prevNormalDepthImage = nullptr
     );
+    void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo);
 
     void resetHistory() noexcept { m_hasHistory = false; }
 
@@ -116,11 +117,13 @@ private:
 
     // Layouts and Pools
     VkDescriptorSetLayout m_traceDescLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_bindlessTexSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_splatDescLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_filterDescLayout = VK_NULL_HANDLE;
     VkDescriptorPool m_descPool = VK_NULL_HANDLE;
 
     std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> m_traceDescSets = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDescriptorSet m_bindlessTexSet = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> m_splatDescSets = { VK_NULL_HANDLE, VK_NULL_HANDLE };
     std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> m_filterDescSets = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 

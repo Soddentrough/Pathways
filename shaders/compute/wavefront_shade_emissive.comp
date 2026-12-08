@@ -244,8 +244,8 @@ void main() {
             uint triIdx = hit.hitData.z;
             uint instIdx = hit.hitData.y;
             vec2 hitBary = unpackUnorm2x16(hit.hitData.w);
-            Triangle hitTri = triangles[triIdx];
             InstanceGPU hitInst = instances[instIdx];
+            Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
             uint matId = hitTri.materialId + hitInst.materialOffset;
             vec3 hitNormal = transformNormalByMat3(mat3(hitInst.transform), getTriangleNormal(hitTri, hitBary));
             vec2 hitUv = getTriangleUV(hitTri, hitBary);
@@ -261,7 +261,7 @@ void main() {
             uint emissiveTex = smGetEmissiveTex(sm);
             uint matType = smGetTypeFlags(sm);
 
-            if ((matType & MATERIAL_FLAG_HOLO_VIDEO) != 0u && emissiveTex > 0u && emissiveTex <= 512u) {
+            if ((matType & MATERIAL_FLAG_HOLO_VIDEO) != 0u && emissiveTex > 0u && emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 // High-End Cyberpunk Volumetric Hologram Shading:
                 vec3 vidSample = SAMPLE_SCENE_TEXTURE(emissiveTex, hitUv).rgb;
                 uint holoFrame = ((ubo.flags & (1u << 13)) != 0u) ? (ubo.frameIndex & 0xFFFFFu) : 0u;
@@ -300,7 +300,7 @@ void main() {
                 float glitchPulse = smoothstep(0.986, 0.990, sin(time * 19.0 + hitPoint.y * 23.0)) * 0.08;
 
                 emissive = tonemappedVid * (1.0 + glitchPulse) + holoPedestal + rimGlow;
-            } else if (emissiveTex > 0u && emissiveTex <= 512u && (matType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
+            } else if (emissiveTex > 0u && emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES && (matType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
                 // Flat 2D plane with emission (lower level billboards)
                 emissive *= SAMPLE_SCENE_TEXTURE(emissiveTex, hitUv).rgb;
             } else if ((matType & MATERIAL_FLAG_PROCEDURAL_HOLO) != 0u) {

@@ -90,6 +90,9 @@ struct MaterialGPU {
 };
 static_assert(sizeof(MaterialGPU) == 208, "MaterialGPU must be exactly 208 bytes (std430 aligned)");
 
+// Matches 12-bit texture ID range [1..4095] in ShadeMaterialGPU::tex_flags (0 = none)
+inline constexpr uint32_t MAX_SCENE_TEXTURES_LIMIT = 4095u;
+
 // Compact 64-byte cache-line aligned shading material (2 materials per 128B RDNA 4 cache line)
 struct alignas(16) ShadeMaterialGPU {
     glm::vec4 albedo = glm::vec4(1.0f);        // 16 bytes: baseColorFactor (linear RGBA)
@@ -110,12 +113,12 @@ inline ShadeMaterialGPU createShadeMaterial(const MaterialGPU& mat) {
     sm.emissive_spec = glm::vec4(glm::vec3(mat.emissive), mat.specularFactor);
     sm.pbrParams = glm::vec4(mat.roughness, mat.metallic, mat.ior, mat.diffuseTransmission);
 
-    uint32_t alb = (mat.albedoTex <= 512u) ? (mat.albedoTex & 0x0FFFu) : 0u;
-    uint32_t nrm = (mat.normalTex <= 512u) ? (mat.normalTex & 0x0FFFu) : 0u;
-    uint32_t mr  = (mat.mrTex <= 512u) ? (mat.mrTex & 0x0FFFu) : 0u;
-    uint32_t em  = (mat.emissiveTex <= 512u) ? (mat.emissiveTex & 0x0FFFu) : 0u;
-    uint32_t dt  = (mat.diffuseTransmissionTex <= 512u) ? (mat.diffuseTransmissionTex & 0x0FFFu) : 0u;
-    uint32_t sp  = (mat.specularTex <= 512u) ? (mat.specularTex & 0x0FFFu) : 0u;
+    uint32_t alb = (mat.albedoTex <= MAX_SCENE_TEXTURES_LIMIT) ? (mat.albedoTex & 0x0FFFu) : 0u;
+    uint32_t nrm = (mat.normalTex <= MAX_SCENE_TEXTURES_LIMIT) ? (mat.normalTex & 0x0FFFu) : 0u;
+    uint32_t mr  = (mat.mrTex <= MAX_SCENE_TEXTURES_LIMIT) ? (mat.mrTex & 0x0FFFu) : 0u;
+    uint32_t em  = (mat.emissiveTex <= MAX_SCENE_TEXTURES_LIMIT) ? (mat.emissiveTex & 0x0FFFu) : 0u;
+    uint32_t dt  = (mat.diffuseTransmissionTex <= MAX_SCENE_TEXTURES_LIMIT) ? (mat.diffuseTransmissionTex & 0x0FFFu) : 0u;
+    uint32_t sp  = (mat.specularTex <= MAX_SCENE_TEXTURES_LIMIT) ? (mat.specularTex & 0x0FFFu) : 0u;
     uint32_t alphaMode = mat.alphaMode & 0x3u;
     uint32_t isThin = (mat.thickness <= 0.001f) ? 1u : 0u;
     uint32_t isTransmissive = (mat.transmission > 0.05f) ? 1u : 0u;

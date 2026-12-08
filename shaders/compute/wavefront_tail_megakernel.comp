@@ -54,6 +54,9 @@ layout(std430, binding = 5) readonly buffer LightsBuffer {
 };
 
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_PROXY_TLAS 1
+#define IS_TAIL_MEGAKERNEL 1
+layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 
 layout(binding = 7) uniform sampler2D environmentMap;
 DECLARE_SCENE_TEXTURES_BINDING(8)
@@ -361,11 +364,19 @@ void main() {
 
         // Trace scene intersection with single-site hardware rayQueryEXT
 #if !ENABLE_ALPHA_MASK
-        rayQueryInitializeEXT(g_rq, topLevelAS, gl_RayFlagsOpaqueEXT, RAY_MASK_ALL, rayOrigin, EPSILON, rayDir, closestT);
+        if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+            rayQueryInitializeEXT(g_rq, proxyTopLevelAS, gl_RayFlagsOpaqueEXT, RAY_MASK_ALL, rayOrigin, EPSILON, rayDir, closestT);
+        } else {
+            rayQueryInitializeEXT(g_rq, topLevelAS, gl_RayFlagsOpaqueEXT, RAY_MASK_ALL, rayOrigin, EPSILON, rayDir, closestT);
+        }
         rayQueryProceedEXT(g_rq);
 #else
         uint sceneRqFlags = hasAlphaMask ? gl_RayFlagsNoneEXT : gl_RayFlagsOpaqueEXT;
-        rayQueryInitializeEXT(g_rq, topLevelAS, sceneRqFlags, RAY_MASK_ALL, rayOrigin, EPSILON, rayDir, closestT);
+        if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+            rayQueryInitializeEXT(g_rq, proxyTopLevelAS, sceneRqFlags, RAY_MASK_ALL, rayOrigin, EPSILON, rayDir, closestT);
+        } else {
+            rayQueryInitializeEXT(g_rq, topLevelAS, sceneRqFlags, RAY_MASK_ALL, rayOrigin, EPSILON, rayDir, closestT);
+        }
         while (rayQueryProceedEXT(g_rq)) {
             if (rayQueryGetIntersectionTypeEXT(g_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                 if (hasAlphaMask) {
@@ -374,16 +385,17 @@ void main() {
                     uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(g_rq, false);
                     InstanceGPU cInst = instances[cInstIdx];
                     uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
-                    ShadeMaterial smMask = shadeMaterials[triangles[cTriIdx].materialId + cInst.materialOffset];
+                    Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
+                    ShadeMaterial smMask = shadeMaterials[cTri.materialId + cInst.materialOffset];
                     if (smGetAlphaMode(smMask) == 1u) {
                         vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(g_rq, false);
                         float cw = 1.0 - cBary.x - cBary.y;
-                        vec2 cUv = cw * vec2(triangles[cTriIdx].uv0x, triangles[cTriIdx].uv0y)
-                                 + cBary.x * vec2(triangles[cTriIdx].uv1x, triangles[cTriIdx].uv1y)
-                                 + cBary.y * vec2(triangles[cTriIdx].uv2x, triangles[cTriIdx].uv2y);
+                        vec2 cUv = cw * vec2(cTri.uv0x, cTri.uv0y)
+                                 + cBary.x * vec2(cTri.uv1x, cTri.uv1y)
+                                 + cBary.y * vec2(cTri.uv2x, cTri.uv2y);
                         float cAlpha = smMask.albedo.a;
                         uint albTexMask = smGetAlbedoTex(smMask);
-                        if (albTexMask > 0u && albTexMask <= 512u) {
+                        if (albTexMask > 0u && albTexMask <= PATHWAYS_MAX_SCENE_TEXTURES) {
                             cAlpha *= SAMPLE_SCENE_TEXTURE(albTexMask, cUv).a;
                         }
                         if (cAlpha < smGetAlphaCutoff(smMask)) {
@@ -433,8 +445,8 @@ void main() {
         }
 
         // Surface Hit Evaluation (64B ShadeMaterial fast path; secondary bounces skip normal/clearcoat/sheen/aniso)
-        Triangle tri = triangles[closestTri];
         InstanceGPU hitInst = instances[closestInst];
+        Triangle tri = fetchInstanceTriangle(hitInst, uint(closestTri));
         vec3 hitNormal = transformNormalByMat3(mat3(hitInst.transform), getTriangleNormal(tri, closestBary));
         vec2 hitUv = getTriangleUV(tri, closestBary);
         uint matId = tri.materialId + hitInst.materialOffset;
@@ -452,7 +464,7 @@ void main() {
         uint specularTex = smGetSpecularTex(sm);
 
         vec4 baseColor = sm.albedo;
-        if (albedoTex > 0u && albedoTex <= 512u) {
+        if (albedoTex > 0u && albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             baseColor *= SAMPLE_SCENE_TEXTURE(albedoTex, hitUv);
         }
 
@@ -468,7 +480,7 @@ void main() {
 
         // Emissive with consistent MIS + caustic DS+L suppression
         vec3 emissive = sm.emissive_spec.rgb;
-        if (emissiveTex > 0u && emissiveTex <= 512u) {
+        if (emissiveTex > 0u && emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             emissive *= SAMPLE_SCENE_TEXTURE(emissiveTex, hitUv).rgb;
         }
         float emitLightScale = (bounce >= 2u)
@@ -496,7 +508,7 @@ void main() {
 
         float roughness = sm.pbrParams.x;
         float metallic = sm.pbrParams.y;
-        if (mrTex > 0u && mrTex <= 512u) {
+        if (mrTex > 0u && mrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             vec4 mrSample = SAMPLE_SCENE_TEXTURE(mrTex, hitUv);
             roughness *= mrSample.g;
             metallic *= mrSample.b;
@@ -600,7 +612,7 @@ void main() {
                 float iorVal = sm.pbrParams.z > 0.0 ? sm.pbrParams.z : 1.5;
                 float f0Dielectric = pow((iorVal - 1.0) / (iorVal + 1.0), 2.0);
                 float specFactor = sm.emissive_spec.w;
-                if (specularTex > 0u && specularTex <= 512u) {
+                if (specularTex > 0u && specularTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                     specFactor *= SAMPLE_SCENE_TEXTURE(specularTex, hitUv).a;
                 }
                 vec3 dielectricF0 = vec3(clamp(f0Dielectric * specFactor, 0.0, 1.0));
@@ -628,7 +640,7 @@ void main() {
             float iorVal = sm.pbrParams.z > 0.0 ? sm.pbrParams.z : 1.5;
             float f0Dielectric = pow((iorVal - 1.0) / (iorVal + 1.0), 2.0);
             float specFactor = sm.emissive_spec.w;
-            if (specularTex > 0u && specularTex <= 512u) {
+            if (specularTex > 0u && specularTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 specFactor *= SAMPLE_SCENE_TEXTURE(specularTex, hitUv).a;
             }
             vec3 dielectricF0 = vec3(clamp(f0Dielectric * specFactor, 0.0, 1.0));
@@ -636,7 +648,7 @@ void main() {
             bsdfParam = max(alphaRoughness, STD_BSDF_MIN_ALPHA);
         } else {
             float diffTrans = clamp(sm.pbrParams.w, 0.0, 1.0);
-            if (diffTransTex > 0u && diffTransTex <= 512u) {
+            if (diffTransTex > 0u && diffTransTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 diffTrans *= SAMPLE_SCENE_TEXTURE(diffTransTex, hitUv).r;
             }
             diffTrans = clamp(diffTrans, 0.0, 1.0);

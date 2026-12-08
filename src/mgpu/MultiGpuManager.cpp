@@ -287,6 +287,15 @@ static void createSecondaryAccelerationStructures(GpuDeviceNode& secNode, const 
         }
     }
 
+    if (secNode.triangleBuffer) {
+        const VkDeviceAddress secTriAddr = secNode.triangleBuffer->getDeviceAddress(secDevice);
+        for (auto& inst : instanceUpload) {
+            if (inst.triangleBufferAddress == 0) {
+                inst.triangleBufferAddress = secTriAddr;
+            }
+        }
+    }
+
     VkDeviceSize instanceBufferSize = sizeof(InstanceGPU) * instanceUpload.size();
     secNode.instanceBuffer = std::make_unique<Buffer>(
         secAlloc, instanceBufferSize,
@@ -2466,13 +2475,19 @@ void MultiGpuManager::updateSecondaryWavefrontDescriptors(GpuDeviceNode* secNode
     VkAccelerationStructureKHR tlasHandle = secNode->tlas ? secNode->tlas->getHandle() : VK_NULL_HANDLE;
     VkDescriptorImageInfo envInfo = secNode->environmentMap ? secNode->environmentMap->getDescriptorInfo() : secNode->dummyWhite->getDescriptorInfo();
 
-    std::vector<VkDescriptorImageInfo> texInfos(MAX_SCENE_TEXTURES);
-    for (size_t i = 0; i < MAX_SCENE_TEXTURES; ++i) {
-        if (i < secNode->sceneTextures.size() && secNode->sceneTextures[i]) {
-            texInfos[i] = secNode->sceneTextures[i]->getDescriptorInfo();
-        } else {
-            texInfos[i] = secNode->dummyWhite->getDescriptorInfo();
+    const size_t activeTexCount = std::min<size_t>(secNode->sceneTextures.size(), MAX_SCENE_TEXTURES);
+    std::vector<VkDescriptorImageInfo> texInfos;
+    if (activeTexCount > 0) {
+        texInfos.resize(activeTexCount);
+        for (size_t i = 0; i < activeTexCount; ++i) {
+            if (secNode->sceneTextures[i]) {
+                texInfos[i] = secNode->sceneTextures[i]->getDescriptorInfo();
+            } else if (secNode->dummyWhite) {
+                texInfos[i] = secNode->dummyWhite->getDescriptorInfo();
+            }
         }
+    } else if (secNode->dummyWhite) {
+        texInfos.push_back(secNode->dummyWhite->getDescriptorInfo());
     }
 
     VkImageView activeCausticView = (secNode->causticsPipeline && secNode->causticsPipeline->getFilteredCausticImage())

@@ -75,8 +75,8 @@ struct GpuDeviceNode {
     std::vector<std::unique_ptr<AccelerationStructure>> blases;
     std::unique_ptr<AccelerationStructure> tlas;
 
-    // Secondary Textures & Environment Map (Bindings 7 & 8)
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    // Secondary Textures & Environment Map (Set 0 binding 7 & Set 1 bindless binding 0)
+    static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
     std::unique_ptr<Texture> dummyWhite;
     std::unique_ptr<Texture> dummyNormal;
     std::unique_ptr<Texture> environmentMap;
@@ -172,7 +172,7 @@ struct GpuDeviceNode {
 
 class MultiGpuManager {
 public:
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
     MultiGpuManager(const Config& config, VulkanContext* primaryContext, const SceneData& scene);
     ~MultiGpuManager();
 

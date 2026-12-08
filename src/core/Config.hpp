@@ -307,6 +307,20 @@ struct Config {
     float instance_density = 1.0f; // Scale factor for point instancing (0.0 to 1.0, default: 1.0)
     float cull_distance = 0.0f;    // Max distance in meters from camera to cull instances (0 = disabled)
 
+    // Open-World Streaming Mode (Procedural or OpenUSD Payload sectors)
+    bool open_world = false;             // Enable interactive open-world streaming mode (--open-world)
+    std::string usd_world_path = "";     // Optional root OpenUSD stage with /World/Sector_<x>_<z> payloads (--usd-world <path>)
+    int32_t world_load_radius = 2;       // Sector load radius in sectors (2 -> 5x5 = 25 sectors around camera)
+    float world_sector_size = 160.0f;    // Sector width/depth in meters (default: 160.0 m)
+    uint32_t world_horizon_cascades = 6; // Cascaded horizon LOD rings beyond LOD 0 (default: 6 -> ~25+ km draw distance, 0 = disabled)
+    uint32_t world_vram_budget_mb = 0;   // Optional soft streaming VRAM budget in MB (0 = unlimited)
+    bool world_aerial_perspective = true; // Physical Rayleigh/Mie aerial perspective in open-world mode
+    bool world_stochastic_lod = true;     // Hardware 6-bit stochastic RT LOD cross-fade in open-world mode
+    float world_lod_error_px = 1.0f;      // Target screen-space geometric error threshold (px) for GPU DAG cut
+    uint32_t world_cluster_debug_mode = 0u; // 0 = Off, 1 = DAG LOD Levels, 2 = Cluster IDs
+    bool world_proxy_bvh = true;          // Dual-TLAS Detail/Proxy BVH split for bounce >= 1 & distant shadow rays
+    bool world_partitioned_cell_bvh = true; // Grounded per-tile spatial cell forest BLASes for close/midground rings
+
     static Config parse(int argc, char* argv[]);
     static void printUsage(const char* progName);
 

@@ -17,8 +17,13 @@
 
 namespace pathways {
 
-Texture::Texture(VkDevice device, VmaAllocator allocator, std::unique_ptr<Image> image, VkSampler sampler)
-    : m_device(device), m_allocator(allocator), m_image(std::move(image)), m_sampler(sampler) {
+Texture::Texture(VkDevice device, VmaAllocator allocator, std::unique_ptr<Image> image, VkSampler sampler,
+                 bool ownsSampler)
+    : m_device(device),
+      m_allocator(allocator),
+      m_image(std::move(image)),
+      m_sampler(sampler),
+      m_ownsSampler(ownsSampler) {
 }
 
 Texture::~Texture() {
@@ -30,10 +35,12 @@ Texture::Texture(Texture&& other) noexcept {
     m_allocator = other.m_allocator;
     m_image = std::move(other.m_image);
     m_sampler = other.m_sampler;
+    m_ownsSampler = other.m_ownsSampler;
 
     other.m_device = VK_NULL_HANDLE;
     other.m_allocator = VK_NULL_HANDLE;
     other.m_sampler = VK_NULL_HANDLE;
+    other.m_ownsSampler = true;
 }
 
 Texture& Texture::operator=(Texture&& other) noexcept {
@@ -43,19 +50,22 @@ Texture& Texture::operator=(Texture&& other) noexcept {
         m_allocator = other.m_allocator;
         m_image = std::move(other.m_image);
         m_sampler = other.m_sampler;
+        m_ownsSampler = other.m_ownsSampler;
 
         other.m_device = VK_NULL_HANDLE;
         other.m_allocator = VK_NULL_HANDLE;
         other.m_sampler = VK_NULL_HANDLE;
+        other.m_ownsSampler = true;
     }
     return *this;
 }
 
 void Texture::release() {
-    if (m_sampler != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE) {
+    if (m_ownsSampler && m_sampler != VK_NULL_HANDLE && m_device != VK_NULL_HANDLE) {
         vkDestroySampler(m_device, m_sampler, nullptr);
-        m_sampler = VK_NULL_HANDLE;
     }
+    m_sampler = VK_NULL_HANDLE;
+    m_ownsSampler = true;
     m_image.reset();
 }
 
@@ -1001,6 +1011,62 @@ std::unique_ptr<Texture> Texture::createSceneEnvironmentMap(
     }
 
     return envMap;
+}
+
+std::unique_ptr<Texture> Texture::createBatched(
+    VkDevice device, VmaAllocator allocator,
+    TransferManager& transfer, SamplerCache& samplers,
+    uint32_t width, uint32_t height, VkFormat format, const void* pixels, size_t dataSize,
+    bool isHdr, bool generateMips
+) {
+    if (!pixels || width == 0 || height == 0 || dataSize == 0) {
+        throw std::runtime_error("Texture::createBatched: invalid pixel parameters!");
+    }
+
+    const bool compressed = isBlockCompressedFormat(format);
+    const bool canBlitMips = transfer.supportsGraphicsBlit();
+    const uint32_t mipLevels = (generateMips && !compressed && canBlitMips && (width > 1 || height > 1))
+        ? (static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1u)
+        : 1u;
+
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (mipLevels > 1u && !compressed) {
+        usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+
+    auto image = std::make_unique<Image>(
+        device, allocator, width, height, format,
+        usage, VK_IMAGE_ASPECT_COLOR_BIT, std::vector<uint32_t>{}, mipLevels
+    );
+
+    transfer.uploadImage2D(*image, pixels, static_cast<VkDeviceSize>(dataSize), generateMips && !compressed && canBlitMips);
+
+    const SamplerCache::Entry samp = samplers.getOrCreate(SamplerCache::makeSceneDefault(mipLevels, isHdr));
+    return std::make_unique<Texture>(device, allocator, std::move(image), samp.sampler, false);
+}
+
+std::unique_ptr<Texture> Texture::createCompressedBatched(
+    VkDevice device, VmaAllocator allocator,
+    TransferManager& transfer, SamplerCache& samplers,
+    uint32_t width, uint32_t height, VkFormat compressedFormat,
+    const std::vector<MipUploadSlice>& mips
+) {
+    if (width == 0 || height == 0 || mips.empty()) {
+        throw std::runtime_error("Texture::createCompressedBatched: invalid compressed mip parameters!");
+    }
+
+    const uint32_t mipLevels = static_cast<uint32_t>(mips.size());
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+    auto image = std::make_unique<Image>(
+        device, allocator, width, height, compressedFormat,
+        usage, VK_IMAGE_ASPECT_COLOR_BIT, std::vector<uint32_t>{}, mipLevels
+    );
+
+    transfer.uploadImage2DMips(*image, mips);
+
+    const SamplerCache::Entry samp = samplers.getOrCreate(SamplerCache::makeSceneDefault(mipLevels, false));
+    return std::make_unique<Texture>(device, allocator, std::move(image), samp.sampler, false);
 }
 
 } // namespace pathways

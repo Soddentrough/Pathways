@@ -26,6 +26,16 @@ struct VkAccelerationStructureInstanceKHR {
     uint64_t accelerationStructureReference;
 };
 
+// 48-byte GPU DAG-cut metadata matching C++ ClusterLodCutMetadata
+struct ClusterLodMetaGPU {
+    vec4 selfBounds;   // xyz = local bounding sphere center, w = radius
+    vec4 parentBounds; // xyz = parent group local bounding sphere center, w = radius
+    float selfError;   // geometric error threshold in meters
+    float parentError; // parent group geometric error in meters (1e30 for root)
+    uint enabled;      // 0 = bypass DAG cut (always active), 1 = evaluate GPU DAG cut
+    uint level;        // DAG level
+};
+
 layout(std430, binding = 0) readonly buffer InputInstancesBuffer {
     ASInstanceInputGPU inInstances[];
 };
@@ -34,9 +44,23 @@ layout(std430, binding = 1) buffer OutputInstancesBuffer {
     VkAccelerationStructureInstanceKHR outInstances[];
 };
 
+layout(std430, binding = 2) readonly buffer LodMetaBuffer {
+    ClusterLodMetaGPU lodMeta[];
+};
+
 layout(push_constant) uniform PushConstants {
     uint instanceCount;
-    uint updateMode; // 0 = full init (transform + metadata + BLAS), 1 = refit transform only
+    uint updateMode;      // 0 = full init (transform + metadata + BLAS), 1 = refit transform only
+    uint enableGpuLodCut; // 0 = bypass, 1 = evaluate screen-space error DAG cut
+    float errorThresholdPx;
+    float camPosX;
+    float camPosY;
+    float camPosZ;
+    float projScale;
+    float camFwdX;
+    float camFwdY;
+    float camFwdZ;
+    float frustumCullCos;
 } pc;
 
 void main() {
@@ -52,13 +76,60 @@ void main() {
     outInstances[idx].transformRow1 = T[1];
     outInstances[idx].transformRow2 = T[2];
 
+    uint outMask = inInstances[idx].mask & 0xFFu;
+    uint64_t outBlas = (outMask != 0u) ? inInstances[idx].blasAddress : uint64_t(0);
+
+    if (pc.enableGpuLodCut != 0u && outMask != 0u && outBlas != uint64_t(0)) {
+        ClusterLodMetaGPU m = lodMeta[idx];
+        if (m.enabled == 1u) {
+            vec3 camPos = vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+            float s0 = dot(worldMat[0].xyz, worldMat[0].xyz);
+            float s1 = dot(worldMat[1].xyz, worldMat[1].xyz);
+            float s2 = dot(worldMat[2].xyz, worldMat[2].xyz);
+            float maxScale = sqrt(max(max(s0, s1), max(s2, 1e-12)));
+
+            vec3 selfWorldC = (worldMat * vec4(m.selfBounds.xyz, 1.0)).xyz;
+            float selfWorldR = m.selfBounds.w * maxScale;
+            float selfDist = max(length(camPos - selfWorldC) - selfWorldR, 1e-3);
+            float selfErrPx = ((m.selfError * maxScale) / selfDist) * pc.projScale;
+
+            bool selfFineEnough = (selfErrPx <= pc.errorThresholdPx);
+            bool parentTooCoarse = true;
+            if (m.parentError < 1e20) {
+                vec3 parentWorldC = (worldMat * vec4(m.parentBounds.xyz, 1.0)).xyz;
+                float parentWorldR = m.parentBounds.w * maxScale;
+                float parentDist = max(length(camPos - parentWorldC) - parentWorldR, 1e-3);
+                float parentErrPx = ((m.parentError * maxScale) / parentDist) * pc.projScale;
+                parentTooCoarse = (parentErrPx > pc.errorThresholdPx);
+            }
+
+            if (!(selfFineEnough && parentTooCoarse)) {
+                outMask = 0u;
+                outBlas = uint64_t(0);
+            }
+        } else if (m.enabled == 2u && pc.frustumCullCos > -1.0) {
+            vec3 worldC = worldMat[3].xyz;
+            float worldR = m.selfBounds.w;
+            vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+            float dist = length(toObj);
+            if (dist > m.selfError + worldR) {
+                vec3 camFwd = vec3(pc.camFwdX, pc.camFwdY, pc.camFwdZ);
+                float fwdProj = dot(toObj, camFwd);
+                if (fwdProj + worldR < dist * pc.frustumCullCos) {
+                    outMask = 0u;
+                    outBlas = uint64_t(0);
+                }
+            }
+        }
+    }
+
     uint customIndex = inInstances[idx].customIndex & 0x00FFFFFFu;
-    uint mask = (inInstances[idx].mask & 0xFFu) << 24u;
+    uint mask = (outMask & 0xFFu) << 24u;
     outInstances[idx].instanceCustomIndexAndMask = customIndex | mask;
 
     uint sbtOffset = inInstances[idx].hitGroupId & 0x00FFFFFFu;
     uint flags = (inInstances[idx].flags & 0xFFu) << 24u;
     outInstances[idx].instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | flags;
 
-    outInstances[idx].accelerationStructureReference = inInstances[idx].blasAddress;
+    outInstances[idx].accelerationStructureReference = outBlas;
 }

@@ -67,6 +67,8 @@ layout(std430, binding = 25) readonly buffer LightTreeBuffer {
 
 #include "mis_common.glsl"
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_PROXY_TLAS 1
+layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 
 layout(binding = 7) uniform sampler2D environmentMap;
 DECLARE_SCENE_TEXTURES_BINDING(8)
@@ -230,17 +232,17 @@ bool writeDielectricPsrSurfaceGuides(
     if (captureMlData != 0u && dMatId < numMaterials) {
         Material repMat = materials[dMatId];
         vec3 repAlbedo = repMat.albedo.rgb;
-        if (repMat.albedoTex > 0u && repMat.albedoTex <= 512u) {
+        if (repMat.albedoTex > 0u && repMat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             repAlbedo *= SAMPLE_SCENE_TEXTURE(repMat.albedoTex, dHitUv).rgb;
         }
         vec3 repEmissive = repMat.emissive.rgb;
-        if (repMat.emissiveTex > 0u && repMat.emissiveTex <= 512u) {
+        if (repMat.emissiveTex > 0u && repMat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             repEmissive *= SAMPLE_SCENE_TEXTURE(repMat.emissiveTex, dHitUv).rgb;
         }
         float repRough = repMat.roughness;
         float repMetallic = repMat.metallic;
         float repTransVal = repMat.transmission;
-        if (repMat.mrTex > 0u && repMat.mrTex <= 512u) {
+        if (repMat.mrTex > 0u && repMat.mrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             vec4 mrSample = SAMPLE_SCENE_TEXTURE(repMat.mrTex, dHitUv);
             repRough *= mrSample.g;
             repMetallic *= mrSample.b;
@@ -253,11 +255,11 @@ bool writeDielectricPsrSurfaceGuides(
         }
         repMetallic = clamp(repMetallic, 0.0, 1.0);
         float repCc = clamp(repMat.clearcoat, 0.0, 1.0);
-        if (repMat.clearcoatTex > 0u && repMat.clearcoatTex <= 512u) {
+        if (repMat.clearcoatTex > 0u && repMat.clearcoatTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             repCc *= SAMPLE_SCENE_TEXTURE(repMat.clearcoatTex, dHitUv).r;
         }
         float repCcRough = clamp(repMat.clearcoatRoughness, 0.0, 1.0);
-        if (repMat.clearcoatRoughnessTex > 0u && repMat.clearcoatRoughnessTex <= 512u) {
+        if (repMat.clearcoatRoughnessTex > 0u && repMat.clearcoatRoughnessTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
             repCcRough *= SAMPLE_SCENE_TEXTURE(repMat.clearcoatRoughnessTex, dHitUv).g;
         }
         float physicalRough = clamp(mix(repRough, repCcRough, repCc), 0.0, 1.0);
@@ -533,8 +535,8 @@ void main() {
             uint triIdx = hit.hitData.z;
             uint instIdx = hit.hitData.y;
             vec2 hitBary = unpackUnorm2x16(hit.hitData.w);
-            Triangle hitTri = triangles[triIdx];
             InstanceGPU hitInst = instances[instIdx];
+            Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
             uint matId = hitTri.materialId + hitInst.materialOffset;
             vec3 hitNormal = transformNormalByMat3(mat3(hitInst.transform), getTriangleNormal(hitTri, hitBary));
             vec2 hitUv = getTriangleUV(hitTri, hitBary);
@@ -558,7 +560,7 @@ void main() {
                 hitNormal = normalize(mix(hitNormal, waveN, clamp(mat.normalScale, 0.0, 1.0)));
             }
 #if !IS_SECONDARY_BOUNCE
-            else if (bounce == 0u && mat.normalTex > 0u && mat.normalTex <= 512u) {
+            else if (bounce == 0u && mat.normalTex > 0u && mat.normalTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 vec3 normalMap = SAMPLE_SCENE_TEXTURE(mat.normalTex, hitUv).rgb * 2.0 - 1.0;
                 normalMap.xy *= mat.normalScale;
                 normalMap = normalize(normalMap);
@@ -579,12 +581,12 @@ void main() {
             }
 #endif
             vec4 baseColor = mat.albedo;
-            if (mat.albedoTex > 0u && mat.albedoTex <= 512u) {
+            if (mat.albedoTex > 0u && mat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 baseColor *= SAMPLE_SCENE_TEXTURE(mat.albedoTex, hitUv);
             }
 
             vec3 emissive = mat.emissive.rgb;
-            if (mat.emissiveTex > 0u && mat.emissiveTex <= 512u) {
+            if (mat.emissiveTex > 0u && mat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 emissive *= SAMPLE_SCENE_TEXTURE(mat.emissiveTex, hitUv).rgb;
             }
             uint inPdfCode = unpackRayPdfCode(state);
@@ -917,9 +919,10 @@ void main() {
                                 }
 
                                 // Hit surface: examine material
-                                Triangle tri = triangles[closestTri];
+                                InstanceGPU hitInstD = instances[hitInstIdx];
+                                Triangle tri = fetchInstanceTriangle(hitInstD, uint(closestTri));
                                 vec3 localNormal = getTriangleNormal(tri, closestBary);
-                                vec3 dHitNormal = transformNormalByMat3(mat3(instances[hitInstIdx].transform), localNormal);
+                                vec3 dHitNormal = transformNormalByMat3(mat3(hitInstD.transform), localNormal);
                                 vec2 dHitUv = getTriangleUV(tri, closestBary);
                                 uint dMatId = tri.materialId + hitInstMatOffset;
 
@@ -977,12 +980,12 @@ void main() {
                                             vec3 rN = rFront ? dHitNormal : -dHitNormal;
                                             vec3 rAlb = rSm.albedo.rgb;
                                             uint rAlbTex = smGetAlbedoTex(rSm);
-                                            if (rAlbTex > 0u && rAlbTex <= 512u) {
+                                            if (rAlbTex > 0u && rAlbTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                                                 rAlb *= SAMPLE_SCENE_TEXTURE_LOD(rAlbTex, dHitUv, 4.0).rgb;
                                             }
                                             vec3 rEmit = rSm.emissive_spec.rgb;
                                             uint rEmTex = smGetEmissiveTex(rSm);
-                                            if (rEmTex > 0u && rEmTex <= 512u && (rType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
+                                            if (rEmTex > 0u && rEmTex <= PATHWAYS_MAX_SCENE_TEXTURES && (rType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
                                                 rEmit *= SAMPLE_SCENE_TEXTURE_LOD(rEmTex, dHitUv, 4.0).rgb;
                                             }
                                             bool rEmitVis = (tri.padding0 == TRI_LIGHT_NONE) || (rFront && tri.padding0 != TRI_LIGHT_NEE_ONLY);
@@ -1265,8 +1268,9 @@ void main() {
                                         break;
                                     }
 
-                                    Triangle gTri = triangles[gClosestTri];
-                                    vec3 gHitNorm = transformNormalByMat3(mat3(instances[gInstIdx].transform), getTriangleNormal(gTri, gClosestBary));
+                                    InstanceGPU gInst = instances[gInstIdx];
+                                    Triangle gTri = fetchInstanceTriangle(gInst, uint(gClosestTri));
+                                    vec3 gHitNorm = transformNormalByMat3(mat3(gInst.transform), getTriangleNormal(gTri, gClosestBary));
                                     vec2 gHitUv = getTriangleUV(gTri, gClosestBary);
                                     uint gMatId = gTri.materialId + gInstMatOff;
 

@@ -67,10 +67,33 @@ struct PciLinkInfo {
     std::string degradationReason = "";
 };
 
+struct ExternalVulkanHandles {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue graphicsQueue = VK_NULL_HANDLE;
+    uint32_t graphicsQueueFamily = UINT32_MAX;
+    VkQueue transferQueue = VK_NULL_HANDLE;
+    uint32_t transferQueueFamily = UINT32_MAX;
+    VkQueue asyncComputeQueue = VK_NULL_HANDLE;
+    uint32_t asyncComputeQueueFamily = UINT32_MAX;
+    VmaAllocator allocator = VK_NULL_HANDLE;
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    bool hasSubgroupSizeControl = true;
+    bool hasDgc = false;
+    bool hasDgcExecutionSet = false;
+    bool hasMemoryBudget = false;
+    bool hasDescriptorHeap = false;
+};
+
 class VulkanContext {
 public:
     VulkanContext(const Config& config, VkSurfaceKHR surface = VK_NULL_HANDLE, const std::string& contextRole = "Primary GPU");
+    VulkanContext(const ExternalVulkanHandles& external, const std::string& contextRole = "Host Embedded GPU");
     ~VulkanContext();
+
+    [[nodiscard]] bool ownsDevice() const noexcept { return m_ownsDevice; }
+    [[nodiscard]] bool ownsInstance() const noexcept { return m_ownsInstance; }
 
     const std::string& getContextRole() const { return m_contextRole; }
 
@@ -174,10 +197,28 @@ public:
     bool isPciLinkDegraded() const { return m_pciLinkInfo.isDegraded; }
     bool hasPositionFetch() const { return m_hasPositionFetch; }
     bool hasDescriptorHeap() const { return m_hasDescriptorHeap; }
+    bool hasUpdateAfterBind() const {
+        return m_vk12Features.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+               m_vk12Features.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
+               m_vk12Features.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE;
+    }
+    bool hasHostImageCopy() const { return m_vk14Features.hostImageCopy == VK_TRUE; }
+    bool hasDenseGeometryFormat() const { return m_hasDenseGeometryFormat; }
     bool hasUnifiedImageLayouts() const { return m_hasUnifiedImageLayouts; }
     bool hasPipelineExecutableProperties() const { return m_hasPipelineExecutableProperties; }
     bool hasShaderMaximalReconvergence() const { return m_hasShaderMaximalReconvergence; }
     bool hasShaderSubgroupUniformControlFlow() const { return m_hasShaderSubgroupUniformControlFlow; }
+#ifdef VK_EXT_descriptor_heap
+    const VkPhysicalDeviceDescriptorHeapPropertiesEXT& getDescriptorHeapProperties() const {
+        return m_descriptorHeapProperties;
+    }
+    PFN_vkGetPhysicalDeviceDescriptorSizeEXT pfnGetPhysicalDeviceDescriptorSizeEXT = nullptr;
+    PFN_vkWriteResourceDescriptorsEXT pfnWriteResourceDescriptorsEXT = nullptr;
+    PFN_vkWriteSamplerDescriptorsEXT pfnWriteSamplerDescriptorsEXT = nullptr;
+    PFN_vkCmdBindResourceHeapEXT pfnCmdBindResourceHeapEXT = nullptr;
+    PFN_vkCmdBindSamplerHeapEXT pfnCmdBindSamplerHeapEXT = nullptr;
+    PFN_vkCmdPushDataEXT pfnCmdPushDataEXT = nullptr;
+#endif
 #ifdef _WIN32
     bool hasExternalMemoryWin32() const { return m_hasExternalMemoryWin32; }
     bool hasExternalSemaphoreWin32() const { return m_hasExternalSemaphoreWin32; }
@@ -256,6 +297,10 @@ private:
 #endif
     bool m_hasPositionFetch = false;
     bool m_hasDescriptorHeap = false;
+    bool m_hasDenseGeometryFormat = false;
+#ifdef VK_EXT_descriptor_heap
+    VkPhysicalDeviceDescriptorHeapPropertiesEXT m_descriptorHeapProperties{};
+#endif
     bool m_hasUnifiedImageLayouts = false;
     bool m_hasComputeShaderDerivatives = false;
     bool m_hasComputeDerivativeQuads = false;
@@ -270,6 +315,10 @@ private:
     PciLinkInfo m_pciLinkInfo;
     std::string m_contextRole = "Primary GPU";
     bool m_validationLayersEnabled = false;
+    bool m_ownsInstance = true;
+    bool m_ownsDevice = true;
+    bool m_ownsAllocator = true;
+    bool m_ownsPipelineCache = true;
 
     static std::atomic<uint32_t> s_validationErrors;
     static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(

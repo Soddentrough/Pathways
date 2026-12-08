@@ -4,6 +4,8 @@
 #include "scene/LightMapping.hpp"
 #include "scene/EmissiveGeometryLights.hpp"
 #include "scene/LightTree.hpp"
+#include "vulkan/TransferManager.hpp"
+#include "vulkan/SamplerCache.hpp"
 
 #include <algorithm>
 #include <system_error>
@@ -17,8 +19,14 @@
 
 namespace pathways {
 
-SceneManager::SceneManager(VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool commandPool)
-    : m_device(device), m_allocator(allocator), m_queue(queue), m_commandPool(commandPool) {
+SceneManager::SceneManager(VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool commandPool,
+                           TransferManager* transferManager, SamplerCache* samplerCache)
+    : m_device(device),
+      m_allocator(allocator),
+      m_queue(queue),
+      m_commandPool(commandPool),
+      m_transferManager(transferManager),
+      m_samplerCache(samplerCache) {
 }
 
 SceneManager::~SceneManager() = default;
@@ -421,15 +429,15 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         0
     );
-    if (geomPipeline) {
+    const glm::vec4 dummyVerts[3] = {
+        glm::vec4(0.0f, 0.0f, 0.0f, 1.0f),
+        glm::vec4(0.0f, 0.0f, 0.0f, 1.0f),
+        glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)
+    };
+    if (!m_transferManager && geomPipeline) {
         if (!positions.empty()) {
             geomPipeline->uploadToDeviceBuffer(*m_positionBuffer, positions.data(), sizeof(glm::vec4) * positions.size());
         } else {
-            glm::vec4 dummyVerts[3] = {
-                glm::vec4(0.0f, 0.0f, 0.0f, 1.0f),
-                glm::vec4(0.0f, 0.0f, 0.0f, 1.0f),
-                glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)
-            };
             geomPipeline->uploadToDeviceBuffer(*m_positionBuffer, dummyVerts, sizeof(dummyVerts));
         }
     }
@@ -441,7 +449,7 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         0
     );
-    if (!shadeTriangles.empty() && geomPipeline) {
+    if (!m_transferManager && !shadeTriangles.empty() && geomPipeline) {
         geomPipeline->uploadToDeviceBuffer(*m_triangleBuffer, shadeTriangles.data(), sizeof(TriangleShadeGPU) * shadeTriangles.size());
     }
 
@@ -502,6 +510,16 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
     );
 
     std::vector<StagedBufferUpload> stagedUploads;
+    if (m_transferManager) {
+        if (!positions.empty()) {
+            stagedUploads.push_back({ m_positionBuffer.get(), positions.data(), sizeof(glm::vec4) * positions.size() });
+        } else {
+            stagedUploads.push_back({ m_positionBuffer.get(), dummyVerts, sizeof(dummyVerts) });
+        }
+        if (!shadeTriangles.empty()) {
+            stagedUploads.push_back({ m_triangleBuffer.get(), shadeTriangles.data(), sizeof(TriangleShadeGPU) * shadeTriangles.size() });
+        }
+    }
     if (!m_sceneData.materials.empty()) {
         stagedUploads.push_back({ m_materialBuffer.get(), m_sceneData.materials.data(), sizeof(MaterialGPU) * m_sceneData.materials.size() });
     }
@@ -527,6 +545,29 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
 }
 
 void SceneManager::uploadBuffersStaged(const std::vector<StagedBufferUpload>& uploads) {
+    if (m_transferManager) {
+        bool anyRecorded = false;
+        for (const auto& u : uploads) {
+            if (!u.dst || !u.data || u.size == 0 || u.size > u.dst->getSize()) {
+                continue;
+            }
+            if (!anyRecorded) {
+                m_transferManager->beginBatch();
+                anyRecorded = true;
+            }
+            m_transferManager->uploadBuffer(
+                *u.dst, u.data, u.size, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+            );
+        }
+        if (anyRecorded) {
+            const uint64_t ticket = m_transferManager->submitBatch();
+            m_transferManager->wait(ticket);
+        }
+        return;
+    }
+
     if (m_device == VK_NULL_HANDLE || m_allocator == VK_NULL_HANDLE ||
         m_queue == VK_NULL_HANDLE || m_commandPool == VK_NULL_HANDLE) {
         return;
@@ -704,6 +745,30 @@ void SceneManager::uploadEnvImportanceBuffer() {
     const std::vector<uint8_t> bytes = packEnvImportanceBufferBytes(m_envImportanceTable);
     const VkDeviceSize bufSize = static_cast<VkDeviceSize>(bytes.size());
 
+    if (m_transferManager) {
+        m_envImportanceBuffer = std::make_unique<Buffer>(
+            m_allocator, bufSize,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            0
+        );
+        m_transferManager->beginBatch();
+        m_transferManager->uploadBuffer(
+            *m_envImportanceBuffer, bytes.data(), bufSize, 0,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+        );
+        const uint64_t ticket = m_transferManager->submitBatch();
+        m_transferManager->wait(ticket);
+        Logger::info("Env Importance Table: {}x{}, totalFlux={:.3f}, envSelectProb={:.3f}, intensity={:.3f}",
+                     m_envImportanceTable.header.width,
+                     m_envImportanceTable.header.height,
+                     m_envImportanceTable.header.envTotalFlux,
+                     m_envImportanceTable.header.envSelectProb,
+                     m_activeEnvIntensity);
+        return;
+    }
+
     if (m_device != VK_NULL_HANDLE && m_queue != VK_NULL_HANDLE) {
         vkQueueWaitIdle(m_queue);
     }
@@ -789,28 +854,60 @@ void SceneManager::loadTextures(const std::string& hdriPath, const std::string& 
     uploadEnvImportanceBuffer();
 
     m_sceneTextures.clear();
-    for (const auto& texData : m_sceneData.textures) {
-        if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
-            bool genMips = (texData.width >= 64 && texData.height >= 64);
-            auto tex = Texture::createFromPixels(
-                m_device, m_allocator, m_queue, m_commandPool,
-                texData.width, texData.height,
-                VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
-                texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
-            );
-            m_sceneTextures.push_back(std::move(tex));
-        } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
-            VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-            bool genMips = (texData.width >= 64 && texData.height >= 64);
-            auto tex = Texture::createFromPixels(
-                m_device, m_allocator, m_queue, m_commandPool,
-                texData.width, texData.height,
-                fmt, texData.pixels.data(),
-                texData.pixels.size(), false, genMips
-            );
-            m_sceneTextures.push_back(std::move(tex));
-        } else {
-            m_sceneTextures.push_back(Texture::createDummyWhite(m_device, m_allocator, m_queue, m_commandPool));
+    if (m_transferManager && m_samplerCache && !m_sceneData.textures.empty()) {
+        m_transferManager->beginBatch();
+        static constexpr uint8_t kFallbackWhite[4] = { 255, 255, 255, 255 };
+        for (const auto& texData : m_sceneData.textures) {
+            if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+                const bool genMips = (texData.width >= 64 && texData.height >= 64);
+                m_sceneTextures.push_back(Texture::createBatched(
+                    m_device, m_allocator, *m_transferManager, *m_samplerCache,
+                    texData.width, texData.height,
+                    VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
+                    texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
+                ));
+            } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+                const VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                const bool genMips = (texData.width >= 64 && texData.height >= 64);
+                m_sceneTextures.push_back(Texture::createBatched(
+                    m_device, m_allocator, *m_transferManager, *m_samplerCache,
+                    texData.width, texData.height,
+                    fmt, texData.pixels.data(),
+                    texData.pixels.size(), false, genMips
+                ));
+            } else {
+                m_sceneTextures.push_back(Texture::createBatched(
+                    m_device, m_allocator, *m_transferManager, *m_samplerCache,
+                    1, 1, VK_FORMAT_R8G8B8A8_UNORM, kFallbackWhite, sizeof(kFallbackWhite), false, false
+                ));
+            }
+        }
+        const uint64_t texTicket = m_transferManager->submitBatch();
+        m_transferManager->wait(texTicket);
+    } else {
+        for (const auto& texData : m_sceneData.textures) {
+            if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+                bool genMips = (texData.width >= 64 && texData.height >= 64);
+                auto tex = Texture::createFromPixels(
+                    m_device, m_allocator, m_queue, m_commandPool,
+                    texData.width, texData.height,
+                    VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
+                    texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
+                );
+                m_sceneTextures.push_back(std::move(tex));
+            } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+                VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                bool genMips = (texData.width >= 64 && texData.height >= 64);
+                auto tex = Texture::createFromPixels(
+                    m_device, m_allocator, m_queue, m_commandPool,
+                    texData.width, texData.height,
+                    fmt, texData.pixels.data(),
+                    texData.pixels.size(), false, genMips
+                );
+                m_sceneTextures.push_back(std::move(tex));
+            } else {
+                m_sceneTextures.push_back(Texture::createDummyWhite(m_device, m_allocator, m_queue, m_commandPool));
+            }
         }
     }
     Logger::info("Scene textures loaded: {} texture(s).", m_sceneTextures.size());

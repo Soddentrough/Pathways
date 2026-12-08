@@ -9,12 +9,15 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 #include "nrc_common.glsl"
 #include "wavefront_shared.glsl"
 
 #define DECLARE_SCENE_TEXTURES_BINDING(bind_idx) \
-    layout(binding = bind_idx) uniform sampler2D sceneTextures[512]; \
+    layout(set = 1, binding = 0) uniform sampler2D sceneTextures[]; \
     vec4 sampleSceneTexture(uint texId, vec2 uv) { \
         uint idx = texId - 1u; \
         return textureLod(sceneTextures[nonuniformEXT(idx)], uv, 0.0); \
@@ -161,6 +164,61 @@ void commitNestedDielectricStack(inout uvec2 stack, uint hitMatId, float hitIor,
 #define RAY_MASK_NON_OPAQUE 0x02
 #define RAY_MASK_ALL 0xFF
 
+#define UBO_FLAG_AERIAL_PERSPECTIVE       (1u << 15u)
+#define UBO_FLAG_STOCHASTIC_LOD           (1u << 16u)
+#define UBO_FLAG_DEBUG_CLUSTER_LOD_LEVELS (1u << 17u)
+#define UBO_FLAG_DEBUG_CLUSTER_IDS        (1u << 18u)
+#define UBO_FLAG_PROXY_BVH                (1u << 19u)
+
+void applyClusterDebugOverride(uint uboFlags, uint instFlags, uint instIdx, inout vec3 baseRgb, inout float metallic) {
+    if ((uboFlags & (UBO_FLAG_DEBUG_CLUSTER_LOD_LEVELS | UBO_FLAG_DEBUG_CLUSTER_IDS)) == 0u) {
+        return;
+    }
+    vec3 dbgColor = vec3(0.45);
+    uint dagLevelPlus1 = (instFlags >> 8u) & 0xFFu;
+    if ((uboFlags & UBO_FLAG_DEBUG_CLUSTER_IDS) != 0u) {
+        uint dagNodeId = (instFlags >> 16u) & 0xFFFFu;
+        uint h = (instIdx * 747796405u) ^ (dagNodeId * 2891336453u) ^ 0x9e3779b9u;
+        h ^= h >> 16u;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13u;
+        vec3 raw = vec3(
+            float((h >> 0u) & 255u),
+            float((h >> 8u) & 255u),
+            float((h >> 16u) & 255u)
+        ) / 255.0;
+        dbgColor = 0.22 + 0.78 * raw;
+    } else {
+        if (dagLevelPlus1 == 0u) {
+            dbgColor = vec3(0.42, 0.44, 0.48); // Non-DAG / horizon proxy
+        } else if (dagLevelPlus1 == 1u) {
+            dbgColor = vec3(0.10, 0.88, 0.25); // Level 0 (Finest leaf)
+        } else if (dagLevelPlus1 == 2u) {
+            dbgColor = vec3(0.08, 0.78, 0.92); // Level 1
+        } else if (dagLevelPlus1 == 3u) {
+            dbgColor = vec3(0.95, 0.85, 0.12); // Level 2
+        } else if (dagLevelPlus1 == 4u) {
+            dbgColor = vec3(0.98, 0.45, 0.08); // Level 3
+        } else {
+            dbgColor = vec3(0.90, 0.16, 0.82); // Level 4+ (Root)
+        }
+    }
+    baseRgb = dbgColor;
+    metallic = 0.0;
+}
+
+// Picks one of 6 mutually-exclusive ray visibility bits (TLAS bits 2..7) per ray
+// while keeping steady opaque/non-opaque filter bits (0..1) intact.
+uint computeStochasticLodRayMask(uint baseMask, uint uboFlags, uint hashVal) {
+    if ((uboFlags & UBO_FLAG_STOCHASTIC_LOD) == 0u) {
+        return baseMask;
+    }
+    uint h = hashVal * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    uint bucket = (h ^ (h >> 22u)) % 6u;
+    return (baseMask & 0x03u) | (1u << (2u + bucket));
+}
+
 // 32-bit Octahedral normal/direction encoding (Cigolle et al.)
 vec2 octSign(vec2 v) {
     return mix(vec2(-1.0), vec2(1.0), greaterThanEqual(v, vec2(0.0)));
@@ -241,6 +299,10 @@ struct Triangle {
     uint reserved0;
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TriangleBufferRef {
+    Triangle tris[];
+};
+
 vec3 getTriangleNormal(in Triangle tri, in vec2 bary) {
     float u = bary.x;
     float v = bary.y;
@@ -284,11 +346,18 @@ struct InstanceGPU {
     uint flags;
     mat4 transform;
     mat4 invTransform;
+    uint64_t triangleBufferAddress;
+    uint meshId;
+    uint pad0;
 };
 
 layout(std430, binding = 30) readonly buffer InstancesBuffer {
     InstanceGPU instances[];
 };
+
+Triangle fetchInstanceTriangle(in InstanceGPU inst, uint triIdx) {
+    return TriangleBufferRef(inst.triangleBufferAddress).tris[triIdx];
+}
 
 layout(std430, binding = 34) readonly buffer MaterialArchetypesBuffer {
     uint materialArchetypes[];

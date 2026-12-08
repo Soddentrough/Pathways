@@ -1,4 +1,5 @@
 #include "scene/SceneGeometryPipeline.hpp"
+#include "vulkan/TransferManager.hpp"
 #include "core/Logger.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -12,11 +13,13 @@ SceneGeometryPipeline::SceneGeometryPipeline(
     VkDevice device,
     VkQueue queue,
     VmaAllocator allocator,
-    VkCommandPool commandPool
+    VkCommandPool commandPool,
+    TransferManager* transferManager
 ) : m_device(device),
     m_queue(queue),
     m_allocator(allocator),
-    m_commandPool(commandPool)
+    m_commandPool(commandPool),
+    m_transferManager(transferManager)
 {
 }
 
@@ -494,6 +497,14 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
 
 void SceneGeometryPipeline::uploadToDeviceBuffer(Buffer& dstBuffer, const void* srcData, VkDeviceSize dataSize) {
     if (dataSize == 0 || !srcData) return;
+
+    if (m_transferManager) {
+        m_transferManager->beginBatch();
+        m_transferManager->uploadBuffer(dstBuffer, srcData, dataSize);
+        const uint64_t ticket = m_transferManager->submitBatch();
+        m_transferManager->wait(ticket);
+        return;
+    }
 
     const VkDeviceSize maxChunkSize = 64 * 1024 * 1024; // 64 MB bounded staging buffer
     VkDeviceSize stagingSize = std::min(dataSize, maxChunkSize);

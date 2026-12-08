@@ -66,9 +66,12 @@ struct WavefrontDescriptorParams {
     Buffer* materialArchetypeBuffer = nullptr;
     Buffer* shadeMaterialBuffer = nullptr;
     VkAccelerationStructureKHR tlasHandle = VK_NULL_HANDLE;
+    VkAccelerationStructureKHR proxyTlasHandle = VK_NULL_HANDLE;
     Texture* environmentMap = nullptr;
     Texture* dummyWhite = nullptr;
     const std::vector<std::unique_ptr<Texture>>* sceneTextures = nullptr;
+    const std::vector<VkDescriptorImageInfo>* sceneTextureInfosOverride = nullptr;
+    int32_t singleFrameSlot = -1; // >= 0 updates only that frame slot (safe for per-frame streaming descriptor refreshes)
     Image* motionVectorImage = nullptr;
     Image* normalDepthImage = nullptr;
     Image* prevNormalDepthImage = nullptr;
@@ -118,7 +121,7 @@ struct MergeDescriptorParams {
 class EngineDescriptorManager {
 public:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
-    static constexpr uint32_t MAX_SCENE_TEXTURES = 512;
+    static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
 
     EngineDescriptorManager(VkDevice device, VmaAllocator allocator);
     ~EngineDescriptorManager();

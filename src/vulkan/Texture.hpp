@@ -4,6 +4,8 @@
 #include "vk_mem_alloc.h"
 #include "vulkan/Image.hpp"
 #include "vulkan/Buffer.hpp"
+#include "vulkan/SamplerCache.hpp"
+#include "vulkan/TransferManager.hpp"
 #include "scene/EnvMapImportance.hpp"
 #include <glm/glm.hpp>
 #include <memory>
@@ -14,7 +16,8 @@ namespace pathways {
 
 class Texture {
 public:
-    Texture(VkDevice device, VmaAllocator allocator, std::unique_ptr<Image> image, VkSampler sampler);
+    Texture(VkDevice device, VmaAllocator allocator, std::unique_ptr<Image> image, VkSampler sampler,
+            bool ownsSampler = true);
     ~Texture();
 
     Texture(const Texture&) = delete;
@@ -25,7 +28,10 @@ public:
 
     VkImage getImage() const { return m_image ? m_image->getImage() : VK_NULL_HANDLE; }
     VkImageView getImageView() const { return m_image ? m_image->getImageView() : VK_NULL_HANDLE; }
+    [[nodiscard]] Image* getImageObj() noexcept { return m_image.get(); }
+    [[nodiscard]] const Image* getImageObj() const noexcept { return m_image.get(); }
     VkSampler getSampler() const { return m_sampler; }
+    [[nodiscard]] bool ownsSampler() const noexcept { return m_ownsSampler; }
     VkDescriptorImageInfo getDescriptorInfo() const;
 
     uint32_t getWidth() const { return m_image ? m_image->getWidth() : 0; }
@@ -42,6 +48,22 @@ public:
         VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
         uint32_t width, uint32_t height, VkFormat format, const void* pixels, size_t dataSize,
         bool isHdr = false, bool generateMips = false
+    );
+
+    /// Records texture upload into an active TransferManager batch using a deduplicated SamplerCache entry.
+    static std::unique_ptr<Texture> createBatched(
+        VkDevice device, VmaAllocator allocator,
+        TransferManager& transfer, SamplerCache& samplers,
+        uint32_t width, uint32_t height, VkFormat format, const void* pixels, size_t dataSize,
+        bool isHdr = false, bool generateMips = false
+    );
+
+    /// Records a pre-mipped BCn block-compressed texture upload into an active TransferManager batch.
+    static std::unique_ptr<Texture> createCompressedBatched(
+        VkDevice device, VmaAllocator allocator,
+        TransferManager& transfer, SamplerCache& samplers,
+        uint32_t width, uint32_t height, VkFormat compressedFormat,
+        const std::vector<MipUploadSlice>& mips
     );
 
     static std::unique_ptr<Texture> createDummyWhite(
@@ -107,6 +129,7 @@ private:
     VmaAllocator m_allocator = VK_NULL_HANDLE;
     std::unique_ptr<Image> m_image;
     VkSampler m_sampler = VK_NULL_HANDLE;
+    bool m_ownsSampler = true;
 };
 
 } // namespace pathways

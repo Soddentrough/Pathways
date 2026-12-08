@@ -56,6 +56,8 @@ layout(std430, binding = 5) readonly buffer LightsBuffer {
 };
 
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_PROXY_TLAS 1
+layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 
 layout(binding = 7) uniform sampler2D environmentMap;
 DECLARE_SCENE_TEXTURES_BINDING(8)
@@ -313,13 +315,22 @@ void main() {
             uint triIdx = hit.hitData.z;
             uint instIdx = hit.hitData.y;
             vec2 hitBary = unpackUnorm2x16(hit.hitData.w);
-            Triangle hitTri = triangles[triIdx];
-            InstanceGPU hitInst = instances[instIdx];
-            uint matId = hitTri.materialId + hitInst.materialOffset;
-            vec3 hitNormal = transformNormalByMat3(mat3(hitInst.transform), getTriangleNormal(hitTri, hitBary));
-            vec2 hitUv = getTriangleUV(hitTri, hitBary);
-            uint hitLodHalf = hitTri.tanSigns >> 16u;
-            bool isUnindexedTriEmitter = (hitTri.padding0 == TRI_LIGHT_NONE);
+            uint matId;
+            uint hitInstFlags;
+            vec3 hitNormal;
+            vec2 hitUv;
+            uint hitLodHalf;
+            bool isUnindexedTriEmitter;
+            {
+                InstanceGPU hitInst = instances[instIdx];
+                Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
+                matId = hitTri.materialId + hitInst.materialOffset;
+                hitInstFlags = hitInst.flags;
+                hitNormal = transformNormalByMat3(mat3(hitInst.transform), getTriangleNormal(hitTri, hitBary));
+                hitUv = getTriangleUV(hitTri, hitBary);
+                hitLodHalf = hitTri.tanSigns >> 16u;
+                isUnindexedTriEmitter = (hitTri.padding0 == TRI_LIGHT_NONE);
+            }
 
             vec3 hitPoint = origin + hitT * rayDir;
             RECORD_SPECULAR_VMV(pixelIndex, hitPoint, hitT, false);
@@ -344,13 +355,15 @@ void main() {
                 : -16.0;
 
 #if !IS_SECONDARY_BOUNCE
-            if (bounce == 0u && normalTex > 0u && normalTex <= 512u) {
+            if (bounce == 0u && normalTex > 0u && normalTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 vec3 normalMap = SAMPLE_SCENE_TEXTURE_LOD(normalTex, hitUv, rayConeBaseLod).rgb * 2.0 - 1.0;
                 normalMap.xy *= normalScale;
                 normalMap = normalize(normalMap);
 
-                vec3 geomTan = normalize(mat3(hitInst.transform) * getTriangleTangent(hitTri, hitBary));
-                float tanSign = getTriangleTangentSign(hitTri);
+                InstanceGPU tanInst = instances[instIdx];
+                Triangle tanTri = fetchInstanceTriangle(tanInst, triIdx);
+                vec3 geomTan = normalize(mat3(tanInst.transform) * getTriangleTangent(tanTri, hitBary));
+                float tanSign = getTriangleTangentSign(tanTri);
                 vec3 orthoTan = geomTan - dot(geomTan, hitNormal) * hitNormal;
                 float tanLenSq = dot(orthoTan, orthoTan);
                 if (tanLenSq > 1e-6) {
@@ -415,7 +428,7 @@ void main() {
                 hitNormal = normalize(hitNormal - gradProj * (0.12 * (1.0 - puddleMask)));
             } else
 #endif
-            if (albedoTex > 0u && albedoTex <= 512u) {
+            if (albedoTex > 0u && albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 baseColor *= SAMPLE_SCENE_TEXTURE_LOD(albedoTex, hitUv, rayConeBaseLod);
             }
 
@@ -446,14 +459,14 @@ void main() {
             f16vec3 diffuseColor = f16vec3(baseColor.rgb);
 
             float diffTrans = clamp(mat.pbrParams.w, 0.0, 1.0);
-            if (diffTransTex > 0u && diffTransTex <= 512u) {
+            if (diffTransTex > 0u && diffTransTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 diffTrans *= SAMPLE_SCENE_TEXTURE_LOD(diffTransTex, hitUv, rayConeBaseLod).r;
             }
             diffTrans = clamp(diffTrans, 0.0, 1.0);
 
             float roughness = (isTerrain || isPuddle) ? procRoughness : mat.pbrParams.x;
             float metallic = mat.pbrParams.y;
-            if (!isTerrain && !isPuddle && mrTex > 0u && mrTex <= 512u) {
+            if (!isTerrain && !isPuddle && mrTex > 0u && mrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 vec4 mrSample = SAMPLE_SCENE_TEXTURE_LOD(mrTex, hitUv, rayConeBaseLod);
                 roughness *= mrSample.g;
                 metallic *= mrSample.b;
@@ -466,13 +479,18 @@ void main() {
             metallic = clamp(metallic, 0.0, 1.0);
             float alphaRoughness = roughness * roughness;
 
+            if ((ubo.flags & (UBO_FLAG_DEBUG_CLUSTER_LOD_LEVELS | UBO_FLAG_DEBUG_CLUSTER_IDS)) != 0u) {
+                applyClusterDebugOverride(ubo.flags, hitInstFlags, instIdx, baseColor.rgb, metallic);
+                diffuseColor = f16vec3(baseColor.rgb);
+            }
+
             float iorVal = mat.pbrParams.z > 0.0 ? mat.pbrParams.z : 1.5;
             float f0Dielectric = pow((iorVal - 1.0) / (iorVal + 1.0), 2.0);
 #if IS_SECONDARY_BOUNCE
             f16vec3 F0 = mix(f16vec3(clamp(f0Dielectric * mat.emissive_spec.w, 0.0, 1.0)), diffuseColor, float16_t(metallic));
 #else
             float specFactor = mat.emissive_spec.w;
-            if (specularTex > 0u && specularTex <= 512u) {
+            if (specularTex > 0u && specularTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 specFactor *= SAMPLE_SCENE_TEXTURE_LOD(specularTex, hitUv, rayConeBaseLod).a;
             }
             float giF0ScalarPre = clamp(f0Dielectric * specFactor, 0.0, 1.0);
@@ -506,7 +524,7 @@ void main() {
 #endif
 
             vec3 emissive = mat.emissive_spec.rgb;
-            if (emissiveTex > 0u && emissiveTex <= 512u && (matType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
+            if (emissiveTex > 0u && emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES && (matType & MATERIAL_FLAG_PROCEDURAL_HOLO) == 0u) {
                 emissive *= SAMPLE_SCENE_TEXTURE_LOD(emissiveTex, hitUv, rayConeBaseLod).rgb;
 #if !IS_SECONDARY_BOUNCE
             } else if ((matType & MATERIAL_FLAG_PROCEDURAL_HOLO) != 0u) {

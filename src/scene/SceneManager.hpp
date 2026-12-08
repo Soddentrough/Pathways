@@ -23,10 +23,13 @@
 namespace pathways {
 
 class SceneGeometryPipeline;
+class TransferManager;
+class SamplerCache;
 
 class SceneManager {
 public:
-    SceneManager(VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool commandPool);
+    SceneManager(VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool commandPool,
+                 TransferManager* transferManager = nullptr, SamplerCache* samplerCache = nullptr);
     ~SceneManager();
 
     SceneManager(const SceneManager&) = delete;
@@ -134,6 +137,8 @@ private:
     VmaAllocator m_allocator = VK_NULL_HANDLE;
     VkQueue m_queue = VK_NULL_HANDLE;
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
+    TransferManager* m_transferManager = nullptr;
+    SamplerCache* m_samplerCache = nullptr;
 
     std::filesystem::path m_scenesDir;
     std::vector<SceneEntry> m_availableScenes;

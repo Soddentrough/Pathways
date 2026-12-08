@@ -76,24 +76,105 @@ VulkanContext::VulkanContext(const Config& config, VkSurfaceKHR surface, const s
     Logger::info("Vulkan 1.4 Context [{}] successfully initialized on: {}", m_contextRole, m_deviceName);
 }
 
+VulkanContext::VulkanContext(const ExternalVulkanHandles& external, const std::string& contextRole)
+    : m_instance(external.instance),
+      m_physicalDevice(external.physicalDevice),
+      m_device(external.device),
+      m_allocator(external.allocator),
+      m_pipelineCache(external.pipelineCache),
+      m_graphicsQueue(external.graphicsQueue),
+      m_transferQueue(external.transferQueue != VK_NULL_HANDLE ? external.transferQueue : external.graphicsQueue),
+      m_asyncComputeQueue(external.asyncComputeQueue != VK_NULL_HANDLE ? external.asyncComputeQueue : external.graphicsQueue),
+      m_contextRole(contextRole),
+      m_ownsInstance(false),
+      m_ownsDevice(false),
+      m_ownsAllocator(external.allocator == VK_NULL_HANDLE),
+      m_ownsPipelineCache(external.pipelineCache == VK_NULL_HANDLE)
+{
+    if (m_instance == VK_NULL_HANDLE || m_physicalDevice == VK_NULL_HANDLE || m_device == VK_NULL_HANDLE ||
+        m_graphicsQueue == VK_NULL_HANDLE || external.graphicsQueueFamily == UINT32_MAX) {
+        throw std::invalid_argument("VulkanContext(ExternalVulkanHandles): instance, physicalDevice, device, graphicsQueue, and graphicsQueueFamily are required");
+    }
+
+    m_queueIndices.graphicsComputeFamily = external.graphicsQueueFamily;
+    m_queueIndices.transferFamily = (external.transferQueue != VK_NULL_HANDLE && external.transferQueueFamily != UINT32_MAX)
+        ? external.transferQueueFamily
+        : external.graphicsQueueFamily;
+    m_queueIndices.asyncComputeFamily = (external.asyncComputeQueue != VK_NULL_HANDLE && external.asyncComputeQueueFamily != UINT32_MAX)
+        ? external.asyncComputeQueueFamily
+        : external.graphicsQueueFamily;
+
+    m_hasSubgroupSizeControl = external.hasSubgroupSizeControl;
+    m_hasDGC = external.hasDgc;
+    m_hasDgcExecutionSet = external.hasDgcExecutionSet;
+    m_hasMemoryBudget = external.hasMemoryBudget;
+    m_hasDescriptorHeap = external.hasDescriptorHeap;
+    m_hasRayQuery = true;
+    m_hasRayTracing = true;
+    m_hasDeferredOps = true;
+
+    m_vk12Features.bufferDeviceAddress = VK_TRUE;
+    m_vk12Features.timelineSemaphore = VK_TRUE;
+    m_vk12Features.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    m_vk12Features.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+    m_vk12Features.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+    m_vk13Features.synchronization2 = VK_TRUE;
+    m_vk13Features.dynamicRendering = VK_TRUE;
+
+    VkPhysicalDeviceSubgroupSizeControlProperties subgroupProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
+    VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgcProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT };
+    m_driverProperties = {};
+    m_driverProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    subgroupProps.pNext = &dgcProps;
+    dgcProps.pNext = &m_driverProperties;
+
+    VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    props2.pNext = &subgroupProps;
+    vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
+
+    m_deviceProperties = props2.properties;
+    m_deviceName = m_deviceProperties.deviceName;
+    m_subgroupSize = (subgroupProps.minSubgroupSize <= 32 && subgroupProps.maxSubgroupSize >= 32)
+        ? 32u
+        : subgroupProps.maxSubgroupSize;
+    m_dgcProperties = dgcProps;
+
+    if (m_ownsAllocator) {
+        initVMA();
+    }
+    if (m_ownsPipelineCache) {
+        initPipelineCache();
+    }
+
+    Logger::info("Vulkan 1.4 External Context [{}] attached to: {}", m_contextRole, m_deviceName);
+}
+
 VulkanContext::~VulkanContext() {
     Logger::info("Destroying Vulkan Context [{}]...", m_contextRole);
-    destroyPipelineCache();
-    if (m_allocator) {
+    if (m_ownsPipelineCache) {
+        destroyPipelineCache();
+    } else {
+        m_pipelineCache = VK_NULL_HANDLE;
+    }
+    if (m_ownsAllocator && m_allocator) {
         vmaDestroyAllocator(m_allocator);
     }
-    if (m_device) {
+    m_allocator = VK_NULL_HANDLE;
+    if (m_ownsDevice && m_device) {
         vkDestroyDevice(m_device, nullptr);
     }
-    if (m_debugMessenger) {
+    m_device = VK_NULL_HANDLE;
+    if (m_ownsInstance && m_debugMessenger) {
         auto func = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(m_instance, "vkDestroyDebugUtilsMessengerEXT");
         if (func) {
             func(m_instance, m_debugMessenger, nullptr);
         }
+        m_debugMessenger = VK_NULL_HANDLE;
     }
-    if (m_instance) {
+    if (m_ownsInstance && m_instance) {
         vkDestroyInstance(m_instance, nullptr);
     }
+    m_instance = VK_NULL_HANDLE;
 }
 
 std::vector<VkPhysicalDevice> VulkanContext::enumeratePhysicalDevices(VkInstance instance) {
@@ -508,9 +589,16 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
         if (std::strcmp(ext.extensionName, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME) == 0) {
             m_hasPositionFetch = true;
         }
+#ifdef VK_EXT_descriptor_heap
         if (std::strcmp(ext.extensionName, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME) == 0) {
             m_hasDescriptorHeap = true;
         }
+#endif
+#ifdef VK_AMDX_dense_geometry_format
+        if (std::strcmp(ext.extensionName, VK_AMDX_DENSE_GEOMETRY_FORMAT_EXTENSION_NAME) == 0) {
+            m_hasDenseGeometryFormat = true;
+        }
+#endif
 #ifdef VK_KHR_unified_image_layouts
         if (std::strcmp(ext.extensionName, VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME) == 0) {
             m_hasUnifiedImageLayouts = true;
@@ -569,9 +657,19 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
     VkPhysicalDevicePCIBusInfoPropertiesEXT pciBusProps{};
     pciBusProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
 
+    void** propNext = &m_driverProperties.pNext;
     if (hasPciBusInfo) {
-        m_driverProperties.pNext = &pciBusProps;
+        *propNext = &pciBusProps;
+        propNext = &pciBusProps.pNext;
     }
+#ifdef VK_EXT_descriptor_heap
+    m_descriptorHeapProperties = {};
+    m_descriptorHeapProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT;
+    if (m_hasDescriptorHeap) {
+        *propNext = &m_descriptorHeapProperties;
+        propNext = &m_descriptorHeapProperties.pNext;
+    }
+#endif
 
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -655,6 +753,14 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
         featQueryNext = &uniformCfFeaturesQuery.pNext;
     }
 #endif
+#ifdef VK_EXT_descriptor_heap
+    VkPhysicalDeviceDescriptorHeapFeaturesEXT descHeapQuery{};
+    descHeapQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT;
+    if (m_hasDescriptorHeap) {
+        *featQueryNext = &descHeapQuery;
+        featQueryNext = &descHeapQuery.pNext;
+    }
+#endif
 
     VkPhysicalDeviceFeatures2 feat2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     feat2.pNext = &vk11Features;
@@ -705,6 +811,11 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
 #ifdef VK_KHR_shader_subgroup_uniform_control_flow
     if (m_hasShaderSubgroupUniformControlFlow && !uniformCfFeaturesQuery.shaderSubgroupUniformControlFlow) {
         m_hasShaderSubgroupUniformControlFlow = false;
+    }
+#endif
+#ifdef VK_EXT_descriptor_heap
+    if (m_hasDescriptorHeap && !descHeapQuery.descriptorHeap) {
+        m_hasDescriptorHeap = false;
     }
 #endif
 
@@ -799,6 +910,11 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
                  m_hasInt8CoopMatrix ? "SUPPORTED" : "NOT FOUND",
                  m_hasFp8CoopMatrix ? "SUPPORTED" : "NOT FOUND",
                  m_hasMutableDescriptorType ? "SUPPORTED" : "NOT FOUND");
+    Logger::info("Resource Layer Capabilities -> DescriptorHeap: {}, UpdateAfterBind: {}, HostImageCopy: {}, DGF: {}",
+                 m_hasDescriptorHeap ? "SUPPORTED" : "NOT FOUND",
+                 hasUpdateAfterBind() ? "SUPPORTED" : "NOT FOUND",
+                 hasHostImageCopy() ? "SUPPORTED" : "NOT FOUND",
+                 m_hasDenseGeometryFormat ? "SUPPORTED" : "NOT FOUND");
     if (m_hasDGC) {
         if ((dgcProps.supportedIndirectCommandsShaderStagesPipelineBinding & VK_SHADER_STAGE_COMPUTE_BIT) ||
             (dgcProps.supportedIndirectCommandsShaderStagesShaderBinding & VK_SHADER_STAGE_COMPUTE_BIT)) {
@@ -1208,6 +1324,11 @@ void VulkanContext::createLogicalDevice(const Config& config) {
         deviceExtensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
     }
 #endif
+#ifdef VK_EXT_descriptor_heap
+    if (m_hasDescriptorHeap) {
+        deviceExtensions.push_back(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
+    }
+#endif
 #ifdef _WIN32
     if (m_hasExternalMemoryWin32) {
         deviceExtensions.push_back("VK_KHR_external_memory_win32");
@@ -1240,6 +1361,9 @@ void VulkanContext::createLogicalDevice(const Config& config) {
 #ifdef VK_KHR_shader_subgroup_uniform_control_flow
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniformCfFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR };
 #endif
+#ifdef VK_EXT_descriptor_heap
+    VkPhysicalDeviceDescriptorHeapFeaturesEXT descHeapFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT };
+#endif
 
     VkPhysicalDeviceVulkan14Features features14{};
     features14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
@@ -1251,6 +1375,7 @@ void VulkanContext::createLogicalDevice(const Config& config) {
     features14.maintenance5 = VK_TRUE;
     features14.maintenance6 = VK_TRUE;
     features14.pushDescriptor = m_vk14Features.pushDescriptor;
+    features14.hostImageCopy = m_vk14Features.hostImageCopy;
 
     VkPhysicalDeviceVulkan13Features features13{};
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -1273,6 +1398,11 @@ void VulkanContext::createLogicalDevice(const Config& config) {
     features12.runtimeDescriptorArray = VK_TRUE;
     features12.descriptorBindingPartiallyBound = VK_TRUE;
     features12.descriptorBindingVariableDescriptorCount = VK_TRUE;
+    features12.descriptorBindingSampledImageUpdateAfterBind = m_vk12Features.descriptorBindingSampledImageUpdateAfterBind;
+    features12.descriptorBindingStorageImageUpdateAfterBind = m_vk12Features.descriptorBindingStorageImageUpdateAfterBind;
+    features12.descriptorBindingStorageBufferUpdateAfterBind = m_vk12Features.descriptorBindingStorageBufferUpdateAfterBind;
+    features12.descriptorBindingUniformBufferUpdateAfterBind = m_vk12Features.descriptorBindingUniformBufferUpdateAfterBind;
+    features12.descriptorBindingUpdateUnusedWhilePending = m_vk12Features.descriptorBindingUpdateUnusedWhilePending;
     features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     features12.shaderStorageBufferArrayNonUniformIndexing = m_vk12Features.shaderStorageBufferArrayNonUniformIndexing;
     features12.shaderStorageImageArrayNonUniformIndexing = m_vk12Features.shaderStorageImageArrayNonUniformIndexing;
@@ -1381,6 +1511,13 @@ void VulkanContext::createLogicalDevice(const Config& config) {
         appendFeature(uniformCfFeatures);
     }
 #endif
+#ifdef VK_EXT_descriptor_heap
+    if (m_hasDescriptorHeap) {
+        descHeapFeatures.descriptorHeap = VK_TRUE;
+        descHeapFeatures.descriptorHeapCaptureReplay = VK_FALSE;
+        appendFeature(descHeapFeatures);
+    }
+#endif
 
     VkPhysicalDeviceFeatures2 deviceFeatures2{};
     deviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1438,6 +1575,16 @@ void VulkanContext::createLogicalDevice(const Config& config) {
     if (m_hasExternalMemoryWin32) {
         pfnGetMemoryWin32HandleKHR = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(m_device, "vkGetMemoryWin32HandleKHR");
         pfnGetMemoryWin32HandlePropertiesKHR = (PFN_vkGetMemoryWin32HandlePropertiesKHR)vkGetDeviceProcAddr(m_device, "vkGetMemoryWin32HandlePropertiesKHR");
+    }
+#endif
+#ifdef VK_EXT_descriptor_heap
+    if (m_hasDescriptorHeap) {
+        pfnGetPhysicalDeviceDescriptorSizeEXT = (PFN_vkGetPhysicalDeviceDescriptorSizeEXT)vkGetInstanceProcAddr(m_instance, "vkGetPhysicalDeviceDescriptorSizeEXT");
+        pfnWriteResourceDescriptorsEXT = (PFN_vkWriteResourceDescriptorsEXT)vkGetDeviceProcAddr(m_device, "vkWriteResourceDescriptorsEXT");
+        pfnWriteSamplerDescriptorsEXT = (PFN_vkWriteSamplerDescriptorsEXT)vkGetDeviceProcAddr(m_device, "vkWriteSamplerDescriptorsEXT");
+        pfnCmdBindResourceHeapEXT = (PFN_vkCmdBindResourceHeapEXT)vkGetDeviceProcAddr(m_device, "vkCmdBindResourceHeapEXT");
+        pfnCmdBindSamplerHeapEXT = (PFN_vkCmdBindSamplerHeapEXT)vkGetDeviceProcAddr(m_device, "vkCmdBindSamplerHeapEXT");
+        pfnCmdPushDataEXT = (PFN_vkCmdPushDataEXT)vkGetDeviceProcAddr(m_device, "vkCmdPushDataEXT");
     }
 #endif
 }
