@@ -135,3 +135,26 @@ Following the review of the Vulkan 1.4 specification updates (through 1.4.363), 
   - [ ] Add camera motion and scenes with fine, diagonal and high-frequency detail (thin geometry, textures, specular highlights) to exercise reprojection, disocclusion and anti-aliasing.
   - [ ] Evaluate temporal stability (frame-to-frame flicker / temporal FLIP) separately from single-frame quality.
   - [ ] Report scores as informational with tolerance bounds vs. the reference; avoid hard "upscaler A must beat upscaler B" assertions.
+
+---
+
+## Acceleration Structure & Large Dynamic World Roadmap
+
+### 8. Ray Tracing Multi-Level Acceleration Structures (RT-MLAS / VK_AMDX_multi_level_acceleration_structure)
+- [ ] **Status:** Evaluated / Deferred (Pending RADV or `VK_KHR` Ratification & 10k+ Dynamic Workload)
+- [ ] **Target Component:** `src/vulkan/VulkanContext.cpp`, `src/rt/AccelerationStructure.*`, `src/rt/AccelerationStructurePipeline.*`, `src/rt/GpuTlasUpdatePipeline.*`, `shaders/compute/shading_core.glsl`, `shaders/compute/wavefront_*.comp`
+- [ ] **References:**
+  - AMD DevCommunity: https://devcommunity.amd.com/t/ray-tracing-large-dynamic-worlds-with-rt-mlas/1514
+  - AMD GPUOpen: https://gpuopen.com/learn/amd-rt-mlas-vulkan/
+- [ ] **Architectural Assessment (December 2026):**
+  - Provisional AMD-only Vulkan extension (`AMDX`, rev 1) adding up to 2 Mid-Level Acceleration Structure (MDLAS) tiers (`TLAS -> MDLAS -> MDLAS -> BLAS`) to cut AS VRAM and rebuild time in heavily instanced/animated worlds.
+  - **Platform blockers:** Currently ships only in AMD's Windows preview driver (`Adrenalin 26.20.25.01`) for RDNA 4; not exposed in Mesa RADV (`26.2.7`) or Vulkan SDK `1.4.350` headers, and unsupported on RDNA 3 (`gfx1100` / `gfx1151`).
+  - **Current workload fit:** Pathways' current 20-scene corpus is bottlenecked on shading (`40%–77%`) and ray traversal/queue bandwidth (`14.5%–40%`), not AS build time or AS memory. Static instanced scenes (`PointInstancedMedCity`, `cyber-city`) are better served by Macro-BLAS flattening (MDLAS adds traversal overhead).
+  - **Shader & data-model impact:** `InstanceCustomIndexKHR` returns only the leaf instance inside an MDLAS, breaking Pathways' flat `instances[hitInstIdx]` indexing for world-space `M_{t-1}` motion vectors (`invTransform`), `materialOffset`, and `EmissiveGeometryLights` (`flags`). Requires hierarchical per-level lookups (`OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX`), dedicated `VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX` pipeline permutations so 2-level scenes pay zero overhead, and scene-graph hierarchy preservation in `UsdLoader`/`GltfLoader`.
+- [ ] **Near-Term Cross-Vendor Tasks:**
+  - [x] Enable static-subset Macro-BLAS clustering for mixed static+dynamic scenes (`SceneGeometryPipeline::clusterInstancesToMacroBlas`). *Tested 2026-12-03 on R9700 / RADV (`test_macro_blas` + headless `mineshaft`): 526 → 193 TLAS instances (-63.3% at `max_prop_tris=800`) and 526 → 99 (-81.2% at `1000`) with all 83 dynamic instances preserved (PSNR 52.65 dB, 0 validation errors), but coarse 2D spatial BLAS baking regressed `mineshaft` frame time by +36%–39% (1080p `5.91 -> 8.11 ms`, 4K `22.28 -> 30.99 ms`) due to giant overlapping BLAS AABBs and lost shared-BLAS cache locality. Keep `--macro-blas` opt-in (`false` default).*
+  - [ ] Switch `mineshaft` TLAS updates from forced full rebuild (`MODE_BUILD_KHR`) to refit + periodic rebuild.
+- [ ] **Re-evaluation Triggers:**
+  - [ ] Mesa RADV exposes `VK_AMDX_multi_level_acceleration_structure` or Khronos ratifies a cross-vendor `VK_KHR` successor.
+  - [ ] Pathways adds a 10k+ hierarchical/animated dynamic workload (e.g., animated USD foliage/city or large Box3D physics world) where TLAS rebuild or AS VRAM becomes a measured bottleneck.
+

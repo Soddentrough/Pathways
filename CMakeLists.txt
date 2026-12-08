@@ -796,6 +796,11 @@ add_executable(test_blas_batch tests/test_blas_batch.cpp)
 target_link_libraries(test_blas_batch PRIVATE pathways_core)
 add_test(NAME BlasBatch COMMAND test_blas_batch WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# Static-Subset Macro-BLAS Clustering Unit Test Target (pure pathways_core)
+add_executable(test_macro_blas tests/test_macro_blas.cpp)
+target_link_libraries(test_macro_blas PRIVATE pathways_core)
+add_test(NAME MacroBlas COMMAND test_macro_blas WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
 # Vulkan 1.4+ Resource Layer (TransferManager, SamplerCache, DeletionQueue, DescriptorHeap) Unit Test Target (pure pathways_core)
 add_executable(test_resource_layer tests/test_resource_layer.cpp)
 target_link_libraries(test_resource_layer PRIVATE pathways_core)

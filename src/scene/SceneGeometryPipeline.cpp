@@ -187,13 +187,28 @@ void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_
 }
 
 void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const Config& config) {
-    if (!config.enable_macro_blas || scene.instances.size() <= 16 || scene.blasRanges.empty() ||
-        scene.isMineshaftCoaster || !scene.animatedInstances.empty()) {
+    if (!config.enable_macro_blas || scene.instances.size() <= 16 || scene.blasRanges.empty()) {
         return;
     }
 
     const uint32_t origInstanceCount = static_cast<uint32_t>(scene.instances.size());
     const uint32_t origBlasCount = static_cast<uint32_t>(scene.blasRanges.size());
+
+    // Identify dynamic/animated instances that must remain individual TLAS entries
+    std::vector<bool> isDynamicInst(origInstanceCount, false);
+    uint32_t dynamicCount = 0;
+    auto markDynamic = [&](uint32_t idx) {
+        if (idx < origInstanceCount && !isDynamicInst[idx]) {
+            isDynamicInst[idx] = true;
+            ++dynamicCount;
+        }
+    };
+    for (const auto& anim : scene.animatedInstances) {
+        markDynamic(anim.instanceIndex);
+    }
+    markDynamic(scene.coasterRiderCartInst);
+    markDynamic(scene.coasterLeadCart1Inst);
+    markDynamic(scene.coasterLeadCart2Inst);
 
     // 1. Calculate local bounding boxes for all prototype BLASes
     struct ProtoBounds {
@@ -229,11 +244,13 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
         glm::vec3 worldCenter;
         uint32_t triCount;
         bool hasAlphaCutout;
+        bool isDynamic;
     };
     std::vector<InstInfo> instInfos;
     instInfos.reserve(scene.instances.size());
     glm::vec3 sceneMin{ 1e30f };
     glm::vec3 sceneMax{ -1e30f };
+    uint32_t staticInstCount = 0;
 
     for (uint32_t i = 0; i < scene.instances.size(); ++i) {
         const auto& inst = scene.instances[i];
@@ -260,26 +277,35 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
             }
         }
 
+        const bool isDyn = isDynamicInst[i];
         uint32_t triCount = scene.blasRanges[inst.blasIndex].triangleCount;
-        instInfos.push_back({ i, inst.blasIndex, worldCenter, triCount, instHasAlpha });
-        sceneMin = glm::min(sceneMin, worldCenter);
-        sceneMax = glm::max(sceneMax, worldCenter);
+        instInfos.push_back({ i, inst.blasIndex, worldCenter, triCount, instHasAlpha, isDyn });
+        if (!isDyn) {
+            sceneMin = glm::min(sceneMin, worldCenter);
+            sceneMax = glm::max(sceneMax, worldCenter);
+            ++staticInstCount;
+        }
     }
 
-    if (instInfos.empty()) return;
+    if (instInfos.empty() || staticInstCount <= 1) return;
 
-    // 3. Partition into spatial 2D grid along (X, Z)
+    // 3. Partition static subset into spatial 2D grid along (X, Z); keep dynamic instances unmerged
     glm::vec3 extent = sceneMax - sceneMin;
     float extentX = std::max(extent.x, 1.0f);
     float extentZ = std::max(extent.z, 1.0f);
 
-    uint32_t targetClusterCount = std::max(1u, static_cast<uint32_t>(instInfos.size() / std::max(1u, config.macro_blas_target_cluster)));
+    uint32_t targetClusterCount = std::max(1u, static_cast<uint32_t>(staticInstCount / std::max(1u, config.macro_blas_target_cluster)));
     float aspect = extentX / extentZ;
     uint32_t gridX = std::clamp(static_cast<uint32_t>(std::round(std::sqrt(static_cast<float>(targetClusterCount) * aspect))), 2u, 32u);
     uint32_t gridZ = std::clamp(static_cast<uint32_t>(std::round(std::sqrt(static_cast<float>(targetClusterCount) / std::max(aspect, 1e-4f)))), 2u, 32u);
 
+    std::vector<uint32_t> unmergedInstIndices;
     std::vector<std::vector<uint32_t>> cells(gridX * gridZ);
     for (uint32_t k = 0; k < instInfos.size(); ++k) {
+        if (instInfos[k].isDynamic) {
+            unmergedInstIndices.push_back(k);
+            continue;
+        }
         float u = std::clamp((instInfos[k].worldCenter.x - sceneMin.x) / extentX, 0.0f, 0.99999f);
         float v = std::clamp((instInfos[k].worldCenter.z - sceneMin.z) / extentZ, 0.0f, 0.99999f);
         uint32_t gx = static_cast<uint32_t>(u * gridX);
@@ -291,7 +317,6 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
     // Separate non-alpha-cutout (solid opaque / solid dielectric) from alpha-cutout
     // instances so solid glass never inherits non-opaque BVH flags from nearby foliage.
     std::vector<std::vector<uint32_t>> macroClusters;
-    std::vector<uint32_t> unmergedInstIndices;
     uint64_t accumulatedMacroTris = 0;
     const uint64_t maxMacroTrisBudget = static_cast<uint64_t>(config.macro_blas_max_tris);
 
@@ -459,16 +484,19 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
         newInstanceData.push_back(macroGpu);
     }
 
-    // Append unmerged instances
+    // Append unmerged instances and track remapped indices for dynamic objects
+    std::vector<uint32_t> oldInstToNew(origInstanceCount, UINT32_MAX);
     for (uint32_t idx : unmergedInstIndices) {
         const auto& info = instInfos[idx];
         const auto& origInst = scene.instances[info.origIdx];
         uint32_t newBIdx = static_cast<uint32_t>(oldProtoToNew[info.bIdx]);
+        uint32_t newInstIdx = static_cast<uint32_t>(newInstances.size());
+        oldInstToNew[info.origIdx] = newInstIdx;
 
         SceneInstance remInst{};
         remInst.blasIndex = newBIdx;
         remInst.transform = origInst.transform;
-        remInst.customIndex = static_cast<uint32_t>(newInstances.size());
+        remInst.customIndex = newInstIdx;
         newInstances.push_back(remInst);
 
         InstanceGPU remGpu{};
@@ -489,9 +517,21 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
     scene.instances = std::move(newInstances);
     scene.instanceData = std::move(newInstanceData);
 
+    auto remapIndex = [&](uint32_t& idx) {
+        if (idx < origInstanceCount && oldInstToNew[idx] != UINT32_MAX) {
+            idx = oldInstToNew[idx];
+        }
+    };
+    for (auto& anim : scene.animatedInstances) {
+        remapIndex(anim.instanceIndex);
+    }
+    remapIndex(scene.coasterRiderCartInst);
+    remapIndex(scene.coasterLeadCart1Inst);
+    remapIndex(scene.coasterLeadCart2Inst);
+
     float compressionPct = (1.0f - static_cast<float>(finalInstanceCount) / static_cast<float>(origInstanceCount)) * 100.0f;
-    Logger::info("Macro-BLAS Merging: Clustered {} instances -> {} TLAS instances across {} BLASes ({:.1f}% TLAS reduction, +{:.2f}M baked tris, budget: {:.2f}M)",
-                 origInstanceCount, finalInstanceCount, finalBlasCount, compressionPct,
+    Logger::info("Macro-BLAS Merging: Clustered {} instances -> {} TLAS instances across {} BLASes ({:.1f}% TLAS reduction, {} dynamic preserved, +{:.2f}M baked tris, budget: {:.2f}M)",
+                 origInstanceCount, finalInstanceCount, finalBlasCount, compressionPct, dynamicCount,
                  static_cast<double>(accumulatedMacroTris) / 1e6, static_cast<double>(maxMacroTrisBudget) / 1e6);
 }
 

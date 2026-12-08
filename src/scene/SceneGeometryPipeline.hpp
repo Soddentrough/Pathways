@@ -24,7 +24,8 @@ public:
     SceneGeometryPipeline(const SceneGeometryPipeline&) = delete;
     SceneGeometryPipeline& operator=(const SceneGeometryPipeline&) = delete;
 
-    /// Clusters prototype instances in scene into spatial Macro-BLASes to reduce TLAS instance count.
+    /// Clusters static prototype instances in scene into spatial Macro-BLASes to reduce TLAS instance count,
+    /// keeping dynamic/animated instances unmerged with remapped indices.
     void clusterInstancesToMacroBlas(SceneData& scene, const Config& config);
 
     /// Partitions scene triangles into opaque and non-opaque ranges for two-level ray traversal / any-hit bypassing.
