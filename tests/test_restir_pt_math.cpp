@@ -953,7 +953,7 @@ int main() {
     std::cout << "\n[TEST 12] Expert Recommendations & Production Architecture..." << std::endl;
     {
         // 12a. InstanceGPU size and std430 alignment
-        assert_true(sizeof(pathways::InstanceGPU) == 144, "InstanceGPU must be strictly 144 bytes");
+        assert_true(sizeof(pathways::InstanceGPU) == 160, "InstanceGPU must be strictly 160 bytes");
         assert_true(alignof(pathways::InstanceGPU) >= 16, "InstanceGPU must have 16-byte alignment for std430");
 
         // 12b. Instance Transform in Hit Position and Normal Reconstruction
