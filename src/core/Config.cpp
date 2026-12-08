@@ -337,7 +337,7 @@ void Config::printUsage(const char* progName) {
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
-              << "  --upways-precision <m>  Upways 5.0 WMMA compute precision: 'auto' [default] (int8->fp8->fp16), 'fp8', 'int8', or 'fp16'\n"
+              << "  --upways-precision <m>  Upways 5.0 Turbo WMMA compute precision: 'auto' [default] / 'int8' (INT8 QAT; 'fp8'/'fp16' fall back to int8)\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
               << "  --no-upways-band-balance Disable dynamic band load balancing (fixed 50/50 split)\n\n"
