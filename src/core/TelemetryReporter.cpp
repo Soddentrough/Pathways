@@ -1494,12 +1494,12 @@ void TelemetryReporter::printExecutionSummary() const {
             const double p3 = tally.getAvgDenoisePassMs(2);
             const double hc = tally.getAvgDenoisePassMs(3);
             const double passSum = p1 + p2 + p3 + hc;
-            Logger::info("      - Upways Neural Reconstructor & Multi-Scale KPN: {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
+            Logger::info("      - Upways v6.2 GenSS-RT Neural Reconstructor: {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
                          avgDenoiseSrMs, passSum);
-            Logger::info("          * Pass 1 (Temporal Demod, Reproj & 2x2 Quad Pack): {:.3f} ms", p1);
-            Logger::info("          * Pass 2 (3-Scale Recurrent WMMA U-Net Guide):     {:.3f} ms", p2);
-            Logger::info("          * Pass 3 (Fused 2-Stage s=3+s=1 KPN & Resolve):    {:.3f} ms", p3);
-            Logger::info("          * History Copy (Normal/Depth + Specular Motion):   {:.3f} ms", hc);
+            Logger::info("          * Prep  (L0 Bilateral Temporal EMA & L1/L2 Pack): {:.3f} ms", p1);
+            Logger::info("          * S1/2/3 (Illum Pyramid + Encoders + Sana-Flow):  {:.3f} ms", p2);
+            Logger::info("          * Dec+L0 (D_rad Decoder + L0 Edge-Stopped Resolve): {:.3f} ms", p3);
+            Logger::info("          * S4 HR  (Continuous Subpixel Super-Resolver):      {:.3f} ms", hc);
         } else if (tallyIsFfxRr && (avgDenoiseSrMs > 0.0005 || tally.denoisePassSampleCount > 0)) {
             const double p1 = tally.getAvgDenoisePassMs(0);
             const double p2 = tally.getAvgDenoisePassMs(1);

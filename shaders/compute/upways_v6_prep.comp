@@ -1,0 +1,612 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "upways_v6_common.glsl"
+
+// Upways v6.2 Dispatch 1: L0 Geometry-Validated Bilateral Temporal EMA + L1/L2 Packing
+// Dispatched at W1*2 x H1*2 in 16x8 workgroups (1 L0 pixel per thread, coalesced Wave32):
+//   - Pre-rotates currNrm once into previous-frame space (zero per-tap quaternion math).
+//   - Fuses diffuse + specular L0 reprojection when surfMv == specMv.
+//   - Reduces 2x2 L0 -> L1 via zero-LDS Wave32 subgroup shuffles, then 2x2 L1 -> L2 via 6,144 B LDS.
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rg32ui)    readonly  uniform uimage2D  uMlIrradiance;
+layout(set = 0, binding = 1, rgba32ui)  readonly  uniform uimage2D  uMlPrimaryGuide;
+layout(set = 0, binding = 2, r32ui)     readonly  uniform uimage2D  uMlSurfaceMv;
+layout(set = 0, binding = 3, r8)        readonly  uniform image2D   uMlDiffHitDist;
+layout(set = 0, binding = 4, rg32ui)    readonly  uniform uimage2D  uMlSpecVmv;
+layout(set = 0, binding = 5, r32ui)     readonly  uniform uimage2D  uMlSkipCompact;
+
+layout(set = 0, binding = 6)                      uniform sampler2D uPrevDiffL0Tex;
+layout(set = 0, binding = 7)                      uniform sampler2D uPrevSpecL0Tex;
+layout(set = 0, binding = 8)                      uniform sampler2D uPrevGeomL0Tex;
+layout(set = 0, binding = 9)                      uniform sampler2D uPrevMomentsL0Tex;
+
+layout(set = 0, binding = 10, rgba16f)  writeonly uniform image2D   uAccDiffL0;
+layout(set = 0, binding = 11, rgba16f)  writeonly uniform image2D   uAccSpecL0;
+layout(set = 0, binding = 12, rgba16f)  writeonly uniform image2D   uCurrGeomL0;
+layout(set = 0, binding = 13, rgba16f)  writeonly uniform image2D   uCurrMomentsL0;
+layout(set = 0, binding = 14, rg32ui)   writeonly uniform uimage2D  uLrMetaOut;
+layout(set = 0, binding = 15, rgba32ui) writeonly uniform uimage2D  uRemodL0Out;
+
+layout(set = 0, binding = 16, rgba16f)  writeonly uniform image2D   uCurrGeomL1;
+layout(set = 0, binding = 17, rgba16f)  writeonly uniform image2D   uCurrMvValL1;
+layout(set = 0, binding = 18, rgba16f)  writeonly uniform image2D   uCurrGeomL2;
+layout(set = 0, binding = 19)           writeonly buffer  OutS1Buf     { uvec4 act4[]; } g_s1In;
+layout(set = 0, binding = 20)           writeonly buffer  OutEgBuf     { uvec4 act4[]; } g_egIn;
+layout(set = 0, binding = 21)           writeonly buffer  OutEcBuf     { uvec4 act4[]; } g_ecIn;
+layout(set = 0, binding = 22)           writeonly buffer  OutFineL1Buf { uvec4 act4[]; } g_fineL1;
+
+// 16 L1-pair slots x 24 vec4 channels = 6,144 B LDS (zero VGPR spill across barrier)
+shared vec4 s_l2[16][24];
+
+vec4 avgQuadW32_4(vec4 v) {
+    vec4 s = v + subgroupShuffleXor(v, 1u);
+    return 0.25 * (s + subgroupShuffleXor(s, 16u));
+}
+
+vec3 avgQuadW32_3(vec3 v) {
+    vec3 s = v + subgroupShuffleXor(v, 1u);
+    return 0.25 * (s + subgroupShuffleXor(s, 16u));
+}
+
+vec2 avgQuadW32_2(vec2 v) {
+    vec2 s = v + subgroupShuffleXor(v, 1u);
+    return 0.25 * (s + subgroupShuffleXor(s, 16u));
+}
+
+float avgQuadW32_1(float v) {
+    float s = v + subgroupShuffleXor(v, 1u);
+    return 0.25 * (s + subgroupShuffleXor(s, 16u));
+}
+
+vec3 minQuadW32_3(vec3 v) {
+    vec3 s = min(v, subgroupShuffleXor(v, 1u));
+    return min(s, subgroupShuffleXor(s, 16u));
+}
+
+vec3 maxQuadW32_3(vec3 v) {
+    vec3 s = max(v, subgroupShuffleXor(v, 1u));
+    return max(s, subgroupShuffleXor(s, 16u));
+}
+
+vec4 avgPairH_4(vec4 v) {
+    return 0.5 * (v + subgroupShuffleXor(v, 2u));
+}
+
+void reprojectL0ChannelFast(
+    sampler2D prevTex,
+    sampler2D prevGeomTex,
+    sampler2D prevMomTex,
+    int momOffset,
+    vec2 mv,
+    vec2 uv0,
+    vec2 jitDeltaUv,
+    ivec2 dims0,
+    int fullLrH,
+    uint bandLrY0,
+    vec3 currNrmPrevSpace,
+    vec3 currNrm,
+    float expPrevZ,
+    float currSignPkZ,
+    bool tightSpecPow32,
+    bool hasLiveCam,
+    bool resetC,
+    out vec3 outWAcc,
+    out float outWCnt,
+    out vec2 outWMom,
+    out vec3 outWNrm,
+    out float outWDep,
+    out float outValidW
+) {
+    outWAcc   = vec3(0.0);
+    outWCnt   = 0.0;
+    outWMom   = vec2(0.0);
+    outWNrm   = currNrm;
+    outWDep   = expPrevZ;
+    outValidW = 0.0;
+    if (resetC) {
+        return;
+    }
+
+    vec2 prevUv = uv0 - mv + jitDeltaUv;
+    float cx = prevUv.x * float(dims0.x) - 0.5;
+    float cy = (prevUv.y * float(fullLrH) - float(bandLrY0)) - 0.5;
+    bool inBand = (prevUv.x >= 0.0) && (prevUv.x < 1.0)
+               && (prevUv.y >= 0.0) && (prevUv.y < 1.0)
+               && (cy >= -0.5) && (cy < float(dims0.y) - 0.5);
+    if (!inBand) {
+        return;
+    }
+
+    BilinearTaps bt = computeBilinearTaps(vec2(cx, cy), dims0);
+    ivec2 idxArr[4] = ivec2[4](bt.i00, bt.i10, bt.i01, bt.i11);
+    float ez = max(expPrevZ, 1e-4);
+    float invDenomZ = -1.4426950409 / max(0.06 * ez, 0.015);
+
+    float sumW = 0.0;
+    vec3 accNum = vec3(0.0);
+    float cntNum = 0.0;
+    vec2 momNum = vec2(0.0);
+    vec3 nrmNum = vec3(0.0);
+    float depNum = 0.0;
+
+    for (int k = 0; k < 4; ++k) {
+        if (!bt.inBounds4[k]) {
+            continue;
+        }
+        ivec2 tc = idxArr[k];
+        vec4 pg = texelFetch(prevGeomTex, tc, 0);
+        vec3 pN = normalizeNormalV6(pg.rgb);
+        float pkZ = pg.a;
+        float tapZ = abs(pkZ);
+        float wz = exp2(abs(ez - tapZ) * invDenomZ);
+        float wn16 = fastPow16(max(dot(currNrmPrevSpace, pN), 0.0));
+        float wn = tightSpecPow32 ? (wn16 * wn16) : wn16;
+        float wcls = ((pkZ >= 0.0 ? 1.0 : -1.0) == currSignPkZ) ? 1.0 : 0.0;
+        float wt = bt.w[k] * wz * wn * wcls;
+        if (wt <= 0.0) {
+            continue;
+        }
+
+        vec4 pa = texelFetch(prevTex, tc, 0);
+        vec4 pm = texelFetch(prevMomTex, tc, 0);
+        vec2 mpair = (momOffset == 0) ? pm.xy : pm.zw;
+        sumW   += wt;
+        accNum += wt * clampFp16Rgb(pa.rgb);
+        cntNum += wt * pa.a;
+        momNum += wt * mpair;
+        nrmNum += wt * pN;
+        depNum += wt * tapZ;
+    }
+
+    if (sumW > 0.05) {
+        float invW = 1.0 / sumW;
+        outWAcc = accNum * invW;
+        outWCnt = cntNum * invW;
+        outWMom = momNum * invW;
+        vec3 avgN = nrmNum * invW;
+        outWNrm = hasLiveCam
+            ? normalizeNormalV6(rotateByQuatV6(pc.prevToCurrViewQuat, avgN))
+            : normalizeNormalV6(avgN);
+        outWDep   = clamp(sanitizeFloat(depNum * invW, expPrevZ), 0.0, 10000.0);
+        outValidW = clamp((sumW - 0.05) / 0.10, 0.0, 1.0);
+    }
+}
+
+void reprojectL0BothSameMv(
+    vec2 mv,
+    vec2 uv0,
+    vec2 jitDeltaUv,
+    ivec2 dims0,
+    int fullLrH,
+    uint bandLrY0,
+    vec3 currNrmPrevSpace,
+    vec3 currNrm,
+    float expPrevZ,
+    float currSignPkZ,
+    bool tightSpecPow32,
+    bool hasLiveCam,
+    bool resetC,
+    out vec3 outWAccD, out float outWCntD, out vec2 outWMomD, out vec3 outWNrmD, out float outWDepD, out float outValidD,
+    out vec3 outWAccS, out float outWCntS, out vec2 outWMomS, out float outValidS
+) {
+    outWAccD = vec3(0.0); outWCntD = 0.0; outWMomD = vec2(0.0);
+    outWNrmD = currNrm;   outWDepD = expPrevZ; outValidD = 0.0;
+    outWAccS = vec3(0.0); outWCntS = 0.0; outWMomS = vec2(0.0);
+    outValidS = 0.0;
+    if (resetC) {
+        return;
+    }
+
+    vec2 prevUv = uv0 - mv + jitDeltaUv;
+    float cx = prevUv.x * float(dims0.x) - 0.5;
+    float cy = (prevUv.y * float(fullLrH) - float(bandLrY0)) - 0.5;
+    bool inBand = (prevUv.x >= 0.0) && (prevUv.x < 1.0)
+               && (prevUv.y >= 0.0) && (prevUv.y < 1.0)
+               && (cy >= -0.5) && (cy < float(dims0.y) - 0.5);
+    if (!inBand) {
+        return;
+    }
+
+    BilinearTaps bt = computeBilinearTaps(vec2(cx, cy), dims0);
+    ivec2 idxArr[4] = ivec2[4](bt.i00, bt.i10, bt.i01, bt.i11);
+    float ez = max(expPrevZ, 1e-4);
+    float invDenomZ = -1.4426950409 / max(0.06 * ez, 0.015);
+
+    float sumWD = 0.0, sumWS = 0.0;
+    vec3  accNumD = vec3(0.0), accNumS = vec3(0.0);
+    float cntNumD = 0.0, cntNumS = 0.0;
+    vec2  momNumD = vec2(0.0), momNumS = vec2(0.0);
+    vec3  nrmNumD = vec3(0.0);
+    float depNumD = 0.0;
+
+    for (int k = 0; k < 4; ++k) {
+        if (!bt.inBounds4[k]) {
+            continue;
+        }
+        ivec2 tc = idxArr[k];
+        vec4 pg = texelFetch(uPrevGeomL0Tex, tc, 0);
+        vec3 pN = normalizeNormalV6(pg.rgb);
+        float pkZ = pg.a;
+        float tapZ = abs(pkZ);
+        float wz = exp2(abs(ez - tapZ) * invDenomZ);
+        float wnD = fastPow16(max(dot(currNrmPrevSpace, pN), 0.0));
+        float wnS = tightSpecPow32 ? (wnD * wnD) : wnD;
+        float wcls = ((pkZ >= 0.0 ? 1.0 : -1.0) == currSignPkZ) ? 1.0 : 0.0;
+        float baseW = bt.w[k] * wz * wcls;
+        float wtD = baseW * wnD;
+        float wtS = baseW * wnS;
+        if (wtD <= 0.0 && wtS <= 0.0) {
+            continue;
+        }
+
+        vec4 pd = texelFetch(uPrevDiffL0Tex, tc, 0);
+        vec4 ps = texelFetch(uPrevSpecL0Tex, tc, 0);
+        vec4 pm = texelFetch(uPrevMomentsL0Tex, tc, 0);
+
+        sumWD   += wtD;
+        accNumD += wtD * clampFp16Rgb(pd.rgb);
+        cntNumD += wtD * pd.a;
+        momNumD += wtD * pm.xy;
+        nrmNumD += wtD * pN;
+        depNumD += wtD * tapZ;
+
+        sumWS   += wtS;
+        accNumS += wtS * clampFp16Rgb(ps.rgb);
+        cntNumS += wtS * ps.a;
+        momNumS += wtS * pm.zw;
+    }
+
+    if (sumWD > 0.05) {
+        float invWD = 1.0 / sumWD;
+        outWAccD = accNumD * invWD;
+        outWCntD = cntNumD * invWD;
+        outWMomD = momNumD * invWD;
+        vec3 avgN = nrmNumD * invWD;
+        outWNrmD = hasLiveCam
+            ? normalizeNormalV6(rotateByQuatV6(pc.prevToCurrViewQuat, avgN))
+            : normalizeNormalV6(avgN);
+        outWDepD  = clamp(sanitizeFloat(depNumD * invWD, expPrevZ), 0.0, 10000.0);
+        outValidD = clamp((sumWD - 0.05) / 0.10, 0.0, 1.0);
+    }
+    if (sumWS > 0.05) {
+        float invWS = 1.0 / sumWS;
+        outWAccS  = accNumS * invWS;
+        outWCntS  = cntNumS * invWS;
+        outWMomS  = momNumS * invWS;
+        outValidS = clamp((sumWS - 0.05) / 0.10, 0.0, 1.0);
+    }
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x; // 0..15
+    uint ly = gl_LocalInvocationID.y; // 0..7
+    int  W  = int(pc.lrWidth);
+    int  H  = int(pc.lrHeight);
+    int  W1 = (W + 1) >> 1;
+    int  H1 = (H + 1) >> 1;
+    int  W2 = (W1 + 1) >> 1;
+    int  H2 = (H1 + 1) >> 1;
+
+    int ix = int(gl_GlobalInvocationID.x);
+    int iy = int(gl_GlobalInvocationID.y);
+    int qx = ix >> 1;
+    int qy = iy >> 1;
+    int cqx = min(qx, W1 - 1);
+    int cqy = min(qy, H1 - 1);
+    int ixC = cqx * 2 + (ix & 1);
+    int iyC = cqy * 2 + (iy & 1);
+    ivec2 q = min(ivec2(ixC, iyC), ivec2(W - 1, H - 1));
+    bool storeL0 = (ix < W) && (iy < H);
+
+    bool resetGlobal = ((pc.flags & UPWAYS_V6_FLAG_RESET_HISTORY) != 0u) || (pc.frameIndex == 0u);
+    bool enableSr    = (pc.flags & UPWAYS_V6_FLAG_ENABLE_SUPERRES) != 0u;
+    float nMax       = enableSr ? 16.0 : 64.0;
+    float invNMax    = 1.0 / nMax;
+    float invLog64   = 0.24044917348; // 1.0 / ln(64.0)
+    int fullLrH      = int(max(pc.fullLrHeight, pc.lrHeight));
+    vec2 fullSize0   = vec2(float(max(W, 1)), float(max(fullLrH, 1)));
+    bool hasLiveCam  = hasUpwaysLiveCamV6();
+    vec2 jitDeltaUv  = (!resetGlobal && pc.frameIndex > 0u)
+        ? ((vec2(pc.jitterX, pc.jitterY) - pc.camMotionParams.zw) / fullSize0)
+        : vec2(0.0);
+
+    int fullHrH   = int(max(pc.fullHrHeight, pc.hrHeight));
+    float sx      = float(max(pc.hrWidth,  1u)) / float(max(pc.lrWidth,  1u));
+    float sy      = float(max(fullHrH,     1))  / float(max(fullLrH,     1));
+    float log2Sx  = log2(clamp(sx, 1.0, 4.0));
+    float log2Sy  = log2(clamp(sy, 1.0, 4.0));
+
+    // Coalesced 1-pixel-per-thread L0 load & unpack
+    uvec2 irr = imageLoad(uMlIrradiance, q).xy;
+    uvec4 pg  = imageLoad(uMlPrimaryGuide, q);
+    uint  smv = imageLoad(uMlSurfaceMv, q).r;
+    float dhd = imageLoad(uMlDiffHitDist, q).r;
+    uvec2 svm = imageLoad(uMlSpecVmv, q).xy;
+    uint  skw = imageLoad(uMlSkipCompact, q).r;
+
+    vec3 nrm, aDiff, aSpec;
+    float dep, react, rough, matCls;
+    bool transBit, zeroDiffAlb;
+    unpackCompactPrimary(pg, nrm, dep, react, aDiff, rough, aSpec, matCls, transBit, zeroDiffAlb);
+
+    vec2 surfMv = unpackHalf2x16(smv);
+    surfMv = vec2(sanitizeFloat(surfMv.x, 0.0), sanitizeFloat(surfMv.y, 0.0));
+    bool cSky = isSkyOrEmissiveOnly(dep, matCls, aDiff, aSpec);
+
+    vec2 specMv;
+    float specInvZ, specDist;
+    unpackCompactSpecVmv(svm, surfMv, dep, transBit, cSky, specMv, specInvZ, specDist);
+    vec3 sk = unpackCompactSkip(skw);
+
+    vec3 rawD, rawS, aDeff, aSeff, skipEff;
+    bool pxSky, pxDiel;
+    demodulateAndFoldV6(
+        irr, aDiff, aSpec, sk, dep, matCls, transBit, zeroDiffAlb, specInvZ,
+        rawD, rawS, aDeff, aSeff, skipEff, pxSky, pxDiel
+    );
+    vec3 rawSkyRgb = rawS;
+
+    float depPos = max(dep, 1e-4);
+    float packedZ = ((rough < 0.06) || pxDiel) ? -depPos : depPos;
+    float currSignPkZ = (packedZ >= 0.0) ? 1.0 : -1.0;
+
+    bool resetC = resetGlobal || pxSky;
+    vec2 uv0 = (vec2(float(q.x), float(q.y + int(pc.bandLrY0))) + vec2(0.5)) / fullSize0;
+    float expPrevZ = computeExpectedPrevZV6(q, W, H, pc.bandLrY0, uint(fullLrH), dep, 1.0);
+
+    vec4 invQ = vec4(-pc.prevToCurrViewQuat.xyz, pc.prevToCurrViewQuat.w);
+    vec3 currNrmPrevSpace = hasLiveCam ? normalizeNormalV6(rotateByQuatV6(invQ, nrm)) : nrm;
+    bool tightSpecPow32 = (rough < 0.08);
+
+    vec3 wAccD, wNrmD, wAccS;
+    float wCntD, wDepD, validSurf, wCntS, validVirt;
+    vec2 wMomD, wMomS;
+
+    vec2 dmv = specMv - surfMv;
+    if (dot(dmv, dmv) < 1e-12) {
+        reprojectL0BothSameMv(
+            surfMv, uv0, jitDeltaUv, ivec2(W, H), fullLrH, pc.bandLrY0,
+            currNrmPrevSpace, nrm, expPrevZ, currSignPkZ, tightSpecPow32, hasLiveCam, resetC,
+            wAccD, wCntD, wMomD, wNrmD, wDepD, validSurf,
+            wAccS, wCntS, wMomS, validVirt
+        );
+    } else {
+        reprojectL0ChannelFast(
+            uPrevDiffL0Tex, uPrevGeomL0Tex, uPrevMomentsL0Tex, 0,
+            surfMv, uv0, jitDeltaUv, ivec2(W, H), fullLrH, pc.bandLrY0,
+            currNrmPrevSpace, nrm, expPrevZ, currSignPkZ, false, hasLiveCam, resetC,
+            wAccD, wCntD, wMomD, wNrmD, wDepD, validSurf
+        );
+        vec3 _wNrmS;
+        float _wDepS;
+        reprojectL0ChannelFast(
+            uPrevSpecL0Tex, uPrevGeomL0Tex, uPrevMomentsL0Tex, 2,
+            specMv, uv0, jitDeltaUv, ivec2(W, H), fullLrH, pc.bandLrY0,
+            currNrmPrevSpace, nrm, expPrevZ, currSignPkZ, tightSpecPow32, hasLiveCam, resetC,
+            wAccS, wCntS, wMomS, _wNrmS, _wDepS, validVirt
+        );
+    }
+
+    float rawDLum = upwaysLog1pLuma(rawD);
+    float nD = 1.0;
+    vec3  accD = rawD;
+    float m1D = rawDLum;
+    float m2D = rawDLum * rawDLum;
+    if (validSurf > 0.0) {
+        nD = min(wCntD * validSurf + 1.0, nMax);
+        if (react > 0.5) nD = min(nD, 8.0);
+        float alphaD = max(1.0 / nD, invNMax);
+        accD = mix(wAccD, rawD, alphaD);
+        m1D  = mix(wMomD.x, rawDLum, alphaD);
+        m2D  = mix(wMomD.y, rawDLum * rawDLum, alphaD);
+    }
+    float varD = max(m2D - m1D * m1D, 0.0);
+
+    float rawSLum = upwaysLog1pLuma(rawS);
+    float nS = 1.0;
+    vec3  accS = rawS;
+    float m1S = rawSLum;
+    float m2S = rawSLum * rawSLum;
+    if (validVirt > 0.0) {
+        nS = min(wCntS * validVirt + 1.0, nMax);
+        if (react > 0.5) nS = min(nS, 8.0);
+        float alphaS = max(1.0 / nS, invNMax);
+        accS = mix(wAccS, rawS, alphaS);
+        m1S  = mix(wMomS.x, rawSLum, alphaS);
+        m2S  = mix(wMomS.y, rawSLum * rawSLum, alphaS);
+    }
+    float varS = max(m2S - m1S * m1S, 0.0);
+
+    if (storeL0) {
+        imageStore(uAccDiffL0, q, vec4(clampFp16Rgb(accD), nD));
+        imageStore(uAccSpecL0, q, vec4(clampFp16Rgb(accS), nS));
+        imageStore(uCurrGeomL0, q, vec4(nrm, packedZ));
+        imageStore(uCurrMomentsL0, q, vec4(m1D, m2D, m1S, m2S));
+        if (enableSr) {
+            float packedRough = pxSky ? -(rough + 1.0) : rough;
+            imageStore(uLrMetaOut, q, uvec4(smv, packHalf2x16(vec2(packedRough, react)), 0u, 0u));
+        }
+        uint rough7 = uint(clamp(roundEven(rough * 127.0), 0.0, 127.0));
+        uint skyRoughByte = (pxSky ? 0x80u : 0x00u) | rough7;
+        uint rm0 = (packUnorm4x8(vec4(aDeff, 0.0)) & 0x00FFFFFFu) | (skyRoughByte << 24u);
+        uvec4 remodPacked = uvec4(
+            rm0,
+            packUnorm4x8(vec4(aSeff, pxDiel ? 1.0 : 0.0)),
+            packRGB9E5(pxSky ? rawSkyRgb : skipEff),
+            packHalf2x16(vec2(clamp(varD, 0.0, 16.0), clamp(varS, 0.0, 16.0)))
+        );
+        imageStore(uRemodL0Out, q, remodPacked);
+    }
+
+    // L0 Oklab + error metrics
+    float dzC = (validSurf > 0.0) ? (clamp((expPrevZ - wDepD) / max(expPrevZ, 0.05), -2.0, 2.0) * validSurf) : 0.0;
+    float dnC = (validSurf > 0.0) ? (clamp(1.0 - dot(nrm, wNrmD), 0.0, 2.0) * validSurf) : 0.0;
+
+    vec3 okAccD = hdrLogOklab(accD);
+    vec3 okAccS = hdrLogOklab(accS);
+    vec3 okRawD = (validSurf > 0.0) ? hdrLogOklab(rawD) : okAccD;
+    vec3 okRawS = (validVirt > 0.0) ? hdrLogOklab(rawS) : okAccS;
+
+    // -------------------------------------------------------------------------
+    // Stage A: Wave32 2x2 L0 -> L1 Reduction (zero LDS, converged across wave!)
+    // -------------------------------------------------------------------------
+    vec3 okAccD1   = avgQuadW32_3(okAccD);
+    vec3 okAccS1   = avgQuadW32_3(okAccS);
+    vec3 spreadD1  = maxQuadW32_3(okAccD) - minQuadW32_3(okAccD);
+    vec3 spreadS1  = maxQuadW32_3(okAccS) - minQuadW32_3(okAccS);
+    vec3 okRawD1   = avgQuadW32_3(okRawD);
+    vec3 okRawS1   = avgQuadW32_3(okRawS);
+
+    vec3  nMean1   = avgQuadW32_3(nrm);
+    vec3  nrm1     = normalizeNormalV6(nMean1);
+    float pkZ1     = avgQuadW32_1(packedZ);
+    float sigmaN1  = clamp(1.0 - dot(nMean1, nMean1), 0.0, 1.0);
+
+    float lZC = log(1.0 + clamp(dep, 0.0, 10000.0));
+    float lz10 = subgroupShuffleXor(lZC, 1u);
+    float lz01 = subgroupShuffleXor(lZC, 16u);
+    float lz11 = subgroupShuffleXor(lZC, 17u);
+    float gradZx = 0.5 * ((lz10 - lZC) + (lz11 - lz01));
+    float gradZy = 0.5 * ((lz01 - lZC) + (lz11 - lz10));
+
+    vec3 ad10 = subgroupShuffleXor(aDeff, 1u);
+    vec3 ad01 = subgroupShuffleXor(aDeff, 16u);
+    vec3 ad11 = subgroupShuffleXor(aDeff, 17u);
+    vec3 fineAlbGrad = 0.5 * (abs(ad10 - aDeff) + abs(ad11 - ad01) + abs(ad01 - aDeff) + abs(ad11 - ad10));
+
+    vec3 n10 = subgroupShuffleXor(nrm, 1u);
+    vec3 n01 = subgroupShuffleXor(nrm, 16u);
+    vec3 n11 = subgroupShuffleXor(nrm, 17u);
+    vec3 fineNrmGrad = 0.5 * (abs(n10 - nrm) + abs(n11 - n01) + abs(n01 - nrm) + abs(n11 - n10));
+
+    float log1pZ1     = avgQuadW32_1(lZC);
+    float rough1      = avgQuadW32_1(rough);
+    float matCls1     = avgQuadW32_1(matCls);
+    float react1      = avgQuadW32_1(react);
+    float dhd1        = avgQuadW32_1(dhd);
+    float specDistL1  = avgQuadW32_1(clamp(log(1.0 + max(specDist, 0.0)) * 0.25, 0.0, 2.0));
+    float specDist011 = avgQuadW32_1(clamp(specDist * 0.1, 0.0, 1.0));
+    float specInvZ1   = avgQuadW32_1(clamp(specInvZ, -1.0, 1.0));
+
+    vec3  aDiff1      = avgQuadW32_3(aDeff);
+    vec3  aSpec1      = avgQuadW32_3(aSeff);
+    vec2  sMv1        = avgQuadW32_2(surfMv);
+    vec2  spMv1       = avgQuadW32_2(specMv);
+    float dz1         = avgQuadW32_1(dzC);
+    float dn1         = avgQuadW32_1(dnC);
+    float validSurf1  = avgQuadW32_1(validSurf);
+
+    float logCntD1    = avgQuadW32_1(log(max(nD, 1.0)) * invLog64);
+    float logCntS1    = avgQuadW32_1(log(max(nS, 1.0)) * invLog64);
+    float log1pVarD1  = avgQuadW32_1(log(1.0 + varD));
+    float log1pVarS1  = avgQuadW32_1(log(1.0 + varS));
+    float isDiel1     = (avgQuadW32_1(pxDiel ? 1.0 : 0.0) > 0.125) ? 1.0 : 0.0;
+    float isSky1      = (avgQuadW32_1(pxSky  ? 1.0 : 0.0) > 0.875) ? 1.0 : 0.0;
+
+    bool isL1Lead = ((lx & 1u) == 0u) && ((ly & 1u) == 0u);
+    if (isL1Lead && (qx < W1) && (qy < H1)) {
+        g_fineL1.act4[uint(qy * W1 + qx)] = uvec4(
+            packAct4(vec4(okAccD1, okAccS1.x)),
+            packAct4(vec4(okAccS1.yz, nrm1.xy)),
+            packAct4(vec4(nrm1.z, log1pZ1, rough1, logCntD1)),
+            packAct4(vec4(logCntS1, log1pVarD1, log1pVarS1, dz1))
+        );
+        imageStore(uCurrGeomL1, ivec2(qx, qy), vec4(nrm1, pkZ1));
+        imageStore(uCurrMvValL1, ivec2(qx, qy), vec4(sMv1.x, sMv1.y, validSurf1, 0.0));
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage B: Horizontal L1 Pair Reduction via Wave32 shuffle -> LDS (6,144 B)
+    // -------------------------------------------------------------------------
+    bool isH2Lead = ((lx & 3u) == 0u) && ((ly & 1u) == 0u);
+    uint slot = (ly >> 1u) * 4u + (lx >> 2u);
+
+    vec4 hg2 = avgPairH_4(vec4(nrm1, pkZ1));
+    vec4 hs0 = avgPairH_4(vec4(okAccD1, okAccS1.x));
+    vec4 hs1 = avgPairH_4(vec4(okAccS1.yz, okRawD1.xy));
+    vec4 hs2 = avgPairH_4(vec4(okRawD1.z, okRawS1));
+    vec4 hs3 = avgPairH_4(vec4(dhd1, specDistL1, logCntD1, logCntS1));
+    vec4 hs4 = avgPairH_4(vec4(nMean1, log1pZ1));
+    vec4 hs5 = avgPairH_4(vec4(rough1, matCls1, dz1, dn1));
+    vec4 hs6 = avgPairH_4(vec4(log1pVarD1, log1pVarS1, spreadD1.xy));
+    vec4 hs7 = avgPairH_4(vec4(spreadD1.z, spreadS1));
+
+    vec4 heg0 = avgPairH_4(vec4(nMean1, sigmaN1));
+    vec4 heg1 = avgPairH_4(vec4(gradZx, gradZy, log1pZ1, abs(dz1)));
+    vec4 heg2 = avgPairH_4(vec4(rough1, matCls1, specInvZ1, isDiel1));
+    vec4 heg3 = avgPairH_4(vec4(aDiff1, aSpec1.x));
+    vec4 heg4 = avgPairH_4(vec4(aSpec1.yz, pc.jitterX, pc.jitterY));
+    vec4 heg5 = avgPairH_4(vec4(log2Sx, log2Sy, fineAlbGrad.xy));
+    vec4 heg6 = avgPairH_4(vec4(fineAlbGrad.z, fineNrmGrad));
+    vec4 heg7 = avgPairH_4(vec4(react1, dhd1, isSky1, specDist011));
+
+    vec4 hec1 = avgPairH_4(vec4(okAccS1.yz, dhd1, specDistL1));
+    vec4 hec2 = avgPairH_4(vec4(react1, clamp(sMv1 * 8.0, vec2(-4.0), vec2(4.0)), clamp(spMv1.x * 8.0, -4.0, 4.0)));
+    vec4 hec3 = avgPairH_4(vec4(clamp(spMv1.y * 8.0, -4.0, 4.0), logCntD1, logCntS1, dz1));
+    vec4 hec4 = avgPairH_4(vec4(dn1, log2Sx, log2Sy, pc.jitterX));
+    vec4 hec5 = avgPairH_4(vec4(pc.jitterY, spreadD1));
+    vec4 hec6 = avgPairH_4(vec4(okRawD1, okRawS1.x));
+    vec4 hec7 = avgPairH_4(vec4(okRawS1.yz, log1pVarD1, log1pVarS1));
+
+    if (isH2Lead) {
+        s_l2[slot][0]  = hg2;
+        s_l2[slot][1]  = hs0;  s_l2[slot][2]  = hs1;  s_l2[slot][3]  = hs2;  s_l2[slot][4]  = hs3;
+        s_l2[slot][5]  = hs4;  s_l2[slot][6]  = hs5;  s_l2[slot][7]  = hs6;  s_l2[slot][8]  = hs7;
+        s_l2[slot][9]  = heg0; s_l2[slot][10] = heg1; s_l2[slot][11] = heg2; s_l2[slot][12] = heg3;
+        s_l2[slot][13] = heg4; s_l2[slot][14] = heg5; s_l2[slot][15] = heg6; s_l2[slot][16] = heg7;
+        s_l2[slot][17] = hec1; s_l2[slot][18] = hec2; s_l2[slot][19] = hec3; s_l2[slot][20] = hec4;
+        s_l2[slot][21] = hec5; s_l2[slot][22] = hec6; s_l2[slot][23] = hec7;
+    }
+    barrier();
+
+    // -------------------------------------------------------------------------
+    // Stage C: Vertical L1-pair reduction + L2 Stores (4x2 L2 pixels per WG)
+    // -------------------------------------------------------------------------
+    if (((lx & 3u) == 0u) && ((ly & 3u) == 0u)) {
+        int x2 = qx >> 1;
+        int y2 = qy >> 1;
+        if ((x2 < W2) && (y2 < H2)) {
+            uint oddSlot = slot + 4u;
+            vec4 g2 = 0.5 * (s_l2[slot][0] + s_l2[oddSlot][0]);
+            imageStore(uCurrGeomL2, ivec2(x2, y2), vec4(normalizeNormalV6(g2.rgb), g2.w));
+
+            vec4 s0 = 0.5 * (s_l2[slot][1] + s_l2[oddSlot][1]);
+            vec4 s1 = 0.5 * (s_l2[slot][2] + s_l2[oddSlot][2]);
+            vec4 s2 = 0.5 * (s_l2[slot][3] + s_l2[oddSlot][3]);
+            vec4 s3 = 0.5 * (s_l2[slot][4] + s_l2[oddSlot][4]);
+            vec4 s4 = 0.5 * (s_l2[slot][5] + s_l2[oddSlot][5]);
+            vec4 s5 = 0.5 * (s_l2[slot][6] + s_l2[oddSlot][6]);
+            vec4 s6 = 0.5 * (s_l2[slot][7] + s_l2[oddSlot][7]);
+            vec4 s7 = 0.5 * (s_l2[slot][8] + s_l2[oddSlot][8]);
+
+            uint outBase = uint(y2 * W2 + x2) * 2u;
+            g_s1In.act4[outBase + 0u] = uvec4(packAct4(s0), packAct4(s1), packAct4(s2), packAct4(s3));
+            g_s1In.act4[outBase + 1u] = uvec4(packAct4(s4), packAct4(s5), packAct4(s6), packAct4(s7));
+
+            vec4 eg0 = 0.5 * (s_l2[slot][9]  + s_l2[oddSlot][9]);
+            vec4 eg1 = 0.5 * (s_l2[slot][10] + s_l2[oddSlot][10]);
+            vec4 eg2 = 0.5 * (s_l2[slot][11] + s_l2[oddSlot][11]);
+            vec4 eg3 = 0.5 * (s_l2[slot][12] + s_l2[oddSlot][12]);
+            vec4 eg4 = 0.5 * (s_l2[slot][13] + s_l2[oddSlot][13]);
+            vec4 eg5 = 0.5 * (s_l2[slot][14] + s_l2[oddSlot][14]);
+            vec4 eg6 = 0.5 * (s_l2[slot][15] + s_l2[oddSlot][15]);
+            vec4 eg7 = 0.5 * (s_l2[slot][16] + s_l2[oddSlot][16]);
+
+            g_egIn.act4[outBase + 0u] = uvec4(packAct4(eg0), packAct4(eg1), packAct4(eg2), packAct4(eg3));
+            g_egIn.act4[outBase + 1u] = uvec4(packAct4(eg4), packAct4(eg5), packAct4(eg6), packAct4(eg7));
+
+            vec4 ec1 = 0.5 * (s_l2[slot][17] + s_l2[oddSlot][17]);
+            vec4 ec2 = 0.5 * (s_l2[slot][18] + s_l2[oddSlot][18]);
+            vec4 ec3 = 0.5 * (s_l2[slot][19] + s_l2[oddSlot][19]);
+            vec4 ec4 = 0.5 * (s_l2[slot][20] + s_l2[oddSlot][20]);
+            vec4 ec5 = 0.5 * (s_l2[slot][21] + s_l2[oddSlot][21]);
+            vec4 ec6 = 0.5 * (s_l2[slot][22] + s_l2[oddSlot][22]);
+            vec4 ec7 = 0.5 * (s_l2[slot][23] + s_l2[oddSlot][23]);
+
+            g_ecIn.act4[outBase + 0u] = uvec4(packAct4(s0),  packAct4(ec1), packAct4(ec2), packAct4(ec3));
+            g_ecIn.act4[outBase + 1u] = uvec4(packAct4(ec4), packAct4(ec5), packAct4(ec6), packAct4(ec7));
+        }
+    }
+}

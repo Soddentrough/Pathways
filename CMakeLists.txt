@@ -302,6 +302,25 @@ add_specialized_wf_shader(upways_v5t_affinity.int8.comp upways_v5t_affinity.comp
 add_specialized_wf_shader(upways_v5t_upscaler_wmma.int8.comp upways_v5t_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
 add_specialized_wf_shader(upways_v5t_resolve.int8.comp upways_v5t_resolve.comp -DUPWAYS_PRECISION_MODE=1)
 
+# Upways v6.2 ("GenSS-RT-v6.2") FP8 & INT8 QAT shaders
+add_specialized_wf_shader(upways_v6_prep.fp8.comp upways_v6_prep.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_s1_illum.fp8.comp upways_v6_s1_illum.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_s2_encoders.fp8.comp upways_v6_s2_encoders.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_s3_sana_flow.fp8.comp upways_v6_s3_sana_flow.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_s2_drad_dec.fp8.comp upways_v6_s2_drad_dec.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_s2_drad_head.fp8.comp upways_v6_s2_drad_head.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_l0_resolve.fp8.comp upways_v6_l0_resolve.comp -DUPWAYS_PRECISION_MODE=0)
+add_specialized_wf_shader(upways_v6_s4_hr_resolve.fp8.comp upways_v6_s4_hr_resolve.comp -DUPWAYS_PRECISION_MODE=0)
+
+add_specialized_wf_shader(upways_v6_prep.int8.comp upways_v6_prep.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_s1_illum.int8.comp upways_v6_s1_illum.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_s2_encoders.int8.comp upways_v6_s2_encoders.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_s3_sana_flow.int8.comp upways_v6_s3_sana_flow.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_s2_drad_dec.int8.comp upways_v6_s2_drad_dec.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_s2_drad_head.int8.comp upways_v6_s2_drad_head.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_l0_resolve.int8.comp upways_v6_l0_resolve.comp -DUPWAYS_PRECISION_MODE=1)
+add_specialized_wf_shader(upways_v6_s4_hr_resolve.int8.comp upways_v6_s4_hr_resolve.comp -DUPWAYS_PRECISION_MODE=1)
+
 add_custom_target(compile_shaders ALL DEPENDS ${SPV_FILES})
 
 # Engine sources
@@ -656,8 +675,8 @@ add_custom_target(package_upways_weights
 
 add_dependencies(pathways_core package_upways_weights)
 
-# Deploy default neural reconstruction weights (5.0 Turbo) to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_v5t_weights_int8.bin)
+# Deploy default neural reconstruction weights (5.0 Turbo & v6.1 GenSS-RT-Fast) to build tree
+foreach(UPWAYS_WEIGHT_FILE upways_v5t_weights_int8.bin upways_v6_weights_fp8.bin upways_v6_weights_int8.bin)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
@@ -945,6 +964,12 @@ if(WIN32)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin" DESTINATION data/models)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin" DESTINATION data/models)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin" DESTINATION data/models)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico" DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
@@ -1009,6 +1034,12 @@ else()
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/pathways)

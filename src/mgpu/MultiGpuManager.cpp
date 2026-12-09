@@ -3010,6 +3010,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             : VK_FORMAT_R16G16B16A16_SFLOAT;
 
         if (!node->upwaysPipeline) {
+            const std::string ext = (targetPrec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
             node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
                 device,
                 node->context->getPhysicalDevice(),
@@ -3018,11 +3019,14 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
                 packet.upwaysBand.botLrH,
                 packet.displayWidth,
                 packet.upwaysBand.botHrH,
-                loadShaderSPIRV("upways_v5t_prep.int8.comp.spv"),
-                loadShaderSPIRV("upways_v5t_unet_wmma.int8.comp.spv"),
-                loadShaderSPIRV("upways_v5t_affinity.int8.comp.spv"),
-                loadShaderSPIRV("upways_v5t_upscaler_wmma.int8.comp.spv"),
-                loadShaderSPIRV("upways_v5t_resolve.int8.comp.spv"),
+                loadShaderSPIRV("upways_v6_prep" + ext),
+                loadShaderSPIRV("upways_v6_s1_illum" + ext),
+                loadShaderSPIRV("upways_v6_s2_encoders" + ext),
+                loadShaderSPIRV("upways_v6_s3_sana_flow" + ext),
+                loadShaderSPIRV("upways_v6_s2_drad_dec" + ext),
+                loadShaderSPIRV("upways_v6_s2_drad_head" + ext),
+                loadShaderSPIRV("upways_v6_l0_resolve" + ext),
+                loadShaderSPIRV("upways_v6_s4_hr_resolve" + ext),
                 m_config.upways_weights_path,
                 isSuperRes,
                 upwaysFmt,

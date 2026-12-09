@@ -1,0 +1,285 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "upways_v6_common.glsl"
+
+// Upways v6.2 Stage 2d: L0 13-Tap Edge-Stopped Bilateral Filter + Joint-Bilateral L2/L1 Upsampling
+//                       + L-Modulated Chroma Guard + Learned Blend + L0 Remodulation
+// Dispatched at L0 (W0 x H0) in 16x8 workgroups with 20x12 LDS tile (240 * 3 * f16vec4 = 5,760 B, Waves=10.0).
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0)                     uniform sampler2D uAccDiffL0Tex;
+layout(set = 0, binding = 1)                     uniform sampler2D uAccSpecL0Tex;
+layout(set = 0, binding = 2)                     uniform sampler2D uCurrGeomL0Tex;
+layout(set = 0, binding = 3)                     uniform sampler2D uCurrGeomL1Tex;
+layout(set = 0, binding = 4)                     uniform sampler2D uCurrGeomL2Tex;
+layout(set = 0, binding = 5, rgba32ui)  readonly uniform uimage2D  uRemodL0;
+layout(set = 0, binding = 6, rg32ui)    readonly uniform uimage2D  uLrMeta;
+layout(set = 0, binding = 7)            readonly buffer  InS1CoarseBuf { uvec4 act4[]; } g_s1Coarse;
+layout(set = 0, binding = 8)            readonly buffer  InHeadL1Buf   { uvec4 act4[]; } g_headL1;
+layout(set = 0, binding = 9)            writeonly buffer OutSrGuideBuf { uvec4 g4[]; }   g_srGuide;
+layout(set = 0, binding = 10, rgba16f)  writeonly uniform image2D  uCleanRadLr;
+layout(set = 0, binding = 11, rgba16f)  writeonly uniform image2D  uOutputColor;
+layout(set = 0, binding = 12)           writeonly buffer BandPackOut   { uint rgb9e5[]; } g_bandPackOut;
+
+// 20x12 = 240 L0 pixels * 28 B = 6,720 B LDS <= 16,384 B (keeps Waves=16.0)
+shared f16vec4 s_accD[240];
+shared f16vec4 s_accS[240];
+shared f16vec4 s_geom[240];
+shared f16vec2 s_luma[240];
+
+void main() {
+    uint t  = gl_LocalInvocationIndex; // 0..127
+    int  lx = int(t & 15u);
+    int  ly = int(t >> 4u);
+    int  W0 = int(pc.lrWidth);
+    int  H0 = int(pc.lrHeight);
+    int  W1 = (W0 + 1) >> 1;
+    int  H1 = (H0 + 1) >> 1;
+    int  W2 = (W1 + 1) >> 1;
+    int  H2 = (H1 + 1) >> 1;
+
+    int wgX = int(gl_WorkGroupID.x * 16u);
+    int wgY = int(gl_WorkGroupID.y * 8u);
+
+    // Cooperatively load 20x12 LDS tile (radius 2 around 16x8 WG), pre-normalizing normals & computing log1p luma once
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint ap = pass * 128u + t;
+        if (ap < 240u) {
+            int ty = int(ap / 20u);
+            int tx = int(ap) - ty * 20;
+            ivec2 q = clamp(ivec2(wgX - 2 + tx, wgY - 2 + ty), ivec2(0), ivec2(W0 - 1, H0 - 1));
+            vec4 d4 = texelFetch(uAccDiffL0Tex, q, 0);
+            vec4 s4 = texelFetch(uAccSpecL0Tex, q, 0);
+            vec4 g4 = texelFetch(uCurrGeomL0Tex, q, 0);
+            vec3 accD = clampFp16Rgb(d4.rgb);
+            vec3 accS = clampFp16Rgb(s4.rgb);
+            g4.rgb = normalizeNormalV6(g4.rgb);
+            s_accD[ap] = f16vec4(accD, d4.a);
+            s_accS[ap] = f16vec4(accS, s4.a);
+            s_geom[ap] = f16vec4(g4);
+            s_luma[ap] = f16vec2(upwaysLog1pLuma(accD), upwaysLog1pLuma(accS));
+        }
+    }
+    barrier();
+
+    ivec2 p = ivec2(wgX + lx, wgY + ly);
+    if (p.x >= W0 || p.y >= H0) {
+        return;
+    }
+
+    int cTileIdx = (ly + 2) * 20 + (lx + 2);
+    vec4  cD4    = vec4(s_accD[cTileIdx]);
+    vec4  cS4    = vec4(s_accS[cTileIdx]);
+    vec4  cG4    = vec4(s_geom[cTileIdx]);
+    vec2  cLum   = vec2(s_luma[cTileIdx]);
+    uvec4 rm     = imageLoad(uRemodL0, p);
+
+    bool  enableSr = (pc.flags & UPWAYS_V6_FLAG_ENABLE_SUPERRES) != 0u;
+    vec4  r0       = unpackUnorm4x8(rm.x);
+    vec4  r1       = unpackUnorm4x8(rm.y);
+    vec3  aDeff    = r0.rgb;
+    bool  isSky    = ((rm.x >> 31u) != 0u);
+    vec3  skipEff  = unpackRGB9E5(rm.z);
+
+    if (isSky) {
+        imageStore(uCleanRadLr, p, vec4(skipEff, 0.0));
+        if (enableSr) {
+            g_srGuide.g4[uint(p.y * W0 + p.x)] = uvec4(0u);
+        } else {
+            imageStore(uOutputColor, p, vec4(skipEff, 1.0));
+            if ((pc.flags & UPWAYS_V6_FLAG_FUSED_BAND_PACK) != 0u
+                && uint(p.y) >= pc.keepHrYStart
+                && uint(p.y) < pc.keepHrYEnd) {
+                uint packIdx = (uint(p.y) - pc.keepHrYStart) * uint(W0) + uint(p.x);
+                g_bandPackOut.rgb9e5[packIdx] = packRGB9E5(skipEff);
+            }
+        }
+        return;
+    }
+
+    vec3  aSeff  = r1.rgb;
+    bool  isDiel = (r1.a > 0.5);
+    vec2  vars   = unpackHalf2x16(rm.w);
+    float varD   = max(vars.x, 0.0);
+    float varS   = max(vars.y, 0.0);
+    float rough  = float((rm.x >> 24u) & 0x7Fu) * (1.0 / 127.0);
+
+    vec3  cAccD  = cD4.rgb;
+    float nD     = max(cD4.a, 1.0);
+    vec3  cAccS  = cS4.rgb;
+    float nS     = max(cS4.a, 1.0);
+    vec3  n0     = cG4.rgb;
+    float pkZ0   = cG4.a;
+    float z0     = max(abs(pkZ0), 1e-4);
+    float sign0  = (pkZ0 >= 0.0) ? 1.0 : -1.0;
+    float lD0    = cLum.x;
+    float lS0    = cLum.y;
+
+    float sigmaD = max(sqrt(varD) * 2.5, 0.08 * inversesqrt(nD)) + 0.02;
+    bool  tightS = isDiel || (rough < 0.08);
+    float spSpecDen = max(0.15 + 4.0 * rough, 0.15);
+    float sigmaS = tightS
+        ? (0.04 + 0.6 * sqrt(varS) * inversesqrt(nS))
+        : (max(sqrt(varS) * 2.5, 0.08 * inversesqrt(nS)) + 0.02);
+
+    float invDenomZ1 = -1.4426950409 / max(0.045 * z0, 0.005);
+    float invDenomZ2 = -1.4426950409 / max(0.060 * z0, 0.005);
+    float invSigmaD  = -1.4426950409 / sigmaD;
+    float invSigmaS  = -1.4426950409 / sigmaS;
+    float sps1       = exp2(-1.4426950409 / spSpecDen);
+    float sps2       = sps1 * sps1;
+
+    // 13-tap Edge-Stopped Bilateral Filter from LDS
+    const int   dxs[13] = int[13](0, -1, 1, 0, 0, -1, 1, -1, 1, -2, 2, 0, 0);
+    const int   dys[13] = int[13](0, 0, 0, -1, 1, -1, -1, 1, 1, 0, 0, -2, 2);
+    const float gks[13] = float[13](
+        1.0,
+        0.8352702114, 0.8352702114, 0.8352702114, 0.8352702114,
+        0.6976763261, 0.6976763261, 0.6976763261, 0.6976763261,
+        0.4867522560, 0.4867522560, 0.4867522560, 0.4867522560
+    );
+
+    vec3  bilatDNum = cAccD;
+    float bilatDW   = 1.0;
+    vec3  bilatSNum = cAccS;
+    float bilatSW   = 1.0;
+
+    [[dont_unroll]] for (int k = 1; k < 13; ++k) {
+        int dx = dxs[k];
+        int dy = dys[k];
+        int ap = (ly + 2 + dy) * 20 + (lx + 2 + dx);
+
+        vec4 td4 = vec4(s_accD[ap]);
+        vec4 ts4 = vec4(s_accS[ap]);
+        vec4 tg4 = vec4(s_geom[ap]);
+        vec2 tl  = vec2(s_luma[ap]);
+
+        float tz     = abs(tg4.a);
+        float invDZ  = (k <= 4) ? invDenomZ1 : invDenomZ2;
+        float wz     = exp2(abs(tz - z0) * invDZ);
+        float wn     = fastPow32(max(dot(tg4.rgb, n0), 0.0));
+        float wcls   = ((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0;
+        float wgeo   = wz * wn * wcls;
+        if (wgeo <= 1e-7) {
+            continue;
+        }
+
+        float gk  = gks[k];
+        float wld = exp2(abs(tl.x - lD0) * invSigmaD);
+        float wd  = gk * wgeo * wld;
+        bilatDNum += wd * td4.rgb;
+        bilatDW   += wd;
+
+        if (!tightS || (k <= 8)) {
+            float sps = tightS ? ((k <= 4) ? sps1 : sps2) : gk;
+            float wls = exp2(abs(tl.y - lS0) * invSigmaS);
+            float ws  = sps * wgeo * wls;
+            bilatSNum += ws * ts4.rgb;
+            bilatSW   += ws;
+        }
+    }
+
+    vec3 okBilatD = hdrLogOklab(bilatDNum / max(bilatDW, 1e-6));
+    vec3 okBilatS = hdrLogOklab(bilatSNum / max(bilatSW, 1e-6));
+
+    // Joint-Bilateral L2 -> L0 upsampling of i_coarse_diff_l2 & i_coarse_spec_l2
+    ivec2 c2_0, c2_1;
+    vec4  bw2 = bilinearCoordsAlignFalse(p, ivec2(W0, H0), ivec2(W2, H2), c2_0, c2_1);
+    ivec2 l2Taps[4] = ivec2[4](
+        ivec2(c2_0.x, c2_0.y), ivec2(c2_1.x, c2_0.y),
+        ivec2(c2_0.x, c2_1.y), ivec2(c2_1.x, c2_1.y)
+    );
+    vec3  iCoarseD = vec3(0.0);
+    vec3  iCoarseS = vec3(0.0);
+    float w2Sum = 0.0;
+    float invDenomZ_L2 = -1.4426950409 / max(0.08 * z0, 0.02);
+    for (int k = 0; k < 4; ++k) {
+        ivec2 tc = l2Taps[k];
+        vec4 g2  = texelFetch(uCurrGeomL2Tex, tc, 0);
+        vec3 n2  = normalizeNormalV6(g2.rgb);
+        float z2 = abs(g2.a);
+        float wg = exp2(abs(z2 - z0) * invDenomZ_L2) * fastPow8(max(dot(n2, n0), 0.0)) + 1e-4;
+        float wt = bw2[k] * wg;
+        uvec4 sv = g_s1Coarse.act4[uint(tc.y * W2 + tc.x)];
+        vec4 v0  = unpackAct4(sv.x);
+        vec4 v1  = unpackAct4(sv.y);
+        iCoarseD += wt * v0.xyz;
+        iCoarseS += wt * vec3(v0.w, v1.xy);
+        w2Sum    += wt;
+    }
+    iCoarseD /= max(w2Sum, 1e-8);
+    iCoarseS /= max(w2Sum, 1e-8);
+
+    // Joint-Bilateral L1 -> L0 upsampling of 16-ch g_headL1 (FP16)
+    ivec2 c1_0, c1_1;
+    vec4  bw1 = bilinearCoordsAlignFalse(p, ivec2(W0, H0), ivec2(W1, H1), c1_0, c1_1);
+    ivec2 l1Taps[4] = ivec2[4](
+        ivec2(c1_0.x, c1_0.y), ivec2(c1_1.x, c1_0.y),
+        ivec2(c1_0.x, c1_1.y), ivec2(c1_1.x, c1_1.y)
+    );
+    vec4  h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0), h3 = vec4(0.0);
+    float w1Sum = 0.0;
+    float invDenomZ_L1 = -1.4426950409 / max(0.06 * z0, 0.015);
+    for (int k = 0; k < 4; ++k) {
+        ivec2 tc = l1Taps[k];
+        vec4 g1  = texelFetch(uCurrGeomL1Tex, tc, 0);
+        vec3 n1  = normalizeNormalV6(g1.rgb);
+        float z1 = abs(g1.a);
+        float wg = exp2(abs(z1 - z0) * invDenomZ_L1) * fastPow12(max(dot(n1, n0), 0.0)) + 1e-4;
+        float wt = bw1[k] * wg;
+        uint base = uint(tc.y * W1 + tc.x) * 2u;
+        uvec4 ha = g_headL1.act4[base + 0u];
+        uvec4 hb = g_headL1.act4[base + 1u];
+        h0 += wt * vec4(unpackHalf2x16(ha.x), unpackHalf2x16(ha.y));
+        h1 += wt * vec4(unpackHalf2x16(ha.z), unpackHalf2x16(ha.w));
+        h2 += wt * vec4(unpackHalf2x16(hb.x), unpackHalf2x16(hb.y));
+        h3 += wt * vec4(unpackHalf2x16(hb.z), unpackHalf2x16(hb.w));
+        w1Sum += wt;
+    }
+    float invW1 = 1.0 / max(w1Sum, 1e-8);
+    h0 *= invW1; h1 *= invW1; h2 *= invW1; h3 *= invW1;
+
+    // Head mapping:
+    //   h0 = [deltaD(3), deltaS.x], h1 = [deltaS.yz, blendD_logit, blendS_logit]
+    //   h2 = [srGuide6[0:4]],       h3 = [srGuide6[4:6], tHrR2, confLogit]
+    vec3 deltaD = h0.xyz;
+    vec3 deltaS = vec3(h0.w, h1.xy);
+    float wNeuralD = upwaysSigmoid(h1.z);
+    float wNeuralS = upwaysSigmoid(h1.w);
+    float confL0   = upwaysSigmoid(h3.w);
+
+    // L-Modulated Chroma Guard + Neural/Bilateral Blend
+    float lDiff = max(iCoarseD.x + deltaD.x, 0.0);
+    float cgD   = lDiff / (lDiff + 0.20);
+    vec3  eDiffNeuralOk = vec3(lDiff, iCoarseD.yz + deltaD.yz * cgD);
+
+    float lSpec = max(iCoarseS.x + deltaS.x, 0.0);
+    float cgS   = lSpec / (lSpec + 0.20);
+    vec3  eSpecNeuralOk = vec3(lSpec, iCoarseS.yz + deltaS.yz * cgS);
+
+    vec3 eDiffOk = mix(okBilatD, eDiffNeuralOk, wNeuralD);
+    vec3 eSpecOk = mix(okBilatS, eSpecNeuralOk, wNeuralS);
+    vec3 ed      = hdrLogOklabInv(eDiffOk);
+    vec3 es      = hdrLogOklabInv(eSpecOk);
+
+    vec3 radLr = clampFp16Rgb(aDeff * ed + aSeff * es + skipEff);
+
+    imageStore(uCleanRadLr, p, vec4(radLr, confL0));
+    if (enableSr) {
+        uint l0Idx = uint(p.y * W0 + p.x);
+        g_srGuide.g4[l0Idx] = uvec4(
+            packHalf2x16(h2.xy),
+            packHalf2x16(h2.zw),
+            packHalf2x16(h3.xy),
+            packHalf2x16(vec2(h3.z, confL0))
+        );
+    } else {
+        imageStore(uOutputColor, p, vec4(radLr, 1.0));
+        if ((pc.flags & UPWAYS_V6_FLAG_FUSED_BAND_PACK) != 0u
+            && uint(p.y) >= pc.keepHrYStart
+            && uint(p.y) < pc.keepHrYEnd) {
+            uint packIdx = (uint(p.y) - pc.keepHrYStart) * uint(W0) + uint(p.x);
+            g_bandPackOut.rgb9e5[packIdx] = packRGB9E5(radLr);
+        }
+    }
+}

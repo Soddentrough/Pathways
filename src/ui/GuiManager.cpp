@@ -838,11 +838,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const auto& dp = stats.denoiser_profiler_stats;
                     const double totMs = dp.total_pass_ms > 0.0001 ? dp.total_pass_ms : stats.upways_time_ms;
                     if (dp.mode == "upways") {
-                        ImGui::Text("  Upways FP8 Neural SR:  %.3f ms", totMs);
-                        ImGui::TextDisabled("    - Pass 1 (Temporal): %.3f ms", dp.temporal_ms);
-                        ImGui::TextDisabled("    - Pass 2 (FP8 U-Net): %.3f ms", dp.neural_guide_ms);
-                        ImGui::TextDisabled("    - Pass 3 (Subpixel): %.3f ms", dp.upscale_resolve_ms);
-                        ImGui::TextDisabled("    - History Copy:      %.3f ms", dp.history_copy_ms);
+                        ImGui::Text("  Upways v6.2 GenSS-RT:  %.3f ms", totMs);
+                        ImGui::TextDisabled("    - Prep (L0 EMA):     %.3f ms", dp.temporal_ms);
+                        ImGui::TextDisabled("    - S1/S2Enc/S3Flow:   %.3f ms", dp.neural_guide_ms);
+                        ImGui::TextDisabled("    - Dec+L0 Resolve:    %.3f ms", dp.upscale_resolve_ms);
+                        ImGui::TextDisabled("    - Stage 4 HR SR:     %.3f ms", dp.history_copy_ms);
                     } else if (dp.mode == "reblur") {
                         ImGui::Text("  ReBLUR Analytical:     %.3f ms", totMs);
                         ImGui::TextDisabled("    - PreBlur + HitT:    %.3f ms", dp.neural_guide_ms);

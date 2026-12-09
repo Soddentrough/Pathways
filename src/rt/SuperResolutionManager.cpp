@@ -127,11 +127,15 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         uint32_t outH = (config.upscaler_mode == UpscalerMode::FSR) ? inH : config.height;
         bool isSuperRes = (inW < outW || inH < outH);
 
-        auto prepCode      = m_shaderLoader("upways_v5t_prep.int8.comp.spv");
-        auto unetCode      = m_shaderLoader("upways_v5t_unet_wmma.int8.comp.spv");
-        auto affinityCode  = m_shaderLoader("upways_v5t_affinity.int8.comp.spv");
-        auto upscalerCode  = m_shaderLoader("upways_v5t_upscaler_wmma.int8.comp.spv");
-        auto resolveCode   = m_shaderLoader("upways_v5t_resolve.int8.comp.spv");
+        const std::string ext = (prec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
+        auto prepCode      = m_shaderLoader("upways_v6_prep" + ext);
+        auto s1IllumCode   = m_shaderLoader("upways_v6_s1_illum" + ext);
+        auto s2EncCode     = m_shaderLoader("upways_v6_s2_encoders" + ext);
+        auto s3FlowCode    = m_shaderLoader("upways_v6_s3_sana_flow" + ext);
+        auto s2DecCode     = m_shaderLoader("upways_v6_s2_drad_dec" + ext);
+        auto s2HeadCode    = m_shaderLoader("upways_v6_s2_drad_head" + ext);
+        auto l0ResolveCode = m_shaderLoader("upways_v6_l0_resolve" + ext);
+        auto s4ResolveCode = m_shaderLoader("upways_v6_s4_hr_resolve" + ext);
 
         m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
             m_device,
@@ -142,10 +146,13 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
             outW,
             outH,
             prepCode,
-            unetCode,
-            affinityCode,
-            upscalerCode,
-            resolveCode,
+            s1IllumCode,
+            s2EncCode,
+            s3FlowCode,
+            s2DecCode,
+            s2HeadCode,
+            l0ResolveCode,
+            s4ResolveCode,
             config.upways_weights_path,
             isSuperRes,
             format,
@@ -214,7 +221,7 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         }
 
         Logger::info(
-            "Upways 5.0 Turbo Variant H ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
+            "Upways v6.1 GenSS-RT-Fast ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
             upwaysPrecisionDisplayName(prec)
         );
     } catch (const std::exception& e) {

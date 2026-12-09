@@ -1,7 +1,7 @@
 #include "UpwaysPipeline.hpp"
 
 #include "core/Logger.hpp"
-#include "rt/UpwaysV5Engine.hpp"
+#include "rt/UpwaysV6Engine.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -167,9 +167,10 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
 ) {
     const CoopMatrixSupport sup = queryCoopMatrixSupport(physicalDevice, instance);
     auto pickAuto = [&]() -> UpwaysComputePrecision {
+        if (sup.fp8) return UpwaysComputePrecision::Fp8;
         if (sup.int8) return UpwaysComputePrecision::Int8;
         throw std::runtime_error(
-            "UpwaysPipeline 5.0 Turbo: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix INT8 WMMA support."
+            "UpwaysPipeline v6.1: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix FP8/INT8 WMMA support."
         );
     };
 
@@ -187,20 +188,22 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
     };
 
     switch (requested) {
-        case UpwaysPrecision::Fp8: {
-            const UpwaysComputePrecision fallback = pickAuto();
-            if (shouldWarnFallback(fallback)) {
-                Logger::warn("UpwaysPipeline 5.0 Turbo: Requested precision 'fp8' is unsupported (V5 Turbo Variant H is INT8-only); falling back to '{}'.",
-                             upwaysPrecisionDisplayName(fallback));
+        case UpwaysPrecision::Fp8:
+            if (sup.fp8) return UpwaysComputePrecision::Fp8;
+            {
+                const UpwaysComputePrecision fallback = pickAuto();
+                if (shouldWarnFallback(fallback)) {
+                    Logger::warn("UpwaysPipeline v6.1: Requested precision 'fp8' is unsupported on this GPU; falling back to '{}'.",
+                                 upwaysPrecisionDisplayName(fallback));
+                }
+                return fallback;
             }
-            return fallback;
-        }
         case UpwaysPrecision::Int8:
             if (sup.int8) return UpwaysComputePrecision::Int8;
             {
                 const UpwaysComputePrecision fallback = pickAuto();
                 if (shouldWarnFallback(fallback)) {
-                    Logger::warn("UpwaysPipeline: Requested precision 'int8' is unsupported on this GPU; falling back to '{}'.",
+                    Logger::warn("UpwaysPipeline v6.1: Requested precision 'int8' is unsupported on this GPU; falling back to '{}'.",
                                  upwaysPrecisionDisplayName(fallback));
                 }
                 return fallback;
@@ -208,7 +211,7 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
         case UpwaysPrecision::Fp16: {
             const UpwaysComputePrecision fallback = pickAuto();
             if (shouldWarnFallback(fallback)) {
-                Logger::warn("UpwaysPipeline 5.0 Turbo: Requested precision 'fp16' is unsupported (V5 Turbo Variant H is INT8-only); falling back to '{}'.",
+                Logger::warn("UpwaysPipeline v6.1: Requested precision 'fp16' is not supported by v6.1 shaders; falling back to '{}'.",
                              upwaysPrecisionDisplayName(fallback));
             }
             return fallback;
@@ -227,30 +230,33 @@ UpwaysPipeline::UpwaysPipeline(
     uint32_t inputHeight,
     uint32_t outputWidth,
     uint32_t outputHeight,
-    const std::vector<char>& v5PrepSpv,
-    const std::vector<char>& v5UnetWmmaSpv,
-    const std::vector<char>& v5AffinitySpv,
-    const std::vector<char>& v5UpscalerWmmaSpv,
-    const std::vector<char>& v5ResolveSpv,
+    const std::vector<char>& v6PrepSpv,
+    const std::vector<char>& v6S1IllumSpv,
+    const std::vector<char>& v6S2EncSpv,
+    const std::vector<char>& v6S3SanaFlowSpv,
+    const std::vector<char>& v6S2DecSpv,
+    const std::vector<char>& v6S2HeadSpv,
+    const std::vector<char>& v6L0ResolveSpv,
+    const std::vector<char>& v6S4HrResolveSpv,
     const std::string& weightsPath,
     bool enableSuperRes,
     VkFormat imageFormat,
     UpwaysComputePrecision precision,
-    uint32_t outputFullHeight,
-    const std::vector<char>& v5StabilizeSpv
+    uint32_t outputFullHeight
 )
-    : m_v5Engine(std::make_unique<UpwaysV5Engine>(
+    : m_v6Engine(std::make_unique<UpwaysV6Engine>(
           device, physicalDevice, allocator,
           inputWidth, inputHeight, outputWidth, outputHeight,
-          v5PrepSpv, v5UnetWmmaSpv, v5AffinitySpv, v5UpscalerWmmaSpv, v5ResolveSpv,
-          weightsPath, enableSuperRes, imageFormat, precision, outputFullHeight, v5StabilizeSpv
+          v6PrepSpv, v6S1IllumSpv, v6S2EncSpv, v6S3SanaFlowSpv,
+          v6S2DecSpv, v6S2HeadSpv, v6L0ResolveSpv, v6S4HrResolveSpv,
+          weightsPath, enableSuperRes, imageFormat, precision, outputFullHeight
       )) {}
 
 UpwaysPipeline::~UpwaysPipeline() = default;
 
 void UpwaysPipeline::transitionInitialLayouts(VkCommandBuffer cmd) {
-    if (m_v5Engine) {
-        m_v5Engine->transitionInitialLayouts(cmd);
+    if (m_v6Engine) {
+        m_v6Engine->transitionInitialLayouts(cmd);
     }
 }
 
@@ -262,8 +268,8 @@ void UpwaysPipeline::resize(
     bool enableSuperRes,
     uint32_t outputFullHeight
 ) {
-    if (m_v5Engine) {
-        m_v5Engine->resize(inputWidth, inputHeight, outputWidth, outputHeight, enableSuperRes, outputFullHeight);
+    if (m_v6Engine) {
+        m_v6Engine->resize(inputWidth, inputHeight, outputWidth, outputHeight, enableSuperRes, outputFullHeight);
     }
 }
 
@@ -275,8 +281,8 @@ void UpwaysPipeline::updateDescriptors(
     VkImageView mlSpecVmvView,
     VkImageView mlSkipCompactView
 ) {
-    if (m_v5Engine) {
-        m_v5Engine->updateDescriptors(
+    if (m_v6Engine) {
+        m_v6Engine->updateDescriptors(
             mlIrradianceView, mlPrimaryGuideView, mlSurfaceMvView,
             mlDiffHitDistView, mlSpecVmvView, mlSkipCompactView
         );
@@ -289,8 +295,8 @@ void UpwaysPipeline::setBandPackTargets(
     VkBuffer slot1Buffer,
     VkDeviceSize slot1Size
 ) {
-    if (m_v5Engine) {
-        m_v5Engine->setBandPackTargets(slot0Buffer, slot0Size, slot1Buffer, slot1Size);
+    if (m_v6Engine) {
+        m_v6Engine->setBandPackTargets(slot0Buffer, slot0Size, slot1Buffer, slot1Size);
     }
 }
 
@@ -305,8 +311,8 @@ void UpwaysPipeline::recordFrame(
     const UpwaysBandParams& band,
     const UpwaysCameraMotion& cameraMotion
 ) {
-    if (m_v5Engine) {
-        m_v5Engine->recordFrame(
+    if (m_v6Engine) {
+        m_v6Engine->recordFrame(
             cmd, frameIndex, resetHistory, jitter,
             coupledWithExternalUpscaler, zeroResidualMode, exposureScale, band, cameraMotion
         );
@@ -314,52 +320,52 @@ void UpwaysPipeline::recordFrame(
 }
 
 Image* UpwaysPipeline::getOutputImage() const {
-    return m_v5Engine ? m_v5Engine->getOutputImage() : nullptr;
+    return m_v6Engine ? m_v6Engine->getOutputImage() : nullptr;
 }
 
 Image* UpwaysPipeline::getCleanRadLrImage() const {
-    return m_v5Engine ? m_v5Engine->getCleanRadLrImage() : nullptr;
+    return m_v6Engine ? m_v6Engine->getCleanRadLrImage() : nullptr;
 }
 
 uint32_t UpwaysPipeline::getInputWidth() const {
-    return m_v5Engine ? m_v5Engine->getInputWidth() : 0u;
+    return m_v6Engine ? m_v6Engine->getInputWidth() : 0u;
 }
 
 uint32_t UpwaysPipeline::getInputHeight() const {
-    return m_v5Engine ? m_v5Engine->getInputHeight() : 0u;
+    return m_v6Engine ? m_v6Engine->getInputHeight() : 0u;
 }
 
 uint32_t UpwaysPipeline::getOutputWidth() const {
-    return m_v5Engine ? m_v5Engine->getOutputWidth() : 0u;
+    return m_v6Engine ? m_v6Engine->getOutputWidth() : 0u;
 }
 
 uint32_t UpwaysPipeline::getOutputHeight() const {
-    return m_v5Engine ? m_v5Engine->getOutputHeight() : 0u;
+    return m_v6Engine ? m_v6Engine->getOutputHeight() : 0u;
 }
 
 uint32_t UpwaysPipeline::getOutputFullHeight() const {
-    return m_v5Engine ? m_v5Engine->getOutputFullHeight() : 0u;
+    return m_v6Engine ? m_v6Engine->getOutputFullHeight() : 0u;
 }
 
 bool UpwaysPipeline::isSuperResEnabled() const {
-    return m_v5Engine ? m_v5Engine->isSuperResEnabled() : false;
+    return m_v6Engine ? m_v6Engine->isSuperResEnabled() : false;
 }
 
 bool UpwaysPipeline::isHistoryValid() const {
-    return m_v5Engine ? m_v5Engine->isHistoryValid() : false;
+    return m_v6Engine ? m_v6Engine->isHistoryValid() : false;
 }
 
 UpwaysComputePrecision UpwaysPipeline::getPrecision() const {
-    return m_v5Engine ? m_v5Engine->getPrecision() : UpwaysComputePrecision::Int8;
+    return m_v6Engine ? m_v6Engine->getPrecision() : UpwaysComputePrecision::Int8;
 }
 
 bool UpwaysPipeline::isInitialized() const {
-    return m_v5Engine ? m_v5Engine->isInitialized() : false;
+    return m_v6Engine ? m_v6Engine->isInitialized() : false;
 }
 
 const UpwaysPassTimings& UpwaysPipeline::getLastPassTimings() const {
     static const UpwaysPassTimings kEmpty{};
-    return m_v5Engine ? m_v5Engine->getLastPassTimings() : kEmpty;
+    return m_v6Engine ? m_v6Engine->getLastPassTimings() : kEmpty;
 }
 
 } // namespace pathways

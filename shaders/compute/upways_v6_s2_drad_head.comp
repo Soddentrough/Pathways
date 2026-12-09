@@ -1,0 +1,119 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#include "upways_v6_common.glsl"
+
+// Upways v6.2 Stage 2c Head: DR_HEAD_L1 (PW 48->16 pure L1 output, zero pixel_shuffle!)
+// Dispatched at L1 (W1 x H1) in 16x8 workgroups (Wave32).
+// Emits g_headL1 (16 FP16 channels = 2 uvec4 per L1 pixel):
+//   [0:3]=delta_diff, [3:6]=delta_spec, [6]=blend_diff_logit, [7]=blend_spec_logit,
+//   [8:14]=sr_guide_6 (qC, kT, pC), [14]=t_hr_r2, [15]=conf_logit.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_STAGE_ID = 2u;
+
+layout(set = 0, binding = 0) readonly  buffer Weight8Buf    { uint w8[]; }    g_w8;
+layout(set = 0, binding = 1) readonly  buffer WeightFp32Buf { vec4 w32v[]; }  g_w32;
+layout(set = 0, binding = 2) readonly  buffer InAct0Buf     { uvec4 act4[]; } g_in0; // up_L2 (32 ch @ L2)
+layout(set = 0, binding = 3) readonly  buffer InAct1Buf     { uvec4 act4[]; } g_in1; // g_fineL1 (16 ch @ L1)
+layout(set = 0, binding = 4) writeonly buffer OutAct0Buf    { uvec4 act4[]; } g_out0; // g_headL1 (16 FP16 @ L1 = 2 uvec4/px)
+
+shared uint s_buf[2048]; // 8,192 B (128 * 12 u32 = 1536 u32)
+#if UPWAYS_IS_INT8
+shared int   s_acc[1024]; // 4,096 B
+#else
+shared float s_acc[1024]; // 4,096 B
+#endif
+// Total LDS = 12,288 B <= 16,384 B (Waves=10.0)
+
+void main() {
+    uint t = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    int lx = int(t & 15u), ly = int(t >> 4u);
+    int32_t zAcc = int32_t(pc.lrWidth == 0xFFFFFFFFu);
+
+    int W1 = int(pc.inW), H1 = int(pc.inH), W2 = int(pc.outW), H2 = int(pc.outH);
+    int tx = int(gl_WorkGroupID.x * 16u) + lx;
+    int ty = int(gl_WorkGroupID.y * 8u)  + ly;
+    int cx = clamp(tx, 0, W1 - 1), cy = clamp(ty, 0, H1 - 1);
+    uint px1 = uint(cy * W1 + cx);
+
+    ivec2 c2_0, c2_1;
+    vec4 bw1 = bilinearCoordsAlignFalse(ivec2(cx, cy), ivec2(W1, H1), ivec2(W2, H2), c2_0, c2_1);
+    uint px00 = uint(c2_0.y * W2 + c2_0.x) * 2u, px10 = uint(c2_0.y * W2 + c2_1.x) * 2u;
+    uint px01 = uint(c2_1.y * W2 + c2_0.x) * 2u, px11 = uint(c2_1.y * W2 + c2_1.x) * 2u;
+    uvec4 u0, u1;
+    for (uint k = 0u; k < 4u; ++k) {
+        u0[k] = packAct4(bw1.x * unpackAct4(g_in0.act4[px00][k]) + bw1.y * unpackAct4(g_in0.act4[px10][k])
+                       + bw1.z * unpackAct4(g_in0.act4[px01][k]) + bw1.w * unpackAct4(g_in0.act4[px11][k]));
+        u1[k] = packAct4(bw1.x * unpackAct4(g_in0.act4[px00 + 1u][k]) + bw1.y * unpackAct4(g_in0.act4[px10 + 1u][k])
+                       + bw1.z * unpackAct4(g_in0.act4[px01 + 1u][k]) + bw1.w * unpackAct4(g_in0.act4[px11 + 1u][k]));
+    }
+    uvec4 u2 = g_in1.act4[px1];
+    s_buf[t * 12u + 0u] = u0.x; s_buf[t * 12u + 1u] = u0.y; s_buf[t * 12u + 2u]  = u0.z; s_buf[t * 12u + 3u]  = u0.w;
+    s_buf[t * 12u + 4u] = u1.x; s_buf[t * 12u + 5u] = u1.y; s_buf[t * 12u + 6u]  = u1.z; s_buf[t * 12u + 7u]  = u1.w;
+    s_buf[t * 12u + 8u] = u2.x; s_buf[t * 12u + 9u] = u2.y; s_buf[t * 12u + 10u] = u2.z; s_buf[t * 12u + 11u] = u2.w;
+    barrier();
+
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint r0Off = (sg * 32u + 0u) * 12u, r1Off = (sg * 32u + 16u) * 12u;
+#if UPWAYS_IS_FP8
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0, matA1;
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+#else
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(zAcc);
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0, matA1;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+#endif
+    for (uint ib = 0u; ib < 3u; ++ib) {
+        coopMatLoad(matA0, s_buf, r0Off + ib * 4u, 12u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA1, s_buf, r1Off + ib * 4u, 12u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, g_w8.w8, 1920u + ib * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
+        acc1 = coopMatMulAdd(matA1, matB, acc1);
+    }
+
+    uint row = lane & 15u, halfIdx = lane >> 4u, baseAcc = sg * 256u, rBase = baseAcc + row * 16u;
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+    coopMatStore(acc0, s_acc, baseAcc, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    if (halfIdx == 0u) {
+        o0 = vec4(s_acc[rBase+0u], s_acc[rBase+1u],  s_acc[rBase+2u],  s_acc[rBase+3u]);
+        o1 = vec4(s_acc[rBase+4u], s_acc[rBase+5u],  s_acc[rBase+6u],  s_acc[rBase+7u]);
+        o2 = vec4(s_acc[rBase+8u], s_acc[rBase+9u],  s_acc[rBase+10u], s_acc[rBase+11u]);
+        o3 = vec4(s_acc[rBase+12u],s_acc[rBase+13u], s_acc[rBase+14u], s_acc[rBase+15u]);
+    }
+    subgroupBarrier();
+    coopMatStore(acc1, s_acc, baseAcc, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    if (halfIdx == 1u) {
+        o0 = vec4(s_acc[rBase+0u], s_acc[rBase+1u],  s_acc[rBase+2u],  s_acc[rBase+3u]);
+        o1 = vec4(s_acc[rBase+4u], s_acc[rBase+5u],  s_acc[rBase+6u],  s_acc[rBase+7u]);
+        o2 = vec4(s_acc[rBase+8u], s_acc[rBase+9u],  s_acc[rBase+10u], s_acc[rBase+11u]);
+        o3 = vec4(s_acc[rBase+12u],s_acc[rBase+13u], s_acc[rBase+14u], s_acc[rBase+15u]);
+    }
+
+    // DR_HEAD_L1 scale at w32v[288..291], bias at w32v[292..295]
+    o0 = o0 * g_w32.w32v[288u] + g_w32.w32v[292u];
+    o1 = o1 * g_w32.w32v[289u] + g_w32.w32v[293u];
+    o2 = o2 * g_w32.w32v[290u] + g_w32.w32v[294u];
+    o3 = o3 * g_w32.w32v[291u] + g_w32.w32v[295u];
+
+    if (tx < W1 && ty < H1) {
+        uint outIdx = uint(ty * W1 + tx) * 2u;
+        g_out0.act4[outIdx + 0u] = uvec4(
+            packHalf2x16(o0.xy), packHalf2x16(o0.zw),
+            packHalf2x16(o1.xy), packHalf2x16(o1.zw)
+        );
+        g_out0.act4[outIdx + 1u] = uvec4(
+            packHalf2x16(o2.xy), packHalf2x16(o2.zw),
+            packHalf2x16(o3.xy), packHalf2x16(o3.zw)
+        );
+    }
+}

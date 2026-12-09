@@ -19,7 +19,7 @@
 namespace pathways {
 
 class Image;
-class UpwaysV5Engine;
+class UpwaysV6Engine;
 
 inline constexpr uint32_t UPWAYS_FLAG_RESET_HISTORY      = 1u;
 inline constexpr uint32_t UPWAYS_FLAG_ENABLE_SUPERRES    = 2u;
@@ -167,8 +167,8 @@ inline constexpr const char* upwaysPrecisionDisplayName(UpwaysComputePrecision p
 }
 
 /**
- * Upways 5.0 Turbo Variant H (52,264 params, 66,912 B, INT8 QAT WMMA)
- * Wave32 Cooperative Matrix WMMA Spatiotemporal Denoiser & SR Pipeline.
+ * Upways v6.2 ("GenSS-RT-v6.2", 1,002,148 params, 1,141,776 B FP8/INT8)
+ * Pure Wave32 Cooperative Matrix WMMA + Sana Linear-Attention Flow Denoiser & SR Pipeline.
  */
 class UpwaysPipeline {
 public:
@@ -189,17 +189,19 @@ public:
         uint32_t inputHeight,
         uint32_t outputWidth,
         uint32_t outputHeight,
-        const std::vector<char>& v5PrepSpv,
-        const std::vector<char>& v5UnetWmmaSpv,
-        const std::vector<char>& v5AffinitySpv,
-        const std::vector<char>& v5UpscalerWmmaSpv,
-        const std::vector<char>& v5ResolveSpv,
+        const std::vector<char>& v6PrepSpv,
+        const std::vector<char>& v6S1IllumSpv,
+        const std::vector<char>& v6S2EncSpv,
+        const std::vector<char>& v6S3SanaFlowSpv,
+        const std::vector<char>& v6S2DecSpv,
+        const std::vector<char>& v6S2HeadSpv,
+        const std::vector<char>& v6L0ResolveSpv,
+        const std::vector<char>& v6S4HrResolveSpv,
         const std::string& weightsPath = "",
         bool enableSuperRes = false,
         VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
-        UpwaysComputePrecision precision = UpwaysComputePrecision::Int8,
-        uint32_t outputFullHeight = 0u,
-        const std::vector<char>& v5StabilizeSpv = {}
+        UpwaysComputePrecision precision = UpwaysComputePrecision::Fp8,
+        uint32_t outputFullHeight = 0u
     );
     ~UpwaysPipeline();
 
@@ -270,7 +272,7 @@ public:
     }
 
 private:
-    std::unique_ptr<UpwaysV5Engine> m_v5Engine;
+    std::unique_ptr<UpwaysV6Engine> m_v6Engine;
 };
 
 } // namespace pathways
