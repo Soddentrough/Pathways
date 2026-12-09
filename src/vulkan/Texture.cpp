@@ -81,7 +81,9 @@ void Texture::updatePixelsAsync(
     VkCommandBuffer cmd,
     Buffer& stagingBuffer,
     const void* pixels,
-    size_t dataSize
+    size_t dataSize,
+    bool waitPriorCompute,
+    bool transferOnlyQueue
 ) {
     if (!pixels || dataSize == 0 || !m_image) return;
 
@@ -90,12 +92,26 @@ void Texture::updatePixelsAsync(
     uint32_t width = m_image->getWidth();
     uint32_t height = m_image->getHeight();
 
-    // Transition image: SHADER_READ_ONLY_OPTIMAL -> TRANSFER_DST_OPTIMAL
+    if (!waitPriorCompute && m_image->getMipLevels() == 1) {
+        // Full-image overwrite after prior frame fence/semaphore sync: discard prior layout cleanly.
+        m_image->setLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+    }
+
+    const VkPipelineStageFlags2 srcStage = waitPriorCompute
+        ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        : VK_PIPELINE_STAGE_2_NONE;
+    const VkAccessFlags2 srcAccess = waitPriorCompute
+        ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        : VK_ACCESS_2_NONE;
+    const VkPipelineStageFlags2 transferStage = transferOnlyQueue
+        ? VK_PIPELINE_STAGE_2_COPY_BIT
+        : VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+
+    // Transition image -> TRANSFER_DST_OPTIMAL
     m_image->transitionLayout(
         cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
+        srcStage, srcAccess,
+        transferStage, VK_ACCESS_2_TRANSFER_WRITE_BIT
     );
 
     VkBufferImageCopy region{};
@@ -114,9 +130,9 @@ void Texture::updatePixelsAsync(
     // Transition image: TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
     m_image->transitionLayout(
         cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        transferStage, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        transferOnlyQueue ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        transferOnlyQueue ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
     );
 }
 

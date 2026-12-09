@@ -26,6 +26,10 @@ layout(std430, binding = 12) readonly buffer ShadowRayQueue {
     PackedShadowRay shadowRays[];
 };
 
+layout(std430, binding = 13) readonly buffer IndirectCommand {
+    DispatchCommand commands[];
+} indirect;
+
 layout(std430, binding = 53) buffer CoherenceSortMetaBuffer {
     uvec4 indirectCmd;
     uint activeCount;
@@ -86,7 +90,15 @@ void main() {
         cohMeta.hist[i] = 0u;
     }
     if (tid == 0u) {
-        uint rawCount = (pc.sourceMode == 1u) ? queueCounters.currentShadowCount : queueCounters.activeRayCount;
+        uint rawCount = 0u;
+        if (pc.pad0 != 0u) {
+            rawCount = indirect.commands[pc.pad0 - 1u].pad;
+        } else {
+            rawCount = (pc.sourceMode == 1u) ? queueCounters.currentShadowCount : queueCounters.activeRayCount;
+            if (pc.sourceMode == 1u && queueCounters.totalShadeWorkgroups == 0u) {
+                rawCount = 0u;
+            }
+        }
         uint count = min(rawCount, pc.maxQueueCapacity);
         bool doSort = (count >= pc.minSortCount);
         uint wgCount = doSort ? ((count + 2047u) / 2048u) : 0u;

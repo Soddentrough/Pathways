@@ -475,86 +475,7 @@ struct Light {
         } \
     } while(false)
 
-// 32-byte cache-line-paired hierarchical 3D Light Tree node layout (FEAT-02)
-struct LightTreeNode {
-    vec4 centerFlux;       // xyz: bbox center, w: radiant flux (Phi)
-    uvec4 extentConeChild; // x: halfExt.xy (fp16x2), y: halfExt.z + coneCos (fp16x2), z: oct32(coneAxis), w: [31] isLeaf | [30:0] lightIdx/firstChild
-};
-
-// Evaluate spatial importance metric of a LightTree node from surface point x.
-// Position-only by design (plan P1a): MIS needs the selection pdf at emitter
-// hits found by BSDF sampling, where the previous vertex normal is unknown, so
-// the importance must not depend on it. hitNormal is kept for the signature.
-float evalLightTreeNodeImportance(vec3 hitPoint, vec3 hitNormal, LightTreeNode node) {
-    float flux = node.centerFlux.w;
-    if (flux <= 1e-7) return 0.0;
-
-    vec2 heXY = unpackHalf2x16(node.extentConeChild.x);
-    vec2 heZC = unpackHalf2x16(node.extentConeChild.y);
-    vec3 halfExt = vec3(heXY.x, heXY.y, heZC.x);
-
-    vec3 toNode = node.centerFlux.xyz - hitPoint;
-    vec3 delta = max(abs(toNode) - halfExt, vec3(0.0));
-    float distSq = max(dot(delta, delta), 1e-4);
-
-    // Light orientation bounding cone weighting (only compute length/oct when bounded)
-    float coneCos = heZC.y;
-    float cosCone = 1.0;
-    if (coneCos > -0.99) {
-        float centerDistSq = dot(toNode, toNode);
-        if (centerDistSq > 1e-8) {
-            vec3 dir = toNode * inversesqrt(centerDistSq);
-            vec3 coneAxis = unpackOct32(node.extentConeChild.z);
-            float cosLightDir = dot(coneAxis, -dir);
-            cosCone = clamp((cosLightDir - coneCos) / max(1.0 - coneCos, 1e-3), 0.05, 1.0);
-        }
-    }
-
-    return (flux * cosCone) / distSq;
-}
-
-// O(log N) stochastic descent down the 3D Light Tree (FEAT-02)
-#define SAMPLE_LIGHT_TREE(numLights, hitPoint, hitNormal, seed, outIdx, outPdf) \
-    do { \
-        if ((numLights) <= 1u) { \
-            outIdx = 0u; \
-            outPdf = 1.0; \
-        } else { \
-            LightTreeNode node_ = lightNodes[0u]; \
-            float pathProb_ = 1.0; \
-            outIdx = 0u; \
-            for (uint depth_ = 0u; depth_ < 32u; ++depth_) { \
-                uint childWord_ = node_.extentConeChild.w; \
-                if ((childWord_ & 0x80000000u) != 0u) { \
-                    outIdx = childWord_ & 0x7FFFFFFFu; \
-                    break; \
-                } \
-                uint firstChild_ = childWord_ & 0x7FFFFFFFu; \
-                LightTreeNode leftNode_ = lightNodes[firstChild_]; \
-                LightTreeNode rightNode_ = lightNodes[firstChild_ + 1u]; \
-                float impLeft_ = evalLightTreeNodeImportance(hitPoint, hitNormal, leftNode_); \
-                float impRight_ = evalLightTreeNodeImportance(hitPoint, hitNormal, rightNode_); \
-                float totalImp_ = impLeft_ + impRight_; \
-                if (totalImp_ <= 1e-12) { \
-                    impLeft_ = 0.5; \
-                    totalImp_ = 1.0; \
-                } \
-                float probLeft_ = clamp(impLeft_ / totalImp_, 0.001, 0.999); \
-                if (randFloat(seed) < probLeft_) { \
-                    node_ = leftNode_; \
-                    pathProb_ *= probLeft_; \
-                } else { \
-                    node_ = rightNode_; \
-                    pathProb_ *= (1.0 - probLeft_); \
-                } \
-            } \
-            uint leafWord_ = node_.extentConeChild.w; \
-            if ((leafWord_ & 0x80000000u) != 0u) { \
-                outIdx = leafWord_ & 0x7FFFFFFFu; \
-            } \
-            outPdf = max(pathProb_, 1e-20); \
-        } \
-    } while(false)
+#include "light_tree_common.glsl"
 
 
 // Classify 3D ray direction into 8 octants based on sign
@@ -797,9 +718,14 @@ void unpackRayState(RayState s, out f16vec3 throughput, out uint seed, out uint 
                 vec3 primDir_ = (surfDist_ > 1e-4) ? (toSurf_ / surfDist_) : normalize((pt) - ubo.position.xyz); \
                 vec3 xVirt_ = origin + primDir_ * dVirt_; \
                 vec3 prevXVirt_ = xVirt_; \
-                InstanceGPU rInst_; if (!(isMiss) && hit.hitData.z != 0xFFFFFFFFu && ((rInst_ = instances[hit.hitData.y]).transform != rInst_.invTransform)) { \
-                    vec3 rLocalPos_ = (inverse(rInst_.transform) * vec4((pt), 1.0)).xyz; \
-                    vec3 rPrevWorld_ = (rInst_.invTransform * vec4(rLocalPos_, 1.0)).xyz; \
+                uint rInstIdx_ = hit.hitData.y; \
+                if (!(isMiss) && hit.hitData.z != 0xFFFFFFFFu && \
+                    (instances[rInstIdx_].transform[0] != instances[rInstIdx_].invTransform[0] || \
+                     instances[rInstIdx_].transform[1] != instances[rInstIdx_].invTransform[1] || \
+                     instances[rInstIdx_].transform[2] != instances[rInstIdx_].invTransform[2] || \
+                     instances[rInstIdx_].transform[3] != instances[rInstIdx_].invTransform[3])) { \
+                    vec3 rLocalPos_ = (inverse(instances[rInstIdx_].transform) * vec4((pt), 1.0)).xyz; \
+                    vec3 rPrevWorld_ = (instances[rInstIdx_].invTransform * vec4(rLocalPos_, 1.0)).xyz; \
                     vec3 rDeltaWorld_ = (pt) - rPrevWorld_; \
                     vec3 reflAxis_ = rayDir - primDir_; \
                     float axisLenSq_ = dot(reflAxis_, reflAxis_); \
@@ -1500,15 +1426,15 @@ f16vec3 clampIndirectRadiance(f16vec3 rad, float maxLum) {
 }
 #endif
 
-// Progressive depth-aware Russian Roulette for unbiased path termination (deferred to bounce >= 2)
+// Progressive depth-aware Russian Roulette for unbiased path termination (active for bounce >= 1)
 bool applyRussianRoulette(inout vec3 throughput, float pathLum, uint bounce, inout uint seed) {
     float maxThresh = max(pathLum, max(throughput.x, max(throughput.y, throughput.z)));
     if (!(maxThresh > 0.0)) { // only zero-throughput paths die uncompensated
         return true;
     }
-    if (bounce >= 2u) {
-        float minP = (bounce == 2u) ? 0.25 : 0.10;
-        float depthDecay = (bounce >= 3u) ? pow(0.85, float(bounce - 2u)) : 1.0;
+    if (bounce >= 1u) {
+        float minP = (bounce == 1u) ? 0.10 : 0.08;
+        float depthDecay = (bounce >= 2u) ? pow(0.85, float(bounce - 1u)) : 1.0;
         float p = clamp(maxThresh * depthDecay, minP, 0.95);
         if (randFloat(seed) > p) {
             return true;
@@ -1524,9 +1450,9 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
     if (!(maxThresh > 0.0)) { // only zero-throughput paths die uncompensated
         return true;
     }
-    if (bounce >= 2u) {
-        float minP = (bounce == 2u) ? 0.25 : 0.10;
-        float depthDecay = (bounce >= 3u) ? pow(0.85, float(bounce - 2u)) : 1.0;
+    if (bounce >= 1u) {
+        float minP = (bounce == 1u) ? 0.10 : 0.08;
+        float depthDecay = (bounce >= 2u) ? pow(0.85, float(bounce - 1u)) : 1.0;
         float p = clamp(maxThresh * depthDecay, minP, 0.95);
         if (randFloat(seed) > p) {
             return true;
@@ -1535,7 +1461,112 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
     }
     return false;
 }
-#endif
+#endif // GL_EXT_shader_explicit_arithmetic_types_float16
+
+// Shared atomic workgroup retirement for material shade microkernels:
+// prepares Shadow dispatch (slot +6), dynamic GPU-driven Tail-MK (slot +5) vs
+// Wavefront Intersect (slot +7 / octants +8..15), and zeroes next-bounce slots
+// when stopping or routing into the Tail Megakernel.
+#define WF_RETIRE_SHADE_WORKGROUP() \
+    do { \
+        memoryBarrierBuffer(); \
+        if (gl_LocalInvocationIndex == 0u) { \
+            uint retired_ = atomicAdd(queueCounters.retiredWorkgroups, 1u); \
+            if (retired_ == queueCounters.totalShadeWorkgroups - 1u) { \
+                uint shadowCount_ = queueCounters.shadowRayCount; \
+                uint shadowGroups_ = (shadowCount_ + 31u) / 32u; \
+                uint b_ = pc.currentBounce; \
+                \
+                indirect.commands[b_ * 16u + 6u].x = shadowGroups_; \
+                indirect.commands[b_ * 16u + 6u].y = 1u; \
+                indirect.commands[b_ * 16u + 6u].z = 1u; \
+                indirect.commands[b_ * 16u + 6u].pad = shadowCount_; \
+                \
+                dgcStream.commands[b_ * 16u + 6u].pipelineIndex = 3u; \
+                dgcStream.commands[b_ * 16u + 6u].x = shadowGroups_; \
+                dgcStream.commands[b_ * 16u + 6u].y = 1u; \
+                dgcStream.commands[b_ * 16u + 6u].z = 1u; \
+                \
+                uint nextCount_ = queueCounters.nextActiveCount; \
+                bool skipNextBounce_ = (b_ > 0u && pc.enableNrc == 0u && pc.minRayThreshold > 0u && nextCount_ <= pc.minRayThreshold); \
+                bool canContinue_ = (b_ + 1u < pc.maxBounces) && !skipNextBounce_ && (nextCount_ > 0u); \
+                bool routeToTail_ = canContinue_ && (pc.tailMaxRays > 0u) && (nextCount_ <= pc.tailMaxRays); \
+                uint tailGroups_ = routeToTail_ ? ((nextCount_ + 31u) / 32u) : 0u; \
+                uint intersectGroups_ = (canContinue_ && !routeToTail_) ? ((nextCount_ + 31u) / 32u) : 0u; \
+                \
+                indirect.commands[b_ * 16u + 5u].x = tailGroups_; \
+                indirect.commands[b_ * 16u + 5u].y = 1u; \
+                indirect.commands[b_ * 16u + 5u].z = 1u; \
+                indirect.commands[b_ * 16u + 5u].pad = routeToTail_ ? nextCount_ : 0u; \
+                \
+                indirect.commands[b_ * 16u + 7u].x = intersectGroups_; \
+                indirect.commands[b_ * 16u + 7u].y = 1u; \
+                indirect.commands[b_ * 16u + 7u].z = 1u; \
+                indirect.commands[b_ * 16u + 7u].pad = (canContinue_ && !routeToTail_) ? nextCount_ : 0u; \
+                \
+                dgcStream.commands[b_ * 16u + 7u].pipelineIndex = 1u; \
+                dgcStream.commands[b_ * 16u + 7u].x = intersectGroups_; \
+                dgcStream.commands[b_ * 16u + 7u].y = 1u; \
+                dgcStream.commands[b_ * 16u + 7u].z = 1u; \
+                \
+                uint totalIntersectWgs_ = 0u; \
+                uint totalOctantRays_ = 0u; \
+                if (pc.secondarySortMode == 1u) { \
+                    bool runOctantIntersect_ = canContinue_ && !routeToTail_; \
+                    for (uint k_ = 0u; k_ < 8u; ++k_) { \
+                        uint octCnt_ = queueCounters.octantCounts[k_]; \
+                        queueCounters.currentOctantCounts[k_] = runOctantIntersect_ ? octCnt_ : 0u; \
+                        uint octGroups_ = runOctantIntersect_ ? ((octCnt_ + 31u) / 32u) : 0u; \
+                        totalIntersectWgs_ += octGroups_; \
+                        totalOctantRays_ += octCnt_; \
+                        \
+                        indirect.commands[b_ * 16u + 8u + k_].x = octGroups_; \
+                        indirect.commands[b_ * 16u + 8u + k_].y = 1u; \
+                        indirect.commands[b_ * 16u + 8u + k_].z = 1u; \
+                        indirect.commands[b_ * 16u + 8u + k_].pad = runOctantIntersect_ ? octCnt_ : 0u; \
+                        \
+                        dgcStream.commands[b_ * 16u + 8u + k_].pipelineIndex = 1u; \
+                        dgcStream.commands[b_ * 16u + 8u + k_].x = octGroups_; \
+                        dgcStream.commands[b_ * 16u + 8u + k_].y = 1u; \
+                        dgcStream.commands[b_ * 16u + 8u + k_].z = 1u; \
+                        \
+                        queueCounters.octantCounts[k_] = 0u; \
+                    } \
+                } else { \
+                    totalIntersectWgs_ = intersectGroups_; \
+                    totalOctantRays_ = nextCount_; \
+                } \
+                queueCounters.totalIntersectWorkgroups = totalIntersectWgs_; \
+                queueCounters.secondaryRayCount = (canContinue_ && !routeToTail_) ? totalOctantRays_ : 0u; \
+                \
+                if (pc.secondarySortMode == 2u) { \
+                    indirect.commands[b_ * 16u + 8u].x = intersectGroups_; \
+                    indirect.commands[b_ * 16u + 8u].y = 1u; \
+                    indirect.commands[b_ * 16u + 8u].z = 1u; \
+                    indirect.commands[b_ * 16u + 8u].pad = (canContinue_ && !routeToTail_) ? nextCount_ : 0u; \
+                } \
+                \
+                if ((!canContinue_ || routeToTail_) && b_ + 1u < pc.maxBounces) { \
+                    uint nextB_ = b_ + 1u; \
+                    for (uint c_ = 0u; c_ < 16u; ++c_) { \
+                        indirect.commands[nextB_ * 16u + c_].x = 0u; \
+                        indirect.commands[nextB_ * 16u + c_].pad = 0u; \
+                    } \
+                    for (uint c_ = 0u; c_ < 4u; ++c_) { \
+                        dgcStream.commands[nextB_ * 16u + c_].x = 0u; \
+                    } \
+                    queueCounters.activeMaterialSequenceCount = 0u; \
+                    queueCounters.totalShadeWorkgroups = 0u; \
+                } \
+                \
+                queueCounters.currentShadowCount = shadowCount_; \
+                queueCounters.activeRayCount = canContinue_ ? totalOctantRays_ : 0u; \
+                queueCounters.nextActiveCount = 0u; \
+                queueCounters.shadowRayCount = 0u; \
+                queueCounters.retiredWorkgroups = 0u; \
+            } \
+        } \
+    } while (false)
 
 #endif // WAVEFRONT_COMMON_GLSL
 

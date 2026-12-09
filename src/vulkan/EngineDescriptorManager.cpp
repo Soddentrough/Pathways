@@ -90,8 +90,15 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
     const uint32_t endSlot = (params.singleFrameSlot >= 0 && params.singleFrameSlot < static_cast<int32_t>(MAX_FRAMES_IN_FLIGHT))
         ? (startSlot + 1u) : MAX_FRAMES_IN_FLIGHT;
 
+    const VkDescriptorImageInfo baseTex0Info = !texInfos.empty() ? texInfos[0] : VkDescriptorImageInfo{};
+
     for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
         if (!params.cameraUBOs || !(*params.cameraUBOs)[slot] || !params.frameImages[slot]) continue;
+        if (params.sceneTextureInfosOverride == nullptr && !texInfos.empty()) {
+            texInfos[0] = params.videoBillboardTextures[slot]
+                ? params.videoBillboardTextures[slot]->getDescriptorInfo()
+                : baseTex0Info;
+        }
         Buffer* restirCurrBuf = params.restirManager ? params.restirManager->getReservoirBuffer(slot) : nullptr;
         Buffer* restirPrevBuf = params.restirManager ? params.restirManager->getReservoirBuffer(1 - slot) : nullptr;
         VkBuffer restirReservoirBuf = restirCurrBuf ? restirCurrBuf->getBuffer() : VK_NULL_HANDLE;

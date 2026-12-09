@@ -72,35 +72,51 @@ bool lightUsesMis(uint lightIdx) {
 
 // ---- Light selection pdf -----------------------------------------------------
 // Replays the SAMPLE_LIGHT_TREE descent along the light's stored path
-// (pad0.y = branch bits, bit d set = right child; pad0.z = depth), using the
-// exact same importance, fallback and clamping as the sampler.
+// (pad0.y = branch bits, 2 bits per level at depth d; pad0.z = depth; pad1.z = in-leaf pdf),
+// using the exact same importance, fallback, clamping, and in-leaf PDF as SAMPLE_LIGHT_TREE.
 float lightTreeSelectPdf(uint lightIdx, vec3 x) {
     uint bits = floatBitsToUint(lights[lightIdx].pad0.y);
     uint depth = floatBitsToUint(lights[lightIdx].pad0.z);
-    if (depth > 32u) return 0.0;
+    if (depth > LIGHT_TREE_MAX_DEPTH) return 0.0;
     LightTreeNode n = lightNodes[0u];
     float p = 1.0;
     for (uint d = 0u; d < depth; ++d) {
         uint childWord = n.extentConeChild.w;
-        if ((childWord & 0x80000000u) != 0u) return 0.0;
+        if ((childWord & LIGHT_TREE_LEAF_BIT) != 0u || childWord == LIGHT_TREE_INVALID_CHILD) return 0.0;
         uint firstChild = childWord & 0x7FFFFFFFu;
-        LightTreeNode leftNode = lightNodes[firstChild];
-        LightTreeNode rightNode = lightNodes[firstChild + 1u];
-        float impL = evalLightTreeNodeImportance(x, vec3(0.0), leftNode);
-        float impR = evalLightTreeNodeImportance(x, vec3(0.0), rightNode);
-        float tot = impL + impR;
-        if (tot <= 1e-12) {
-            impL = 0.5;
-            tot = 1.0;
-        }
-        float pL = clamp(impL / tot, 0.001, 0.999);
-        bool right = ((bits >> d) & 1u) != 0u;
-        p *= right ? (1.0 - pL) : pL;
-        n = right ? rightNode : leftNode;
+        LightTreeNode c0 = lightNodes[firstChild];
+        LightTreeNode c1 = lightNodes[firstChild + 1u];
+        LightTreeNode c2 = lightNodes[firstChild + 2u];
+        LightTreeNode c3 = lightNodes[firstChild + 3u];
+        uint validMask =
+            ((c0.extentConeChild.w != LIGHT_TREE_INVALID_CHILD) ? 1u : 0u) |
+            ((c1.extentConeChild.w != LIGHT_TREE_INVALID_CHILD) ? 2u : 0u) |
+            ((c2.extentConeChild.w != LIGHT_TREE_INVALID_CHILD) ? 4u : 0u) |
+            ((c3.extentConeChild.w != LIGHT_TREE_INVALID_CHILD) ? 8u : 0u);
+        vec4 imp = vec4(
+            ((validMask & 1u) != 0u) ? evalLightTreeNodeImportance(x, vec3(0.0), c0) : 0.0,
+            ((validMask & 2u) != 0u) ? evalLightTreeNodeImportance(x, vec3(0.0), c1) : 0.0,
+            ((validMask & 4u) != 0u) ? evalLightTreeNodeImportance(x, vec3(0.0), c2) : 0.0,
+            ((validMask & 8u) != 0u) ? evalLightTreeNodeImportance(x, vec3(0.0), c3) : 0.0
+        );
+        uint choice = (bits >> (2u * d)) & 3u;
+        if (((validMask >> choice) & 1u) == 0u) return 0.0;
+        vec4 probs = normalizeLightTreeChildProbs4(imp, validMask);
+        float pChoice = (choice == 0u) ? probs.x :
+                        (choice == 1u) ? probs.y :
+                        (choice == 2u) ? probs.z : probs.w;
+        p *= pChoice;
+        n = lightNodes[firstChild + choice];
     }
     uint leafWord = n.extentConeChild.w;
-    if ((leafWord & 0x80000000u) == 0u || (leafWord & 0x7FFFFFFFu) != lightIdx) return 0.0;
-    return max(p, 1e-20);
+    if ((leafWord & LIGHT_TREE_LEAF_BIT) == 0u) return 0.0;
+    if ((leafWord & LIGHT_TREE_SINGLE_LEAF_BIT) != 0u) {
+        if ((leafWord & 0x3FFFFFFFu) != lightIdx) return 0.0;
+        return max(p, 1e-20);
+    }
+    float inLeafPdf = lights[lightIdx].pad1.z;
+    if (inLeafPdf <= 0.0) return 0.0;
+    return max(p * inLeafPdf, 1e-20);
 }
 
 float misLightSelectPdf(uint lightIdx, vec3 x, uint numLights) {

@@ -227,6 +227,7 @@ void testMineshaftMixedStaticAndDynamic() {
 
     check_true(scene.instances.size() < origInstances, "mineshaft TLAS instance count shrank");
     check_true(scene.instances.size() == scene.instanceData.size(), "mineshaft instanceData size matches");
+    check_true(scene.meshRanges.size() == scene.blasRanges.size(), "mineshaft meshRanges matches blasRanges");
     check_true(countInstancedTriangles(scene) == origInstTris, "mineshaft instanced triangle count conserved");
 
     std::unordered_set<uint32_t> dynSet;
@@ -257,11 +258,40 @@ void testMineshaftMixedStaticAndDynamic() {
               << std::endl;
 }
 
+void testCyberCityMacroBlas() {
+    SceneData scene = ProceduralScene::createCyberCityScene();
+    const uint32_t origInstances = static_cast<uint32_t>(scene.instances.size());
+    const uint64_t origInstTris = countInstancedTriangles(scene);
+
+    Config cfg;
+    cfg.enable_macro_blas = true;
+    cfg.macro_blas_max_tris = 250000;
+    cfg.macro_blas_max_prop_tris = 800;
+    cfg.macro_blas_target_cluster = 64;
+
+    SceneGeometryPipeline geom(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    geom.clusterInstancesToMacroBlas(scene, cfg);
+
+    uint32_t numOpaque = 0;
+    geom.partitionSceneGeometry(scene, numOpaque);
+
+    check_true(scene.instances.size() <= origInstances, "cyber-city TLAS instance count non-increasing");
+    check_true(scene.instances.size() == scene.instanceData.size(), "cyber-city instanceData size matches");
+    check_true(scene.meshRanges.size() == scene.blasRanges.size(), "cyber-city meshRanges matches blasRanges");
+    check_true(countInstancedTriangles(scene) == origInstTris, "cyber-city instanced triangle count conserved");
+
+    std::cout << "[PASS] Cyber City SAH Macro-BLAS: "
+              << origInstances << " -> " << scene.instances.size() << " TLAS instances ("
+              << scene.blasRanges.size() << " BLASes, " << origInstTris << " instanced tris conserved)."
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
     Logger::setLogLevel(LogLevel::Warn);
     testSyntheticMixedStaticAndDynamic();
     testMineshaftMixedStaticAndDynamic();
+    testCyberCityMacroBlas();
     return 0;
 }

@@ -334,6 +334,9 @@ bool sampleTailBsdfBounce(
 
 void main() {
     uint tid = gl_GlobalInvocationID.x;
+    if (tid == 0u) {
+        queueCounters.currentShadowCount = 0u;
+    }
     if (expectEXT(tid >= queueCounters.activeRayCount || tid >= pc.maxQueueCapacity, false)) {
         return;
     }

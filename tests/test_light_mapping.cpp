@@ -236,7 +236,54 @@ int main() {
             deg.instances[0].transform = glm::mat4(0.0f);
             EmissiveGeometryLightStats st = appendEmissiveGeometryLights(deg);
             check_true(st.skipReason == nullptr && st.addedLights == 4u, "Degenerate instance keeps dense quad indexing");
+            check_true(static_cast<uint32_t>(deg.lights[0].position.w) == LIGHT_AREA_QUAD, "Placeholder stays LIGHT_AREA_QUAD");
             assert_near(calculateLightFlux(deg.lights[0]), 0.0f, 1e-6f, "Degenerate quad placeholder has zero flux");
+        }
+
+        // 2h. Exact coplanar parallelogram coalescing: 1x3 strip coalesces to 1 quad, L-shape preserves area
+        {
+            SceneData strip;
+            MaterialGPU emitMat{};
+            emitMat.emissive = glm::vec4(10.0f, 10.0f, 10.0f, 1.0f);
+            strip.materials = { emitMat };
+            auto addUnitQuad = [&](float x0, float z0) {
+                strip.triangles.push_back(makeTri({x0, 0, z0}, {x0 + 1, 0, z0}, {x0 + 1, 0, z0 + 1}, 0u));
+                strip.triangles.push_back(makeTri({x0, 0, z0}, {x0 + 1, 0, z0 + 1}, {x0, 0, z0 + 1}, 0u));
+            };
+            addUnitQuad(0.0f, 0.0f);
+            addUnitQuad(1.0f, 0.0f);
+            addUnitQuad(2.0f, 0.0f);
+            strip.blasRanges.push_back({ 0u, 6u, 6u });
+            strip.instances = { { 0u, glm::mat4(1.0f), 0u } };
+            strip.instanceData.resize(1);
+            EmissiveGeometryLightStats st = appendEmissiveGeometryLights(strip);
+            check_true(st.skipReason == nullptr && st.protoQuads == 1u && strip.lights.size() == 1u,
+                       "1x3 coplanar strip coalesces to 1 quad");
+            assert_near(strip.lights[0].emission.w, 3.0f, 1e-4f, "Coalesced quad preserves exact total area == 3.0");
+            for (uint32_t t = 0; t < 6u; ++t) {
+                check_true(strip.instancedEmissiveTriQuad[t] == 0u, "All 6 triangles map to single coalesced quad");
+            }
+        }
+        {
+            SceneData lshape;
+            MaterialGPU emitMat{};
+            emitMat.emissive = glm::vec4(10.0f, 10.0f, 10.0f, 1.0f);
+            lshape.materials = { emitMat };
+            auto addUnitQuad = [&](float x0, float z0) {
+                lshape.triangles.push_back(makeTri({x0, 0, z0}, {x0 + 1, 0, z0}, {x0 + 1, 0, z0 + 1}, 0u));
+                lshape.triangles.push_back(makeTri({x0, 0, z0}, {x0 + 1, 0, z0 + 1}, {x0, 0, z0 + 1}, 0u));
+            };
+            addUnitQuad(0.0f, 0.0f);
+            addUnitQuad(1.0f, 0.0f);
+            addUnitQuad(0.0f, 1.0f);
+            lshape.blasRanges.push_back({ 0u, 6u, 6u });
+            lshape.instances = { { 0u, glm::mat4(1.0f), 0u } };
+            lshape.instanceData.resize(1);
+            EmissiveGeometryLightStats st = appendEmissiveGeometryLights(lshape);
+            check_true(st.skipReason == nullptr && st.protoQuads == 2u && lshape.lights.size() == 2u,
+                       "L-shape merges 2 quads + keeps 1 orthogonal leg (never spans non-emitting gap)");
+            assert_near(lshape.lights[0].emission.w + lshape.lights[1].emission.w, 3.0f, 1e-4f,
+                        "L-shape preserves exact sum of areas == 3.0");
         }
     }
     std::cout << "[PASS] EmissiveGeometryLights tests passed." << std::endl;
@@ -392,21 +439,39 @@ int main() {
         buildLightTree(lights, nodes);
         check_true(computeLightTreePaths(nodes, lights), "All 12 triangle lights have valid root-to-leaf paths");
 
-        // Replay each light's bit-path from root (0) and verify it lands on the exact leaf lightIndex
+        // Replay each light's 2-bit-per-level path from root (0) and verify it lands on the exact leaf containing lightIndex
         for (uint32_t li = 0; li < lights.size(); ++li) {
             uint32_t bits = std::bit_cast<uint32_t>(lights[li].pad0.y);
             uint32_t depth = std::bit_cast<uint32_t>(lights[li].pad0.z);
-            check_true(depth > 0u && depth <= 32u, "Valid encoded tree path depth");
+            check_true(depth <= LIGHT_TREE_MAX_DEPTH, "Valid encoded 4-ary tree path depth");
             uint32_t cur = 0u;
             for (uint32_t d = 0; d < depth; ++d) {
                 check_true(!nodes[cur].isLeaf(), "Internal node encountered along path");
                 uint32_t childBase = nodes[cur].firstChild();
-                cur = childBase + ((bits >> d) & 1u);
-                check_true(cur < nodes.size(), "Path step stays within nodes bounds");
+                cur = childBase + ((bits >> (2u * d)) & 3u);
+                check_true(cur < nodes.size() && !nodes[cur].isUnused(), "Path step stays within valid nodes");
             }
-            check_true(nodes[cur].isLeaf() && nodes[cur].lightIndex() == li,
-                       "Bit-path replay reaches exact light leaf");
+            check_true(nodes[cur].isLeaf(), "Bit-path replay reaches leaf");
             check_true(std::isfinite(nodes[cur].flux()), "Leaf flux is finite (even for zero-flux lights)");
+            if (nodes[cur].isSingleLeaf()) {
+                check_true(nodes[cur].lightIndex() == li, "Single-light leaf reaches exact light index");
+                assert_near(lights[li].pad1.z, 1.0f, 1e-6f, "Single-light leaf has inLeafPdf == 1.0");
+            } else {
+                const uint32_t count = nodes[cur].leafCount();
+                const uint32_t blockOff = nodes[cur].leafBlockOffset();
+                bool found = false;
+                for (uint32_t j = 0u; j < count; ++j) {
+                    float q = 0.0f;
+                    uint32_t aliasSlot = 0u, entryLightIdx = 0u;
+                    unpackLeafAliasEntry(nodes, blockOff, j, q, aliasSlot, entryLightIdx);
+                    if (entryLightIdx == li) found = true;
+                }
+                check_true(found, "Multi-light leaf block contains lightIndex");
+                float expectedLeafPdf = (nodes[cur].flux() > 0.0f)
+                    ? (calculateLightFlux(lights[li]) / nodes[cur].flux())
+                    : (1.0f / static_cast<float>(count));
+                assert_near(lights[li].pad1.z, expectedLeafPdf, 1e-5f, "Multi-light inLeafPdf matches flux/leafFlux");
+            }
         }
     }
     std::cout << "[PASS] LightTree triangle & bit-path replay tests passed." << std::endl;

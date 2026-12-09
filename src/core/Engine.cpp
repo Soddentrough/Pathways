@@ -386,6 +386,7 @@ Engine::~Engine() {
     m_asyncAsManager.reset();
     m_openWorldAsManager.reset();
 
+    m_videoBillboard.reset();
     m_sceneManager.reset();
     syncScenePointers();
 
@@ -786,7 +787,7 @@ void Engine::initScene() {
 
     if (m_videoBillboard) {
         const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
-        m_videoBillboard->init(m_config.scene_path, srcScene, allocator);
+        m_videoBillboard->init(m_config.scene_path, srcScene, m_context.get(), m_samplerCache.get());
     }
 }
 
@@ -874,6 +875,11 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
 
     syncScenePointers();
 
+    if (m_videoBillboard) {
+        const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
+        m_videoBillboard->init(filepath, srcScene, m_context.get(), m_samplerCache.get());
+    }
+
     // Update primary descriptor sets
     updateSceneDescriptors();
     if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics)) {
@@ -957,12 +963,6 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
         m_rtOrchestrator->invalidateDivergentAreaCache();
         const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
         m_rtOrchestrator->getDivergentAreaRatio(srcScene);
-    }
-
-    VmaAllocator allocator = m_context->getAllocator();
-    if (m_videoBillboard) {
-        const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
-        m_videoBillboard->init(filepath, srcScene, allocator);
     }
 
     // Reclaim host memory used for scene geometry & texture ingestion (now safely resident in device VRAM)
@@ -1732,6 +1732,12 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
         wfParams.sceneTextures = nullptr;
     } else {
         wfParams.sceneTextures = &wfSceneTextures;
+        if (m_videoBillboard) {
+            wfParams.videoBillboardTextures = {
+                m_videoBillboard->getTexture(0),
+                m_videoBillboard->getTexture(1)
+            };
+        }
     }
     wfParams.singleFrameSlot = singleFrameSlot;
     wfParams.motionVectorImage = m_motionVectorImage;
@@ -3662,6 +3668,8 @@ void Engine::renderFrame() {
         ? m_sceneManager->getEffectiveEnvIntensity()
         : ((!m_config.custom_hdri && m_sceneData.hasDomeLight) ? m_sceneData.domeLightIntensity : 1.0f);
     MultiGpuFramePlan mgpuPlan{};
+    VkSemaphoreSubmitInfo videoUploadWaitSem{};
+    bool hasVideoUploadWait = false;
     uint32_t qBase = m_currentFrame * QUERIES_PER_FRAME;
 
     if (!isMgpu) {
@@ -3782,9 +3790,13 @@ void Engine::renderFrame() {
             }
         }
 
-        // Update animated video billboard texture if a new frame is ready
-        if (m_videoBillboard && !getSceneTextures().empty()) {
-            m_videoBillboard->uploadFrame(cmd, m_currentFrame, getSceneTextures()[0].get());
+        // Update animated video billboard texture asynchronously on dedicated transfer queue (or inline fallback)
+        if (m_videoBillboard && m_videoBillboard->isOpen() && !skipRayTracing) {
+            if (m_videoBillboard->usesDedicatedTransferQueue()) {
+                hasVideoUploadWait = m_videoBillboard->submitAsyncUpload(m_currentFrame, videoUploadWaitSem);
+            } else {
+                m_videoBillboard->uploadFrame(cmd, m_currentFrame);
+            }
         }
 
         if (!skipRayTracing && m_rtOrchestrator) {
@@ -4154,8 +4166,8 @@ void Engine::renderFrame() {
                     m_sceneManager->recordDynamicLightUpload(c, m_currentFrame);
                 }
                 // Update animated video billboard texture if a new frame is ready
-                if (m_videoBillboard && !getSceneTextures().empty()) {
-                    m_videoBillboard->uploadFrame(c, m_currentFrame, getSceneTextures()[0].get());
+                if (m_videoBillboard && m_videoBillboard->isOpen()) {
+                    m_videoBillboard->uploadFrame(c, m_currentFrame);
                 }
             };
 
@@ -4645,6 +4657,10 @@ void Engine::renderFrame() {
 
         std::vector<VkSemaphoreSubmitInfo> waitSemaphoreInfos;
         std::vector<VkSemaphoreSubmitInfo> signalSemaphoreInfos;
+
+        if (hasVideoUploadWait) {
+            waitSemaphoreInfos.push_back(videoUploadWaitSem);
+        }
 
         if (isMgpu && m_mgpuCoordinator) {
             m_mgpuCoordinator->populatePostWaitSemaphores(waitSemaphoreInfos, m_mgpu.get(), m_currentFrame, m_rtCompleteSemaphores[m_currentFrame], skipRayTracing, useAsyncComputeMerge);

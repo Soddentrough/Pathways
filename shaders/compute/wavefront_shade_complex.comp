@@ -175,24 +175,22 @@ layout(push_constant) uniform PushConstants {
 StdBsdf buildComplexPrimaryBsdf(
     vec3 hitNormal, vec3 V, f16vec3 diffuseColor, f16vec3 F0,
     float alphaRoughness, float diffTrans, float metallic, bool enableSpecular,
-    uint ccNormalOct, uint ccPacked, uvec2 sheenPacked,
-    uint anisoTOct, uint aiPacked, uint iridPacked
+    uint ccNormalOct, uint ccAiPacked, uint sheenPacked,
+    uint anisoTOct, uint iridPacked
 ) {
-    vec2 ccPair = unpackHalf2x16(ccPacked);
-    float ccRough = clamp(ccPair.y, 0.001, 1.0);
-    vec2 shRG = unpackHalf2x16(sheenPacked.x);
-    vec2 shBR = unpackHalf2x16(sheenPacked.y);
-    vec2 aiPair = unpackHalf2x16(aiPacked);
+    vec4 ccAi = unpackUnorm4x8(ccAiPacked);
+    float ccRough = clamp(ccAi.y, 0.001, 1.0);
+    vec4 shUnpacked = unpackUnorm4x8(sheenPacked);
     vec2 irPair = unpackHalf2x16(iridPacked);
-    float alphaX = mix(alphaRoughness, 1.0, aiPair.x * aiPair.x);
+    float alphaX = mix(alphaRoughness, 1.0, ccAi.z * ccAi.z);
     vec3 anisoT = unpackOct32(anisoTOct);
-    vec3 anisoB = (aiPair.x > 0.001) ? normalize(cross(hitNormal, anisoT)) : vec3(0.0, 1.0, 0.0);
+    vec3 anisoB = (ccAi.z > 0.001) ? normalize(cross(hitNormal, anisoT)) : vec3(0.0, 1.0, 0.0);
     StdBsdf b = makeStdBsdf(vec3(diffuseColor), vec3(F0), alphaRoughness, diffTrans, metallic,
                             dot(hitNormal, V), STD_BSDF_FULL);
-    stdBsdfSetLayers(b, enableSpecular, unpackOct32(ccNormalOct), ccPair.x, ccRough * ccRough,
-                     vec3(shRG, shBR.x), shBR.y);
+    stdBsdfSetLayers(b, enableSpecular, unpackOct32(ccNormalOct), ccAi.x, ccRough * ccRough,
+                     shUnpacked.rgb, clamp(shUnpacked.a, 0.01, 1.0));
     stdBsdfSetAnisoIridescence(b, anisoT, anisoB, alphaX, alphaRoughness,
-                               aiPair.y, irPair.x, irPair.y);
+                               ccAi.w, irPair.x, irPair.y);
     return b;
 }
 #endif
@@ -358,13 +356,22 @@ void main() {
             uint triIdx = hit.hitData.z;
             uint instIdx = hit.hitData.y;
             vec2 hitBary = unpackUnorm2x16(hit.hitData.w);
-            InstanceGPU hitInst = instances[instIdx];
-            Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
-            uint matId = hitTri.materialId + hitInst.materialOffset;
-            vec3 hitNormal = transformNormalByMat3(mat3(hitInst.transform), getTriangleNormal(hitTri, hitBary));
-            vec2 hitUv = getTriangleUV(hitTri, hitBary);
-            uint hitLodHalf = hitTri.tanSigns >> 16u;
-            bool isUnindexedTriEmitter = (hitTri.padding0 == TRI_LIGHT_NONE);
+            uint matId;
+            vec3 hitNormal;
+            vec2 hitUv;
+            uint hitLodHalf;
+            bool isUnindexedTriEmitter;
+            vec3 localHitNormal;
+            {
+                InstanceGPU hitInst = instances[instIdx];
+                Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
+                matId = hitTri.materialId + hitInst.materialOffset;
+                localHitNormal = getTriangleNormal(hitTri, hitBary);
+                hitUv = getTriangleUV(hitTri, hitBary);
+                hitLodHalf = hitTri.tanSigns >> 16u;
+                isUnindexedTriEmitter = (hitTri.padding0 == TRI_LIGHT_NONE);
+            }
+            hitNormal = transformNormalByMat3(mat3(instances[instIdx].transform), localHitNormal);
 
             vec3 hitPoint = origin + hitT * rayDir;
             RECORD_SPECULAR_VMV(pixelIndex, hitPoint, hitT, false);
@@ -381,7 +388,7 @@ void main() {
             vec4 matAlbedo = mat.albedo;
             uint matAlphaMode = mat.alphaMode;
             float matAlphaCutoff = mat.alphaCutoff;
-            bool hasSampledTex = ((mat.albedoTex | mat.normalTex | mat.mrTex | mat.emissiveTex |
+            bool hasSampledTex = ((matAlbedoTex | mat.normalTex | matMrTex | matEmissiveTex |
                                    mat.transmissionTex | mat.thicknessTex | mat.clearcoatTex |
                                    mat.clearcoatRoughnessTex | mat.clearcoatNormalTex |
                                    mat.specularTex | mat.sheenTex | mat.diffuseTransmissionTex) != 0u);
@@ -408,8 +415,10 @@ void main() {
                 normalMap.xy *= mat.normalScale;
                 normalMap = normalize(normalMap);
 
-                vec3 geomTan = normalize(mat3(hitInst.transform) * getTriangleTangent(hitTri, hitBary));
-                float tanSign = getTriangleTangentSign(hitTri);
+                InstanceGPU tanInst = instances[instIdx];
+                Triangle tanTri = fetchInstanceTriangle(tanInst, triIdx);
+                vec3 geomTan = normalize(mat3(tanInst.transform) * getTriangleTangent(tanTri, hitBary));
+                float tanSign = getTriangleTangentSign(tanTri);
                 vec3 orthoTan = geomTan - dot(geomTan, hitNormal) * hitNormal;
                 float tanLenSq = dot(orthoTan, orthoTan);
                 if (tanLenSq > 1e-6) {
@@ -605,7 +614,6 @@ void main() {
             }
             roughness = clamp(roughness, 0.04, 1.0);
             metallic = clamp(metallic, 0.0, 1.0);
-            float alphaRoughness = roughness * roughness;
 
             if (matTransmissionTex > 0u && matTransmissionTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 transmission *= SAMPLE_SCENE_TEXTURE_LOD(matTransmissionTex, hitUv, rayConeBaseLod).r;
@@ -645,10 +653,10 @@ void main() {
             float anisoStrength = clamp(mat.anisotropyStrength, 0.0, 1.0);
             bool needSurfTan = (clearcoat > 0.001 && mat.clearcoatNormalTex > 0u && mat.clearcoatNormalTex <= PATHWAYS_MAX_SCENE_TEXTURES) || (anisoStrength > 0.001);
             vec3 anisoT = vec3(1.0, 0.0, 0.0);
-            vec3 anisoB = vec3(0.0, 1.0, 0.0);
             if (needSurfTan) {
-                Triangle tanTri = fetchInstanceTriangle(hitInst, triIdx);
-                vec3 geomTan = normalize(mat3(hitInst.transform) * getTriangleTangent(tanTri, hitBary));
+                InstanceGPU tanInst2 = instances[instIdx];
+                Triangle tanTri = fetchInstanceTriangle(tanInst2, triIdx);
+                vec3 geomTan = normalize(mat3(tanInst2.transform) * getTriangleTangent(tanTri, hitBary));
                 float tanSign = getTriangleTangentSign(tanTri);
                 vec3 surfTanOrtho = geomTan - dot(geomTan, hitNormal) * hitNormal;
                 float surfTanLenSq = dot(surfTanOrtho, surfTanOrtho);
@@ -679,11 +687,8 @@ void main() {
                         anisoStrength *= anisoSample.b;
                     }
                     anisoT = normalize(surfTan * anisoDir.x + surfBitan * anisoDir.y);
-                    anisoB = normalize(cross(hitNormal, anisoT));
                 }
             }
-            float alphaX = mix(alphaRoughness, 1.0, anisoStrength * anisoStrength);
-            float alphaY = alphaRoughness;
 
             // KHR_materials_sheen
             f16vec3 sheenColor = f16vec3(mat.sheenColor);
@@ -717,10 +722,9 @@ void main() {
 
 #if !IS_SECONDARY_BOUNCE
             uint ccNormalOct = packOct32(clearcoatNormal);
-            uint ccPacked = packHalf2x16(vec2(clearcoat, clearcoatRoughness));
-            uvec2 sheenPacked = uvec2(packHalf2x16(vec2(sheenColor.rg)), packHalf2x16(vec2(sheenColor.b, sheenRoughness)));
+            uint ccAiPacked = packUnorm4x8(vec4(clearcoat, clearcoatRoughness, anisoStrength, clamp(mat.iridescence, 0.0, 1.0)));
+            uint sheenPacked = packUnorm4x8(vec4(clamp(vec3(sheenColor), vec3(0.0), vec3(1.0)), sheenRoughness));
             uint anisoTOct = packOct32(anisoT);
-            uint aiPacked = packHalf2x16(vec2(anisoStrength, mat.iridescence));
             uint iridPacked = packHalf2x16(vec2(mat.iridescenceIor, mat.iridescenceThickness));
             bool hasVolAtten = (!frontFace && attenuationColor.w > 0.0);
 #endif
@@ -777,7 +781,7 @@ void main() {
 #if IS_SECONDARY_BOUNCE
             // Shared STANDARD BSDF + COMPLEX layers (bsdf_standard.glsl): the same
             // function and mixture pdf for NEE, MIS and the continuation.
-            StdBsdf bsdf = makeStdBsdf(vec3(diffuseColor), vec3(F0), alphaRoughness, diffTrans, metallic,
+            StdBsdf bsdf = makeStdBsdf(vec3(diffuseColor), vec3(F0), roughness * roughness, diffTrans, metallic,
                                        dot(hitNormal, V), STD_BSDF_FULL);
             stdBsdfSetLayers(bsdf, enableSpecular, clearcoatNormal, clearcoat, clearcoatAlpha,
                              vec3(sheenColor), sheenRoughness);
@@ -1038,22 +1042,70 @@ void main() {
                 }
             }
 #else
-            // Direct Lighting (Decoupled ReSTIR DI handoff on Bounce-0 complex without extra lobes, Stochastic NEE otherwise)
-            bool diWinnerVisVerified = false;
 #if ENABLE_RESTIR_PT
+            bool diWinnerVisVerified = false;
             bool diRestirRan = false;
             bool diHasCamMotion = false;
-            vec2 shRG_di = unpackHalf2x16(sheenPacked.x);
-            vec2 shBR_di = unpackHalf2x16(sheenPacked.y);
-            vec2 aiPair_di = unpackHalf2x16(aiPacked);
-            bool hasComplexDiLobes = !enableSpecular || (clearcoat > 0.001) || (aiPair_di.x > 0.001) ||
-                                     (dot(vec3(shRG_di, shBR_di.x), vec3(1.0)) > 0.001) || (aiPair_di.y > 0.001) ||
+            if (deltaBranch) {
+                if (bounce == 0u && enableRestirFlag) {
+                    if (pc.sppSampleIndex == 0u) {
+                        currentReservoirs[pixelIndex].flags = 0u;
+                        giCurrentData[pixelIndex].y = 0u;
+                    }
+                    x1Contexts[pixelIndex].data.w = 0u;
+                }
+            }
+#endif
+            if (deltaBranch) {
+                bool deltaAlive = !pathTerminated && (canContinueWavefront || nrcTrainThisPath) && enableIndirect;
+                if (deltaAlive) {
+                    float eta = frontFace ? (1.0 / iorVal) : iorVal;
+                    float cosTheta = clamp(dot(V, hitNormal), 0.0, 1.0);
+                    float fresnel = fresnelDielectric(cosTheta, eta);
+                    vec3 dNextDir;
+                    vec3 dNextOrig;
+                    if (randFloat(seed) < fresnel) {
+                        dNextDir = reflect(-V, hitNormal);
+                        dNextOrig = offsetRayOrigin(hitPoint, hitNormal);
+                    } else {
+                        vec3 refracted = refract(-V, hitNormal, eta);
+                        if (length(refracted) > 1e-4) {
+                            dNextDir = normalize(refracted);
+                            dNextOrig = offsetRayOrigin(hitPoint, -hitNormal);
+                            throughput *= baseColor;
+                        } else {
+                            dNextDir = reflect(-V, hitNormal);
+                            dNextOrig = offsetRayOrigin(hitPoint, hitNormal);
+                        }
+                    }
+                    if (!canContinueWavefront) {
+                        deltaAlive = false;
+                    }
+                    if (deltaAlive) {
+                        float maxThresh = float(max(throughput.r, max(throughput.g, throughput.b)));
+                        deltaAlive = !applyRussianRoulette16(throughput, maxThresh, bounce, seed);
+                    }
+                    if (deltaAlive) {
+                        survivesToNext = true;
+                        nextGeom.originPackedDir = vec4(dNextOrig, uintBitsToFloat(packOct32(dNextDir)));
+                        bool outIsSpecularPath = (bounce == 0u) ? true : isSpecularPath;
+                        bool outNrcSkip = (bounce == 0u) ? true : (((stateAuxFlags & 1u) != 0u) && bounce < 2u);
+                        nextState = packRayState(throughput, seed, pixelIndex, outIsSpecularPath, causticApplied, (stateAuxFlags >> 2u) & 3u, 0u, outNrcSkip, (stateAuxFlags & 2u) != 0u);
+                    }
+                }
+            } else {
+            // Direct Lighting (Decoupled ReSTIR DI handoff on Bounce-0 complex without extra lobes, Stochastic NEE otherwise)
+#if ENABLE_RESTIR_PT
+            vec4 shUnpacked_di = unpackUnorm4x8(sheenPacked);
+            vec4 ccAi_di = unpackUnorm4x8(ccAiPacked);
+            bool hasComplexDiLobes = !enableSpecular || (ccAi_di.x > 0.001) || (ccAi_di.z > 0.001) ||
+                                     (dot(shUnpacked_di.rgb, vec3(1.0)) > 0.001) || (ccAi_di.w > 0.001) ||
                                      hasVolAtten;
             bool enableRestirPT = enableRestirFlag && (roughness >= 0.20) && !hasComplexDiLobes;
             bool isV4DiCapture = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
             bool isMlDenoiserDi = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
 #endif
-            if (!pathTerminated && enableDirect && !deltaBranch && hasAnyNEE) {
+            if (!pathTerminated && enableDirect && hasAnyNEE) {
                 bool enableInlineShadows = ((ubo.flags & (1 << 6)) != 0) && (bounce == 0u);
                 uint effNumLights = restirEffectiveLightCount(pc.numLights);
                 uint M = (bounce == 0u && effNumLights > 1u) ? min(effNumLights, ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) ? 2u : 4u) : 1u;
@@ -1070,7 +1122,7 @@ void main() {
                 DiSample sel;
                 restirDiFreshStream(pc.numLights, effEnvIntensity, (ubo.flags & (1 << 7)) != 0,
                                     hitPoint, hitNormal, hitT,
-                                    V, diffuseColor, F0, alphaRoughness,
+                                    V, diffuseColor, F0, roughness * roughness,
                                     diffTrans, M, seed, r, sel);
 
                 bool handoffRestirDi = false;
@@ -1081,7 +1133,7 @@ void main() {
                         uint effM = M;
                         restirDiRunInlineReuse(
                             pixelIndex, enableShadows, (effNumLights > 4u),
-                            metallic, roughness, alphaRoughness, diffTrans,
+                            metallic, roughness, roughness * roughness, diffTrans,
                             hitPoint, hitNormal, hitT, V, diffuseColor, F0,
                             r, sel, seed, effM, diHasCamMotion, diWinnerVisVerified
                         );
@@ -1139,58 +1191,18 @@ void main() {
                 float selectedCosLight = sel.cosLight;
                 float selectedLightSelectPdf = sel.selectPdf;
                 bool hasCandidate = sel.has;
-#else
-                float rWSum = 0.0;
-                uint selectedLightIdx = 0u;
-                uint selDirOct = 0u;
-                float selectedLightDist = 0.0;
-                vec3 selectedLightEmission = vec3(0.0);
-                float selectedLightSelectPdf = 1.0;
-                float selectedCosLight = 1.0;
-                float selectedTarget = 0.0;
-                bool selectedIsTrans = false;
-                bool hasCandidate = false;
-                wfDiFreshStreamLite(pc.numLights, effEnvIntensity, (ubo.flags & (1 << 7)) != 0,
-                                    hitPoint, hitNormal, V, diffuseColor, F0, alphaRoughness,
-                                    diffTrans, M, seed,
-                                    rWSum, selectedLightIdx, selDirOct, selectedLightDist,
-                                    selectedLightEmission, selectedLightSelectPdf, selectedCosLight,
-                                    selectedTarget, selectedIsTrans, hasCandidate);
-
-                bool inlineShadowExecuted = false;
-                bool inlineShadowVisible = true;
-#if ENABLE_INLINE_SHADOWS
-                if (enableShadows && enableInlineShadows && hasCandidate && selectedTarget > 1e-6) {
-                    inlineShadowExecuted = true;
-                    vec3 rayOrigInline = selectedIsTrans ? offsetRayOrigin(hitPoint, -hitNormal) : offsetRayOrigin(hitPoint, hitNormal);
-                    inlineShadowVisible = !traceShadowRayInline(rayOrigInline, unpackOct32(selDirOct), selectedLightDist,
-                                                                (ubo.flags & (1u << 5)) != 0u, pc.numOpaqueTriangles);
-                }
-#endif
-                {
-#endif
-
                 if (hasCandidate && selectedTarget > 1e-6) {
-                    vec3 shadowOrigin = selectedIsTrans ? offsetRayOrigin(hitPoint, -hitNormal) : offsetRayOrigin(hitPoint, hitNormal);
                     if (inlineShadowVisible) {
-#if !ENABLE_RESTIR_PT
-                        vec3 selectedLightDir = unpackOct32(selDirOct);
-#endif
                         StdBsdf neeBsdf = buildComplexPrimaryBsdf(
                             hitNormal, V, diffuseColor, F0,
-                            alphaRoughness, diffTrans, metallic, enableSpecular,
-                            ccNormalOct, ccPacked, sheenPacked,
-                            anisoTOct, aiPacked, iridPacked
+                            roughness * roughness, diffTrans, metallic, enableSpecular,
+                            ccNormalOct, ccAiPacked, sheenPacked,
+                            anisoTOct, iridPacked
                         );
                         float neeBsdfPdf = 0.0;
                         vec3 neeSpecFCos;
                         vec3 neeFCos = stdBsdfEvalSplit(neeBsdf, hitNormal, V, selectedLightDir, neeBsdfPdf, neeSpecFCos);
 
-                        // Balance-heuristic MIS weight vs. emission found by the
-                        // continuation ray (mis_common.glsl). The RIS finalization
-                        // g(x̂)·W is unbiased for ∫g for any target p̂, so weighting
-                        // the winner makes NEE estimate ∫g·w_light while BSDF hits
-                        // estimate ∫g·w_bsdf with the complementary weight.
                         float misWeight = 1.0;
                         bool selIsEnv = (selectedLightIdx == RESTIR_LIGHT_IDX_ENV);
                         if (selIsEnv) {
@@ -1201,50 +1213,42 @@ void main() {
                             float diMisScale = (bounce >= 1u)
                                 ? restirSecondaryMisLightScale(bounce, pc.numLights, pc.captureMlData, pc.enableNrc)
                                 : 1.0;
-#if ENABLE_RESTIR_PT
                             if (diRestirMisActive) {
                                 diMisScale = restirDiMisLightScale(pc.numLights, pc.captureMlData);
                             }
-#endif
                             misWeight = envNeeMisWeightScaled(envPdfEff, neeBsdfPdf, (bounce + 1u < pc.maxBounces) || nrcVertexActive, diMisScale);
                         } else {
-                            Light selLight = lights[selectedLightIdx];
-                            uint selType = uint(selLight.position.w);
+                            uint selType = uint(lights[selectedLightIdx].position.w);
                             if ((selType == 0u || selType == 3u) && lightUsesMis(selectedLightIdx)) {
                                 if (selectedLightSelectPdf < 0.0) {
                                     selectedLightSelectPdf = misLightSelectPdf(selectedLightIdx, hitPoint, pc.numLights);
                                 }
                                 float effCos = max(selectedCosLight, 1e-4);
                                 float effDist = max(selectedLightDist, 1e-4);
-                                float lightPdfEff = ((effDist * effDist) / (selLight.emission.w * effCos)) * selectedLightSelectPdf;
+                                float selArea = lights[selectedLightIdx].emission.w;
+                                float lightPdfEff = ((effDist * effDist) / (selArea * effCos)) * selectedLightSelectPdf;
                                 float diMisScale = (bounce >= 1u)
                                     ? restirSecondaryMisLightScale(bounce, pc.numLights, pc.captureMlData, pc.enableNrc)
                                     : 1.0;
-#if ENABLE_RESTIR_PT
                                 if (diRestirMisActive) {
                                     diMisScale = restirDiMisLightScale(pc.numLights, pc.captureMlData);
                                 }
-#endif
                                 misWeight = neeMisWeightScaled(selectedLightIdx, lightPdfEff, neeBsdfPdf, (bounce + 1u < pc.maxBounces) || nrcVertexActive, diMisScale);
                             }
                         }
 
                         float risWeight = rWSum / (float(M) * max(selectedTarget, 1e-6));
-#if ENABLE_RESTIR_PT
                         if (diRestirRan && pc.numLights <= 4096u) {
                             uint selLightType = selIsEnv ? 2u : uint(lights[selectedLightIdx].position.w);
                             float motionRisClamp = selIsEnv ? 40.0 : ((selLightType == 0u || selLightType == 3u) ? 40.0 : 100.0);
                             risWeight = clamp(risWeight, 0.0, diHasCamMotion ? motionRisClamp : 500.0);
                         }
-#endif
 
                         float factor = misWeight * risWeight;
                         vec3 neeScale = selectedLightEmission * factor;
                         f16vec3 diffBrdf = f16vec3(clamp((neeFCos - neeSpecFCos) * neeScale, vec3(0.0), vec3(65500.0)));
                         f16vec3 specBrdf = f16vec3(clamp(neeSpecFCos * neeScale, vec3(0.0), vec3(65500.0)));
-                        vec3 directLightRadiance = vec3(1.0);
                         secDirectL = diffBrdf + specBrdf;
-#if ENABLE_RESTIR_PT
                         if (diRestirRan && pc.numLights > 4096u) {
                             float maxDirectLum = (pc.captureMlData != 0u) ? 30.0 : 60.0;
                             float secLum = dot(vec3(secDirectL), vec3(0.2126, 0.7152, 0.0722));
@@ -1255,7 +1259,6 @@ void main() {
                                 secDirectL = diffBrdf + specBrdf;
                             }
                         }
-#endif
 
                         f16vec3 unshadowed = throughput * secDirectL;
                         if (bounce > 0u) {
@@ -1287,9 +1290,9 @@ void main() {
                                         if (pc.captureMlData != 0u) {
                                             bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
                                             bool isMlDenoiserOut = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
-                                            bool mergeMatteSpec = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserOut && roughness >= 0.70 && metallic < 0.05 && clearcoat <= 0.01)));
-                                            f16vec3 diffUnshadowed = throughput * (mergeMatteSpec ? secDirectL : diffBrdf) * f16vec3(directLightRadiance);
-                                            f16vec3 specUnshadowed = mergeMatteSpec ? f16vec3(0.0) : (throughput * specBrdf * f16vec3(directLightRadiance));
+                                            bool mergeMatteSpec = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserOut && roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01)));
+                                            f16vec3 diffUnshadowed = throughput * (mergeMatteSpec ? secDirectL : diffBrdf);
+                                            f16vec3 specUnshadowed = mergeMatteSpec ? f16vec3(0.0) : (throughput * specBrdf);
                                             if (bounce > 0u) {
                                                 diffUnshadowed = clampIndirectRadiance(diffUnshadowed, pc.indirectClamp);
                                                 specUnshadowed = clampIndirectRadiance(specUnshadowed, pc.indirectClamp);
@@ -1342,11 +1345,12 @@ void main() {
 #endif
                                     {
                                         bool isMlDenoiserShadow = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
-                                        bool mergeMatteSpecShadow = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserShadow && roughness >= 0.70 && metallic < 0.05 && clearcoat <= 0.01)));
+                                        bool mergeMatteSpecShadow = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserShadow && roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01)));
                                         float diffShadowLum = dot(vec3(diffBrdf), vec3(0.2126, 0.7152, 0.0722));
                                         float specShadowLum = dot(vec3(specBrdf), vec3(0.2126, 0.7152, 0.0722));
                                         float shadowSpecCode = routeAllToSpec ? 2.0 : (mergeMatteSpecShadow ? 0.0 : clamp(specShadowLum / max(diffShadowLum + specShadowLum, 1e-8), 0.0, 1.0));
                                         hasShadowRay = true;
+                                        vec3 shadowOrigin = selectedIsTrans ? offsetRayOrigin(hitPoint, -hitNormal) : offsetRayOrigin(hitPoint, hitNormal);
                                         shadowCandidate.originDist = vec4(shadowOrigin, selectedLightDist);
                                         shadowCandidate.dirPixelRad = uvec4(selDirOct, pixelIndex, packHalf2x16(vec2(unshadowed.rg)), packHalf2x16(vec2(unshadowed.b, shadowSpecCode)));
                                     }
@@ -1357,7 +1361,7 @@ void main() {
                                         imageStore(uAccumImage, pCoord, vec4(addFp16Stochastic(prev.rgb, vec3(unshadowed) * invSpp, seed), prev.a));
                                     }
                                     bool isMlDenoiserUnsh = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
-                                    bool mergeMatteUnsh = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserUnsh && roughness >= 0.70 && metallic < 0.05 && clearcoat <= 0.01)));
+                                    bool mergeMatteUnsh = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserUnsh && roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01)));
                                     vec3 unshDiffOut = (routeAllToSpec ? vec3(0.0) : vec3(throughput * (mergeMatteUnsh ? secDirectL : diffBrdf))) * invSpp;
                                     vec3 unshSpecOut = (routeAllToSpec ? vec3(unshadowed) : (mergeMatteUnsh ? vec3(0.0) : vec3(throughput * specBrdf))) * invSpp;
                                     if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
@@ -1380,6 +1384,216 @@ void main() {
                 }
                 }
             }
+#else
+                uint selectedLightIdx = 0u;
+                uint selDirOct = 0u;
+                float selectedLightDist = 0.0;
+                vec3 selectedLightEmission = vec3(0.0);
+                float selectedLightSelectPdf = 1.0;
+                float selectedCosLight = 1.0;
+                float risWeight = 0.0;
+                bool selectedIsTrans = false;
+                bool hasCandidate = false;
+                {
+                    float rWSum = 0.0;
+                    float selectedTarget = 0.0;
+                    wfDiFreshStreamLite(pc.numLights, effEnvIntensity, (ubo.flags & (1 << 7)) != 0,
+                                        hitPoint, hitNormal, V, diffuseColor, F0, roughness * roughness,
+                                        diffTrans, M, seed,
+                                        rWSum, selectedLightIdx, selDirOct, selectedLightDist,
+                                        selectedLightEmission, selectedLightSelectPdf, selectedCosLight,
+                                        selectedTarget, selectedIsTrans, hasCandidate);
+                    if (hasCandidate && selectedTarget > 1e-6) {
+                        risWeight = rWSum / (float(M) * max(selectedTarget, 1e-6));
+                    } else {
+                        hasCandidate = false;
+                    }
+                }
+
+                if (hasCandidate) {
+                    vec3 selectedLightDir = unpackOct32(selDirOct);
+                    StdBsdf neeBsdf = buildComplexPrimaryBsdf(
+                        hitNormal, V, diffuseColor, F0,
+                        roughness * roughness, diffTrans, metallic, enableSpecular,
+                        ccNormalOct, ccAiPacked, sheenPacked,
+                        anisoTOct, iridPacked
+                    );
+                    float neeBsdfPdf = 0.0;
+                    vec3 neeSpecFCos;
+                    vec3 neeFCos = stdBsdfEvalSplit(neeBsdf, hitNormal, V, selectedLightDir, neeBsdfPdf, neeSpecFCos);
+
+                    float misWeight = 1.0;
+                    bool selIsEnv = (selectedLightIdx == RESTIR_LIGHT_IDX_ENV);
+                    if (selIsEnv) {
+                        if (selectedLightSelectPdf < 0.0) {
+                            selectedLightSelectPdf = (pc.numLights == 0u) ? 1.0 : envNeeSelectProb();
+                        }
+                        float envPdfEff = evalEnvMapPdf(selectedLightDir) * selectedLightSelectPdf;
+                        float diMisScale = (bounce >= 1u)
+                            ? restirSecondaryMisLightScale(bounce, pc.numLights, pc.captureMlData, pc.enableNrc)
+                            : 1.0;
+                        misWeight = envNeeMisWeightScaled(envPdfEff, neeBsdfPdf, (bounce + 1u < pc.maxBounces) || nrcVertexActive, diMisScale);
+                    } else {
+                        uint selType = uint(lights[selectedLightIdx].position.w);
+                        if ((selType == 0u || selType == 3u) && lightUsesMis(selectedLightIdx)) {
+                            if (selectedLightSelectPdf < 0.0) {
+                                selectedLightSelectPdf = misLightSelectPdf(selectedLightIdx, hitPoint, pc.numLights);
+                            }
+                            float effCos = max(selectedCosLight, 1e-4);
+                            float effDist = max(selectedLightDist, 1e-4);
+                            float selArea = lights[selectedLightIdx].emission.w;
+                            float lightPdfEff = ((effDist * effDist) / (selArea * effCos)) * selectedLightSelectPdf;
+                            float diMisScale = (bounce >= 1u)
+                                ? restirSecondaryMisLightScale(bounce, pc.numLights, pc.captureMlData, pc.enableNrc)
+                                : 1.0;
+                            misWeight = neeMisWeightScaled(selectedLightIdx, lightPdfEff, neeBsdfPdf, (bounce + 1u < pc.maxBounces) || nrcVertexActive, diMisScale);
+                        }
+                    }
+
+                    float factor = misWeight * risWeight;
+                    vec3 neeScale = selectedLightEmission * factor;
+                    f16vec3 diffBrdf = f16vec3(clamp((neeFCos - neeSpecFCos) * neeScale, vec3(0.0), vec3(65500.0)));
+                    f16vec3 specBrdf = f16vec3(clamp(neeSpecFCos * neeScale, vec3(0.0), vec3(65500.0)));
+                    secDirectL = diffBrdf + specBrdf;
+
+                    f16vec3 unshadowed = throughput * secDirectL;
+                    if (bounce > 0u) {
+                        unshadowed = clampIndirectRadiance(unshadowed, pc.indirectClamp);
+                    }
+
+                    if (length(vec3(unshadowed)) > 1e-5) {
+                        bool keepShadow = true;
+                        uint shadowRrMinBounce = (pc.enableNrc != 0u) ? 2u : 3u;
+                        if (bounce >= shadowRrMinBounce && !isSpecularPath) {
+                            float lum = float(max(unshadowed.r, max(unshadowed.g, unshadowed.b)));
+                            float prob = clamp(lum * 1.5, 0.20, 1.0);
+                            if (randFloat(seed) < prob) {
+                                unshadowed /= float16_t(prob);
+                            } else {
+                                keepShadow = false;
+                            }
+                        }
+                        if (keepShadow) {
+                            if (enableShadows) {
+#if ENABLE_INLINE_SHADOWS
+                                if (enableInlineShadows) {
+                                    bool isMlDenoiserOut = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                                    bool mergeMatteSpec = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserOut && roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01)));
+                                    f16vec3 diffUnshadowed = throughput * (mergeMatteSpec ? secDirectL : diffBrdf);
+                                    f16vec3 specUnshadowed = mergeMatteSpec ? f16vec3(0.0) : (throughput * specBrdf);
+                                    if (bounce > 0u) {
+                                        diffUnshadowed = clampIndirectRadiance(diffUnshadowed, pc.indirectClamp);
+                                        specUnshadowed = clampIndirectRadiance(specUnshadowed, pc.indirectClamp);
+                                    }
+                                    uvec3 packedUnsh = uvec3(
+                                        packHalf2x16(vec2(diffUnshadowed.rg)),
+                                        packHalf2x16(vec2(diffUnshadowed.b, specUnshadowed.r)),
+                                        packHalf2x16(vec2(specUnshadowed.gb))
+                                    );
+                                    vec3 rayOrigInline = selectedIsTrans ? offsetRayOrigin(hitPoint, -hitNormal) : offsetRayOrigin(hitPoint, hitNormal);
+                                    if (!traceShadowRayInline(rayOrigInline, selectedLightDir, selectedLightDist,
+                                                              (ubo.flags & (1u << 5)) != 0u, pc.numOpaqueTriangles)) {
+                                        vec2 duRG = unpackHalf2x16(packedUnsh.x);
+                                        vec2 duB_suR = unpackHalf2x16(packedUnsh.y);
+                                        vec2 suGB = unpackHalf2x16(packedUnsh.z);
+                                        f16vec3 visDiff = f16vec3(duRG.x, duRG.y, duB_suR.x);
+                                        f16vec3 visSpec = f16vec3(duB_suR.y, suGB.x, suGB.y);
+                                        f16vec3 visUnsh = visDiff + visSpec;
+                                        ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                                        vec3 scaledUnshadowed = vec3(visUnsh) * invSpp;
+                                        if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+                                            vec4 prev = imageLoad(uAccumImage, pixelCoord);
+                                            imageStore(uAccumImage, pixelCoord, vec4(addFp16Stochastic(prev.rgb, scaledUnshadowed, seed), prev.a));
+                                        }
+                                        if (pc.captureMlData != 0u) {
+                                            bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+                                            vec3 scaledDiff = vec3(visDiff) * invSpp;
+                                            vec3 scaledSpec = vec3(visSpec) * invSpp;
+                                            vec3 splitDiffOut = routeAllToSpec ? vec3(0.0) : scaledDiff;
+                                            vec3 splitSpecOut = routeAllToSpec ? scaledUnshadowed : scaledSpec;
+                                            if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                                                if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                                                    if (bounce == 0u && pc.sppSampleIndex == 0u && !causticApplied) {
+                                                        wfStoreCompactMlIrradiance(pixelCoord, splitDiffOut, splitSpecOut);
+                                                    } else {
+                                                        wfAddCompactMlIrradiance(pixelCoord, splitDiffOut, splitSpecOut);
+                                                    }
+                                                }
+                                            } else {
+                                                if (bounce == 0u) {
+                                                    wfAddSplitDirect(pixelCoord, splitDiffOut, splitSpecOut, pc.captureMlData, seed);
+                                                } else {
+                                                    wfAddSplitIndirect(pixelCoord, splitDiffOut, splitSpecOut, pc.captureMlData, seed);
+                                                }
+                                                if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                                                    if (routeAllToSpec) {
+                                                        vec3 outSpec = isV4
+                                                            ? demodulateMlSafe(scaledUnshadowed, imageLoad(uMlSpecAlbedoImage, pixelCoord).rgb)
+                                                            : scaledUnshadowed;
+                                                        vec4 prevSpec = imageLoad(uMlSpecularImage, pixelCoord);
+                                                        imageStore(uMlSpecularImage, pixelCoord, vec4(addFp16Stochastic(prevSpec.rgb, outSpec, seed), prevSpec.a));
+                                                    } else {
+                                                        if (dot(vec3(visDiff), vec3(visDiff)) > 1e-10) {
+                                                            vec3 outDiff = isV4
+                                                                ? demodulateMlSafe(scaledDiff, imageLoad(uMlAlbedoRoughnessImage, pixelCoord).rgb)
+                                                                : scaledDiff;
+                                                            vec4 prevDiff = imageLoad(uMlDiffuseImage, pixelCoord);
+                                                            imageStore(uMlDiffuseImage, pixelCoord, vec4(addFp16Stochastic(prevDiff.rgb, outDiff, seed), prevDiff.a));
+                                                        }
+                                                        if (dot(vec3(visSpec), vec3(visSpec)) > 1e-10) {
+                                                            vec3 outSpec = isV4
+                                                                ? demodulateMlSafe(scaledSpec, imageLoad(uMlSpecAlbedoImage, pixelCoord).rgb)
+                                                                : scaledSpec;
+                                                            vec4 prevSpec = imageLoad(uMlSpecularImage, pixelCoord);
+                                                            imageStore(uMlSpecularImage, pixelCoord, vec4(addFp16Stochastic(prevSpec.rgb, outSpec, seed), prevSpec.a));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else
+#endif
+                                {
+                                    bool isMlDenoiserShadow = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                                    bool mergeMatteSpecShadow = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserShadow && roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01)));
+                                    float diffShadowLum = dot(vec3(diffBrdf), vec3(0.2126, 0.7152, 0.0722));
+                                    float specShadowLum = dot(vec3(specBrdf), vec3(0.2126, 0.7152, 0.0722));
+                                    float shadowSpecCode = routeAllToSpec ? 2.0 : (mergeMatteSpecShadow ? 0.0 : clamp(specShadowLum / max(diffShadowLum + specShadowLum, 1e-8), 0.0, 1.0));
+                                    hasShadowRay = true;
+                                    vec3 shadowOrigin = selectedIsTrans ? offsetRayOrigin(hitPoint, -hitNormal) : offsetRayOrigin(hitPoint, hitNormal);
+                                    shadowCandidate.originDist = vec4(shadowOrigin, selectedLightDist);
+                                    shadowCandidate.dirPixelRad = uvec4(selDirOct, pixelIndex, packHalf2x16(vec2(unshadowed.rg)), packHalf2x16(vec2(unshadowed.b, shadowSpecCode)));
+                                }
+                            } else {
+                                ivec2 pCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                                if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+                                    vec4 prev = imageLoad(uAccumImage, pCoord);
+                                    imageStore(uAccumImage, pCoord, vec4(addFp16Stochastic(prev.rgb, vec3(unshadowed) * invSpp, seed), prev.a));
+                                }
+                                bool isMlDenoiserUnsh = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                                bool mergeMatteUnsh = (!routeAllToSpec && (bounce > 0u || (!isMlDenoiserUnsh && roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01)));
+                                vec3 unshDiffOut = (routeAllToSpec ? vec3(0.0) : vec3(throughput * (mergeMatteUnsh ? secDirectL : diffBrdf))) * invSpp;
+                                vec3 unshSpecOut = (routeAllToSpec ? vec3(unshadowed) : (mergeMatteUnsh ? vec3(0.0) : vec3(throughput * specBrdf))) * invSpp;
+                                if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                                    if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                                        if (bounce == 0u && pc.sppSampleIndex == 0u && !causticApplied) {
+                                            wfStoreCompactMlIrradiance(pCoord, unshDiffOut, unshSpecOut);
+                                        } else {
+                                            wfAddCompactMlIrradiance(pCoord, unshDiffOut, unshSpecOut);
+                                        }
+                                    }
+                                } else if (bounce == 0u) {
+                                    wfAddSplitDirect(pCoord, unshDiffOut, unshSpecOut, pc.captureMlData, seed);
+                                } else {
+                                    wfAddSplitIndirect(pCoord, unshDiffOut, unshSpecOut, pc.captureMlData, seed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#endif
 #if ENABLE_RESTIR_PT
             else {
                 if (bounce == 0u && enableRestirFlag && pc.sppSampleIndex == 0u) {
@@ -1390,6 +1604,7 @@ void main() {
 
             // (No ambient skylight term: environment light is integrated by the
             //  path itself on sky misses; an extra ambient term double counts it.)
+            }
 
 #endif
 
@@ -1423,6 +1638,9 @@ void main() {
             }
 #endif
 
+#if !IS_SECONDARY_BOUNCE
+            if (!deltaBranch) {
+#endif
             // Indirect Bounce
             // NRC Indirect Continuation (Müller et al. 2021): emit NRCQuery for 100% of active
             // NRC vertices while running inline self-training on the doTrain subset.
@@ -1437,7 +1655,8 @@ void main() {
                 nrcSurfaceReflectance(bsdf.diffuseColor, bsdf.F0, roughness, clearcoat, clearcoatRoughness, dot(hitNormal, V),
                                       nrcExactRefl, nrcSpecRatio);
 #else
-                nrcSurfaceReflectance(vec3(diffuseColor), vec3(F0), roughness, clearcoat, clearcoatRoughness, dot(hitNormal, V),
+                vec4 ccNrc = unpackUnorm4x8(ccAiPacked);
+                nrcSurfaceReflectance(vec3(diffuseColor), vec3(F0), roughness, ccNrc.x, ccNrc.y, dot(hitNormal, V),
                                       nrcExactRefl, nrcSpecRatio);
 #endif
                 vec3 nrcQueryTp = vec3(throughput) * nrcExactRefl;
@@ -1483,7 +1702,7 @@ void main() {
             bool giSurfaceEligible = enableRestirFlag && (bounce == 0u) &&
                                      !pathTerminated && !deltaBranch && enableDirect && enableIndirect &&
                                      hasAnyNEE && (bounce + 1u < pc.maxBounces) &&
-                                     (diffTrans <= 0.001) && (clearcoat <= 0.10) && (roughness >= 0.20) && (metallic < 0.50) &&
+                                     (diffTrans <= 0.001) && (unpackUnorm4x8(ccAiPacked).x <= 0.10) && (roughness >= 0.20) && (metallic < 0.50) &&
                                      (pc.enableNrc == 0u || pc.nrcBounce >= 2u);
             float giSampledBsdfPdf = 0.0;
 #endif
@@ -1496,7 +1715,8 @@ void main() {
 
             if (pathTerminated || (!canContinueWavefront && !nrcTrainThisPath) || !enableIndirect) {
                 pathTerminated = true;
-            } else if (enableRefraction && (transmission > 0.001 || (matType & MATERIAL_TYPE_MASK) == 2u)) {
+#if IS_SECONDARY_BOUNCE
+            } else if (deltaBranch) {
                 sampledSpecularLobe = true;
                 float eta = frontFace ? (1.0 / iorVal) : iorVal;
                 float cosTheta = clamp(dot(V, hitNormal), 0.0, 1.0);
@@ -1697,6 +1917,7 @@ void main() {
                     }
                 }
 #endif
+#endif
             } else {
                 // One-sample mixture over the shared BSDF (bsdf_standard.glsl):
                 // clearcoat (prob ccProb), else base spec (specProb), else cosine
@@ -1704,9 +1925,9 @@ void main() {
 #if !IS_SECONDARY_BOUNCE
                     StdBsdf bsdf = buildComplexPrimaryBsdf(
                         hitNormal, V, diffuseColor, F0,
-                        alphaRoughness, diffTrans, metallic, enableSpecular,
-                        ccNormalOct, ccPacked, sheenPacked,
-                        anisoTOct, aiPacked, iridPacked
+                        roughness * roughness, diffTrans, metallic, enableSpecular,
+                        ccNormalOct, ccAiPacked, sheenPacked,
+                        anisoTOct, iridPacked
                     );
                     // Always enable Bounce-0 Morton Z-Sobol Owen-scrambled sampling regardless of secondarySortMode.
                     bool useBounce0Sobol = (bounce == 0u);
@@ -1790,7 +2011,11 @@ void main() {
 #if !IS_SECONDARY_BOUNCE && ENABLE_RESTIR_PT
                         giSampledBsdfPdf = bsdfPdf;
 #endif
-                        bool mergeMatteIndirectSpec = ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u) && (roughness >= 0.70 && metallic < 0.05 && clearcoat <= 0.01);
+#if !IS_SECONDARY_BOUNCE
+                        bool mergeMatteIndirectSpec = ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u) && (roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01);
+#else
+                        bool mergeMatteIndirectSpec = false;
+#endif
                         if (bsdfPdf > 0.0 && dot(fCos, vec3(1.0)) > 0.0) {
                             if (pc.captureMlData != 0u && bounce == 0u && !mergeMatteIndirectSpec && bsdf.specProb > 0.0 && bsdf.specProb < 1.0) {
                                 float NdotL = abs(dot(hitNormal, nextDirection));
@@ -1850,7 +2075,11 @@ void main() {
             if (!pathTerminated) {
                 survivesToNext = true;
                 nextGeom.originPackedDir = vec4(nextOrigin, uintBitsToFloat(packOct32(nextDirection)));
-                bool matteNrcSpec = ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u) && (roughness >= 0.70 && metallic < 0.05 && clearcoat <= 0.01);
+#if !IS_SECONDARY_BOUNCE
+                bool matteNrcSpec = ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u) && (roughness >= 0.70 && metallic < 0.05 && unpackUnorm4x8(ccAiPacked).x <= 0.01);
+#else
+                bool matteNrcSpec = false;
+#endif
                 bool mergeMatteIndirectSpec = (pc.captureMlData != 0u) && matteNrcSpec;
                 bool outIsSpecularPath = (bounce == 0u) ? (sampledSpecularLobe && !mergeMatteIndirectSpec) : isSpecularPath;
                 bool outNrcSkip = (bounce == 0u)
@@ -1876,6 +2105,9 @@ void main() {
             }
 #endif
             }
+#if !IS_SECONDARY_BOUNCE
+            }
+#endif
         }
     }
 
@@ -1977,96 +2209,5 @@ void main() {
     }
 
     // Atomic workgroup retirement to prepare downstream dispatches directly
-    memoryBarrierBuffer();
-    if (gl_LocalInvocationIndex == 0u) {
-        uint retired = atomicAdd(queueCounters.retiredWorkgroups, 1u);
-        if (retired == queueCounters.totalShadeWorkgroups - 1u) {
-            uint shadowCount = queueCounters.shadowRayCount;
-            uint shadowGroups = (shadowCount + 31u) / 32u;
-            uint b = pc.currentBounce;
-
-            indirect.commands[b * 16u + 6u].x = shadowGroups;
-            indirect.commands[b * 16u + 6u].y = 1u;
-            indirect.commands[b * 16u + 6u].z = 1u;
-            indirect.commands[b * 16u + 6u].pad = shadowCount;
-
-            dgcStream.commands[b * 16u + 6u].pipelineIndex = 3u; // Shadow pipeline
-            dgcStream.commands[b * 16u + 6u].x = shadowGroups;
-            dgcStream.commands[b * 16u + 6u].y = 1u;
-            dgcStream.commands[b * 16u + 6u].z = 1u;
-
-            uint nextCount = queueCounters.nextActiveCount;
-            bool skipNextBounce = (b > 0u && pc.enableNrc == 0u && pc.minRayThreshold > 0u && nextCount <= pc.minRayThreshold);
-            uint intersectGroups = skipNextBounce ? 0u : ((nextCount + 31u) / 32u);
-
-            // Slot 7: Standard monolithic / Option 2 intersect dispatch
-            indirect.commands[b * 16u + 7u].x = intersectGroups;
-            indirect.commands[b * 16u + 7u].y = 1u;
-            indirect.commands[b * 16u + 7u].z = 1u;
-            indirect.commands[b * 16u + 7u].pad = nextCount;
-
-            dgcStream.commands[b * 16u + 7u].pipelineIndex = 1u; // Intersect pipeline
-            dgcStream.commands[b * 16u + 7u].x = intersectGroups;
-            dgcStream.commands[b * 16u + 7u].y = 1u;
-            dgcStream.commands[b * 16u + 7u].z = 1u;
-
-            // Slots 8..15: Producer-Side Binning Directional DGC intersect dispatches
-            uint totalIntersectWgs = 0u;
-            uint totalOctantRays = 0u;
-            if (pc.secondarySortMode == 1u) {
-                for (uint k = 0u; k < 8u; ++k) {
-                    uint octCnt = queueCounters.octantCounts[k];
-                    queueCounters.currentOctantCounts[k] = octCnt;
-                    uint octGroups = skipNextBounce ? 0u : ((octCnt + 31u) / 32u);
-                    totalIntersectWgs += octGroups;
-                    totalOctantRays += octCnt;
-
-                    indirect.commands[b * 16u + 8u + k].x = octGroups;
-                    indirect.commands[b * 16u + 8u + k].y = 1u;
-                    indirect.commands[b * 16u + 8u + k].z = 1u;
-                    indirect.commands[b * 16u + 8u + k].pad = octCnt;
-
-                    dgcStream.commands[b * 16u + 8u + k].pipelineIndex = 1u;
-                    dgcStream.commands[b * 16u + 8u + k].x = octGroups;
-                    dgcStream.commands[b * 16u + 8u + k].y = 1u;
-                    dgcStream.commands[b * 16u + 8u + k].z = 1u;
-
-                    queueCounters.octantCounts[k] = 0u;
-                }
-            } else {
-                totalIntersectWgs = intersectGroups;
-                totalOctantRays = nextCount;
-            }
-            queueCounters.totalIntersectWorkgroups = totalIntersectWgs;
-            queueCounters.secondaryRayCount = totalOctantRays;
-
-            if (pc.secondarySortMode == 2u) {
-                indirect.commands[b * 16u + 8u].x = intersectGroups;
-                indirect.commands[b * 16u + 8u].y = 1u;
-                indirect.commands[b * 16u + 8u].z = 1u;
-                indirect.commands[b * 16u + 8u].pad = nextCount;
-            }
-
-            if (skipNextBounce && b + 1u < pc.maxBounces) {
-                uint nextB = b + 1u;
-                for (uint c = 0u; c < 8u; ++c) {
-                    indirect.commands[nextB * 16u + c].x = 0u;
-                }
-                for (uint k = 0u; k < 8u; ++k) {
-                    indirect.commands[nextB * 16u + 8u + k].x = 0u;
-                }
-                for (uint c = 0u; c < 4u; ++c) {
-                    dgcStream.commands[nextB * 16u + c].x = 0u;
-                }
-                queueCounters.activeMaterialSequenceCount = 0u;
-                queueCounters.totalShadeWorkgroups = 0u;
-            }
-
-            queueCounters.currentShadowCount = shadowCount;
-            queueCounters.activeRayCount = (b + 1u < pc.maxBounces && !skipNextBounce) ? totalOctantRays : 0u;
-            queueCounters.nextActiveCount = 0u;
-            queueCounters.shadowRayCount = 0u;
-            queueCounters.retiredWorkgroups = 0u;
-        }
-    }
+    WF_RETIRE_SHADE_WORKGROUP();
 }

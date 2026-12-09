@@ -140,7 +140,8 @@ public:
                                 VkDeviceSize spatialLightGridSize = 0);
 
     /// Updates a single bindless scene texture slot live using UPDATE_AFTER_BIND.
-    void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo);
+    /// When frameSlot < 0, updates both per-frame bindless sets; otherwise updates only frameSlot (0 or 1).
+    void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot = -1);
 
     void resize(uint32_t width, uint32_t height, uint32_t maxBatchPixels = 0);
     uint32_t getMaxCapacity() const { return m_maxCapacity; }
@@ -297,7 +298,8 @@ private:
     void updateAdaptiveCoherence(uint32_t frameSlot, const WavefrontProfilingData& data);
     void recordCoherenceSort(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t sourceMode,
                              uint32_t queueSlot, uint32_t maxCapacity,
-                             const glm::vec3& boundsMin, const glm::vec3& boundsMax);
+                             const glm::vec3& boundsMin, const glm::vec3& boundsMax,
+                             uint32_t indirectSlot = UINT32_MAX);
 
     struct ComputePipelineSpec {
         const std::vector<char>* code = nullptr;
@@ -347,7 +349,7 @@ private:
     VkDescriptorSetLayout m_descSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_bindlessTexSetLayout = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_descSetsEven = { VK_NULL_HANDLE, VK_NULL_HANDLE }; // Unified descriptor set per frame slot
-    VkDescriptorSet m_bindlessTexSet = VK_NULL_HANDLE; // Set 1: Unbounded UPDATE_AFTER_BIND sceneTextures[]
+    std::array<VkDescriptorSet, 2> m_bindlessTexSets = { VK_NULL_HANDLE, VK_NULL_HANDLE }; // Set 1 per frame slot: Unbounded UPDATE_AFTER_BIND sceneTextures[]
 
     // Pipelines
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
@@ -401,6 +403,8 @@ private:
         uint64_t shadowEnd = 0;
         uint64_t intersectStart = 0;
         uint64_t intersectEnd = 0;
+        uint64_t tailStart = 0;
+        uint64_t tailEnd = 0;
         uint64_t diReuseStart = 0;
         uint64_t diReuseEnd = 0;
         uint64_t diReuseShadowStart = 0;

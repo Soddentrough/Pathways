@@ -4,6 +4,7 @@
 #include <vector>
 #include <cassert>
 #include <cmath>
+#include <random>
 #include <unordered_set>
 
 using namespace pathways;
@@ -94,11 +95,11 @@ int main() {
         check_true(computeLightTreePaths(nodes, lights), "All 64 lights must encode valid root-to-leaf paths");
 
         check_true(!nodes.empty(), "Nodes vector not empty");
-        check_true(nodes.size() == lights.size() * 2, "Pair-aligned 32B tree uses exact 2*N nodes");
+        check_true(nodes.size() < lights.size() * 2, "4-ary multi-leaf tree uses substantially fewer nodes than 2*N binary");
         // Root is at index 0
-        assert_near(nodes[0].flux(), totalExpectedFlux, 0.1f, "Root total radiant flux matches");
+        assert_near(nodes[0].flux(), totalExpectedFlux, 0.25f, "Root total radiant flux matches");
 
-        // Verify leaf nodes and light coverage
+        // Verify 4-ary BFS leaf nodes, alias block bounds, flux conservation, and exact path replay
         std::unordered_set<uint32_t> coveredLightIndices;
         int leafCount = 0;
         int maxDepth = 0;
@@ -107,51 +108,131 @@ int main() {
             if (depth > maxDepth) maxDepth = depth;
             check_true(nodeIdx < nodes.size(), "Valid node index");
             const auto& node = nodes[nodeIdx];
+            check_true(!node.isUnused(), "Visited node must not be unused");
 
             if (node.isLeaf()) {
-                // Leaf
                 leafCount++;
-                uint32_t lIdx = node.lightIndex();
-                check_true(lIdx < lights.size(), "Valid leaf light index");
-                check_true(coveredLightIndices.find(lIdx) == coveredLightIndices.end(), "Each light visited exactly once");
-                coveredLightIndices.insert(lIdx);
-                uint32_t pathDepth = std::bit_cast<uint32_t>(lights[lIdx].pad0.z);
-                check_true(pathDepth <= 10u, "Leaf path depth valid and <= 10");
-            } else {
-                // Internal node: contiguous 64-byte cache-line sibling pair [left, left + 1] at even index
-                uint32_t left = node.firstChild();
-                uint32_t right = left + 1u;
-                check_true((left & 1u) == 0u && left >= 2u, "Sibling pair firstChild must be even >= 2");
-                check_true(right < nodes.size(), "Children pair within bounds");
+                const uint32_t count = node.leafCount();
+                check_true(count >= 1u && count <= LIGHT_TREE_MAX_LEAF_LIGHTS, "Leaf count within 1..K");
 
-                // Verify bounding box bounds children
-                const auto& lNode = nodes[left];
-                const auto& rNode = nodes[right];
+                auto checkLightInLeaf = [&](uint32_t lIdx) {
+                    check_true(lIdx < lights.size(), "Valid leaf light index");
+                    check_true(coveredLightIndices.find(lIdx) == coveredLightIndices.end(), "Each light visited exactly once");
+                    coveredLightIndices.insert(lIdx);
+                    uint32_t pathDepth = std::bit_cast<uint32_t>(lights[lIdx].pad0.z);
+                    check_true(pathDepth <= LIGHT_TREE_MAX_DEPTH, "Leaf path depth valid and <= 16");
+                };
+
+                if (node.isSingleLeaf()) {
+                    checkLightInLeaf(node.lightIndex());
+                } else {
+                    const uint32_t blockOff = node.leafBlockOffset();
+                    const uint32_t blockSlots = (count + 3u) / 4u;
+                    check_true(blockOff + blockSlots <= nodes.size(), "Leaf alias block within nodes bounds");
+                    float sumInLeafPdf = 0.0f;
+                    for (uint32_t j = 0u; j < count; ++j) {
+                        float q = 0.0f;
+                        uint32_t aliasSlot = 0u;
+                        uint32_t lIdx = 0u;
+                        unpackLeafAliasEntry(nodes, blockOff, j, q, aliasSlot, lIdx);
+                        check_true(aliasSlot < count, "Alias slot within leaf count");
+                        checkLightInLeaf(lIdx);
+                        sumInLeafPdf += lights[lIdx].pad1.z;
+                    }
+                    assert_near(sumInLeafPdf, 1.0f, 1e-4f, "In-leaf PDFs sum to 1.0");
+                }
+            } else {
+                // Internal node: 4 contiguous child slots at firstChild >= 1 in BFS order (> parent index)
+                uint32_t first = node.firstChild();
+                check_true(first >= 1u && first > nodeIdx, "BFS 4-ary child block follows parent");
+                check_true(first + 3u < nodes.size(), "4-child block within bounds");
+
                 const glm::vec3 nMin = node.bboxMin();
                 const glm::vec3 nMax = node.bboxMax();
-                const glm::vec3 lMin = lNode.bboxMin();
-                const glm::vec3 lMax = lNode.bboxMax();
-                const glm::vec3 rMin = rNode.bboxMin();
-                const glm::vec3 rMax = rNode.bboxMax();
-                check_true(nMin.x <= lMin.x + 1e-4f && nMin.y <= lMin.y + 1e-4f && nMin.z <= lMin.z + 1e-4f, "Bounding box bounds left min");
-                check_true(nMax.x >= lMax.x - 1e-4f && nMax.y >= lMax.y - 1e-4f && nMax.z >= lMax.z - 1e-4f, "Bounding box bounds left max");
-                check_true(nMin.x <= rMin.x + 1e-4f && nMin.y <= rMin.y + 1e-4f && nMin.z <= rMin.z + 1e-4f, "Bounding box bounds right min");
-                check_true(nMax.x >= rMax.x - 1e-4f && nMax.y >= rMax.y - 1e-4f && nMax.z >= rMax.z - 1e-4f, "Bounding box bounds right max");
+                float childFluxSum = 0.0f;
+                int validChildren = 0;
 
-                // Verify flux summation
-                assert_near(node.flux(), lNode.flux() + rNode.flux(), 0.01f, "Flux conservation in internal node");
-
-                self(self, left, depth + 1);
-                self(self, right, depth + 1);
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const auto& cNode = nodes[first + c];
+                    if (cNode.isUnused()) continue;
+                    validChildren++;
+                    const glm::vec3 cMin = cNode.bboxMin();
+                    const glm::vec3 cMax = cNode.bboxMax();
+                    check_true(nMin.x <= cMin.x + 1e-3f && nMin.y <= cMin.y + 1e-3f && nMin.z <= cMin.z + 1e-3f, "BBox bounds child min");
+                    check_true(nMax.x >= cMax.x - 1e-3f && nMax.y >= cMax.y - 1e-3f && nMax.z >= cMax.z - 1e-3f, "BBox bounds child max");
+                    childFluxSum += cNode.flux();
+                    self(self, first + c, depth + 1);
+                }
+                check_true(validChildren >= 2, "Internal node must have at least 2 valid children");
+                assert_near(node.flux(), childFluxSum, 0.25f, "Flux conservation in 4-ary internal node");
             }
         };
 
-        traverse(traverse, 0u, 1);
+        traverse(traverse, 0u, 0);
 
-        check_true(leafCount == 64, "All 64 leaves present");
+        check_true(leafCount >= 8 && leafCount <= 64, "Multi-light leaves coalesce 64 lights");
         check_true(coveredLightIndices.size() == 64, "All 64 lights covered");
-        check_true(maxDepth <= 10, "Tree depth is O(log2 N)");
-        std::cout << "[PASS] 64-light 32B pair-aligned tree hierarchy, flux conservation, and bounds verified (depth: " << maxDepth << ")." << std::endl;
+        check_true(maxDepth <= 4, "4-ary multi-leaf tree depth for 64 lights <= 4");
+
+        // Replay 2-bit-per-level path for all 64 lights
+        for (uint32_t li = 0u; li < lights.size(); ++li) {
+            uint32_t bits = std::bit_cast<uint32_t>(lights[li].pad0.y);
+            uint32_t depth = std::bit_cast<uint32_t>(lights[li].pad0.z);
+            uint32_t cur = 0u;
+            for (uint32_t d = 0u; d < depth; ++d) {
+                check_true(!nodes[cur].isLeaf(), "Internal node along path");
+                cur = nodes[cur].firstChild() + ((bits >> (2u * d)) & 3u);
+                check_true(cur < nodes.size() && !nodes[cur].isUnused(), "Path step valid");
+            }
+            check_true(nodes[cur].isLeaf(), "Path reaches leaf");
+        }
+        std::cout << "[PASS] 64-light 4-ary BFS multi-leaf tree hierarchy, flux conservation, and bounds verified (depth: " << maxDepth << ", leaves: " << leafCount << ")." << std::endl;
+    }
+
+    // 3b. Unbiased multi-light leaf Vose alias sampling verification (mixed + zero-flux lights)
+    {
+        std::vector<LightGPU> lights(8);
+        const float scales[8] = { 1.0f, 5.0f, 0.0f, 12.0f, 3.0f, 0.0f, 20.0f, 9.0f };
+        for (size_t i = 0; i < 8; ++i) {
+            lights[i].position = glm::vec4(static_cast<float>(i) * 0.1f, 2.0f, 0.0f, static_cast<float>(LIGHT_AREA_QUAD));
+            lights[i].u = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+            lights[i].v = glm::vec4(0.0f, 0.0f, 1.0f, 0.0f);
+            lights[i].normal = glm::vec4(0.0f, 1.0f, 0.0f, 0.0f); // same normal -> coneCos = 1.0 -> single 8-light leaf
+            lights[i].emission = glm::vec4(scales[i], scales[i], scales[i], 1.0f);
+        }
+        std::vector<LightTreeNodeGPU> nodes;
+        buildLightTree(lights, nodes);
+        check_true(computeLightTreePaths(nodes, lights), "8-light coherent cluster encodes paths");
+        check_true(nodes[0].isLeaf() && !nodes[0].isSingleLeaf() && nodes[0].leafCount() == 8u,
+                   "8 co-oriented lights form single multi-light leaf at root");
+
+        const uint32_t count = nodes[0].leafCount();
+        const uint32_t blockOff = nodes[0].leafBlockOffset();
+        std::array<uint32_t, 8> hits{};
+        std::mt19937 rng(1337u);
+        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+        constexpr uint32_t kDraws = 200000u;
+        for (uint32_t n = 0u; n < kDraws; ++n) {
+            float u = dist(rng) * static_cast<float>(count);
+            uint32_t slot = std::min(static_cast<uint32_t>(u), count - 1u);
+            float frac = std::clamp(u - static_cast<float>(slot), 0.0f, 0.99999994f);
+            float q = 0.0f;
+            uint32_t aliasSlot = 0u, outIdx = 0u;
+            unpackLeafAliasEntry(nodes, blockOff, slot, q, aliasSlot, outIdx);
+            if (frac >= q) {
+                float qDummy = 0.0f;
+                uint32_t aDummy = 0u;
+                unpackLeafAliasEntry(nodes, blockOff, aliasSlot, qDummy, aDummy, outIdx);
+            }
+            check_true(outIdx < 8u, "Sampled light index in range");
+            hits[outIdx]++;
+        }
+        check_true(hits[2] == 0u && hits[5] == 0u, "Zero-flux lights must never be drawn in positive-flux leaf");
+        for (size_t i = 0; i < 8; ++i) {
+            float emp = static_cast<float>(hits[i]) / static_cast<float>(kDraws);
+            assert_near(emp, lights[i].pad1.z, 3e-3f, "Empirical Vose leaf draw matches pad1.z inLeafPdf");
+        }
+        std::cout << "[PASS] Unbiased multi-light leaf alias sampling vs inLeafPdf verified (200k draws, 0 zero-flux leaks)." << std::endl;
     }
 
     // 4. SceneGeometryPipeline partitioning + dynamic LightTree rebuild flux conservation

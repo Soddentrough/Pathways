@@ -313,7 +313,7 @@ void WavefrontPipeline::allocateDescriptorSets() {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 },
         { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16 },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES + 16 }
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES * 2 + 16 }
     };
 
     VkDescriptorPoolCreateInfo poolInfo{};
@@ -340,23 +340,24 @@ void WavefrontPipeline::allocateDescriptorSets() {
         throw std::runtime_error("WavefrontPipeline: Failed to allocate descriptor sets!");
     }
 
-    uint32_t varDescCount = MAX_SCENE_TEXTURES;
+    std::array<uint32_t, 2> varDescCounts = { MAX_SCENE_TEXTURES, MAX_SCENE_TEXTURES };
+    std::array<VkDescriptorSetLayout, 2> bindlessLayouts = { m_bindlessTexSetLayout, m_bindlessTexSetLayout };
     VkDescriptorSetVariableDescriptorCountAllocateInfo varCountInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
     };
-    varCountInfo.descriptorSetCount = 1;
-    varCountInfo.pDescriptorCounts = &varDescCount;
+    varCountInfo.descriptorSetCount = 2;
+    varCountInfo.pDescriptorCounts = varDescCounts.data();
 
     VkDescriptorSetAllocateInfo bindlessAllocInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     };
     bindlessAllocInfo.pNext = &varCountInfo;
     bindlessAllocInfo.descriptorPool = m_descriptorPool;
-    bindlessAllocInfo.descriptorSetCount = 1;
-    bindlessAllocInfo.pSetLayouts = &m_bindlessTexSetLayout;
+    bindlessAllocInfo.descriptorSetCount = 2;
+    bindlessAllocInfo.pSetLayouts = bindlessLayouts.data();
 
-    if (vkAllocateDescriptorSets(m_device, &bindlessAllocInfo, &m_bindlessTexSet) != VK_SUCCESS) {
-        throw std::runtime_error("WavefrontPipeline: Failed to allocate bindless texture descriptor set!");
+    if (vkAllocateDescriptorSets(m_device, &bindlessAllocInfo, m_bindlessTexSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("WavefrontPipeline: Failed to allocate bindless texture descriptor sets!");
     }
 }
 
@@ -474,15 +475,24 @@ void WavefrontPipeline::updateQueueDescriptors() {
     }
 }
 
-void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo) {
-    if (m_bindlessTexSet == VK_NULL_HANDLE || slotIndex >= MAX_SCENE_TEXTURES || texInfo.imageView == VK_NULL_HANDLE) {
+void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot) {
+    if (slotIndex >= MAX_SCENE_TEXTURES || texInfo.imageView == VK_NULL_HANDLE) {
         return;
     }
-    VkWriteDescriptorSet write{
-        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSet,
-        0, slotIndex, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &texInfo, nullptr, nullptr
-    };
-    vkUpdateDescriptorSets(m_device, 1, &write, 0, nullptr);
+    const uint32_t startSlot = (frameSlot >= 0 && frameSlot < 2) ? static_cast<uint32_t>(frameSlot) : 0u;
+    const uint32_t endSlot = (frameSlot >= 0 && frameSlot < 2) ? (startSlot + 1u) : 2u;
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    uint32_t writeCount = 0;
+    for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+        if (m_bindlessTexSets[slot] == VK_NULL_HANDLE) continue;
+        writes[writeCount++] = VkWriteDescriptorSet{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSets[slot],
+            0, slotIndex, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &texInfo, nullptr, nullptr
+        };
+    }
+    if (writeCount > 0) {
+        vkUpdateDescriptorSets(m_device, writeCount, writes.data(), 0, nullptr);
+    }
 }
 
 void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
@@ -671,10 +681,10 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
             writes.push_back(envWrite);
         }
 
-        if (!sceneTexInfos.empty() && m_bindlessTexSet != VK_NULL_HANDLE) {
+        if (!sceneTexInfos.empty() && m_bindlessTexSets[frameSlot] != VK_NULL_HANDLE) {
             uint32_t texCount = std::min<uint32_t>(static_cast<uint32_t>(sceneTexInfos.size()), MAX_SCENE_TEXTURES);
             VkWriteDescriptorSet texWrite{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSet,
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSets[frameSlot],
                 0, 0, texCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneTexInfos.data(), nullptr, nullptr
             };
             writes.push_back(texWrite);
@@ -1059,7 +1069,8 @@ static inline void recordMemoryBarrier2(
 
 void WavefrontPipeline::recordCoherenceSort(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t sourceMode,
                                             uint32_t queueSlot, uint32_t maxCapacity,
-                                            const glm::vec3& boundsMin, const glm::vec3& boundsMax) {
+                                            const glm::vec3& boundsMin, const glm::vec3& boundsMax,
+                                            uint32_t indirectSlot) {
     if (!hasCoherenceSortPipelines()) return;
 
     const glm::vec3 sbMin = boundsMin;
@@ -1078,7 +1089,7 @@ void WavefrontPipeline::recordCoherenceSort(VkCommandBuffer cmd, uint32_t frameS
         .keyMode = m_coherenceKeyMode,
         .longAxis0 = axes[0],
         .longAxis1 = axes[1],
-        .pad0 = 0u,
+        .pad0 = (indirectSlot != UINT32_MAX) ? (indirectSlot + 1u) : 0u,
         .boundsMinX = sbMin.x,
         .boundsMinY = sbMin.y,
         .boundsMinZ = sbMin.z,
@@ -1312,7 +1323,15 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                              (m_tailMegakernelPipeline != VK_NULL_HANDLE) &&
                              (maxBounces > sceneData.tailMegakernelBounce);
     uint32_t cutoffBounce = useTailMegakernel ? std::max(1u, sceneData.tailMegakernelBounce) : maxBounces;
-    m_slotTailMegakernelBounce[frameSlot] = useTailMegakernel ? cutoffBounce : 0u;
+
+    float tailCrossoverFrac = 0.35f;
+    if (const char* envTailFrac = std::getenv("PATHWAYS_TAIL_CROSSOVER")) {
+        char* endPtr = nullptr;
+        float parsed = std::strtof(envTailFrac, &endPtr);
+        if (endPtr != envTailFrac) {
+            tailCrossoverFrac = std::clamp(parsed, 0.0f, 1.0f);
+        }
+    }
 
     // 3. Coarse-Batch or Monolithic Frame Sizing
     uint32_t numBatches = sceneData.batchCount;
@@ -1399,8 +1418,8 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
     uint32_t batchBaseH = height / numBatchesY;
     uint32_t batchRemH  = height % numBatchesY;
 
-    // Bind unified Set 0 (buffers/images/TLAS) and Set 1 (unbounded bindless sceneTextures[]) ONCE for the frame
-    std::array<VkDescriptorSet, 2> wfSets = { m_descSetsEven[frameSlot], m_bindlessTexSet };
+    // Bind unified Set 0 (buffers/images/TLAS) and Set 1 (unbounded bindless sceneTextures[] for frameSlot) ONCE for the frame
+    std::array<VkDescriptorSet, 2> wfSets = { m_descSetsEven[frameSlot], m_bindlessTexSets[frameSlot] };
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, static_cast<uint32_t>(wfSets.size()), wfSets.data(), 0, nullptr);
 
     uint32_t effectiveSpp = (m_warmupSppOverride > 0) ? m_warmupSppOverride : spp;
@@ -1484,11 +1503,16 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
             if (sampleIdx == 0 && batch == 0 && m_postClassifyCallback) {
                 m_postClassifyCallback(cmd, frameSlot);
-                std::array<VkDescriptorSet, 2> wfRebindSets = { m_descSetsEven[frameSlot], m_bindlessTexSet };
+                std::array<VkDescriptorSet, 2> wfRebindSets = { m_descSetsEven[frameSlot], m_bindlessTexSets[frameSlot] };
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, static_cast<uint32_t>(wfRebindSets.size()), wfRebindSets.data(), 0, nullptr);
             }
 
         bool useMaterialSort = (sceneData.sortMode != 0 && m_shadeDiffusePipeline != VK_NULL_HANDLE && !m_primaryMatPipelines.empty());
+        bool dynamicTailRouting = useTailMegakernel && useMaterialSort;
+        uint32_t loopBounces = dynamicTailRouting ? maxBounces : cutoffBounce;
+        if (batch == 0 && sampleIdx == 0) {
+            m_slotTailMegakernelBounce[frameSlot] = (!dynamicTailRouting && useTailMegakernel) ? cutoffBounce : 0u;
+        }
         uint32_t effectiveSecondarySortMode = (!useMaterialSort && sceneData.secondarySortMode == 1u) ? 0u : sceneData.secondarySortMode;
         if (effectiveSecondarySortMode == 1u && !hasSecondaryIndexQueue()) {
             Logger::warn("WavefrontPipeline: secondarySortMode=1 requested without SecondaryIndexQueue; falling back to mode 0.");
@@ -1499,12 +1523,32 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
         const bool allowEarlyCutoff = sceneData.earlyBounceCutoff && !sceneData.enableNrc && (sceneData.earlyBounceCutoffThreshold > 0.0f);
         uint32_t minRayThreshold = allowEarlyCutoff
             ? std::min(batchPixels > 0 ? batchPixels - 1u : 0u, static_cast<uint32_t>(std::round(batchPixels * sceneData.earlyBounceCutoffThreshold))) : 0u;
+        uint32_t tailMaxRays = (dynamicTailRouting && tailCrossoverFrac > 0.0f && batchPixels > 0u)
+            ? std::clamp(static_cast<uint32_t>(std::round(batchPixels * tailCrossoverFrac)), 1u, batchPixels)
+            : 0u;
+
+        float maxRayDist = 10000.0f;
+        if (sceneData.enableDistanceClamping) {
+            if (sceneData.maxSecondaryRayDistance > 0.0f) {
+                maxRayDist = sceneData.maxSecondaryRayDistance;
+            } else {
+                glm::vec3 extent = sceneData.sceneBoundsMax - sceneData.sceneBoundsMin;
+                float sceneDiameter = glm::length(extent);
+                if (sceneDiameter > 0.01f) {
+                    maxRayDist = sceneDiameter * 1.25f;
+                }
+            }
+        }
 
         // 4. Multi-Bounce Loop for this Frame
-        for (uint32_t b = 0; b < cutoffBounce; ++b) {
+        for (uint32_t b = 0; b < loopBounces; ++b) {
             auto& bTs = batchTs.bounces[b];
             bool canProfileBounce = (sampleIdx == 0);
-            uint32_t bounceSecondarySortMode = (useTailMegakernel && (b + 1 == cutoffBounce) && (effectiveSecondarySortMode == 1u))
+            bool canTailAfterThisBounce = useTailMegakernel &&
+                ((dynamicTailRouting && (b + 1 >= cutoffBounce) && (b + 1 < maxBounces)) ||
+                 (!dynamicTailRouting && (b + 1 == cutoffBounce)));
+            bool needIntersect = (b + 1 < loopBounces) && (dynamicTailRouting || !canTailAfterThisBounce);
+            uint32_t bounceSecondarySortMode = (!dynamicTailRouting && useTailMegakernel && (b + 1 == cutoffBounce) && (effectiveSecondarySortMode == 1u))
                 ? 0u
                 : effectiveSecondarySortMode;
 
@@ -1532,7 +1576,9 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 .deltaUnroll = sceneData.deltaUnroll,
                 .restirMCap = sceneData.restirMCap,
                 .minRayThreshold = minRayThreshold,
-                .pixelOffsetY = (sceneData.tileOffsetX == 3u) ? sceneData.tileOffsetY : 0u
+                .pixelOffsetY = (sceneData.tileOffsetX == 3u) ? sceneData.tileOffsetY : 0u,
+                .tailMaxRays = canTailAfterThisBounce && dynamicTailRouting ? tailMaxRays : 0u,
+                .maxRayDistance = maxRayDist
             };
             vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shadePC), &shadePC);
 
@@ -1612,10 +1658,9 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             bool hasRestirPtIndirectShadow = ((sceneData.cameraFlags & (1u << 9)) != 0) && (b == 1);
             bool needShadowDispatch = (hasAnyNeeLight || hasRestirPtIndirectShadow) &&
                 (!hasInlineShadows || b > 0 || hasRestirPtIndirectShadow || runRestirDiReusePass);
-            bool needIntersect = (b + 1 < cutoffBounce);
 
-            if (!needShadowDispatch && !needIntersect && !useTailMegakernel) {
-                // Terminal bounce: no downstream shadow or intersect pass runs.
+            if (!needShadowDispatch && !needIntersect && !canTailAfterThisBounce) {
+                // Terminal bounce: no downstream shadow, intersect, or tail pass runs.
                 // Omit s2dBarriers entirely, bypassing an unnecessary pipeline bubble.
                 continue;
             }
@@ -1627,10 +1672,10 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
 
-            VkDeviceSize shadowOffset = useMaterialSort ? static_cast<VkDeviceSize>(b * 16 + 6) * 16
-                                                        : static_cast<VkDeviceSize>(b * 3 + 1) * 16;
-            VkDeviceSize intersectOffset = useMaterialSort ? static_cast<VkDeviceSize>(b * 16 + 7) * 16
-                                                           : static_cast<VkDeviceSize>(b * 3 + 2) * 16;
+            uint32_t shadowSlot = useMaterialSort ? (b * 16u + 6u) : (b * 3u + 1u);
+            uint32_t intersectSlot = useMaterialSort ? (b * 16u + 7u) : (b * 3u + 2u);
+            VkDeviceSize shadowOffset = static_cast<VkDeviceSize>(shadowSlot) * 16;
+            VkDeviceSize intersectOffset = static_cast<VkDeviceSize>(intersectSlot) * 16;
 
             glm::vec3 sbMin = (sceneData.boundsMin.x < sceneData.boundsMax.x) ? sceneData.boundsMin : sceneData.sceneBoundsMin;
             glm::vec3 sbMax = (sceneData.boundsMin.x < sceneData.boundsMax.x) ? sceneData.boundsMax : sceneData.sceneBoundsMax;
@@ -1640,7 +1685,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             const bool useShadowCoh = needShadowDispatch &&
                                       ((activeCohMask & 2u) != 0u) &&
                                       hasCoherenceSortPipelines();
-            const bool useIntersectCoh = (b + 1 < cutoffBounce) &&
+            const bool useIntersectCoh = needIntersect &&
                                          (effectiveSecondarySortMode != 1u) &&
                                          ((activeCohMask & 1u) != 0u) &&
                                          hasCoherenceSortPipelines();
@@ -1660,19 +1705,6 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             };
             WavefrontShadowPC shadowPCReuse = shadowPC;
             shadowPCReuse.useCoherenceSort = 0u;
-
-            float maxRayDist = 10000.0f;
-            if (sceneData.enableDistanceClamping) {
-                if (sceneData.maxSecondaryRayDistance > 0.0f) {
-                    maxRayDist = sceneData.maxSecondaryRayDistance;
-                } else {
-                    glm::vec3 extent = sceneData.sceneBoundsMax - sceneData.sceneBoundsMin;
-                    float sceneDiameter = glm::length(extent);
-                    if (sceneDiameter > 0.01f) {
-                        maxRayDist = sceneDiameter * 1.25f;
-                    }
-                }
-            }
 
             WavefrontIntersectPC intersectPC{
                 .numTriangles = sceneData.numTriangles,
@@ -1711,7 +1743,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             if (needShadowDispatch) {
                 if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.shadowStart);
                 if (useShadowCoh) {
-                    recordCoherenceSort(cmd, frameSlot, 1u, 0u, activeMaxCapacity, sbMin, sbMax);
+                    recordCoherenceSort(cmd, frameSlot, 1u, 0u, activeMaxCapacity, sbMin, sbMax, shadowSlot);
                 }
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, shadowPipe);
                 vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shadowPC), &shadowPC);
@@ -1722,7 +1754,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             // 4c. Intersect microkernel (pure BVH traversal for secondary rays)
             // Dispatched consecutively without inter-pass barrier against Shadow (queues and targets are disjoint,
             // except when both Shadow and Intersect share m_coherenceSortedIndices on this bounce).
-            if (b + 1 < cutoffBounce) {
+            if (needIntersect) {
                 VkPipeline intersectPipe = (((sceneData.cameraFlags & (1u << 10)) != 0u) && m_intersectAlphaPipeline != VK_NULL_HANDLE)
                     ? m_intersectAlphaPipeline
                     : m_intersectPipeline;
@@ -1753,7 +1785,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     }
                     if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.intersectStart);
                     if (useIntersectCoh) {
-                        recordCoherenceSort(cmd, frameSlot, 0u, (b & 1u) ^ 1u, activeMaxCapacity, sbMin, sbMax);
+                        recordCoherenceSort(cmd, frameSlot, 0u, (b & 1u) ^ 1u, activeMaxCapacity, sbMin, sbMax, intersectSlot);
                     }
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, intersectPipe);
                     vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(intersectPC), &intersectPC);
@@ -1761,7 +1793,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.intersectEnd);
                 }
 
-                // Barrier: Shadow & Intersect -> Next Bounce Shade / ReSTIR GI Reuse
+                // Barrier: Shadow & Intersect -> Next Bounce Shade / ReSTIR GI Reuse / Tail Megakernel
                 recordMemoryBarrier2(cmd,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1770,7 +1802,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             }
 
             if (runRestirDiReusePass) {
-                if (!(b + 1 < cutoffBounce)) {
+                if (!needIntersect) {
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1798,7 +1830,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 vkCmdDispatchIndirect(cmd, m_indirectArgs[frameSlot]->getBuffer(), diReuseShadowOffset);
                 if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.diReuseShadowEnd);
 
-                if ((b + 1 < cutoffBounce) || (useTailMegakernel && b + 1 == cutoffBounce)) {
+                if (needIntersect || canTailAfterThisBounce) {
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1808,7 +1840,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             }
 
             if (runRestirGiReusePass) {
-                if (!(b + 1 < cutoffBounce)) {
+                if (!needIntersect) {
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1818,7 +1850,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
                 const uint32_t reuseDispatchH = (sceneData.tileOffsetX == 3u) ? curBatchH : fh;
                 WavefrontShadePC reusePC = shadePC;
-                reusePC.currentBounce = (b + 1 < cutoffBounce) ? 1u : 0u;
+                reusePC.currentBounce = (b + 1 < loopBounces) ? 1u : 0u;
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirGiReusePipeline);
                 vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(reusePC), &reusePC);
                 if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.giReuseStart);
@@ -1838,7 +1870,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 vkCmdDispatchIndirect(cmd, m_indirectArgs[frameSlot]->getBuffer(), giReuseShadowOffset);
                 if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.giReuseShadowEnd);
 
-                if ((b + 1 < cutoffBounce) || (useTailMegakernel && b + 1 == cutoffBounce)) {
+                if (needIntersect || canTailAfterThisBounce) {
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1847,9 +1879,11 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 }
             }
 
-            if (!(b + 1 < cutoffBounce) && useTailMegakernel && b + 1 == cutoffBounce) {
-                // Terminal wavefront bounce transitioning to Tail Megakernel!
-                if (!runRestirDiReusePass && !runRestirGiReusePass) {
+            if (canTailAfterThisBounce) {
+                // Conditional GPU-routed (or static fallback) transition to Tail Megakernel for Bounces >= b+1.
+                // When staying in Wavefront, slot (b*16+5) is 0 workgroups (hardware no-op); otherwise Shadow/GI-reuse
+                // writes to uAccumImage are already fenced by the post-Intersect / post-ReSTIR barrier above.
+                if (!needIntersect && !runRestirDiReusePass && !runRestirGiReusePass) {
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1864,7 +1898,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     .numLights = sceneData.numLights,
                     .width = storeWidth,
                     .height = fh,
-                    .currentBounce = cutoffBounce,
+                    .currentBounce = b + 1u,
                     .maxBounces = maxBounces,
                     .maxQueueCapacity = activeMaxCapacity,
                     .sppSampleIndex = sampleIdx,
@@ -1882,20 +1916,22 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     .useCoherenceSort = useTailCoh ? 1u : 0u
                 };
 
-                VkDeviceSize tailOffset = useMaterialSort ? static_cast<VkDeviceSize>((cutoffBounce - 1) * 16 + 7) * 16
-                                                         : static_cast<VkDeviceSize>((cutoffBounce - 1) * 3 + 2) * 16;
+                uint32_t tailSlot = dynamicTailRouting
+                    ? (b * 16u + 5u)
+                    : (useMaterialSort ? (b * 16u + 7u) : (b * 3u + 2u));
+                VkDeviceSize tailOffset = static_cast<VkDeviceSize>(tailSlot) * 16;
                 const bool needAlphaTail = ((sceneData.cameraFlags & (1u << 10)) != 0u) || needComplexShadow;
                 VkPipeline tailPipe = (needAlphaTail && m_tailMegakernelAlphaPipeline != VK_NULL_HANDLE)
                     ? m_tailMegakernelAlphaPipeline
                     : m_tailMegakernelPipeline;
-                if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.intersectStart, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+                if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.tailStart, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
                 if (useTailCoh) {
-                    recordCoherenceSort(cmd, frameSlot, 0u, (cutoffBounce & 1u), activeMaxCapacity, sbMin, sbMax);
+                    recordCoherenceSort(cmd, frameSlot, 0u, (b + 1u) & 1u, activeMaxCapacity, sbMin, sbMax, tailSlot);
                 }
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tailPipe);
                 vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tailPC), &tailPC);
                 vkCmdDispatchIndirect(cmd, m_indirectArgs[frameSlot]->getBuffer(), tailOffset);
-                if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.intersectEnd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+                if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.tailEnd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
             }
         } // end multi-bounce loop
 
@@ -2010,8 +2046,8 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
         uint32_t compX, compY, compZ, compCount;     // Slot 1: Complex
         uint32_t dielX, dielY, dielZ, dielCount;     // Slot 2: Dielectric
         uint32_t emisX, emisY, emisZ, emisCount;     // Slot 3: Emissive
-        uint32_t pad0X, pad0Y, pad0Z, pad0Count;     // Slot 4: Unused
-        uint32_t pad1X, pad1Y, pad1Z, pad1Count;     // Slot 5: Unused
+        uint32_t pad0X, pad0Y, pad0Z, pad0Count;     // Slot 4: Unused (DI/GI Reuse Shadow)
+        uint32_t tailX, tailY, tailZ, tailCount;     // Slot 5: Tail Megakernel (GPU-routed)
         uint32_t shadowX, shadowY, shadowZ, shadowCount; // Slot 6: Shadow
         uint32_t intersectX, intersectY, intersectZ, nextCount; // Slot 7: Intersect
         struct OctantDispatch {
@@ -2032,6 +2068,9 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
         BounceProfilingData bp{};
         bp.bounce = b;
         uint32_t totalIntersectGroups = 0;
+        uint32_t totalTailGroups = 0;
+        uint32_t totalTailCount = 0;
+        double tailMs = 0.0;
 
         for (uint32_t batch = 0; batch < numBatches && batch < tsRecord.batches.size(); ++batch) {
             const auto& batchTs = tsRecord.batches[batch];
@@ -2043,19 +2082,19 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
                 data.diReuseShadowMs += toMs(bTs.diReuseShadowEnd, bTs.diReuseShadowStart);
                 data.giReuseMs += toMs(bTs.giReuseEnd, bTs.giReuseStart);
                 data.giReuseShadowMs += toMs(bTs.giReuseShadowEnd, bTs.giReuseShadowStart);
-                if (tailBounce > 0 && b + 1 == tailBounce) {
-                    data.tailMegakernelMs += toMs(bTs.intersectEnd, bTs.intersectStart);
-                } else if (b + 1 < effectiveBounces) {
+                tailMs += toMs(bTs.tailEnd, bTs.tailStart);
+                if (b + 1 < effectiveBounces) {
                     bp.intersectMs += toMs(bTs.intersectEnd, bTs.intersectStart);
                 }
                 if (b == 0) {
                     bp.gapBeforeShadeMs += toMs(bTs.shadeStart, batchTs.classifyEnd);
                 } else {
                     const auto& prevBTs = batchTs.bounces[b - 1];
-                    uint64_t prevEnd = prevBTs.giReuseShadowEnd ? prevBTs.giReuseShadowEnd
+                    uint64_t prevEnd = prevBTs.tailEnd ? prevBTs.tailEnd
+                                     : (prevBTs.giReuseShadowEnd ? prevBTs.giReuseShadowEnd
                                      : (prevBTs.diReuseShadowEnd ? prevBTs.diReuseShadowEnd
                                      : (prevBTs.intersectEnd ? prevBTs.intersectEnd
-                                     : (prevBTs.shadowEnd ? prevBTs.shadowEnd : prevBTs.shadeEnd)));
+                                     : (prevBTs.shadowEnd ? prevBTs.shadowEnd : prevBTs.shadeEnd))));
                     bp.gapBeforeShadeMs += toMs(bTs.shadeStart, prevEnd);
                 }
                 bp.gapBeforeShadowMs += toMs(bTs.shadowStart, bTs.shadeEnd);
@@ -2072,6 +2111,8 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
                     bp.dielCount += matDispatches[b].dielCount;
                     bp.emisCount += matDispatches[b].emisCount;
                     bp.shadowCount += matDispatches[b].shadowCount;
+                    totalTailGroups += matDispatches[b].tailX;
+                    totalTailCount += matDispatches[b].tailCount;
                     if (m_secondarySortMode == 1) {
                         for (int k = 0; k < 8; ++k) {
                             bp.nextCount += matDispatches[b].octants[k].count;
@@ -2081,6 +2122,7 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
                         bp.nextCount += matDispatches[b].nextCount;
                         totalIntersectGroups += matDispatches[b].intersectX;
                     }
+                    bp.nextCount += matDispatches[b].tailCount;
                 } else {
                     const BounceDispatchCPU* dispatches = reinterpret_cast<const BounceDispatchCPU*>(pSlice);
                     bp.activeCount += dispatches[b].activeCount;
@@ -2097,13 +2139,21 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
             bp.diffCount = bp.activeCount;
         }
 
-        if (pMapped && totalIntersectGroups == 0 && (b + 1 < effectiveBounces)) {
+        const bool bounceRoutedToTail = (totalTailGroups > 0) || (!isMaterialMode && tailBounce > 0 && b + 1 == tailBounce);
+        if (bounceRoutedToTail) {
+            if (data.tailMegakernelBounce == 0) {
+                data.tailMegakernelBounce = b + 1;
+            }
+            data.tailMegakernelMs += tailMs;
+        }
+
+        if ((pMapped && totalIntersectGroups == 0 && (b + 1 < effectiveBounces)) || bounceRoutedToTail) {
             bp.intersectMs = -1.0;
         }
         double validIntersectMs = (bp.intersectMs >= 0.0) ? bp.intersectMs : 0.0;
         bp.bounceTotalMs = bp.shadeMs + bp.shadowMs + validIntersectMs + bp.gapBeforeShadeMs + bp.gapBeforeShadowMs + bp.gapBeforeIntersectMs;
 
-        if (b > 0 && bp.activeCount == 0 && bp.shadowCount == 0 && bp.nextCount == 0) {
+        if (b > 0 && bp.activeCount == 0 && bp.shadowCount == 0 && bp.nextCount == 0 && totalTailGroups == 0) {
             break;
         }
 
@@ -2112,8 +2162,8 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
         double shadeWrite = (bp.shadowCount * 32.0) + (bp.nextCount * 32.0);
         double shadowRead = bp.shadowCount * 32.0;
         double intersectTraffic = 0.0;
-        if (tailBounce > 0 && b + 1 == tailBounce) {
-            intersectTraffic = bp.nextCount * 32.0;
+        if (bounceRoutedToTail) {
+            intersectTraffic = (isMaterialMode ? static_cast<double>(totalTailCount) : static_cast<double>(bp.nextCount)) * 32.0;
         } else if (b + 1 < effectiveBounces && bp.intersectMs >= 0.0) {
             intersectTraffic = bp.nextCount * (32.0 + matIdxBytes);
         }

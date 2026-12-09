@@ -415,7 +415,7 @@ void Config::printUsage(const char* progName) {
               << "  --world-lights <N>      Local lights per LOD 0 sector (0..128; auto: 0 in day, 8 in dusk/night)\n"
               << "  --bvh-blas-policy <p>   Static BLAS build preference: fast-trace (H-PLOC, default) | fast-build (LBVH)\n"
               << "  --bvh-tlas-policy <p>   TLAS build preference: auto (scale-aware, default) | fast-trace (H-PLOC) | fast-build (LBVH)\n"
-              << "  --bvh-tlas-fast-build-threshold <N> Auto TLAS switch threshold in instance capacity (default: 262144)\n"
+              << "  --bvh-tlas-fast-build-threshold <N> Auto TLAS switch threshold in instance capacity (default: 65536)\n"
               << "  --bvh-force-tlas-rebuild Force per-frame open-world TLAS rebuild for steady-state profiling\n\n"
               << "Camera & Navigation:\n"
               << "  --adaptive-speed        Enable distance-adaptive camera speed (smooth approach) [default: enabled]\n"

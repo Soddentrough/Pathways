@@ -17,7 +17,7 @@ file(GET_RUNTIME_DEPENDENCIES
     CONFLICTING_DEPENDENCIES_PREFIX CONFLICT_DEPS
     DIRECTORIES "${COMPILER_DIR}" "${TARGET_DIR}"
     PRE_EXCLUDE_REGEXES "^api-ms-.*" "^ext-ms-.*" "^vulkan-1\\.dll$" "^dxgi\\.dll$"
-    POST_EXCLUDE_REGEXES ".*[Ww]indows[\\\\/][Ss]ystem32.*" ".*[Ww]indows[\\\\/][Ss]ys[Ww][Oo][Ww]64.*"
+    POST_EXCLUDE_REGEXES ".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\\\/][Ss][Yy][Ss][Tt][Ee][Mm]32.*" ".*[Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\\\/][Ss][Yy][Ss][Ww][Oo][Ww]64.*"
 )
 
 foreach(DEP_DLL IN LISTS RESOLVED_DEPS)

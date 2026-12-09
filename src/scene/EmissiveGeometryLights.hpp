@@ -55,13 +55,134 @@ struct EmissiveGeometryLightStats {
 namespace detail {
 
 struct ProtoQuad {
-    uint32_t tris[2] = {0xFFFFFFFFu, 0xFFFFFFFFu}; // global triangle indices covered by this quad/triangle
-    glm::vec3 corner, u, v;                        // prototype space, cross(u, v) = winding normal
+    std::vector<uint32_t> tris; // global triangle indices covered by this quad/triangle
+    glm::vec3 corner, u, v;     // prototype space, cross(u, v) = winding normal
     glm::vec3 emission;
+    uint32_t matIdx = 0u;
     bool isTriangle = false;
 };
 
 inline bool nearPts(const glm::vec3& a, const glm::vec3& b) { return glm::dot(a - b, a - b) < 1e-6f; }
+
+inline void coalesceProtoQuads(std::vector<ProtoQuad>& quads) {
+    if (quads.size() < 2u) return;
+
+    struct SideView {
+        glm::vec3 p;
+        glm::vec3 along;
+        glm::vec3 ext;
+    };
+    auto getSide = [](const ProtoQuad& q, int s) -> SideView {
+        switch (s) {
+            case 0: return { q.corner, q.u, q.v };
+            case 1: return { q.corner + q.u, q.v, -q.u };
+            case 2: return { q.corner + q.u + q.v, -q.u, -q.v };
+            default: return { q.corner + q.v, -q.v, q.u };
+        }
+    };
+    auto cellKey = [](const glm::ivec3& q) -> uint64_t {
+        return (uint64_t(uint32_t(q.x) & 0x1FFFFF)) |
+               (uint64_t(uint32_t(q.y) & 0x1FFFFF) << 21) |
+               (uint64_t(uint32_t(q.z) & 0x1FFFFF) << 42);
+    };
+    auto cellCoord = [](const glm::vec3& p) -> glm::ivec3 {
+        return glm::ivec3(glm::floor(p * 10.0f));
+    };
+
+    std::vector<uint8_t> alive(quads.size(), 1u);
+    std::vector<glm::vec3> normals(quads.size(), glm::vec3(0.0f));
+    for (size_t i = 0; i < quads.size(); ++i) {
+        if (quads[i].isTriangle) {
+            alive[i] = 0u;
+            continue;
+        }
+        glm::vec3 cr = glm::cross(quads[i].u, quads[i].v);
+        float len = glm::length(cr);
+        if (len < 1e-10f) {
+            alive[i] = 0u;
+            continue;
+        }
+        normals[i] = cr / len;
+    }
+
+    bool mergedAny = true;
+    while (mergedAny) {
+        mergedAny = false;
+        std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, int>>> bySideMid;
+        bySideMid.reserve(quads.size() * 4u);
+        for (uint32_t i = 0; i < static_cast<uint32_t>(quads.size()); ++i) {
+            if (!alive[i]) continue;
+            for (int s = 0; s < 4; ++s) {
+                SideView sv = getSide(quads[i], s);
+                glm::vec3 mid = sv.p + 0.5f * sv.along;
+                bySideMid[cellKey(cellCoord(mid))].emplace_back(i, s);
+            }
+        }
+
+        for (uint32_t i = 0; i < static_cast<uint32_t>(quads.size()); ++i) {
+            if (!alive[i]) continue;
+            for (int sq = 0; sq < 4 && alive[i]; ++sq) {
+                SideView svQ = getSide(quads[i], sq);
+                float alongLen = glm::length(svQ.along);
+                float extQLen = glm::length(svQ.ext);
+                if (alongLen < 1e-6f || extQLen < 1e-6f) continue;
+                glm::vec3 extQDir = svQ.ext / extQLen;
+                float tol = std::max(alongLen, 1.0f) * 1e-4f;
+                float tolSq = tol * tol;
+
+                glm::vec3 frontP = svQ.p + svQ.ext;
+                glm::vec3 frontMid = frontP + 0.5f * svQ.along;
+                glm::ivec3 cLo = cellCoord(frontMid - glm::vec3(tol + 1e-4f));
+                glm::ivec3 cHi = cellCoord(frontMid + glm::vec3(tol + 1e-4f));
+
+                bool mergedThisSide = false;
+                for (int cz = cLo.z; cz <= cHi.z && !mergedThisSide; ++cz)
+                for (int cy = cLo.y; cy <= cHi.y && !mergedThisSide; ++cy)
+                for (int cx = cLo.x; cx <= cHi.x && !mergedThisSide; ++cx) {
+                    auto it = bySideMid.find(cellKey({cx, cy, cz}));
+                    if (it == bySideMid.end()) continue;
+
+                    for (const auto& [j, sr] : it->second) {
+                        if (j == i || !alive[j]) continue;
+                        if (quads[i].matIdx != quads[j].matIdx) continue;
+                        if (glm::dot(normals[i], normals[j]) < 0.9999f) continue;
+
+                        SideView svR = getSide(quads[j], sr);
+                        glm::vec3 dp = svR.p - frontP;
+                        glm::vec3 da = svR.along - svQ.along;
+                        if (glm::dot(dp, dp) > tolSq || glm::dot(da, da) > tolSq) continue;
+
+                        float extRLen = glm::length(svR.ext);
+                        if (extRLen < 1e-6f) continue;
+                        glm::vec3 extRDir = svR.ext / extRLen;
+                        if (glm::dot(extQDir, extRDir) < 0.9999f) continue;
+
+                        // Merge R cleanly into i's parallelogram (svQ.p, svQ.along, svQ.ext + svR.ext)
+                        quads[i].corner = svQ.p;
+                        quads[i].u = svQ.along;
+                        quads[i].v = svQ.ext + svR.ext;
+                        quads[i].tris.insert(quads[i].tris.end(), quads[j].tris.begin(), quads[j].tris.end());
+                        glm::vec3 crNew = glm::cross(quads[i].u, quads[i].v);
+                        normals[i] = crNew / std::max(glm::length(crNew), 1e-10f);
+                        alive[j] = 0u;
+                        mergedAny = true;
+                        mergedThisSide = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<ProtoQuad> compacted;
+    compacted.reserve(quads.size());
+    for (size_t i = 0; i < quads.size(); ++i) {
+        if (quads[i].isTriangle || alive[i]) {
+            compacted.push_back(std::move(quads[i]));
+        }
+    }
+    quads = std::move(compacted);
+}
 
 inline std::vector<ProtoQuad> buildProtoQuads(const SceneData& scene, const BlasGeometryRange& range,
                                               uint32_t matOffset, EmissiveGeometryLightStats& stats) {
@@ -130,7 +251,7 @@ inline std::vector<ProtoQuad> buildProtoQuads(const SceneData& scene, const Blas
                 glm::vec3 u = vA - e0, v = vB - e0;
                 if (glm::length(glm::cross(u, v)) < 1e-10f) continue;
                 if (glm::dot(glm::cross(u, v), tris[i].n) < 0.0f) std::swap(u, v);
-                quads.push_back({{tris[i].idx, tris[j].idx}, e0, u, v, tris[i].em});
+                quads.push_back({{tris[i].idx, tris[j].idx}, e0, u, v, tris[i].em, tris[i].mat, false});
                 tris[i].paired = tris[j].paired = true;
                 done = true;
                 break;
@@ -144,12 +265,13 @@ inline std::vector<ProtoQuad> buildProtoQuads(const SceneData& scene, const Blas
             glm::vec3 cr = glm::cross(u, v);
             if (glm::length(cr) >= 1e-10f) {
                 if (glm::dot(cr, tris[i].n) < 0.0f) std::swap(u, v);
-                quads.push_back({{tris[i].idx, 0xFFFFFFFFu}, e0, u, v, tris[i].em, true});
+                quads.push_back({{tris[i].idx}, e0, u, v, tris[i].em, tris[i].mat, true});
             } else {
                 stats.unpairedTriangles++;
             }
         }
     }
+    coalesceProtoQuads(quads);
     return quads;
 }
 

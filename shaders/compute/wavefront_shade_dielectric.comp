@@ -194,8 +194,7 @@ bool writeDielectricPsrSurfaceGuides(
     mat3 psrXform,
     float closestT,
     float psrPathLength,
-    int closestTri,
-    vec3 worldMotion,
+    uint hitInstIdx,
     vec3 dHitNormal,
     vec2 dHitUv,
     uint dMatId,
@@ -206,6 +205,15 @@ bool writeDielectricPsrSurfaceGuides(
     bool allowDiffuseEmissiveFlag
 ) {
     bool forceDiffusePath = false;
+    vec3 worldMotion = vec3(0.0);
+    if (hitInstIdx != 0xFFFFFFFFu) {
+        InstanceGPU hitInstPsr = instances[hitInstIdx];
+        if (hitInstPsr.transform != hitInstPsr.invTransform) {
+            vec3 hitPtD = currOrigin + closestT * currDirection;
+            vec3 localPosD = inverse(mat3(hitInstPsr.transform)) * (hitPtD - hitInstPsr.transform[3].xyz);
+            worldMotion = (hitInstPsr.invTransform * vec4(localPosD, 1.0)).xyz - hitPtD;
+        }
+    }
     vec3 virtWorldPos = ubo.position.xyz + rayDir * psrPathLength;
     vec3 prevVirtWorldPos = virtWorldPos + psrXform * worldMotion;
     vec4 cClip = ubo.unjitteredViewProj * vec4(virtWorldPos, 1.0);
@@ -231,40 +239,49 @@ bool writeDielectricPsrSurfaceGuides(
         imageStore(uMotionVectorImage, psrCoord, vec4(vPsr, vDepthDelta, virtDepth));
     }
     if (captureMlData != 0u && dMatId < numMaterials) {
-        Material repMat = materials[dMatId];
-        vec3 repAlbedo = repMat.albedo.rgb;
-        if (repMat.albedoTex > 0u && repMat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            repAlbedo *= SAMPLE_SCENE_TEXTURE(repMat.albedoTex, dHitUv).rgb;
+        ShadeMaterial repSm = shadeMaterials[dMatId];
+        uint repType = smGetTypeFlags(repSm);
+        uint repAlbTex = smGetAlbedoTex(repSm);
+        uint repEmTex = smGetEmissiveTex(repSm);
+        uint repMrTex = smGetMrTex(repSm);
+        vec3 repAlbedo = repSm.albedo.rgb;
+        if (repAlbTex > 0u && repAlbTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            repAlbedo *= SAMPLE_SCENE_TEXTURE(repAlbTex, dHitUv).rgb;
         }
-        vec3 repEmissive = repMat.emissive.rgb;
-        if (repMat.emissiveTex > 0u && repMat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            repEmissive *= SAMPLE_SCENE_TEXTURE(repMat.emissiveTex, dHitUv).rgb;
+        vec3 repEmissive = repSm.emissive_spec.rgb;
+        if (repEmTex > 0u && repEmTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            repEmissive *= SAMPLE_SCENE_TEXTURE(repEmTex, dHitUv).rgb;
         }
-        float repRough = repMat.roughness;
-        float repMetallic = repMat.metallic;
-        float repTransVal = repMat.transmission;
-        if (repMat.mrTex > 0u && repMat.mrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            vec4 mrSample = SAMPLE_SCENE_TEXTURE(repMat.mrTex, dHitUv);
+        float repRough = repSm.pbrParams.x;
+        float repMetallic = repSm.pbrParams.y;
+        bool repTrans = (dArchetype == MATERIAL_ARCHETYPE_DIELECTRIC) ||
+                        ((repType & MATERIAL_TYPE_MASK) == 2u) ||
+                        (smIsTransmissive(repSm) && (materials[dMatId].transmission >= 0.5));
+        if (repMrTex > 0u && repMrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            vec4 mrSample = SAMPLE_SCENE_TEXTURE(repMrTex, dHitUv);
             repRough *= mrSample.g;
             repMetallic *= mrSample.b;
         }
-        if ((repMat.type & MATERIAL_TYPE_MASK) == 1u /* MATERIAL_METALLIC */ && repMat.mrTex == 0u) {
+        if ((repType & MATERIAL_TYPE_MASK) == 1u /* MATERIAL_METALLIC */ && repMrTex == 0u) {
             repMetallic = max(repMetallic, 1.0);
         }
-        if ((repMat.type & MATERIAL_TYPE_MASK) == 2u /* MATERIAL_DIELECTRIC */) {
-            repTransVal = max(repTransVal, 1.0);
-        }
         repMetallic = clamp(repMetallic, 0.0, 1.0);
-        float repCc = clamp(repMat.clearcoat, 0.0, 1.0);
-        if (repMat.clearcoatTex > 0u && repMat.clearcoatTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            repCc *= SAMPLE_SCENE_TEXTURE(repMat.clearcoatTex, dHitUv).r;
-        }
-        float repCcRough = clamp(repMat.clearcoatRoughness, 0.0, 1.0);
-        if (repMat.clearcoatRoughnessTex > 0u && repMat.clearcoatRoughnessTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            repCcRough *= SAMPLE_SCENE_TEXTURE(repMat.clearcoatRoughnessTex, dHitUv).g;
+        float repCc = 0.0;
+        float repCcRough = 0.0;
+        if (dArchetype == MATERIAL_ARCHETYPE_COMPLEX) {
+            repCc = clamp(materials[dMatId].clearcoat, 0.0, 1.0);
+            uint ccTex = materials[dMatId].clearcoatTex;
+            if (ccTex > 0u && ccTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                repCc *= SAMPLE_SCENE_TEXTURE(ccTex, dHitUv).r;
+            }
+            repCcRough = clamp(materials[dMatId].clearcoatRoughness, 0.0, 1.0);
+            uint ccrTex = materials[dMatId].clearcoatRoughnessTex;
+            if (ccrTex > 0u && ccrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                repCcRough *= SAMPLE_SCENE_TEXTURE(ccrTex, dHitUv).g;
+            }
         }
         float physicalRough = clamp(mix(repRough, repCcRough, repCc), 0.0, 1.0);
-        bool repIsEmissive = (dArchetype == MATERIAL_ARCHETYPE_EMISSIVE) || ((repMat.type & MATERIAL_TYPE_MASK) == 3u);
+        bool repIsEmissive = (dArchetype == MATERIAL_ARCHETYPE_EMISSIVE) || ((repType & MATERIAL_TYPE_MASK) == 3u);
         bool isSplit4Only = ((captureMlData & ML_CAPTURE_SPLIT_4SIG_BIT) != 0u) &&
                             ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u);
         if (isSplit4Only) {
@@ -281,18 +298,25 @@ bool writeDielectricPsrSurfaceGuides(
                 imageStore(uMlAlbedoRoughnessImage, psrCoord, vec4(diffAlbedo, physicalRough));
                 imageStore(uMlSpecAlbedoImage, psrCoord, vec4(specAlbedo, 0.0));
                 float dSpecVirt = 1.0 / (1.0 + virtDepth);
-                bool repTrans = (dArchetype == MATERIAL_ARCHETYPE_DIELECTRIC) || (repTransVal >= 0.5);
                 imageStore(uMlSpecularMotionImage, psrCoord, vec4(vPsr, -dSpecVirt, 0.0));
                 if (!repTrans && repMetallic < 0.85) {
                     forceDiffusePath = true;
                 }
             }
         } else {
-            float repReactive = computeDynamicReactiveMask(repMat, ubo.flags);
+            bool dynamicVideoActive = (ubo.flags & (1u << 12)) != 0u;
+            bool sceneAnimActive = (ubo.flags & (1u << 13)) != 0u;
+            float repReactive = 0.0;
+            if (dynamicVideoActive && (((repType & MATERIAL_FLAG_HOLO_VIDEO) != 0u) || (repEmTex == 1u))) {
+                repReactive = 1.0;
+            } else if (sceneAnimActive && ((repType & MATERIAL_FLAG_PROCEDURAL_HOLO) != 0u)) {
+                repReactive = 0.75;
+            } else if (sceneAnimActive && ((repType & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u)) {
+                repReactive = 0.6;
+            }
             uint repArchetype = repIsEmissive ? MATERIAL_ARCHETYPE_EMISSIVE : dArchetype;
             float repMatClass = clamp(float(repArchetype) / 3.0, 0.0, 1.0);
             float dSpecVirt = 1.0 / (1.0 + virtDepth);
-            bool repTrans = (dArchetype == MATERIAL_ARCHETYPE_DIELECTRIC) || (repTransVal >= 0.5);
 
             vec3 repDemodDiff = vec3(0.0);
             vec3 repDemodSpec = vec3(0.0);
@@ -310,7 +334,7 @@ bool writeDielectricPsrSurfaceGuides(
                     }
                 }
             } else {
-                if ((captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u && repMat.emissiveTex > 0u) {
+                if ((captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u && repEmTex > 0u) {
                     repAlbedo = clamp(repAlbedo + repEmissive, vec3(0.0), vec3(1.0));
                 }
                 vec3 clampedRepAlb = clamp(repAlbedo, vec3(0.0), vec3(1.0));
@@ -719,9 +743,6 @@ void main() {
                     ? sampleSobolOwen1D(pixelIndex + pc.pixelOffsetY * pc.width, pc.width, pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex, bounce * 4u + 1u)
                     : randFloat(seed);
                 bool reflected0 = (cannotRefract || rFlip < reflectProb);
-#if !IS_SECONDARY_BOUNCE
-                vec3 preScatterTp = throughput;
-#endif
                 if (reflected0) {
                     // Specular reflection: achromatic Fresnel reflection (preserves white highlights)
                     nextDirection = reflect(rayDir, hitNormal);
@@ -768,9 +789,6 @@ void main() {
                         vec3 sigma_a = -log(max(atten.rgb, vec3(0.0001))) / atten.w;
                         vec3 absorb = exp(-sigma_a * mediumDist);
                         throughput *= absorb;
-#if !IS_SECONDARY_BOUNCE
-                        preScatterTp *= absorb;
-#endif
                     }
                 }
 
@@ -778,11 +796,7 @@ void main() {
                     pathTerminated = true;
                 } else {
                     float maxThresh = max(throughput.r, max(throughput.g, throughput.b));
-                    if (!(maxThresh > 0.0)) { // only zero/NaN throughput: a threshold kill would be uncompensated (biased)
-                        pathTerminated = true;
-                    } else if (bounce >= 2u) {
-                        pathTerminated = applyRussianRoulette(throughput, maxThresh, bounce, seed);
-                    }
+                    pathTerminated = applyRussianRoulette(throughput, maxThresh, bounce, seed);
 
                     if (!pathTerminated) {
                         survivesToNext = true;
@@ -792,49 +806,60 @@ void main() {
 
                         // Delta-Chain Unrolling: Collapse consecutive smooth dielectric events on-chip
                         // without consuming global Wavefront bounce passes, preserving bounce budget for scene lighting.
-                        if (pc.deltaUnroll > 1u && (!isThinWalled || bounce == 0u) && (bounce + 1u < pc.maxBounces)) {
-                            uint maxDelta = pc.deltaUnroll;
+                        bool isV4Capture = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+#if !IS_SECONDARY_BOUNCE
+                        bool isCompact = (pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
+                        bool isMlDenoiser = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                        bool hasGbufferTargets = (pc.captureMlData != 0u) || ((ubo.flags & ((1u << 9) | (1u << 14))) != 0u);
+                        bool domReflect0 = cannotRefract || (reflectProb >= 0.5);
+                        bool enablePsrGuides = (bounce == 0u) && (pc.sppSampleIndex == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact) && hasGbufferTargets;
+                        uvec2 currPsrPacked;
+                        bool currPsrNegDet;
+                        {
+                            mat3 initXform = reflected0
+                                ? buildReflectionMatrix(hitNormal)
+                                : (isThinWalled ? mat3(1.0) : buildRotationMatrixFromTo(nextDirection, rayDir));
+                            currPsrPacked = uvec2(packOct32(initXform[0]), packOct32(initXform[1]));
+                            currPsrNegDet = reflected0;
+                        }
+                        bool hadInternalReflect = false;
+                        float psrPathLength = hitT;
+#else
+                        const bool enablePsrGuides = false;
+#endif
+                        bool enterDeltaUnroll = (pc.deltaUnroll > 1u) && (bounce + 1u < pc.maxBounces) &&
+                            ((!isThinWalled && frontFace && !reflected0) ||
+                             (!reflected0 && isThinWalled && bounce == 0u) ||
+                             enablePsrGuides);
+                        if (enterDeltaUnroll) {
+#if !IS_SECONDARY_BOUNCE
+                            uint maxDelta = min(pc.deltaUnroll, 4u);
+                            int psrHitTri = -2; // -2: none, -1: sky, >=0: non-smooth surface
+                            float psrClosestT = 0.0;
+                            uint psrHitInstIdx = 0xFFFFFFFFu;
+                            uint psrHitBaryPacked = 0u;
+#else
+                            uint maxDelta = min(pc.deltaUnroll, 3u);
+#endif
+                            float maxDeltaRayDist = (pc.maxRayDistance > 0.0) ? pc.maxRayDistance : 10000.0;
                             vec3 currOrigin = nextOrigin;
                             vec3 currDirection = nextDirection;
                             uint deltaEvents = 1u;
                             uvec2 interiorStack = (!isThinWalled && frontFace && !reflected0)
                                 ? uvec2(packInteriorSlot(matId, iorVal), 0u)
                                 : uvec2(0u);
-                            bool isV4Capture = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
-#if !IS_SECONDARY_BOUNCE
-                            bool isCompact = (pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
-                            bool isMlDenoiser = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
-                            bool hasGbufferTargets = (pc.captureMlData != 0u) || ((ubo.flags & ((1u << 9) | (1u << 14))) != 0u);
-                            bool domReflect0 = cannotRefract || (reflectProb >= 0.5);
-                            bool enablePsrGuides = (bounce == 0u) && (pc.sppSampleIndex == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact) && hasGbufferTargets;
-                            mat3 currPsrXform = reflected0
-                                ? buildReflectionMatrix(hitNormal)
-                                : (isThinWalled ? mat3(1.0) : buildRotationMatrixFromTo(nextDirection, rayDir));
-                            bool hadInternalReflect = false;
-                            bool psrWroteGuides = false;
-                            float psrPathLength = hitT;
-#endif
 
                             while (survivesToNext && deltaEvents < maxDelta) {
-                                float closestT = 10000.0;
+                                float closestT = maxDeltaRayDist;
                                 int closestTri = -1;
                                 vec2 closestBary = vec2(0.0);
                                 uint hitInstMatOffset = 0u;
                                 uint hitInstIdx = 0u;
-#if !IS_SECONDARY_BOUNCE
-                                vec3 hitWorldMotion = vec3(0.0);
-                                traceClosestSceneHitWithMotion(
-                                    currOrigin, currDirection, EPSILON, 10000.0,
-                                    closestT, closestTri, closestBary,
-                                    hitInstIdx, hitInstMatOffset, hitWorldMotion
-                                );
-#else
                                 traceClosestSceneHitCompact(
-                                    currOrigin, currDirection, EPSILON, 10000.0,
+                                    currOrigin, currDirection, EPSILON, maxDeltaRayDist,
                                     closestT, closestTri, closestBary,
                                     hitInstIdx, hitInstMatOffset
                                 );
-#endif
 
 #if !IS_SECONDARY_BOUNCE
                                 psrPathLength += closestT;
@@ -911,8 +936,7 @@ void main() {
                                         }
                                     }
                                     if (enablePsrGuides) {
-                                        writeDielectricPsrSkyGuides(pixelCoord, rayDir, pc.captureMlData);
-                                        psrWroteGuides = true;
+                                        psrHitTri = -1;
                                     }
 #endif
                                     survivesToNext = false;
@@ -929,14 +953,14 @@ void main() {
 
                                 uint dArchetype = (dMatId < pc.numMaterials) ? materialArchetypes[dMatId] : MATERIAL_ARCHETYPE_DIFFUSE;
                                 bool isNonSmoothDielectric = (dArchetype != MATERIAL_ARCHETYPE_DIELECTRIC);
-                                Material dMat;
+                                ShadeMaterial smD;
                                 bool isWaterD = false;
                                 if (!isNonSmoothDielectric) {
-                                    dMat = materials[dMatId];
-                                    isWaterD = ((dMat.type & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u) || (dMat.normalTex == 0xFFFFFF03u);
-                                    isNonSmoothDielectric = (dMat.roughness > 0.05 ||
-                                        dMat.albedoTex > 0u || dMat.normalTex > 0u || dMat.emissiveTex > 0u ||
-                                        length(dMat.emissive.rgb) > 1e-3 || dMat.iridescence > 0.001 || isWaterD);
+                                    smD = shadeMaterials[dMatId];
+                                    isWaterD = ((smGetTypeFlags(smD) & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u);
+                                    isNonSmoothDielectric = (smD.pbrParams.x > 0.05 ||
+                                        smGetAlbedoTex(smD) > 0u || smGetNormalTex(smD) > 0u || smGetEmissiveTex(smD) > 0u ||
+                                        length(smD.emissive_spec.rgb) > 1e-3 || isWaterD);
                                 }
 
                                 // If non-dielectric, rough, textured, or emissive, emit ray for specialized downstream microkernels
@@ -947,15 +971,29 @@ void main() {
 #endif
 #if !IS_SECONDARY_BOUNCE
                                     if (enablePsrGuides) {
-                                        bool forceDiff = writeDielectricPsrSurfaceGuides(
-                                            psrCoord, currOrigin, currDirection, rayDir, currPsrXform,
-                                            closestT, psrPathLength, closestTri, hitWorldMotion,
-                                            dHitNormal, dHitUv, dMatId, dArchetype, throughput,
-                                            pc.captureMlData, pc.numMaterials, true);
-                                        if (forceDiff && !reflected0 && !hadInternalReflect) {
-                                            outIsSpecularPath = false;
+                                        psrHitTri = closestTri;
+                                        psrClosestT = closestT;
+                                        psrHitInstIdx = hitInstIdx;
+                                        psrHitBaryPacked = packUnorm2x16(closestBary);
+                                        if (!reflected0 && !hadInternalReflect && dMatId < pc.numMaterials) {
+                                            ShadeMaterial fSm = shadeMaterials[dMatId];
+                                            uint fType = smGetTypeFlags(fSm);
+                                            bool fIsEmissive = (dArchetype == MATERIAL_ARCHETYPE_EMISSIVE) || ((fType & MATERIAL_TYPE_MASK) == 3u);
+                                            bool fTrans = (dArchetype == MATERIAL_ARCHETYPE_DIELECTRIC) ||
+                                                          ((fType & MATERIAL_TYPE_MASK) == 2u) ||
+                                                          (smIsTransmissive(fSm) && (materials[dMatId].transmission >= 0.5));
+                                            float fMet = fSm.pbrParams.y;
+                                            uint fMrTex = smGetMrTex(fSm);
+                                            if (fMrTex > 0u && fMrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                                                fMet *= SAMPLE_SCENE_TEXTURE(fMrTex, dHitUv).b;
+                                            }
+                                            if ((fType & MATERIAL_TYPE_MASK) == 1u && fMrTex == 0u) {
+                                                fMet = max(fMet, 1.0);
+                                            }
+                                            if (fIsEmissive || (!fTrans && clamp(fMet, 0.0, 1.0) < 0.85)) {
+                                                outIsSpecularPath = false;
+                                            }
                                         }
-                                        psrWroteGuides = true;
                                     }
                                     if (bounce == 0u) {
                                         if (outIsSpecularPath) {
@@ -1070,11 +1108,11 @@ void main() {
                                 vec3 dHitPoint = currOrigin + closestT * currDirection;
                                 bool dFrontFace = dot(currDirection, dHitNormal) < 0.0;
                                 dHitNormal = dFrontFace ? dHitNormal : -dHitNormal;
-                                bool isThinWalledD = (dMat.thickness <= 0.001);
+                                bool isThinWalledD = smIsThin(smD);
 
                                 // Volumetric Beer-Lambert absorption for interior traversal segment [currOrigin -> dHitPoint]
                                 if (!isThinWalledD && !dFrontFace) {
-                                    vec4 atten = dMat.attenuationColor;
+                                    vec4 atten = materials[dMatId].attenuationColor;
                                     if (atten.w > 0.0 && closestT > 0.0) {
                                         vec3 sigma_a = -log(max(atten.rgb, vec3(0.0001))) / atten.w;
                                         throughput *= exp(-sigma_a * closestT);
@@ -1082,9 +1120,10 @@ void main() {
                                 }
 
                                 deltaEvents++;
-                                float dIorVal = dMat.ior > 0.0 ? dMat.ior : 1.5;
-                                if (dMat.dispersion > 0.001 && dispersionChannel != 0u) {
-                                    dIorVal += (float(dispersionChannel - 1u) - 1.0) * (dMat.dispersion * 0.03 * dIorVal);
+                                float dIorVal = smD.pbrParams.z > 0.0 ? smD.pbrParams.z : 1.5;
+                                float dDispersion = (!isThinWalledD) ? materials[dMatId].dispersion : 0.0;
+                                if (dDispersion > 0.001 && dispersionChannel != 0u) {
+                                    dIorVal += (float(dispersionChannel - 1u) - 1.0) * (dDispersion * 0.03 * dIorVal);
                                 }
 
                                 // Nested Dielectrics Priority Resolution (RTXPT InteriorList)
@@ -1147,21 +1186,28 @@ void main() {
                                 if (dDoReflect) {
 #if !IS_SECONDARY_BOUNCE
                                     hadInternalReflect = true;
-                                    currPsrXform = currPsrXform * buildReflectionMatrix(dHitNormal);
+                                    {
+                                        vec3 c0 = unpackOct32(currPsrPacked.x);
+                                        vec3 c1 = unpackOct32(currPsrPacked.y);
+                                        vec3 c2 = normalize(cross(c0, c1)) * (currPsrNegDet ? -1.0 : 1.0);
+                                        mat3 nextXform = mat3(c0, c1, c2) * buildReflectionMatrix(dHitNormal);
+                                        currPsrPacked = uvec2(packOct32(nextXform[0]), packOct32(nextXform[1]));
+                                        currPsrNegDet = !currPsrNegDet;
+                                    }
 #endif
                                     currDirection = reflect(currDirection, dHitNormal);
                                     currOrigin = offsetRayOrigin(dHitPoint, dHitNormal);
                                 } else {
                                     if (isThinWalledD) {
                                         currOrigin = offsetRayOrigin(dHitPoint, currDirection * 2.0);
-                                        throughput *= dMat.albedo.rgb;
+                                        throughput *= smD.albedo.rgb;
                                     } else {
-                                        if (dMat.dispersion > 0.001 && dispersionChannel == 0u) {
+                                        if (dDispersion > 0.001 && dispersionChannel == 0u) {
                                             uint channel = min(uint(randFloat(seed) * 3.0), 2u);
                                             dispersionChannel = channel + 1u;
                                             vec3 mask = vec3(channel == 0u ? 3.0 : 0.0, channel == 1u ? 3.0 : 0.0, channel == 2u ? 3.0 : 0.0);
                                             throughput *= mask;
-                                            float dispDelta = (float(channel) - 1.0) * (dMat.dispersion * 0.03 * dIorVal);
+                                            float dispDelta = (float(channel) - 1.0) * (dDispersion * 0.03 * dIorVal);
                                             dIorVal += dispDelta;
                                             if (dFrontFace) intIor = dIorVal;
                                             else extIor = dIorVal;
@@ -1172,17 +1218,30 @@ void main() {
                                         if (dot(refrVec, refrVec) > 1e-6) {
                                             currDirection = normalize(refrVec);
 #if !IS_SECONDARY_BOUNCE
-                                            currPsrXform = currPsrXform * buildRotationMatrixFromTo(currDirection, prevDir);
+                                            {
+                                                vec3 c0 = unpackOct32(currPsrPacked.x);
+                                                vec3 c1 = unpackOct32(currPsrPacked.y);
+                                                vec3 c2 = normalize(cross(c0, c1)) * (currPsrNegDet ? -1.0 : 1.0);
+                                                mat3 nextXform = mat3(c0, c1, c2) * buildRotationMatrixFromTo(currDirection, prevDir);
+                                                currPsrPacked = uvec2(packOct32(nextXform[0]), packOct32(nextXform[1]));
+                                            }
 #endif
                                             currOrigin = offsetRayOrigin(dHitPoint, -dHitNormal);
                                             commitNestedDielectricStack(interiorStack, dMatId, dIorVal, dFrontFace);
-                                            throughput *= dMat.albedo.rgb;
+                                            throughput *= smD.albedo.rgb;
                                         } else {
                                             // Post-dispersion Total Internal Reflection fallback
 #if !IS_SECONDARY_BOUNCE
                                             hadInternalReflect = true;
                                             enablePsrGuides = false;
-                                            currPsrXform = currPsrXform * buildReflectionMatrix(dHitNormal);
+                                            {
+                                                vec3 c0 = unpackOct32(currPsrPacked.x);
+                                                vec3 c1 = unpackOct32(currPsrPacked.y);
+                                                vec3 c2 = normalize(cross(c0, c1)) * (currPsrNegDet ? -1.0 : 1.0);
+                                                mat3 nextXform = mat3(c0, c1, c2) * buildReflectionMatrix(dHitNormal);
+                                                currPsrPacked = uvec2(packOct32(nextXform[0]), packOct32(nextXform[1]));
+                                                currPsrNegDet = !currPsrNegDet;
+                                            }
 #endif
                                             currDirection = reflect(prevDir, dHitNormal);
                                             currOrigin = offsetRayOrigin(dHitPoint, dHitNormal);
@@ -1195,10 +1254,6 @@ void main() {
                                     survivesToNext = false;
                                     break;
                                 }
-                                if (bounce >= 2u && applyRussianRoulette(throughput, maxThresh, bounce, seed)) {
-                                    survivesToNext = false;
-                                    break;
-                                }
 
                                 nextGeom.originPackedDir = vec4(currOrigin, uintBitsToFloat(packOct32(currDirection)));
 #if !IS_SECONDARY_BOUNCE
@@ -1208,162 +1263,32 @@ void main() {
 #endif
                                 nextState = packRayState(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkipEnd, (stateAuxFlags & 2u) != 0u);
                                 survivesToNext = true;
+
+                                // Exited solid dielectric into air: hand off directly to Wavefront Intersect without an extra inline trace
+                                if (!isThinWalledD && !dFrontFace && !dDoReflect && interiorStack == uvec2(0u) && !enablePsrGuides) {
+                                    break;
+                                }
                             }
-
 #if !IS_SECONDARY_BOUNCE
-                            // Deterministic dominant-lobe PSR fallback trace on bounce-0 when the stochastic
-                            // delta path diverged from the dominant reflection/refraction lobe before exporting guides.
-                            if (bounce == 0u && pc.sppSampleIndex == 0u && !psrWroteGuides && (!isV4Capture || isCompact) && hasGbufferTargets) {
-                                vec3 gDir = rayDir;
-                                vec3 gOrigin = hitPoint;
-                                mat3 gPsrXform = mat3(1.0);
-                                vec3 gTp = preScatterTp;
-                                bool gValid = false;
-                                bool gEnteredInterior = false;
-                                float gIor0 = baseIor;
-                                if (domReflect0) {
-                                    gDir = reflect(rayDir, hitNormal);
-                                    gOrigin = offsetRayOrigin(hitPoint, hitNormal);
-                                    gPsrXform = buildReflectionMatrix(hitNormal);
-                                    gValid = true;
-                                } else if (isThinWalled) {
-                                    gOrigin = offsetRayOrigin(hitPoint, rayDir * 2.0);
-                                    gPsrXform = mat3(1.0);
-                                    gTp *= baseColor.rgb;
-                                    gValid = true;
-                                } else {
-                                    float gEta0 = frontFace ? (1.0 / gIor0) : gIor0;
-                                    vec3 gRefr0 = refract(rayDir, hitNormal, gEta0);
-                                    if (dot(gRefr0, gRefr0) > 1e-6) {
-                                        gDir = normalize(gRefr0);
-                                        gOrigin = offsetRayOrigin(hitPoint, -hitNormal);
-                                        gPsrXform = buildRotationMatrixFromTo(gDir, rayDir);
-                                        gTp *= baseColor.rgb;
-                                        gEnteredInterior = frontFace;
-                                        gValid = true;
-                                    }
-                                }
-                                uvec2 gStack = gEnteredInterior
-                                    ? uvec2(packInteriorSlot(matId, gIor0), 0u)
-                                    : uvec2(0u);
-                                float gPathLen = hitT;
-                                uint gEvents = 1u;
-                                ivec2 guideCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
-                                while (gValid && gEvents < 5u) {
-                                    float gClosestT = 10000.0;
-                                    int gClosestTri = -1;
-                                    vec2 gClosestBary = vec2(0.0);
-                                    uint gInstMatOff = 0u;
-                                    uint gInstIdx = 0u;
-                                    vec3 gWorldMotion = vec3(0.0);
-
-                                    traceClosestSceneHitWithMotion(
-                                        gOrigin, gDir, EPSILON, 10000.0,
-                                        gClosestT, gClosestTri, gClosestBary,
-                                        gInstIdx, gInstMatOff, gWorldMotion
-                                    );
-                                    gPathLen += gClosestT;
-
-                                    if (gClosestTri < 0) {
-                                        writeDielectricPsrSkyGuides(guideCoord, rayDir, pc.captureMlData);
-                                        break;
-                                    }
-
-                                    InstanceGPU gInst = instances[gInstIdx];
-                                    Triangle gTri = fetchInstanceTriangle(gInst, uint(gClosestTri));
-                                    vec3 gHitNorm = transformNormalByMat3(mat3(gInst.transform), getTriangleNormal(gTri, gClosestBary));
-                                    vec2 gHitUv = getTriangleUV(gTri, gClosestBary);
-                                    uint gMatId = gTri.materialId + gInstMatOff;
-
-                                    uint gArchetype = (gMatId < pc.numMaterials) ? materialArchetypes[gMatId] : MATERIAL_ARCHETYPE_DIFFUSE;
-                                    bool gNonSmooth = (gArchetype != MATERIAL_ARCHETYPE_DIELECTRIC);
-                                    Material gMat;
-                                    bool gWater = false;
-                                    if (!gNonSmooth) {
-                                        gMat = materials[gMatId];
-                                        gWater = ((gMat.type & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u) || (gMat.normalTex == 0xFFFFFF03u);
-                                        gNonSmooth = (gMat.roughness > 0.05 ||
-                                            gMat.albedoTex > 0u || gMat.normalTex > 0u || gMat.emissiveTex > 0u ||
-                                            length(gMat.emissive.rgb) > 1e-3 || gMat.iridescence > 0.001 || gWater);
-                                    }
-
-                                    if (gNonSmooth) {
-                                        writeDielectricPsrSurfaceGuides(
-                                            guideCoord, gOrigin, gDir, rayDir, gPsrXform,
-                                            gClosestT, gPathLen, gClosestTri, gWorldMotion,
-                                            gHitNorm, gHitUv, gMatId, gArchetype, gTp,
-                                            pc.captureMlData, pc.numMaterials, true);
-                                        break;
-                                    }
-
-                                    vec3 gHitPt = gOrigin + gClosestT * gDir;
-                                    bool gFront = dot(gDir, gHitNorm) < 0.0;
-                                    vec3 gN = gFront ? gHitNorm : -gHitNorm;
-                                    bool gThin = (gMat.thickness <= 0.001) && !gWater;
-                                    if (!gThin && !gFront) {
-                                        vec4 gAtten = gMat.attenuationColor;
-                                        if (gWater && gAtten.w <= 0.0) {
-                                            gAtten = vec4(0.3, 0.7, 0.9, 4.0);
-                                        }
-                                        if (gAtten.w > 0.0 && gClosestT > 0.0) {
-                                            vec3 gSigmaA = -log(max(gAtten.rgb, vec3(0.0001))) / gAtten.w;
-                                            gTp *= exp(-gSigmaA * gClosestT);
-                                        }
-                                    }
-                                    gEvents++;
-                                    float gIor = gMat.ior > 0.0 ? gMat.ior : 1.5;
-                                    float gExtIor = gFront ? 1.0 : gIor;
-                                    float gIntIor = gFront ? gIor : 1.0;
-                                    bool gTrueInterface = true;
-                                    if (!gThin) {
-                                        gTrueInterface = handleNestedDielectricIntersection(
-                                            gStack, gMatId, gIor, gFront, gExtIor, gIntIor
-                                        );
-                                    }
-                                    if (!gTrueInterface) {
-                                        commitNestedDielectricStack(gStack, gMatId, gIor, gFront);
-                                        gOrigin = offsetRayOrigin(gHitPt, gDir);
-                                        continue;
-                                    }
-                                    float gEta = gThin
-                                        ? (gFront ? (1.0 / max(gIor, 1e-4)) : gIor)
-                                        : (gExtIor / max(gIntIor, 1e-4));
-                                    float gCosTheta = min(dot(-gDir, gN), 1.0);
-                                    float gSinTheta = sqrt(max(0.0, 1.0 - gCosTheta * gCosTheta));
-                                    bool gCannotRefr = gEta * gSinTheta > 1.0;
-                                    float gReflProb = fresnelDielectric(gCosTheta, gEta);
-                                    if (gThin) {
-                                        if (!gFront) {
-                                            gReflProb = 0.0;
-                                            gCannotRefr = false;
-                                        } else {
-                                            gReflProb = (2.0 * gReflProb) / (1.0 + gReflProb);
-                                        }
-                                    }
-                                    bool gDoReflD = gCannotRefr || (gReflProb >= 0.5);
-                                    if (gDoReflD) {
-                                        gPsrXform = gPsrXform * buildReflectionMatrix(gN);
-                                        gDir = reflect(gDir, gN);
-                                        gOrigin = offsetRayOrigin(gHitPt, gN);
-                                    } else if (gThin) {
-                                        gOrigin = offsetRayOrigin(gHitPt, gDir * 2.0);
-                                        gTp *= gMat.albedo.rgb;
-                                    } else {
-                                        vec3 gPrevDir = gDir;
-                                        vec3 gRefr = refract(gPrevDir, gN, gEta);
-                                        if (dot(gRefr, gRefr) > 1e-6) {
-                                            gDir = normalize(gRefr);
-                                            gPsrXform = gPsrXform * buildRotationMatrixFromTo(gDir, gPrevDir);
-                                            gOrigin = offsetRayOrigin(gHitPt, -gN);
-                                            commitNestedDielectricStack(gStack, gMatId, gIor, gFront);
-                                            gTp *= gMat.albedo.rgb;
-                                        } else {
-                                            gPsrXform = gPsrXform * buildReflectionMatrix(gN);
-                                            gDir = reflect(gPrevDir, gN);
-                                            gOrigin = offsetRayOrigin(gHitPt, gN);
-                                        }
-                                    }
-                                }
+                            if (psrHitTri == -1) {
+                                writeDielectricPsrSkyGuides(ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)), rayDir, pc.captureMlData);
+                            } else if (psrHitTri >= 0) {
+                                InstanceGPU pInst = instances[psrHitInstIdx];
+                                vec2 pBary = unpackUnorm2x16(psrHitBaryPacked);
+                                Triangle pTri = fetchInstanceTriangle(pInst, uint(psrHitTri));
+                                vec3 pNorm = transformNormalByMat3(mat3(pInst.transform), getTriangleNormal(pTri, pBary));
+                                vec2 pUv = getTriangleUV(pTri, pBary);
+                                uint pMatId = pTri.materialId + pInst.materialOffset;
+                                uint pArch = (pMatId < pc.numMaterials) ? materialArchetypes[pMatId] : MATERIAL_ARCHETYPE_DIFFUSE;
+                                vec3 c0 = unpackOct32(currPsrPacked.x);
+                                vec3 c1 = unpackOct32(currPsrPacked.y);
+                                vec3 c2 = normalize(cross(c0, c1)) * (currPsrNegDet ? -1.0 : 1.0);
+                                writeDielectricPsrSurfaceGuides(
+                                    ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)),
+                                    currOrigin, currDirection, rayDir, mat3(c0, c1, c2),
+                                    psrClosestT, psrPathLength, psrHitInstIdx,
+                                    pNorm, pUv, pMatId, pArch, throughput,
+                                    pc.captureMlData, pc.numMaterials, true);
                             }
 #endif
                         }
@@ -1452,96 +1377,5 @@ void main() {
     }
 
     // Atomic workgroup retirement to prepare downstream dispatches directly
-    memoryBarrierBuffer();
-    if (gl_LocalInvocationIndex == 0u) {
-        uint retired = atomicAdd(queueCounters.retiredWorkgroups, 1u);
-        if (retired == queueCounters.totalShadeWorkgroups - 1u) {
-            uint shadowCount = queueCounters.shadowRayCount;
-            uint shadowGroups = (shadowCount + 31u) / 32u;
-            uint b = pc.currentBounce;
-
-            indirect.commands[b * 16u + 6u].x = shadowGroups;
-            indirect.commands[b * 16u + 6u].y = 1u;
-            indirect.commands[b * 16u + 6u].z = 1u;
-            indirect.commands[b * 16u + 6u].pad = shadowCount;
-
-            dgcStream.commands[b * 16u + 6u].pipelineIndex = 3u; // Shadow pipeline
-            dgcStream.commands[b * 16u + 6u].x = shadowGroups;
-            dgcStream.commands[b * 16u + 6u].y = 1u;
-            dgcStream.commands[b * 16u + 6u].z = 1u;
-
-            uint nextCount = queueCounters.nextActiveCount;
-            bool skipNextBounce = (b > 0u && pc.enableNrc == 0u && pc.minRayThreshold > 0u && nextCount <= pc.minRayThreshold);
-            uint intersectGroups = skipNextBounce ? 0u : ((nextCount + 31u) / 32u);
-
-            // Slot 7: Standard monolithic / Option 2 intersect dispatch
-            indirect.commands[b * 16u + 7u].x = intersectGroups;
-            indirect.commands[b * 16u + 7u].y = 1u;
-            indirect.commands[b * 16u + 7u].z = 1u;
-            indirect.commands[b * 16u + 7u].pad = nextCount;
-
-            dgcStream.commands[b * 16u + 7u].pipelineIndex = 1u; // Intersect pipeline
-            dgcStream.commands[b * 16u + 7u].x = intersectGroups;
-            dgcStream.commands[b * 16u + 7u].y = 1u;
-            dgcStream.commands[b * 16u + 7u].z = 1u;
-
-            // Slots 8..15: Producer-Side Binning Directional DGC intersect dispatches
-            uint totalIntersectWgs = 0u;
-            uint totalOctantRays = 0u;
-            if (pc.secondarySortMode == 1u) {
-                for (uint k = 0u; k < 8u; ++k) {
-                    uint octCnt = queueCounters.octantCounts[k];
-                    queueCounters.currentOctantCounts[k] = octCnt;
-                    uint octGroups = skipNextBounce ? 0u : ((octCnt + 31u) / 32u);
-                    totalIntersectWgs += octGroups;
-                    totalOctantRays += octCnt;
-
-                    indirect.commands[b * 16u + 8u + k].x = octGroups;
-                    indirect.commands[b * 16u + 8u + k].y = 1u;
-                    indirect.commands[b * 16u + 8u + k].z = 1u;
-                    indirect.commands[b * 16u + 8u + k].pad = octCnt;
-
-                    dgcStream.commands[b * 16u + 8u + k].pipelineIndex = 1u;
-                    dgcStream.commands[b * 16u + 8u + k].x = octGroups;
-                    dgcStream.commands[b * 16u + 8u + k].y = 1u;
-                    dgcStream.commands[b * 16u + 8u + k].z = 1u;
-
-                    queueCounters.octantCounts[k] = 0u;
-                }
-            } else {
-                totalIntersectWgs = intersectGroups;
-                totalOctantRays = nextCount;
-            }
-            queueCounters.totalIntersectWorkgroups = totalIntersectWgs;
-            queueCounters.secondaryRayCount = totalOctantRays;
-
-            if (pc.secondarySortMode == 2u) {
-                indirect.commands[b * 16u + 8u].x = intersectGroups;
-                indirect.commands[b * 16u + 8u].y = 1u;
-                indirect.commands[b * 16u + 8u].z = 1u;
-                indirect.commands[b * 16u + 8u].pad = nextCount;
-            }
-
-            if (skipNextBounce && b + 1u < pc.maxBounces) {
-                uint nextB = b + 1u;
-                for (uint c = 0u; c < 8u; ++c) {
-                    indirect.commands[nextB * 16u + c].x = 0u;
-                }
-                for (uint k = 0u; k < 8u; ++k) {
-                    indirect.commands[nextB * 16u + 8u + k].x = 0u;
-                }
-                for (uint c = 0u; c < 4u; ++c) {
-                    dgcStream.commands[nextB * 16u + c].x = 0u;
-                }
-                queueCounters.activeMaterialSequenceCount = 0u;
-                queueCounters.totalShadeWorkgroups = 0u;
-            }
-
-            queueCounters.currentShadowCount = shadowCount;
-            queueCounters.activeRayCount = (b + 1u < pc.maxBounces && !skipNextBounce) ? totalOctantRays : 0u;
-            queueCounters.nextActiveCount = 0u;
-            queueCounters.shadowRayCount = 0u;
-            queueCounters.retiredWorkgroups = 0u;
-        }
-    }
+    WF_RETIRE_SHADE_WORKGROUP();
 }

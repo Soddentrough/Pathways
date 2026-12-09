@@ -41,7 +41,9 @@ public:
         VkCommandBuffer cmd,
         Buffer& stagingBuffer,
         const void* pixels,
-        size_t dataSize
+        size_t dataSize,
+        bool waitPriorCompute = true,
+        bool transferOnlyQueue = false
     );
 
     static std::unique_ptr<Texture> createFromPixels(

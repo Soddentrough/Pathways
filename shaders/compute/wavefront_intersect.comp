@@ -345,6 +345,9 @@ void main() {
                         dgcStream.commands[nextB * 16u + c].x = 0u;
                     }
                 }
+                // Material-sort Shade consumes currentMaterialCounts[], not activeRayCount;
+                // clearing activeRayCount prevents trailing Tail-MK coherence sort prep from running.
+                queueCounters.activeRayCount = 0u;
             }
 
             queueCounters.currentShadowCount = 0u;

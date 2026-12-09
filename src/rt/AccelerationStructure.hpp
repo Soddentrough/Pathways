@@ -193,7 +193,7 @@ public:
     void waitTimeline(uint64_t value, uint64_t timeoutNs = 5'000'000'000ull) const;
 
     // GPU-timeline TLAS sizing, allocation, and build / update (refit)
-    static constexpr uint32_t DEFAULT_TLAS_FAST_BUILD_THRESHOLD = 262144u;
+    static constexpr uint32_t DEFAULT_TLAS_FAST_BUILD_THRESHOLD = 65536u;
     VkAccelerationStructureBuildSizesInfoKHR getTLASBuildSizes(uint32_t instanceCount,
                                                                bool allowUpdate = true,
                                                                AsBuildPreference prefOverride = AsBuildPreference::Auto);

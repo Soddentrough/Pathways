@@ -36,8 +36,8 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
 #endif
     uint rayMask = computeStochasticLodRayMask(baseMask, ubo.flags, shadowLodHash);
 
+    LOCAL_RQ_DECL
     if (simpleOpaque) {
-        LOCAL_RQ_DECL
         uint rqFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
         bool occluded = false;
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
@@ -80,7 +80,6 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
 #if SIMPLE_OPAQUE_INLINE_SHADOW
     return false;
 #else
-    LOCAL_RQ_DECL
     uint rqFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT
                  | (transparentShadows ? gl_RayFlagsNoOpaqueEXT : 0u);
     rayQueryInitializeEXT(RQ_OBJ, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);

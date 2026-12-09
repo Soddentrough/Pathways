@@ -72,6 +72,7 @@ struct WavefrontDescriptorParams {
     Texture* dummyWhite = nullptr;
     const std::vector<std::unique_ptr<Texture>>* sceneTextures = nullptr;
     const std::vector<VkDescriptorImageInfo>* sceneTextureInfosOverride = nullptr;
+    std::array<Texture*, 2> videoBillboardTextures = { nullptr, nullptr };
     int32_t singleFrameSlot = -1; // >= 0 updates only that frame slot (safe for per-frame streaming descriptor refreshes)
     Image* motionVectorImage = nullptr;
     Image* normalDepthImage = nullptr;

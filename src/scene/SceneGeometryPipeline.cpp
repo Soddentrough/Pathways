@@ -210,11 +210,12 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
     markDynamic(scene.coasterLeadCart1Inst);
     markDynamic(scene.coasterLeadCart2Inst);
 
-    // 1. Calculate local bounding boxes for all prototype BLASes
+    // 1. Calculate local bounding boxes and use counts for all prototype BLASes
     struct ProtoBounds {
         glm::vec3 minBound{ 1e30f };
         glm::vec3 maxBound{ -1e30f };
         bool hasAlphaCutout = false;
+        uint32_t useCount = 0;
     };
     std::vector<ProtoBounds> protoBounds(scene.blasRanges.size());
     for (size_t b = 0; b < scene.blasRanges.size(); ++b) {
@@ -236,28 +237,59 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
             }
         }
     }
+    for (const auto& inst : scene.instances) {
+        if (inst.blasIndex < protoBounds.size()) {
+            protoBounds[inst.blasIndex].useCount++;
+        }
+    }
 
-    // 2. Compute world-space bounds and centers for all instances
+    auto calcSurfaceArea = [](const glm::vec3& bMin, const glm::vec3& bMax) -> float {
+        glm::vec3 d = glm::max(bMax - bMin, glm::vec3(0.0f));
+        return 2.0f * (d.x * d.y + d.y * d.z + d.z * d.x);
+    };
+
+    // 2. Compute tight world-space AABBs, centers, and SAH surface area for all instances
     struct InstInfo {
         uint32_t origIdx;
         uint32_t bIdx;
+        glm::vec3 worldMin;
+        glm::vec3 worldMax;
         glm::vec3 worldCenter;
+        float surfaceArea;
         uint32_t triCount;
+        uint64_t singletonExtraCost;
         bool hasAlphaCutout;
         bool isDynamic;
     };
     std::vector<InstInfo> instInfos;
     instInfos.reserve(scene.instances.size());
-    glm::vec3 sceneMin{ 1e30f };
-    glm::vec3 sceneMax{ -1e30f };
+    glm::vec3 fullSceneMin{ 1e30f };
+    glm::vec3 fullSceneMax{ -1e30f };
     uint32_t staticInstCount = 0;
 
     for (uint32_t i = 0; i < scene.instances.size(); ++i) {
         const auto& inst = scene.instances[i];
         if (inst.blasIndex >= scene.blasRanges.size()) continue;
         const auto& pb = protoBounds[inst.blasIndex];
-        glm::vec3 localCenter = (pb.minBound + pb.maxBound) * 0.5f;
-        glm::vec3 worldCenter = glm::vec3(inst.transform * glm::vec4(localCenter, 1.0f));
+        glm::vec3 wMin(1e30f);
+        glm::vec3 wMax(-1e30f);
+        if (pb.minBound.x <= pb.maxBound.x) {
+            for (int c = 0; c < 8; ++c) {
+                glm::vec3 corner(
+                    (c & 1) ? pb.maxBound.x : pb.minBound.x,
+                    (c & 2) ? pb.maxBound.y : pb.minBound.y,
+                    (c & 4) ? pb.maxBound.z : pb.minBound.z
+                );
+                glm::vec3 wc = glm::vec3(inst.transform * glm::vec4(corner, 1.0f));
+                wMin = glm::min(wMin, wc);
+                wMax = glm::max(wMax, wc);
+            }
+        } else {
+            wMin = glm::vec3(inst.transform[3]);
+            wMax = wMin;
+        }
+        glm::vec3 worldCenter = (wMin + wMax) * 0.5f;
+        float sa = calcSurfaceArea(wMin, wMax);
 
         bool instHasAlpha = pb.hasAlphaCutout;
         uint32_t matOffset = (i < scene.instanceData.size()) ? scene.instanceData[i].materialOffset : 0;
@@ -279,97 +311,294 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
 
         const bool isDyn = isDynamicInst[i];
         uint32_t triCount = scene.blasRanges[inst.blasIndex].triangleCount;
-        instInfos.push_back({ i, inst.blasIndex, worldCenter, triCount, instHasAlpha, isDyn });
+        // Single-use prototypes already consume their triangles once; only multi-use prototypes add expansion cost
+        uint64_t extraCost = (pb.useCount > 1u) ? static_cast<uint64_t>(triCount) : 0ull;
+        instInfos.push_back({ i, inst.blasIndex, wMin, wMax, worldCenter, sa, triCount, extraCost, instHasAlpha, isDyn });
+
+        fullSceneMin = glm::min(fullSceneMin, wMin);
+        fullSceneMax = glm::max(fullSceneMax, wMax);
         if (!isDyn) {
-            sceneMin = glm::min(sceneMin, worldCenter);
-            sceneMax = glm::max(sceneMax, worldCenter);
             ++staticInstCount;
         }
     }
 
     if (instInfos.empty() || staticInstCount <= 1) return;
 
-    // 3. Partition static subset into spatial 2D grid along (X, Z); keep dynamic instances unmerged
-    glm::vec3 extent = sceneMax - sceneMin;
-    float extentX = std::max(extent.x, 1.0f);
-    float extentZ = std::max(extent.z, 1.0f);
-
-    uint32_t targetClusterCount = std::max(1u, static_cast<uint32_t>(staticInstCount / std::max(1u, config.macro_blas_target_cluster)));
-    float aspect = extentX / extentZ;
-    uint32_t gridX = std::clamp(static_cast<uint32_t>(std::round(std::sqrt(static_cast<float>(targetClusterCount) * aspect))), 2u, 32u);
-    uint32_t gridZ = std::clamp(static_cast<uint32_t>(std::round(std::sqrt(static_cast<float>(targetClusterCount) / std::max(aspect, 1e-4f)))), 2u, 32u);
+    // 3. Filter eligible static instances vs unmerged guards (dynamic + large multi-instanced structures)
+    const uint64_t maxMacroTrisBudget = static_cast<uint64_t>(config.macro_blas_max_tris);
+    const uint32_t maxTrisPerMacroBlas = 65536u;
+    const uint32_t maxClusterInsts = std::max(2u, config.macro_blas_target_cluster);
 
     std::vector<uint32_t> unmergedInstIndices;
-    std::vector<std::vector<uint32_t>> cells(gridX * gridZ);
-    for (uint32_t k = 0; k < instInfos.size(); ++k) {
-        if (instInfos[k].isDynamic) {
+    std::vector<uint32_t> unmergedGuardIndices;
+    std::vector<uint32_t> eligibleByAlpha[2];
+
+    for (uint32_t k = 0; k < static_cast<uint32_t>(instInfos.size()); ++k) {
+        const auto& info = instInfos[k];
+        const bool tooLargeForInstancedCopy = (protoBounds[info.bIdx].useCount > 1u && info.triCount > config.macro_blas_max_prop_tris);
+        if (info.isDynamic || info.triCount == 0 || info.triCount > maxTrisPerMacroBlas || tooLargeForInstancedCopy) {
             unmergedInstIndices.push_back(k);
-            continue;
+            unmergedGuardIndices.push_back(k);
+        } else {
+            eligibleByAlpha[info.hasAlphaCutout ? 1 : 0].push_back(k);
         }
-        float u = std::clamp((instInfos[k].worldCenter.x - sceneMin.x) / extentX, 0.0f, 0.99999f);
-        float v = std::clamp((instInfos[k].worldCenter.z - sceneMin.z) / extentZ, 0.0f, 0.99999f);
-        uint32_t gx = static_cast<uint32_t>(u * gridX);
-        uint32_t gz = static_cast<uint32_t>(v * gridZ);
-        cells[gz * gridX + gx].push_back(k);
     }
 
-    // 4. Decide which cells to merge into Macro-BLASes vs keep unmerged.
-    // Separate non-alpha-cutout (solid opaque / solid dielectric) from alpha-cutout
-    // instances so solid glass never inherits non-opaque BVH flags from nearby foliage.
+    if (eligibleByAlpha[0].size() <= 1 && eligibleByAlpha[1].size() <= 1) {
+        return;
+    }
+
+    // 4. Build O(1) 3D spatial grid over unmerged guard AABBs to forbid merges that newly enclose
+    //    or overlap dynamic or large unmerged instances.
+    constexpr uint32_t kGuardGridX = 16u;
+    constexpr uint32_t kGuardGridY = 8u;
+    constexpr uint32_t kGuardGridZ = 16u;
+    const glm::vec3 guardSpan = glm::max(fullSceneMax - fullSceneMin, glm::vec3(1e-3f));
+    const glm::vec3 invGuardSpan = 1.0f / guardSpan;
+    std::vector<std::vector<uint32_t>> guardGrid(kGuardGridX * kGuardGridY * kGuardGridZ);
+    std::vector<uint32_t> hugeGuardIndices;
+
+    auto mapToCell = [&](const glm::vec3& p, uint32_t& gx, uint32_t& gy, uint32_t& gz) {
+        glm::vec3 u = glm::clamp((p - fullSceneMin) * invGuardSpan, glm::vec3(0.0f), glm::vec3(0.99999f));
+        gx = static_cast<uint32_t>(u.x * static_cast<float>(kGuardGridX));
+        gy = static_cast<uint32_t>(u.y * static_cast<float>(kGuardGridY));
+        gz = static_cast<uint32_t>(u.z * static_cast<float>(kGuardGridZ));
+    };
+
+    for (uint32_t gIdx = 0; gIdx < static_cast<uint32_t>(unmergedGuardIndices.size()); ++gIdx) {
+        const auto& gInfo = instInfos[unmergedGuardIndices[gIdx]];
+        uint32_t x0, y0, z0, x1, y1, z1;
+        mapToCell(gInfo.worldMin, x0, y0, z0);
+        mapToCell(gInfo.worldMax, x1, y1, z1);
+        uint32_t cellCount = (x1 - x0 + 1u) * (y1 - y0 + 1u) * (z1 - z0 + 1u);
+        if (cellCount > 64u) {
+            hugeGuardIndices.push_back(unmergedGuardIndices[gIdx]);
+        } else {
+            for (uint32_t cz = z0; cz <= z1; ++cz) {
+                for (uint32_t cy = y0; cy <= y1; ++cy) {
+                    for (uint32_t cx = x0; cx <= x1; ++cx) {
+                        guardGrid[(cz * kGuardGridY + cy) * kGuardGridX + cx].push_back(unmergedGuardIndices[gIdx]);
+                    }
+                }
+            }
+        }
+    }
+
+    auto aabbOverlaps = [](const glm::vec3& aMin, const glm::vec3& aMax,
+                           const glm::vec3& bMin, const glm::vec3& bMax) -> bool {
+        return aMin.x <= bMax.x && aMax.x >= bMin.x &&
+               aMin.y <= bMax.y && aMax.y >= bMin.y &&
+               aMin.z <= bMax.z && aMax.z >= bMin.z;
+    };
+
+    std::vector<uint32_t> guardStamp(instInfos.size(), 0u);
+    uint32_t curStamp = 1u;
+
+    auto newlyIntersectsUnmerged = [&](const glm::vec3& aMin, const glm::vec3& aMax,
+                                       const glm::vec3& bMin, const glm::vec3& bMax,
+                                       const glm::vec3& uMin, const glm::vec3& uMax) -> bool {
+        auto checkGuard = [&](uint32_t gInstIdx) -> bool {
+            const auto& g = instInfos[gInstIdx];
+            if (!aabbOverlaps(uMin, uMax, g.worldMin, g.worldMax)) {
+                return false;
+            }
+            // Allow only if at least one child already intersected this unmerged guard
+            return !aabbOverlaps(aMin, aMax, g.worldMin, g.worldMax) &&
+                   !aabbOverlaps(bMin, bMax, g.worldMin, g.worldMax);
+        };
+
+        for (uint32_t gInstIdx : hugeGuardIndices) {
+            if (checkGuard(gInstIdx)) return true;
+        }
+
+        if (curStamp == UINT32_MAX) {
+            std::fill(guardStamp.begin(), guardStamp.end(), 0u);
+            curStamp = 1u;
+        }
+        const uint32_t stamp = curStamp++;
+
+        uint32_t x0, y0, z0, x1, y1, z1;
+        mapToCell(uMin, x0, y0, z0);
+        mapToCell(uMax, x1, y1, z1);
+        for (uint32_t cz = z0; cz <= z1; ++cz) {
+            for (uint32_t cy = y0; cy <= y1; ++cy) {
+                for (uint32_t cx = x0; cx <= x1; ++cx) {
+                    const auto& bucket = guardGrid[(cz * kGuardGridY + cy) * kGuardGridX + cx];
+                    for (uint32_t gInstIdx : bucket) {
+                        if (guardStamp[gInstIdx] == stamp) continue;
+                        guardStamp[gInstIdx] = stamp;
+                        if (checkGuard(gInstIdx)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    // 5. 3D Morton-ordered, SAH-bloat-guarded & overlap-aware agglomerative clustering.
+    //    Keep non-alpha-cutout separate from alpha-cutout so solid glass never inherits any-hit overhead.
+    auto expandBits10 = [](uint32_t v) -> uint32_t {
+        v = (v * 0x00010001u) & 0xFF0000FFu;
+        v = (v * 0x00000101u) & 0x0F00F00Fu;
+        v = (v * 0x00000011u) & 0xC30C30C3u;
+        v = (v * 0x00000005u) & 0x49249249u;
+        return v;
+    };
+
     std::vector<std::vector<uint32_t>> macroClusters;
     uint64_t accumulatedMacroTris = 0;
-    const uint64_t maxMacroTrisBudget = static_cast<uint64_t>(config.macro_blas_max_tris);
+    uint64_t usedExtraBudget = 0;
 
-    const uint32_t maxTrisPerMacroBlas = 65536;
-
-    for (const auto& cell : cells) {
-        if (cell.empty()) continue;
-        if (cell.size() == 1) {
-            // Single instance in cell: keeping prototype reference is optimal
-            unmergedInstIndices.push_back(cell[0]);
+    for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
+        const auto& candidates = eligibleByAlpha[alphaPass];
+        if (candidates.size() <= 1) {
+            for (uint32_t id : candidates) {
+                unmergedInstIndices.push_back(id);
+            }
             continue;
         }
 
-        for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
-            const bool wantAlpha = (alphaPass == 1);
-            std::vector<uint32_t> currentSubCluster;
-            uint32_t currentSubTris = 0;
+        glm::vec3 eligMin(1e30f);
+        glm::vec3 eligMax(-1e30f);
+        for (uint32_t id : candidates) {
+            eligMin = glm::min(eligMin, instInfos[id].worldCenter);
+            eligMax = glm::max(eligMax, instInfos[id].worldCenter);
+        }
+        const glm::vec3 invEligSpan = 1.0f / glm::max(eligMax - eligMin, glm::vec3(1e-3f));
 
-            for (uint32_t idx : cell) {
-                if (instInfos[idx].hasAlphaCutout != wantAlpha) {
-                    continue;
-                }
-                uint32_t instTris = instInfos[idx].triCount;
-                // Keep large structural instances (e.g. multi-thousand tri skyscrapers) as clean prototype references
-                if (instTris > config.macro_blas_max_prop_tris) {
-                    unmergedInstIndices.push_back(idx);
-                    continue;
-                }
-                if (currentSubTris + instTris > maxTrisPerMacroBlas && !currentSubCluster.empty()) {
-                    if (currentSubCluster.size() > 1 && (accumulatedMacroTris + currentSubTris <= maxMacroTrisBudget)) {
-                        macroClusters.push_back(currentSubCluster);
-                        accumulatedMacroTris += currentSubTris;
-                    } else {
-                        for (uint32_t id : currentSubCluster) {
-                            unmergedInstIndices.push_back(id);
-                        }
+        struct MortonItem {
+            uint32_t infoIdx;
+            uint32_t morton;
+        };
+        std::vector<MortonItem> sorted;
+        sorted.reserve(candidates.size());
+        for (uint32_t id : candidates) {
+            glm::vec3 u = glm::clamp((instInfos[id].worldCenter - eligMin) * invEligSpan, glm::vec3(0.0f), glm::vec3(0.99999f));
+            uint32_t mx = static_cast<uint32_t>(u.x * 1023.0f);
+            uint32_t my = static_cast<uint32_t>(u.y * 1023.0f);
+            uint32_t mz = static_cast<uint32_t>(u.z * 1023.0f);
+            uint32_t code = expandBits10(mx) | (expandBits10(my) << 1u) | (expandBits10(mz) << 2u);
+            sorted.push_back({ id, code });
+        }
+        std::sort(sorted.begin(), sorted.end(), [&](const MortonItem& a, const MortonItem& b) {
+            if (a.morton != b.morton) return a.morton < b.morton;
+            return instInfos[a.infoIdx].origIdx < instInfos[b.infoIdx].origIdx;
+        });
+
+        struct Cluster {
+            std::vector<uint32_t> insts;
+            glm::vec3 bMin;
+            glm::vec3 bMax;
+            float sa;
+            float sumMemberSA;
+            uint32_t tris;
+            uint64_t singletonExtra; // non-zero only while insts.size() == 1
+            bool alive;
+        };
+        std::vector<Cluster> clusters;
+        clusters.reserve(sorted.size());
+        for (const auto& item : sorted) {
+            const auto& info = instInfos[item.infoIdx];
+            clusters.push_back({
+                { item.infoIdx },
+                info.worldMin,
+                info.worldMax,
+                info.surfaceArea,
+                info.surfaceArea,
+                info.triCount,
+                info.singletonExtraCost,
+                true
+            });
+        }
+
+        constexpr uint32_t kMaxMergePasses = 4u;
+        constexpr uint32_t kNeighborWindow = 16u;
+        constexpr float kPairwiseSahBloatLimit = 1.25f;
+        constexpr float kCumulativeSahBloatLimit = 1.50f;
+
+        for (uint32_t pass = 0; pass < kMaxMergePasses; ++pass) {
+            bool mergedAny = false;
+            const size_t n = clusters.size();
+            for (size_t i = 0; i < n; ++i) {
+                Cluster& ca = clusters[i];
+                if (!ca.alive || ca.insts.size() >= maxClusterInsts) continue;
+
+                size_t bestJ = SIZE_MAX;
+                float bestCostRatio = 1e30f;
+                glm::vec3 bestMin(0.0f), bestMax(0.0f);
+                float bestSaU = 0.0f;
+                uint64_t bestMergeCost = 0ull;
+
+                const size_t jEnd = std::min(n, i + 1u + static_cast<size_t>(kNeighborWindow));
+                for (size_t j = i + 1; j < jEnd; ++j) {
+                    const Cluster& cb = clusters[j];
+                    if (!cb.alive) continue;
+                    if (ca.insts.size() + cb.insts.size() > maxClusterInsts) continue;
+                    if (ca.tris + cb.tris > maxTrisPerMacroBlas) continue;
+
+                    const uint64_t mergeCost = (ca.insts.size() == 1u ? ca.singletonExtra : 0ull) +
+                                               (cb.insts.size() == 1u ? cb.singletonExtra : 0ull);
+                    if (usedExtraBudget + mergeCost > maxMacroTrisBudget) continue;
+
+                    const glm::vec3 uMin = glm::min(ca.bMin, cb.bMin);
+                    const glm::vec3 uMax = glm::max(ca.bMax, cb.bMax);
+                    const float saU = calcSurfaceArea(uMin, uMax);
+                    const float pairLimit = kPairwiseSahBloatLimit * (ca.sa + cb.sa) + 1e-4f;
+                    const float cumLimit  = kCumulativeSahBloatLimit * (ca.sumMemberSA + cb.sumMemberSA) + 1e-4f;
+                    if (saU > pairLimit || saU > cumLimit) continue;
+
+                    if (newlyIntersectsUnmerged(ca.bMin, ca.bMax, cb.bMin, cb.bMax, uMin, uMax)) {
+                        continue;
                     }
-                    currentSubCluster.clear();
-                    currentSubTris = 0;
+
+                    const float ratio = saU / std::max(ca.sa + cb.sa, 1e-4f);
+                    if (ratio < bestCostRatio) {
+                        bestCostRatio = ratio;
+                        bestJ = j;
+                        bestMin = uMin;
+                        bestMax = uMax;
+                        bestSaU = saU;
+                        bestMergeCost = mergeCost;
+                    }
                 }
-                currentSubCluster.push_back(idx);
-                currentSubTris += instTris;
+
+                if (bestJ != SIZE_MAX) {
+                    Cluster& cb = clusters[bestJ];
+                    ca.insts.insert(ca.insts.end(), cb.insts.begin(), cb.insts.end());
+                    ca.bMin = bestMin;
+                    ca.bMax = bestMax;
+                    ca.sa = bestSaU;
+                    ca.sumMemberSA += cb.sumMemberSA;
+                    ca.tris += cb.tris;
+                    ca.singletonExtra = 0ull;
+                    cb.alive = false;
+                    usedExtraBudget += bestMergeCost;
+                    mergedAny = true;
+                }
             }
 
-            if (!currentSubCluster.empty()) {
-                if (currentSubCluster.size() > 1 && (accumulatedMacroTris + currentSubTris <= maxMacroTrisBudget)) {
-                    macroClusters.push_back(currentSubCluster);
-                    accumulatedMacroTris += currentSubTris;
-                } else {
-                    for (uint32_t id : currentSubCluster) {
-                        unmergedInstIndices.push_back(id);
-                    }
+            if (!mergedAny) break;
+
+            // Compact alive clusters for next pass
+            std::vector<Cluster> nextClusters;
+            nextClusters.reserve(clusters.size());
+            for (auto& c : clusters) {
+                if (c.alive) {
+                    nextClusters.push_back(std::move(c));
                 }
+            }
+            clusters = std::move(nextClusters);
+        }
+
+        for (auto& c : clusters) {
+            if (!c.alive) continue;
+            if (c.insts.size() > 1u) {
+                accumulatedMacroTris += c.tris;
+                macroClusters.push_back(std::move(c.insts));
+            } else {
+                unmergedInstIndices.push_back(c.insts[0]);
             }
         }
     }
@@ -382,6 +611,7 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
     // 5. Construct new SceneData structures
     std::vector<TriangleGPU> newTriangles;
     std::vector<BlasGeometryRange> newBlasRanges;
+    std::vector<MeshRange> newMeshRanges;
     std::vector<SceneInstance> newInstances;
     std::vector<InstanceGPU> newInstanceData;
 
@@ -401,6 +631,14 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
             dstRange.numOpaqueTriangles = srcRange.numOpaqueTriangles;
             oldProtoToNew[oldB] = static_cast<int32_t>(newBlasRanges.size());
             newBlasRanges.push_back(dstRange);
+
+            MeshRange mr{};
+            mr.name = (oldB < scene.meshRanges.size()) ? scene.meshRanges[oldB].name : ("Prototype_" + std::to_string(oldB));
+            mr.firstTriangle = newStart;
+            mr.triangleCount = srcRange.triangleCount;
+            mr.minBound = protoBounds[oldB].minBound;
+            mr.maxBound = protoBounds[oldB].maxBound;
+            newMeshRanges.push_back(std::move(mr));
         }
     }
 
@@ -408,6 +646,8 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
     for (size_t c = 0; c < macroClusters.size(); ++c) {
         const auto& cluster = macroClusters[c];
         uint32_t macroStartTri = static_cast<uint32_t>(newTriangles.size());
+        glm::vec3 macroMin(1e30f);
+        glm::vec3 macroMax(-1e30f);
 
         for (uint32_t k : cluster) {
             const auto& info = instInfos[k];
@@ -417,10 +657,13 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
             float det = glm::determinant(glm::mat3(M));
             glm::mat3 normMat = (std::abs(det) > 1e-6f) ? glm::transpose(glm::inverse(glm::mat3(M))) : glm::mat3(1.0f);
             glm::mat3 tanMat = glm::mat3(M);
+            const bool flipWinding = (det < 0.0f);
             uint32_t matOffset = (info.origIdx < scene.instanceData.size()) ? scene.instanceData[info.origIdx].materialOffset : 0;
 
             auto xformPos = [&](glm::vec4 p) {
                 glm::vec4 worldPos = M * glm::vec4(glm::vec3(p), 1.0f);
+                macroMin = glm::min(macroMin, glm::vec3(worldPos));
+                macroMax = glm::max(macroMax, glm::vec3(worldPos));
                 return glm::vec4(glm::vec3(worldPos), p.w);
             };
 
@@ -454,6 +697,9 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
                 dst.v1.tangent = xformTan(src.v1.tangent);
                 dst.v2.tangent = xformTan(src.v2.tangent);
 
+                if (flipWinding) {
+                    std::swap(dst.v1, dst.v2);
+                }
                 dst.materialId = src.materialId + matOffset;
                 newTriangles.push_back(dst);
             }
@@ -467,6 +713,14 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
         macroRange.triangleCount = macroTriCount;
         macroRange.numOpaqueTriangles = macroTriCount; // Updated during partitionSceneGeometry
         newBlasRanges.push_back(macroRange);
+
+        MeshRange macroMr{};
+        macroMr.name = "MacroBLAS_" + std::to_string(c);
+        macroMr.firstTriangle = macroStartTri;
+        macroMr.triangleCount = macroTriCount;
+        macroMr.minBound = macroMin;
+        macroMr.maxBound = macroMax;
+        newMeshRanges.push_back(std::move(macroMr));
 
         SceneInstance macroInst{};
         macroInst.blasIndex = macroBlasIdx;
@@ -514,6 +768,7 @@ void SceneGeometryPipeline::clusterInstancesToMacroBlas(SceneData& scene, const 
 
     scene.triangles = std::move(newTriangles);
     scene.blasRanges = std::move(newBlasRanges);
+    scene.meshRanges = std::move(newMeshRanges);
     scene.instances = std::move(newInstances);
     scene.instanceData = std::move(newInstanceData);
 

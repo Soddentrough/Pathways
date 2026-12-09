@@ -330,7 +330,7 @@ struct Config {
     int32_t world_lights_per_sector = -1; // Local lights per LOD 0 sector (-1 = auto: 0 for day, 8 for dusk/night)
     std::string bvh_blas_policy = "fast-trace"; // Static BLAS build policy: "fast-trace" (H-PLOC) | "fast-build" (LBVH)
     std::string bvh_tlas_policy = "auto";       // TLAS build policy: "auto" (scale-aware) | "fast-trace" (H-PLOC) | "fast-build" (LBVH)
-    uint32_t bvh_tlas_fast_build_threshold = 262144; // Dynamic TLAS instance capacity threshold for auto -> fast-build (LBVH)
+    uint32_t bvh_tlas_fast_build_threshold = 65536; // Dynamic TLAS instance capacity threshold for auto -> fast-build (LBVH)
     bool bvh_force_tlas_rebuild = false;        // Force per-frame TLAS compaction + rebuild for steady-state stress profiling
 
     static Config parse(int argc, char* argv[]);
