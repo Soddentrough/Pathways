@@ -407,6 +407,13 @@ void restirDiFreshStream(
                 validLightSample = true;
             }
         } else {
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+            if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+                if (!sampleSpatialLightGrid(hitPoint, seed, lightIdx, lightSelectPdf)) {
+                    continue;
+                }
+            } else
+#endif
             if (useLightTree && numLights > 1u) {
                 SAMPLE_LIGHT_TREE(numLights, hitPoint, hitNormal, seed, lightIdx, lightSelectPdf);
             } else {
@@ -431,9 +438,16 @@ void restirDiFreshStream(
 
                 cosLight = dot(-lightDir, light.normal.xyz);
                 if (cosLight > 0.0) {
-                    float area = light.emission.w;
-                    lightPdf = (lightDist * lightDist) / (area * cosLight);
-                    validLightSample = true;
+                    float rangeWin = 1.0;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                    rangeWin = evalLightRangeWindow(lightDist, light.pad1.x);
+#endif
+                    if (rangeWin > 0.0) {
+                        float area = light.emission.w;
+                        lightEmission *= rangeWin;
+                        lightPdf = (lightDist * lightDist) / (area * cosLight);
+                        validLightSample = true;
+                    }
                 }
             } else if (lightType == 1u /* SPOT */) {
                 vec3 toLight = light.position.xyz - hitPoint;
@@ -443,9 +457,17 @@ void restirDiFreshStream(
                 float cosSpot = dot(-lightDir, light.normal.xyz);
                 float innerCos = light.u.w;
                 float outerCos = light.v.w;
-                if (cosSpot >= outerCos) {
-                    float spotFactor = clamp((cosSpot - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0);
-                    lightEmission *= spotFactor / max(lightDist * lightDist, 1e-4);
+                float spotFactor = (outerCos <= -0.99)
+                    ? 1.0
+                    : ((cosSpot >= outerCos) ? clamp((cosSpot - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0) : 0.0);
+                float rangeWin = 1.0;
+                float minDistSq = 1e-4;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                rangeWin = evalLightRangeWindow(lightDist, light.pad1.x);
+                minDistSq = evalLightMinDistSq(light);
+#endif
+                if (spotFactor > 0.0 && rangeWin > 0.0) {
+                    lightEmission *= (spotFactor * rangeWin) / max(lightDist * lightDist, minDistSq);
                     lightPdf = 1.0;
                     validLightSample = true;
                 }
@@ -563,6 +585,13 @@ void wfDiFreshStreamLite(
                 validLightSample = true;
             }
         } else {
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+            if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+                if (!sampleSpatialLightGrid(hitPoint, seed, lightIdx, lightSelectPdf)) {
+                    continue;
+                }
+            } else
+#endif
             if (useLightTree && numLights > 1u) {
                 SAMPLE_LIGHT_TREE(numLights, hitPoint, hitNormal, seed, lightIdx, lightSelectPdf);
             } else {
@@ -587,9 +616,16 @@ void wfDiFreshStreamLite(
 
                 cosLight = dot(-lightDir, light.normal.xyz);
                 if (cosLight > 0.0) {
-                    float area = light.emission.w;
-                    lightPdf = (lightDist * lightDist) / (area * cosLight);
-                    validLightSample = true;
+                    float rangeWin = 1.0;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                    rangeWin = evalLightRangeWindow(lightDist, light.pad1.x);
+#endif
+                    if (rangeWin > 0.0) {
+                        float area = light.emission.w;
+                        lightEmission *= rangeWin;
+                        lightPdf = (lightDist * lightDist) / (area * cosLight);
+                        validLightSample = true;
+                    }
                 }
             } else if (lightType == 1u /* SPOT */) {
                 vec3 toLight = light.position.xyz - hitPoint;
@@ -599,9 +635,17 @@ void wfDiFreshStreamLite(
                 float cosSpot = dot(-lightDir, light.normal.xyz);
                 float innerCos = light.u.w;
                 float outerCos = light.v.w;
-                if (cosSpot >= outerCos) {
-                    float spotFactor = clamp((cosSpot - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0);
-                    lightEmission *= spotFactor / max(lightDist * lightDist, 1e-4);
+                float spotFactor = (outerCos <= -0.99)
+                    ? 1.0
+                    : ((cosSpot >= outerCos) ? clamp((cosSpot - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0) : 0.0);
+                float rangeWin = 1.0;
+                float minDistSq = 1e-4;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                rangeWin = evalLightRangeWindow(lightDist, light.pad1.x);
+                minDistSq = evalLightMinDistSq(light);
+#endif
+                if (spotFactor > 0.0 && rangeWin > 0.0) {
+                    lightEmission *= (spotFactor * rangeWin) / max(lightDist * lightDist, minDistSq);
                     lightPdf = 1.0;
                     validLightSample = true;
                 }

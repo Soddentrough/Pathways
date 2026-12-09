@@ -3,14 +3,46 @@
 #include "core/Logger.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
-#include <stdexcept>
-#include <cstring>
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
 
 namespace pathways {
 
 namespace {
+
+void computeTlasPercentileStats(std::vector<double> samples,
+                                double& outMean,
+                                double& outP95,
+                                double& outP99,
+                                double& outMax) {
+    outMean = 0.0;
+    outP95 = 0.0;
+    outP99 = 0.0;
+    outMax = 0.0;
+    if (samples.empty()) {
+        return;
+    }
+    double sum = 0.0;
+    for (double v : samples) {
+        sum += v;
+    }
+    outMean = sum / static_cast<double>(samples.size());
+    std::sort(samples.begin(), samples.end());
+    auto pct = [&](double q) -> double {
+        const double idx = q * static_cast<double>(samples.size() - 1);
+        const size_t lo = static_cast<size_t>(idx);
+        const size_t hi = std::min(samples.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        return samples[lo] * (1.0 - frac) + samples[hi] * frac;
+    };
+    outP95 = pct(0.95);
+    outP99 = pct(0.99);
+    outMax = samples.back();
+}
 
 template <typename T, typename SpanVec>
 VkDeviceSize recordDirtyStagingUpload(
@@ -92,6 +124,12 @@ GpuTlasUpdatePipeline::~GpuTlasUpdatePipeline() {
 }
 
 void GpuTlasUpdatePipeline::destroyPipelineResources() {
+    if (m_tsQueryPool != VK_NULL_HANDLE) {
+        vkDestroyQueryPool(m_device, m_tsQueryPool, nullptr);
+        m_tsQueryPool = VK_NULL_HANDLE;
+    }
+    m_slotHasTimestamps = { false, false };
+    m_slotCpuCompactMs = { 0.0, 0.0 };
     if (m_updateTlasPipeline) {
         vkDestroyPipeline(m_device, m_updateTlasPipeline, nullptr);
         m_updateTlasPipeline = VK_NULL_HANDLE;
@@ -114,16 +152,89 @@ void GpuTlasUpdatePipeline::destroyPipelineResources() {
     m_tlasInputInstancesBuffer.reset();
     m_lodMetaBuffer.reset();
     m_tlasScratchBuffer.reset();
+    m_tlasCounterBuffer.reset();
     m_stagingShaderInstances = {};
     m_stagingInputInstances = {};
     m_stagingLodMeta = {};
+    m_activeCountReadback = {};
     m_cpuLodMeta.clear();
     m_dirtyLodMetaSlots.clear();
     m_tlasCapacity = 0;
     m_tlasInstanceCount = 0;
+    m_lastActiveInstanceCount = 0;
+    m_slotActiveCountPending = { false, false };
+    m_lastWrittenSlot = 0u;
     m_gpuLodCutActiveCount = 0;
     m_lastLodCutWasEnabled = false;
+    m_lastUsedCompactedBuild = false;
+    m_effectiveTlasPref = AsBuildPreference::FastTrace;
+    m_tlasCreatedPref = AsBuildPreference::Auto;
     m_freeSlots.clear();
+}
+
+void GpuTlasUpdatePipeline::ensureCounterBuffers() {
+    if (!m_allocator) {
+        return;
+    }
+    if (!m_tlasCounterBuffer) {
+        m_tlasCounterBuffer = std::make_unique<Buffer>(
+            m_allocator,
+            COUNTER_SLOT_STRIDE * 2u,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            0,
+            256
+        );
+    }
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        if (!m_activeCountReadback[s]) {
+            m_activeCountReadback[s] = std::make_unique<Buffer>(
+                m_allocator,
+                16u,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+            );
+            void* mapped = m_activeCountReadback[s]->map();
+            if (mapped) {
+                std::memset(mapped, 0, 16u);
+                m_activeCountReadback[s]->flush(0, 16u);
+            }
+        }
+    }
+}
+
+void GpuTlasUpdatePipeline::collectActiveCountFromSlot(uint32_t slot) {
+    const uint32_t s = slot % 2u;
+    if (!m_slotActiveCountPending[s] || !m_activeCountReadback[s]) {
+        return;
+    }
+    m_activeCountReadback[s]->invalidate(0, sizeof(uint32_t));
+    if (void* mapped = m_activeCountReadback[s]->map()) {
+        uint32_t activeCount = 0u;
+        std::memcpy(&activeCount, mapped, sizeof(uint32_t));
+        m_lastActiveInstanceCount = std::min(activeCount, m_tlasInstanceCount);
+    }
+    m_slotActiveCountPending[s] = false;
+}
+
+uint32_t GpuTlasUpdatePipeline::peekActiveInstanceCount() const {
+    const uint32_t s = m_lastWrittenSlot % 2u;
+    if (m_slotActiveCountPending[s] && m_activeCountReadback[s]) {
+        m_activeCountReadback[s]->invalidate(0, sizeof(uint32_t));
+        if (void* mapped = m_activeCountReadback[s]->map()) {
+            uint32_t activeCount = 0u;
+            std::memcpy(&activeCount, mapped, sizeof(uint32_t));
+            return std::min(activeCount, m_tlasInstanceCount);
+        }
+    }
+    return m_lastActiveInstanceCount;
+}
+
+uint32_t GpuTlasUpdatePipeline::getLastActiveInstanceCount() const {
+    return peekActiveInstanceCount();
 }
 
 void GpuTlasUpdatePipeline::initShaderInstances(Buffer* shaderInstBuf, const std::vector<InstanceGPU>& initialInstances) {
@@ -195,7 +306,8 @@ void GpuTlasUpdatePipeline::allocateTlasStorageBuffers(
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         0,
         64
@@ -222,7 +334,8 @@ void GpuTlasUpdatePipeline::allocateTlasStorageBuffers(
     );
     m_allLodMetaDirty = true;
 
-    const auto sizeInfo = asManager->getTLASBuildSizes(capacity);
+    m_effectiveTlasPref = asManager->resolveDynamicTlasPreference(capacity);
+    const auto sizeInfo = asManager->getTLASBuildSizes(capacity, m_allowTlasUpdate, m_effectiveTlasPref);
     VkDeviceSize scratchSize = std::max(sizeInfo.buildScratchSize, sizeInfo.updateScratchSize);
     if (scratchSize > 0) {
         scratchSize = (scratchSize + 255) & ~VkDeviceSize(255);
@@ -236,7 +349,11 @@ void GpuTlasUpdatePipeline::allocateTlasStorageBuffers(
         );
     }
 
+    ensureCounterBuffers();
+
     m_tlasCapacity = capacity;
+    m_lastActiveInstanceCount = 0u;
+    m_slotActiveCountPending = { false, false };
     m_descSetDirty = { true, true };
     if (m_tlasGpuUpdateCount == 0u) {
         updateDescriptors();
@@ -248,6 +365,7 @@ void GpuTlasUpdatePipeline::initBuffers(const std::vector<ASInstanceInput>& asIn
     const uint32_t instanceCount = static_cast<uint32_t>(asInstances.size());
     m_tlasInstanceCount = instanceCount;
     m_freeSlots.clear();
+    m_slotIsFree.assign(instanceCount, 0u);
 
     allocateTlasStorageBuffers(instanceCount, asManager, nullptr, 0);
 
@@ -261,6 +379,7 @@ void GpuTlasUpdatePipeline::initBuffers(const std::vector<ASInstanceInput>& asIn
     m_stagingInputInstances = {};
     m_stagingLodMeta = {};
     m_gpuLodCutActiveCount = 0;
+    m_gpuAnimatedActiveCount = 0;
     m_needsGpuUpdate = false;
     m_allInputInstancesDirty = true;
     m_allLodMetaDirty = true;
@@ -281,10 +400,14 @@ void GpuTlasUpdatePipeline::initBuffers(uint32_t instanceCount, AccelerationStru
 }
 
 void GpuTlasUpdatePipeline::createPipeline(const std::vector<char>& compCode) {
+    ensureCounterBuffers();
+
     std::vector<VkDescriptorSetLayoutBinding> bindings = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -294,7 +417,7 @@ void GpuTlasUpdatePipeline::createPipeline(const std::vector<char>& compCode) {
         throw std::runtime_error("Failed to create TLAS update descriptor set layout!");
     }
 
-    VkDescriptorPoolSize poolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 };
+    VkDescriptorPoolSize poolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 };
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
@@ -316,7 +439,7 @@ void GpuTlasUpdatePipeline::createPipeline(const std::vector<char>& compCode) {
     VkPushConstantRange pcRange{};
     pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pcRange.offset = 0;
-    pcRange.size = sizeof(uint32_t) * 12;
+    pcRange.size = sizeof(uint32_t) * 15;
 
     VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     plInfo.setLayoutCount = 1;
@@ -361,12 +484,19 @@ void GpuTlasUpdatePipeline::createPipeline(const std::vector<char>& compCode) {
 
 void GpuTlasUpdatePipeline::updateDescriptorSlot(uint32_t slot) {
     const uint32_t s = slot % 2u;
-    if (m_updateTlasDescSets[s] != VK_NULL_HANDLE && m_tlasInputInstancesBuffer && m_tlasInstanceBuffer && m_lodMetaBuffer) {
+    ensureCounterBuffers();
+    if (m_updateTlasDescSets[s] != VK_NULL_HANDLE && m_tlasInputInstancesBuffer && m_tlasInstanceBuffer && m_lodMetaBuffer && m_tlasCounterBuffer) {
         VkDescriptorBufferInfo inInfo{ m_tlasInputInstancesBuffer->getBuffer(), 0, VK_WHOLE_SIZE };
         VkDescriptorBufferInfo outInfo{ m_tlasInstanceBuffer->getBuffer(), 0, VK_WHOLE_SIZE };
         VkDescriptorBufferInfo metaInfo{ m_lodMetaBuffer->getBuffer(), 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo cntInfo{ m_tlasCounterBuffer->getBuffer(), VkDeviceSize(s) * COUNTER_SLOT_STRIDE, 16u };
+        VkDescriptorBufferInfo shaderInstInfo{
+            m_shaderInstanceBuffer ? m_shaderInstanceBuffer->getBuffer() : m_tlasCounterBuffer->getBuffer(),
+            0,
+            m_shaderInstanceBuffer ? VK_WHOLE_SIZE : 16u
+        };
 
-        std::array<VkWriteDescriptorSet, 3> writes{};
+        std::array<VkWriteDescriptorSet, 5> writes{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[0].dstSet = m_updateTlasDescSets[s];
         writes[0].dstBinding = 0;
@@ -387,6 +517,20 @@ void GpuTlasUpdatePipeline::updateDescriptorSlot(uint32_t slot) {
         writes[2].descriptorCount = 1;
         writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[2].pBufferInfo = &metaInfo;
+
+        writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[3].dstSet = m_updateTlasDescSets[s];
+        writes[3].dstBinding = 3;
+        writes[3].descriptorCount = 1;
+        writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[3].pBufferInfo = &cntInfo;
+
+        writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[4].dstSet = m_updateTlasDescSets[s];
+        writes[4].dstBinding = 4;
+        writes[4].descriptorCount = 1;
+        writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[4].pBufferInfo = &shaderInstInfo;
 
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         m_descSetDirty[s] = false;
@@ -410,19 +554,32 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
     const GpuLodCutParams* lodCut)
 {
     const uint32_t slot = frameSlot % 2u;
+    m_slotHasTimestamps[slot] = false;
+    m_slotCpuCompactMs[slot] = 0.0;
     bool issuedTransfer = false;
     m_lastUploadedInputRanges = 0;
     m_lastUploadedBytes = 0;
 
     const bool lodCutActive = (lodCut != nullptr && lodCut->enableGpuLodCut && m_gpuLodCutActiveCount > 0u);
     const bool hadLodToggle = (lodCutActive != m_lastLodCutWasEnabled);
+    const float posEps = std::max(1e-4f, lodCut ? lodCut->positionDeadbandMeters : 1e-4f);
+    const float rotCos = lodCut ? std::clamp(lodCut->rotationDeadbandCos, -2.0f, 0.9999f) : 0.9995f;
     const bool lodParamsChanged = lodCutActive && (
         hadLodToggle ||
-        glm::length(lodCut->cameraPos - m_lastLodCamPos) > 1e-4f ||
+        glm::length(lodCut->cameraPos - m_lastLodCamPos) > posEps ||
         std::abs(lodCut->errorThresholdPx - m_lastLodErrorThresholdPx) > 1e-4f ||
         std::abs(lodCut->projScale - m_lastLodProjScale) > 1e-2f ||
-        glm::dot(lodCut->cameraForward, m_lastLodCamFwd) < 0.9995f ||
-        std::abs(lodCut->frustumCullCos - m_lastLodFrustumCullCos) > 1e-4f);
+        glm::dot(lodCut->cameraForward, m_lastLodCamFwd) < rotCos ||
+        std::abs(lodCut->frustumCullCos - m_lastLodFrustumCullCos) > 1e-4f ||
+        (m_gpuAnimatedActiveCount > 0u &&
+         (std::abs(lodCut->simTimeSec - m_lastLodSimTimeSec) > 1e-5f ||
+          std::abs(lodCut->prevSimTimeSec - m_lastLodPrevSimTimeSec) > 1e-5f)));
+    const bool useCompactedPath = lodCutActive && lodCut->compactActiveInstances;
+    if (!useCompactedPath && m_lastUsedCompactedBuild) {
+        m_allInputInstancesDirty = true;
+        m_allLodMetaDirty = true;
+        m_needsGpuUpdate = true;
+    }
     if (lodParamsChanged || hadLodToggle) {
         m_needsGpuUpdate = true;
     }
@@ -443,6 +600,20 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         const uint32_t maxDstElems = static_cast<uint32_t>(m_tlasInputInstancesBuffer->getSize() / sizeof(ASInstanceGPUData));
         const uint32_t activeCount = std::min<uint32_t>({ m_tlasInstanceCount, static_cast<uint32_t>(m_cpuInputInstances.size()), maxDstElems });
         const auto spans = buildCoalescedDirtySpans(m_dirtyInputSlots, activeCount, m_allInputInstancesDirty);
+        if (!spans.empty() && m_tlasGpuUpdateCount > 0u) {
+            VkBufferMemoryBarrier2 warIn{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+            warIn.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            warIn.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            warIn.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            warIn.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            warIn.buffer = m_tlasInputInstancesBuffer->getBuffer();
+            warIn.offset = 0;
+            warIn.size = VK_WHOLE_SIZE;
+            VkDependencyInfo warDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            warDep.bufferMemoryBarrierCount = 1;
+            warDep.pBufferMemoryBarriers = &warIn;
+            vkCmdPipelineBarrier2(cmd, &warDep);
+        }
         m_lastUploadedInputRanges = static_cast<uint32_t>(spans.size());
         m_lastUploadedBytes = recordDirtyStagingUpload(
             cmd, m_allocator, m_stagingInputInstances[slot], m_tlasInputInstancesBuffer.get(),
@@ -456,6 +627,20 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         const uint32_t activeCount = std::min<uint32_t>({ m_tlasInstanceCount, static_cast<uint32_t>(m_cpuLodMeta.size()), maxDstElems });
         const auto spans = buildCoalescedDirtySpans(m_dirtyLodMetaSlots, activeCount, m_allLodMetaDirty);
         if (!spans.empty()) {
+            if (m_tlasGpuUpdateCount > 0u) {
+                VkBufferMemoryBarrier2 warMeta{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+                warMeta.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                warMeta.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                warMeta.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                warMeta.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                warMeta.buffer = m_lodMetaBuffer->getBuffer();
+                warMeta.offset = 0;
+                warMeta.size = VK_WHOLE_SIZE;
+                VkDependencyInfo warDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                warDep.bufferMemoryBarrierCount = 1;
+                warDep.pBufferMemoryBarriers = &warMeta;
+                vkCmdPipelineBarrier2(cmd, &warDep);
+            }
             m_lastUploadedBytes += recordDirtyStagingUpload(
                 cmd, m_allocator, m_stagingLodMeta[slot], m_lodMetaBuffer.get(),
                 m_cpuLodMeta, spans, issuedTransfer);
@@ -464,12 +649,34 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         std::fill(m_dirtyLodMetaSlots.begin(), m_dirtyLodMetaSlots.end(), 0);
     }
 
+    if (m_needsGpuUpdate && useCompactedPath) {
+        ensureCounterBuffers();
+        if (m_tlasCounterBuffer) {
+            const VkDeviceSize counterOffset = VkDeviceSize(slot) * COUNTER_SLOT_STRIDE;
+            VkBufferMemoryBarrier2 cntPre{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+            cntPre.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            cntPre.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+            cntPre.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            cntPre.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            cntPre.buffer = m_tlasCounterBuffer->getBuffer();
+            cntPre.offset = counterOffset;
+            cntPre.size = 8u;
+            VkDependencyInfo cntDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            cntDep.bufferMemoryBarrierCount = 1;
+            cntDep.pBufferMemoryBarriers = &cntPre;
+            vkCmdPipelineBarrier2(cmd, &cntDep);
+
+            vkCmdFillBuffer(cmd, m_tlasCounterBuffer->getBuffer(), counterOffset, 8u, 0u);
+            issuedTransfer = true;
+        }
+    }
+
     if (issuedTransfer) {
         VkMemoryBarrier2 xferBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
         xferBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         xferBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         xferBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        xferBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        xferBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         VkDependencyInfo xferDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
         xferDep.memoryBarrierCount = 1;
         xferDep.pMemoryBarriers = &xferBarrier;
@@ -483,15 +690,39 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         return;
     }
 
-    const bool effectiveUpdateMode = updateMode && !requiresFullTlasRebuild() && !lodCutActive && !hadLodToggle;
+    const bool effectiveUpdateMode = m_allowTlasUpdate && updateMode && !requiresFullTlasRebuild() && !lodCutActive && !hadLodToggle;
+    const uint32_t shaderUpdateMode = useCompactedPath ? 2u : (effectiveUpdateMode ? 1u : 0u);
 
     if (m_descSetDirty[slot]) {
         updateDescriptorSlot(slot);
     }
 
+    // Prevent WAR hazard if m_tlasInstanceBuffer is still in flight from a previous frame's AS build or compute write
+    {
+        VkBufferMemoryBarrier2 warOut{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+        warOut.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        warOut.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        warOut.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        warOut.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        warOut.buffer = m_tlasInstanceBuffer->getBuffer();
+        warOut.offset = 0;
+        warOut.size = VK_WHOLE_SIZE;
+        VkDependencyInfo warDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        warDep.bufferMemoryBarrierCount = 1;
+        warDep.pBufferMemoryBarriers = &warOut;
+        vkCmdPipelineBarrier2(cmd, &warDep);
+    }
+
+    if (m_tsQueryPool != VK_NULL_HANDLE) {
+        const uint32_t qBase = slot * 4u;
+        vkCmdResetQueryPool(cmd, m_tsQueryPool, qBase, 4u);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, m_tsQueryPool, qBase + 0u);
+    }
+
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_updateTlasPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_updateTlasPipelineLayout, 0, 1, &m_updateTlasDescSets[slot], 0, nullptr);
 
+    const bool writeAnimPrevTransform = (lodCutActive && m_shaderInstanceBuffer != nullptr && m_gpuAnimatedActiveCount > 0u);
     struct PushConstants {
         uint32_t instanceCount;
         uint32_t updateMode;
@@ -505,9 +736,12 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         float camFwdY;
         float camFwdZ;
         float frustumCullCos;
+        float simTime;
+        float prevSimTime;
+        uint32_t writeAnimPrevTransform;
     } pc{
         m_tlasInstanceCount,
-        effectiveUpdateMode ? 1u : 0u,
+        shaderUpdateMode,
         lodCutActive ? 1u : 0u,
         lodCut ? std::max(0.0f, lodCut->errorThresholdPx) : 1.0f,
         lodCut ? lodCut->cameraPos.x : 0.0f,
@@ -517,28 +751,97 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         lodCut ? lodCut->cameraForward.x : 0.0f,
         lodCut ? lodCut->cameraForward.y : 0.0f,
         lodCut ? lodCut->cameraForward.z : 1.0f,
-        lodCut ? lodCut->frustumCullCos : -2.0f
+        lodCut ? lodCut->frustumCullCos : -2.0f,
+        lodCut ? lodCut->simTimeSec : 0.0f,
+        lodCut ? lodCut->prevSimTimeSec : 0.0f,
+        writeAnimPrevTransform ? 1u : 0u
     };
-    static_assert(sizeof(PushConstants) == 48, "TLAS push constants must be 48 bytes");
+    static_assert(sizeof(PushConstants) == 60, "TLAS push constants must be 60 bytes");
     vkCmdPushConstants(cmd, m_updateTlasPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
-    const uint32_t groupCountX = (m_tlasInstanceCount + 63) / 64;
+    const uint32_t groupCountX = (m_tlasInstanceCount + 63u) / 64u;
     vkCmdDispatch(cmd, groupCountX, 1, 1);
 
-    asManager->recordBuildTLAS(cmd, m_tlasInstanceBuffer.get(), m_tlasInstanceCount, m_tlasScratchBuffer.get(), tlas, effectiveUpdateMode);
-    if (effectiveUpdateMode) {
+    if (writeAnimPrevTransform) {
+        VkBufferMemoryBarrier2 shInstPost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+        shInstPost.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        shInstPost.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        shInstPost.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        shInstPost.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        shInstPost.buffer = m_shaderInstanceBuffer->getBuffer();
+        shInstPost.offset = 0u;
+        shInstPost.size = VK_WHOLE_SIZE;
+        VkDependencyInfo shInstDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        shInstDep.bufferMemoryBarrierCount = 1;
+        shInstDep.pBufferMemoryBarriers = &shInstPost;
+        vkCmdPipelineBarrier2(cmd, &shInstDep);
+    }
+
+    if (m_tsQueryPool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_tsQueryPool, slot * 4u + 1u);
+    }
+
+    if (useCompactedPath && m_tlasCounterBuffer && m_activeCountReadback[slot]) {
+        const VkDeviceSize counterOffset = VkDeviceSize(slot) * COUNTER_SLOT_STRIDE;
+        VkBufferMemoryBarrier2 cntReadPre{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+        cntReadPre.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        cntReadPre.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        cntReadPre.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        cntReadPre.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        cntReadPre.buffer = m_tlasCounterBuffer->getBuffer();
+        cntReadPre.offset = counterOffset;
+        cntReadPre.size = sizeof(uint32_t);
+        VkDependencyInfo cntReadDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        cntReadDep.bufferMemoryBarrierCount = 1;
+        cntReadDep.pBufferMemoryBarriers = &cntReadPre;
+        vkCmdPipelineBarrier2(cmd, &cntReadDep);
+
+        VkBufferCopy cntCopy{ counterOffset, 0u, sizeof(uint32_t) };
+        vkCmdCopyBuffer(cmd, m_tlasCounterBuffer->getBuffer(), m_activeCountReadback[slot]->getBuffer(), 1u, &cntCopy);
+
+        VkBufferMemoryBarrier2 hostReadPost{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+        hostReadPost.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        hostReadPost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        hostReadPost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        hostReadPost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        hostReadPost.buffer = m_activeCountReadback[slot]->getBuffer();
+        hostReadPost.offset = 0u;
+        hostReadPost.size = sizeof(uint32_t);
+        VkDependencyInfo hostDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        hostDep.bufferMemoryBarrierCount = 1;
+        hostDep.pBufferMemoryBarriers = &hostReadPost;
+        vkCmdPipelineBarrier2(cmd, &hostDep);
+
+        m_slotActiveCountPending[slot] = true;
+        m_lastWrittenSlot = slot;
+    } else {
+        m_slotActiveCountPending[slot] = false;
+        m_lastActiveInstanceCount = m_tlasInstanceCount;
+    }
+
+    const bool tlasBuildUpdateFlag = useCompactedPath ? false : effectiveUpdateMode;
+    asManager->recordBuildTLAS(cmd, m_tlasInstanceBuffer.get(), m_tlasInstanceCount, m_tlasScratchBuffer.get(), tlas, tlasBuildUpdateFlag, m_allowTlasUpdate, m_effectiveTlasPref);
+
+    if (m_tsQueryPool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, m_tsQueryPool, slot * 4u + 2u);
+        m_slotHasTimestamps[slot] = true;
+    }
+    if (tlasBuildUpdateFlag) {
         m_refitsSinceFullRebuild++;
     } else {
         m_refitsSinceFullRebuild = 0;
         m_tlasNeedsFullRebuild = false;
     }
     m_lastLodCutWasEnabled = lodCutActive;
+    m_lastUsedCompactedBuild = useCompactedPath;
     if (lodCutActive) {
         m_lastLodCamPos = lodCut->cameraPos;
         m_lastLodErrorThresholdPx = lodCut->errorThresholdPx;
         m_lastLodProjScale = lodCut->projScale;
         m_lastLodCamFwd = lodCut->cameraForward;
         m_lastLodFrustumCullCos = lodCut->frustumCullCos;
+        m_lastLodSimTimeSec = lodCut->simTimeSec;
+        m_lastLodPrevSimTimeSec = lodCut->prevSimTimeSec;
     }
     m_tlasGpuUpdateCount++;
     m_needsGpuUpdate = false;
@@ -580,12 +883,36 @@ bool GpuTlasUpdatePipeline::ensureTlasMatchesCapacity(
     }
 
     const uint32_t targetCount = std::max(m_tlasCapacity, m_tlasInstanceCount);
-    const VkDeviceSize requiredSize = asManager->getTLASBuildSizes(targetCount).accelerationStructureSize;
-    if (tlas && tlas->getHandle() != VK_NULL_HANDLE && tlas->getSize() >= requiredSize) {
+    const AsBuildPreference targetPref = asManager->resolveDynamicTlasPreference(targetCount);
+    if (targetPref != m_effectiveTlasPref) {
+        m_effectiveTlasPref = targetPref;
+    }
+    const auto sizeInfo = asManager->getTLASBuildSizes(targetCount, m_allowTlasUpdate, m_effectiveTlasPref);
+    VkDeviceSize neededScratch = std::max(sizeInfo.buildScratchSize, sizeInfo.updateScratchSize);
+    if (neededScratch > 0) {
+        neededScratch = (neededScratch + 255) & ~VkDeviceSize(255);
+        if (!m_tlasScratchBuffer || m_tlasScratchBuffer->getSize() < neededScratch) {
+            if (m_tlasScratchBuffer && deletionQueue) {
+                deletionQueue->defer(currentFrame, std::move(m_tlasScratchBuffer));
+            }
+            m_tlasScratchBuffer = std::make_unique<Buffer>(
+                m_allocator, neededScratch,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                0,
+                256
+            );
+        }
+    }
+    const VkDeviceSize requiredSize = sizeInfo.accelerationStructureSize;
+    if (tlas && tlas->getHandle() != VK_NULL_HANDLE &&
+        tlas->getSize() >= requiredSize &&
+        m_tlasCreatedPref == m_effectiveTlasPref) {
         return false;
     }
 
-    auto newTlas = asManager->createTLAS(targetCount);
+    auto newTlas = asManager->createTLAS(targetCount, m_allowTlasUpdate, m_effectiveTlasPref);
     if (tlas) {
         if (deletionQueue) {
             deletionQueue->defer(currentFrame, std::move(tlas));
@@ -594,6 +921,7 @@ bool GpuTlasUpdatePipeline::ensureTlasMatchesCapacity(
         }
     }
     tlas = std::move(newTlas);
+    m_tlasCreatedPref = m_effectiveTlasPref;
     m_tlasNeedsFullRebuild = true;
     m_needsGpuUpdate = true;
     return true;
@@ -610,11 +938,17 @@ uint32_t GpuTlasUpdatePipeline::addInstance(
     if (!m_freeSlots.empty()) {
         const uint32_t slot = m_freeSlots.back();
         m_freeSlots.pop_back();
+        if (slot < m_slotIsFree.size()) {
+            m_slotIsFree[slot] = 0u;
+        }
         if (slot < m_cpuInputInstances.size()) {
             m_cpuInputInstances[slot] = data;
             if (slot < m_cpuLodMeta.size()) {
                 if (m_cpuLodMeta[slot].enabled != 0u && m_gpuLodCutActiveCount > 0u) {
                     m_gpuLodCutActiveCount--;
+                }
+                if (m_cpuLodMeta[slot].enabled == 3u && m_gpuAnimatedActiveCount > 0u) {
+                    m_gpuAnimatedActiveCount--;
                 }
                 m_cpuLodMeta[slot] = ClusterLodCutMetadata{};
             }
@@ -648,6 +982,10 @@ uint32_t GpuTlasUpdatePipeline::addInstance(
     if (m_dirtyLodMetaSlots.size() < m_tlasInstanceCount) {
         m_dirtyLodMetaSlots.resize(m_tlasInstanceCount, 0);
     }
+    if (m_slotIsFree.size() < m_tlasInstanceCount) {
+        m_slotIsFree.resize(m_tlasInstanceCount, 0u);
+    }
+    m_slotIsFree[slot] = 0u;
     m_cpuInputInstances[slot] = data;
     m_cpuLodMeta[slot] = ClusterLodCutMetadata{};
     m_dirtyInputSlots[slot] = 1;
@@ -667,13 +1005,20 @@ void GpuTlasUpdatePipeline::removeInstance(uint32_t index) {
         if (m_cpuLodMeta[index].enabled != 0u && m_gpuLodCutActiveCount > 0u) {
             m_gpuLodCutActiveCount--;
         }
+        if (m_cpuLodMeta[index].enabled == 3u && m_gpuAnimatedActiveCount > 0u) {
+            m_gpuAnimatedActiveCount--;
+        }
         m_cpuLodMeta[index] = ClusterLodCutMetadata{};
         if (index >= m_dirtyLodMetaSlots.size()) {
             m_dirtyLodMetaSlots.resize(m_tlasInstanceCount, 0);
         }
         m_dirtyLodMetaSlots[index] = 1;
     }
-    if (std::find(m_freeSlots.begin(), m_freeSlots.end(), index) == m_freeSlots.end()) {
+    if (m_slotIsFree.size() < m_tlasInstanceCount) {
+        m_slotIsFree.resize(m_tlasInstanceCount, 0u);
+    }
+    if (m_slotIsFree[index] == 0u) {
+        m_slotIsFree[index] = 1u;
         m_freeSlots.push_back(index);
     }
     if (index >= m_dirtyInputSlots.size()) {
@@ -697,6 +1042,13 @@ void GpuTlasUpdatePipeline::setInstanceClusterLodMeta(uint32_t index, const Clus
         m_gpuLodCutActiveCount++;
     } else if (wasEnabled && !nowEnabled && m_gpuLodCutActiveCount > 0u) {
         m_gpuLodCutActiveCount--;
+    }
+    const bool wasAnim = (m_cpuLodMeta[index].enabled == 3u);
+    const bool nowAnim = (meta.enabled == 3u);
+    if (!wasAnim && nowAnim) {
+        m_gpuAnimatedActiveCount++;
+    } else if (wasAnim && !nowAnim && m_gpuAnimatedActiveCount > 0u) {
+        m_gpuAnimatedActiveCount--;
     }
     if (std::memcmp(&m_cpuLodMeta[index], &meta, sizeof(ClusterLodCutMetadata)) != 0) {
         m_cpuLodMeta[index] = meta;
@@ -871,6 +1223,77 @@ void GpuTlasUpdatePipeline::updateAnimatedInstances(float frameDelta, bool anima
         glm::mat4 transform = glm::translate(glm::mat4(1.0f), anim.basePosition) * rotation * anim.baseTransform;
         updateInstanceTransform(anim.instanceIndex, transform, sceneInstances);
     }
+}
+
+void GpuTlasUpdatePipeline::setTimestampPeriod(float nsPerTick) {
+    m_timestampPeriod = nsPerTick;
+    if (m_tsQueryPool == VK_NULL_HANDLE && m_device != VK_NULL_HANDLE && nsPerTick > 0.0f) {
+        VkQueryPoolCreateInfo qpInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpInfo.queryCount = 8u; // 4 timestamps x 2 frame slots
+        if (vkCreateQueryPool(m_device, &qpInfo, nullptr, &m_tsQueryPool) != VK_SUCCESS) {
+            m_tsQueryPool = VK_NULL_HANDLE;
+        }
+    }
+}
+
+void GpuTlasUpdatePipeline::collectTimestampsForSlot(uint32_t frameSlot, bool recordSample) {
+    const uint32_t slot = frameSlot % 2u;
+    collectActiveCountFromSlot(slot);
+    if (!m_slotHasTimestamps[slot]) {
+        return;
+    }
+    m_slotHasTimestamps[slot] = false;
+
+    if (recordSample && m_slotCpuCompactMs[slot] > 0.0) {
+        m_cpuCompactSamplesMs.push_back(m_slotCpuCompactMs[slot]);
+    }
+    m_slotCpuCompactMs[slot] = 0.0;
+
+    if (m_tsQueryPool == VK_NULL_HANDLE || m_timestampPeriod <= 0.0f) {
+        return;
+    }
+    uint64_t ts[3] = { 0, 0, 0 };
+    if (vkGetQueryPoolResults(m_device, m_tsQueryPool, slot * 4u, 3u, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        return;
+    }
+    if (!recordSample) {
+        return;
+    }
+    if (ts[1] > ts[0]) {
+        const double prepMs = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(m_timestampPeriod) * 1e-6;
+        if (prepMs < 10000.0) {
+            m_prepSamplesMs.push_back(prepMs);
+        }
+    }
+    if (ts[2] > ts[1]) {
+        const double buildMs = static_cast<double>(ts[2] - ts[1]) * static_cast<double>(m_timestampPeriod) * 1e-6;
+        if (buildMs < 10000.0) {
+            m_buildSamplesMs.push_back(buildMs);
+        }
+    }
+}
+
+void GpuTlasUpdatePipeline::resetTimingStats() {
+    m_prepSamplesMs.clear();
+    m_buildSamplesMs.clear();
+    m_cpuCompactSamplesMs.clear();
+}
+
+TlasTimingMetrics GpuTlasUpdatePipeline::getTimingMetrics(const AccelerationStructure* tlas) const {
+    TlasTimingMetrics out{};
+    out.updates = m_tlasGpuUpdateCount;
+    out.activeInstances = peekActiveInstanceCount();
+    out.totalInstances = m_tlasInstanceCount;
+    out.capacity = m_tlasCapacity;
+    out.effectivePolicy = m_effectiveTlasPref;
+    out.tlasSizeKb = tlas ? (static_cast<double>(tlas->getSize()) / 1024.0) : 0.0;
+    out.scratchSizeKb = m_tlasScratchBuffer ? (static_cast<double>(m_tlasScratchBuffer->getSize()) / 1024.0) : 0.0;
+    computeTlasPercentileStats(m_prepSamplesMs, out.prepMeanMs, out.prepP95Ms, out.prepP99Ms, out.prepMaxMs);
+    computeTlasPercentileStats(m_buildSamplesMs, out.buildMeanMs, out.buildP95Ms, out.buildP99Ms, out.buildMaxMs);
+    double dummyP95 = 0.0;
+    computeTlasPercentileStats(m_cpuCompactSamplesMs, out.cpuCompactMeanMs, dummyP95, out.cpuCompactP99Ms, out.cpuCompactMaxMs);
+    return out;
 }
 
 } // namespace pathways

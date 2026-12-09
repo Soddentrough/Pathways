@@ -14,7 +14,7 @@ struct alignas(16) ClusterLodCutMetadata {
     glm::vec4 parentBounds{0.0f};  // xyz = parent group bounding sphere center, w = radius
     float selfError = 0.0f;        // geometric error threshold in meters (0 for finest leaf)
     float parentError = 1e30f;     // parent group geometric error in meters (1e30 for root)
-    uint32_t enabled = 0u;         // 0 = bypass GPU cut (always active), 1 = evaluate DAG cut
+    uint32_t enabled = 0u;         // 0 = bypass GPU cut (always active), 1 = evaluate DAG cut, 2 = frustum cull, 3 = GPU-animated orbit/bob/yaw + frustum cull
     uint32_t level = 0u;           // DAG hierarchy level (0 = finest leaf)
 };
 static_assert(sizeof(ClusterLodCutMetadata) == 48, "ClusterLodCutMetadata must be exactly 48 bytes");
@@ -32,6 +32,11 @@ struct GpuLodCutParams {
     float projScale = 1.0f;
     glm::vec3 cameraForward{0.0f, 0.0f, 1.0f};
     float frustumCullCos = -2.0f;
+    float positionDeadbandMeters = 0.0f;   // 0 -> 1e-4 m (immediate); Open World sets hysteresis deadband
+    float rotationDeadbandCos = 0.9995f;   // ~1.8 deg default; Open World sets cos(5 deg)
+    bool compactActiveInstances = false;   // Compact active instances & skip byte-identical TLAS rebuilds
+    float simTimeSec = 0.0f;               // Elapsed world simulation time (s) for GPU-animated instances
+    float prevSimTimeSec = 0.0f;           // Previous frame world simulation time (s) for animated MVs
 };
 
 } // namespace pathways

@@ -490,6 +490,52 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
         << std::format("      \"tlas_gpu_updates\": {}\n", stats.tlas_gpu_updates)
         << "    },\n";
 
+    {
+        const auto& bt = stats.bvh_telemetry;
+        auto writeTlasDomain = [&](const char* name, const FrameStats::TlasDomainTelemetry& t, bool comma) {
+            out << std::format("      \"{}\": {{\n", name)
+                << std::format("        \"effective_policy\": \"{}\",\n", t.effective_policy)
+                << std::format("        \"updates\": {},\n", t.updates)
+                << std::format("        \"active_instances\": {},\n", t.active_instances)
+                << std::format("        \"total_instances\": {},\n", t.total_instances)
+                << std::format("        \"capacity\": {},\n", t.capacity)
+                << std::format("        \"tlas_size_kb\": {:.2f},\n", t.tlas_size_kb)
+                << std::format("        \"scratch_size_kb\": {:.2f},\n", t.scratch_size_kb)
+                << std::format("        \"prep_mean_ms\": {:.4f},\n", t.prep_mean_ms)
+                << std::format("        \"prep_p95_ms\": {:.4f},\n", t.prep_p95_ms)
+                << std::format("        \"prep_p99_ms\": {:.4f},\n", t.prep_p99_ms)
+                << std::format("        \"prep_max_ms\": {:.4f},\n", t.prep_max_ms)
+                << std::format("        \"build_mean_ms\": {:.4f},\n", t.build_mean_ms)
+                << std::format("        \"build_p95_ms\": {:.4f},\n", t.build_p95_ms)
+                << std::format("        \"build_p99_ms\": {:.4f},\n", t.build_p99_ms)
+                << std::format("        \"build_max_ms\": {:.4f},\n", t.build_max_ms)
+                << std::format("        \"cpu_compact_mean_ms\": {:.4f},\n", t.cpu_compact_mean_ms)
+                << std::format("        \"cpu_compact_p99_ms\": {:.4f},\n", t.cpu_compact_p99_ms)
+                << std::format("        \"cpu_compact_max_ms\": {:.4f}\n", t.cpu_compact_max_ms)
+                << (comma ? "      },\n" : "      }\n");
+        };
+        out << "    \"bvh_telemetry\": {\n"
+            << std::format("      \"blas_build_policy\": \"{}\",\n", bt.blas_build_policy)
+            << std::format("      \"tlas_build_policy\": \"{}\",\n", bt.tlas_build_policy)
+            << std::format("      \"uncompacted_blas_kb\": {:.2f},\n", bt.uncompacted_blas_kb)
+            << std::format("      \"compacted_blas_kb\": {:.2f},\n", bt.compacted_blas_kb)
+            << std::format("      \"blas_compaction_ratio\": {:.4f},\n", bt.blas_compaction_ratio)
+            << std::format("      \"blas_bytes_per_tri\": {:.2f},\n", bt.blas_bytes_per_tri)
+            << std::format("      \"peak_scratch_kb\": {:.2f},\n", bt.peak_scratch_kb)
+            << std::format("      \"async_blas_batches\": {},\n", bt.async_blas_batches)
+            << std::format("      \"async_blas_gpu_build_mean_ms\": {:.4f},\n", bt.async_blas_gpu_build_mean_ms)
+            << std::format("      \"async_blas_gpu_build_p95_ms\": {:.4f},\n", bt.async_blas_gpu_build_p95_ms)
+            << std::format("      \"async_blas_gpu_build_p99_ms\": {:.4f},\n", bt.async_blas_gpu_build_p99_ms)
+            << std::format("      \"async_blas_gpu_build_max_ms\": {:.4f},\n", bt.async_blas_gpu_build_max_ms)
+            << std::format("      \"async_blas_gpu_compact_mean_ms\": {:.4f},\n", bt.async_blas_gpu_compact_mean_ms)
+            << std::format("      \"async_blas_gpu_compact_p95_ms\": {:.4f},\n", bt.async_blas_gpu_compact_p95_ms)
+            << std::format("      \"async_blas_gpu_compact_p99_ms\": {:.4f},\n", bt.async_blas_gpu_compact_p99_ms)
+            << std::format("      \"async_blas_gpu_compact_max_ms\": {:.4f},\n", bt.async_blas_gpu_compact_max_ms);
+        writeTlasDomain("detail_tlas", bt.detail_tlas, true);
+        writeTlasDomain("proxy_tlas", bt.proxy_tlas, false);
+        out << "    },\n";
+    }
+
     if (stats.open_world.active) {
         const auto& ow = stats.open_world;
         out << "    \"open_world\": {\n"

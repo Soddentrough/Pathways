@@ -21,6 +21,7 @@ struct WorldStreamerConfig {
     double originRebaseThresholdMeters = 512.0;
     uint32_t workerThreadCount = 2u;
     uint32_t maxCompletedSectorsIngestedPerFrame = 2u;
+    uint32_t maxSectorsUnloadedPerFrame = 0u; // 0 = unlimited (unit-test compatible); Engine caps per-frame unloads
 
     // Cascaded Horizon LOD rings (LOD 1..horizonCascadeCount cover distant terrain/HLODs out to 25+ km)
     uint32_t horizonCascadeCount = 0u;    // 0 = flat LOD 0 only; >0 enables nested quadtree cascades

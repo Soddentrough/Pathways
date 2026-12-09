@@ -58,6 +58,21 @@ void TelemetryReporter::dumpOutputFiles() {
         uint32_t qBase = slot * Engine::QUERIES_PER_FRAME;
         uint64_t timestamps[Engine::QUERIES_PER_FRAME] = {0};
         vkGetQueryPoolResults(device, m_engine->m_queryPool, qBase, Engine::QUERIES_PER_FRAME, sizeof(timestamps), timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        const uint32_t drainedFrameIdx = m_engine->m_totalFramesRendered - drainCount + d;
+        const bool recordBvhSample = (drainedFrameIdx >= m_engine->m_config.warmup_frames);
+        if (m_engine->m_tlasUpdatePipeline) {
+            m_engine->m_tlasUpdatePipeline->collectTimestampsForSlot(slot, recordBvhSample);
+        }
+        if (m_engine->m_openWorldProxyTlasUpdate) {
+            m_engine->m_openWorldProxyTlasUpdate->collectTimestampsForSlot(slot, recordBvhSample);
+        }
+        if (m_engine->m_spatialLightGrid) {
+            m_engine->m_spatialLightGrid->collectTimestampsForSlot(slot, recordBvhSample);
+        }
+        if (m_engine->m_deformBlasPipeline) {
+            m_engine->m_deformBlasPipeline->collectTimestampsForSlot(slot, recordBvhSample);
+        }
+
         double gpuRtMs = 0.0;
         if (timestamps[1] > timestamps[0]) {
             gpuRtMs = (timestamps[1] - timestamps[0]) * m_engine->m_timestampPeriod * 1e-6;
@@ -1097,13 +1112,124 @@ FrameStats TelemetryReporter::getStats() const {
         stats.configurations_breakdown.push_back(std::move(s));
     }
 
-    if (m_engine->m_asManager) {
+    auto copyTlasMetrics = [](const TlasTimingMetrics& src) {
+        FrameStats::TlasDomainTelemetry dst{};
+        dst.effective_policy = asBuildPreferenceName(src.effectivePolicy);
+        dst.updates = src.updates;
+        dst.active_instances = src.activeInstances;
+        dst.total_instances = src.totalInstances;
+        dst.capacity = src.capacity;
+        dst.tlas_size_kb = src.tlasSizeKb;
+        dst.scratch_size_kb = src.scratchSizeKb;
+        dst.prep_mean_ms = src.prepMeanMs;
+        dst.prep_p95_ms = src.prepP95Ms;
+        dst.prep_p99_ms = src.prepP99Ms;
+        dst.prep_max_ms = src.prepMaxMs;
+        dst.build_mean_ms = src.buildMeanMs;
+        dst.build_p95_ms = src.buildP95Ms;
+        dst.build_p99_ms = src.buildP99Ms;
+        dst.build_max_ms = src.buildMaxMs;
+        dst.cpu_compact_mean_ms = src.cpuCompactMeanMs;
+        dst.cpu_compact_p99_ms = src.cpuCompactP99Ms;
+        dst.cpu_compact_max_ms = src.cpuCompactMaxMs;
+        return dst;
+    };
+
+    if (m_engine->isOpenWorldActive()) {
+        auto* asyncAs = m_engine->m_asyncAsManager
+            ? m_engine->m_asyncAsManager.get()
+            : m_engine->m_openWorldAsManager.get();
+        auto* detailAs = m_engine->m_openWorldAsManager.get();
+        const auto asyncMetrics = asyncAs ? asyncAs->getAsyncBlasMetrics() : BvhAsyncBlasMetrics{};
+        const auto detailMetrics = (detailAs && detailAs != asyncAs)
+            ? detailAs->getAsyncBlasMetrics()
+            : BvhAsyncBlasMetrics{};
+
+        const double uncompactedKb = asyncMetrics.uncompactedBlasKb + detailMetrics.uncompactedBlasKb;
+        const double compactedKb = asyncMetrics.compactedBlasKb + detailMetrics.compactedBlasKb;
+        const uint32_t trisBuilt = asyncMetrics.trianglesBuilt + detailMetrics.trianglesBuilt;
+
+        stats.blas_size_kb = compactedKb;
+        stats.blas_triangles = trisBuilt;
+        if (m_engine->m_dynamicScene) {
+            if (const auto* tlas = m_engine->m_dynamicScene->getTlas()) {
+                stats.tlas_size_kb = static_cast<double>(tlas->getSize()) / 1024.0;
+            }
+            stats.tlas_instances = static_cast<uint32_t>(m_engine->m_dynamicScene->aliveInstanceCount());
+        }
+
+        auto& bt = stats.bvh_telemetry;
+        if (asyncAs) {
+            bt.blas_build_policy = asBuildPreferenceName(asyncAs->getBlasBuildPreference());
+            bt.tlas_build_policy = asBuildPreferenceName(
+                detailAs ? detailAs->getTlasBuildPreference() : asyncAs->getTlasBuildPreference());
+        }
+        bt.uncompacted_blas_kb = uncompactedKb;
+        bt.compacted_blas_kb = compactedKb;
+        bt.blas_compaction_ratio = (uncompactedKb > 0.0) ? (compactedKb / uncompactedKb) : 0.0;
+        bt.blas_bytes_per_tri = (trisBuilt > 0u) ? ((compactedKb * 1024.0) / static_cast<double>(trisBuilt)) : 0.0;
+        bt.peak_scratch_kb = std::max(asyncMetrics.peakScratchKb, detailMetrics.peakScratchKb);
+        bt.async_blas_batches = asyncMetrics.batchesCompleted;
+        bt.async_blas_gpu_build_mean_ms = asyncMetrics.gpuBuildMeanMs;
+        bt.async_blas_gpu_build_p95_ms = asyncMetrics.gpuBuildP95Ms;
+        bt.async_blas_gpu_build_p99_ms = asyncMetrics.gpuBuildP99Ms;
+        bt.async_blas_gpu_build_max_ms = asyncMetrics.gpuBuildMaxMs;
+        bt.async_blas_gpu_compact_mean_ms = asyncMetrics.gpuCompactMeanMs;
+        bt.async_blas_gpu_compact_p95_ms = asyncMetrics.gpuCompactP95Ms;
+        bt.async_blas_gpu_compact_p99_ms = asyncMetrics.gpuCompactP99Ms;
+        bt.async_blas_gpu_compact_max_ms = asyncMetrics.gpuCompactMaxMs;
+
+        if (m_engine->m_tlasUpdatePipeline) {
+            bt.detail_tlas = copyTlasMetrics(m_engine->m_tlasUpdatePipeline->getTimingMetrics(
+                m_engine->m_dynamicScene ? m_engine->m_dynamicScene->getTlas() : nullptr));
+        }
+        if (m_engine->m_openWorldProxyTlasUpdate) {
+            bt.proxy_tlas = copyTlasMetrics(m_engine->m_openWorldProxyTlasUpdate->getTimingMetrics(
+                m_engine->m_dynamicScene ? m_engine->m_dynamicScene->getProxyTlas() : nullptr));
+        }
+    } else if (m_engine->m_asManager) {
         stats.blas_build_time_ms = m_engine->m_asManager->getLastBlasBuildTimeMs();
         stats.blas_size_kb = m_engine->m_asManager->getBlasSizeKb();
         stats.blas_triangles = m_engine->m_asManager->getBlasTriangles();
         stats.tlas_build_time_ms = m_engine->m_asManager->getLastTlasBuildTimeMs();
         stats.tlas_size_kb = m_engine->m_asManager->getTlasSizeKb();
         stats.tlas_instances = m_engine->m_asManager->getTlasInstances();
+
+        const auto syncMetrics = m_engine->m_asManager->getAsyncBlasMetrics();
+        auto& bt = stats.bvh_telemetry;
+        bt.blas_build_policy = asBuildPreferenceName(m_engine->m_asManager->getBlasBuildPreference());
+        bt.tlas_build_policy = asBuildPreferenceName(m_engine->m_asManager->getTlasBuildPreference());
+        bt.uncompacted_blas_kb = syncMetrics.uncompactedBlasKb;
+        bt.compacted_blas_kb = syncMetrics.compactedBlasKb;
+        bt.blas_compaction_ratio = (syncMetrics.uncompactedBlasKb > 0.0)
+            ? (syncMetrics.compactedBlasKb / syncMetrics.uncompactedBlasKb)
+            : 0.0;
+        bt.blas_bytes_per_tri = (syncMetrics.trianglesBuilt > 0u)
+            ? ((syncMetrics.compactedBlasKb * 1024.0) / static_cast<double>(syncMetrics.trianglesBuilt))
+            : 0.0;
+        bt.peak_scratch_kb = syncMetrics.peakScratchKb;
+        bt.async_blas_gpu_build_mean_ms = syncMetrics.gpuBuildMeanMs;
+        bt.async_blas_gpu_build_p95_ms = syncMetrics.gpuBuildP95Ms;
+        bt.async_blas_gpu_build_p99_ms = syncMetrics.gpuBuildP99Ms;
+        bt.async_blas_gpu_build_max_ms = syncMetrics.gpuBuildMaxMs;
+        bt.async_blas_gpu_compact_mean_ms = syncMetrics.gpuCompactMeanMs;
+        bt.async_blas_gpu_compact_p95_ms = syncMetrics.gpuCompactP95Ms;
+        bt.async_blas_gpu_compact_p99_ms = syncMetrics.gpuCompactP99Ms;
+        bt.async_blas_gpu_compact_max_ms = syncMetrics.gpuCompactMaxMs;
+
+        if (m_engine->m_tlasUpdatePipeline) {
+            bt.detail_tlas = copyTlasMetrics(m_engine->m_tlasUpdatePipeline->getTimingMetrics(m_engine->m_tlas));
+        } else {
+            bt.detail_tlas.effective_policy = asBuildPreferenceName(
+                (m_engine->m_asManager->getTlasBuildPreference() == AsBuildPreference::FastBuild)
+                    ? AsBuildPreference::FastBuild
+                    : AsBuildPreference::FastTrace);
+            bt.detail_tlas.tlas_size_kb = stats.tlas_size_kb;
+            bt.detail_tlas.total_instances = stats.tlas_instances;
+            bt.detail_tlas.active_instances = stats.tlas_instances;
+            bt.detail_tlas.build_mean_ms = stats.tlas_build_time_ms;
+            bt.detail_tlas.build_max_ms = stats.tlas_build_time_ms;
+        }
     }
     if (m_engine->m_mgpu && m_engine->m_mgpu->getSecondaryAsManager()) {
         auto* secAs = m_engine->m_mgpu->getSecondaryAsManager();
@@ -1430,6 +1556,24 @@ void TelemetryReporter::printExecutionSummary() const {
     }
 
     Logger::info("----------------------------------------------------------------------------------------");
+    if (m_engine->m_spatialLightGrid) {
+        const auto slg = m_engine->m_spatialLightGrid->getTimingMetrics();
+        if (slg.updates > 0) {
+            Logger::info("  Spatial Light Grid:  mean={:.4f} ms | p95={:.4f} ms | max={:.4f} ms | lights={} (global={}) | entries={} | maxCell={}/{} | overflows={}",
+                         slg.buildMeanMs, slg.buildP95Ms, slg.buildMaxMs,
+                         slg.activeLights, slg.globalLights, slg.totalBinnedEntries,
+                         slg.maxCellOccupancy, SLG_MAX_LIGHTS_PER_CELL, slg.overflowCount);
+        }
+    }
+    if (m_engine->m_deformBlasPipeline) {
+        const auto df = m_engine->m_deformBlasPipeline->getTimingMetrics();
+        if (df.updates > 0) {
+            Logger::info("  Deforming BLAS Refit: mean={:.4f} ms (deform={:.4f} ms + refit={:.4f} ms) | p95={:.4f} ms | max={:.4f} ms | meshes={} | tris={} | refits={} | rebuilds={} | scratch={:.1f} KB",
+                         df.totalMeanMs, df.deformMeanMs, df.blasRefitMeanMs,
+                         df.totalP95Ms, df.totalMaxMs,
+                         df.meshCount, df.totalTriangles, df.refitCount, df.rebuildCount, df.scratchKb);
+        }
+    }
     Logger::info("  Total Frames Rendered: {} | Validation Errors: {}", m_engine->m_totalFramesRendered, m_engine->m_context->getValidationErrors());
     Logger::info("========================================================================================");
 }

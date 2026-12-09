@@ -935,9 +935,6 @@ void VulkanContext::verifyPhysicalDeviceRequirements() {
     if (!m_hasRayTracing) {
         missingRequirements.push_back("Hardware Ray Tracing (VK_KHR_acceleration_structure, VK_KHR_ray_query, VK_KHR_deferred_host_operations)");
     }
-    if (!m_hasPositionFetch) {
-        missingRequirements.push_back("Ray Tracing Position Fetch (VK_KHR_ray_tracing_position_fetch)");
-    }
     if (!m_hasDGC) {
         missingRequirements.push_back("Device Generated Commands (VK_EXT_device_generated_commands)");
     }
@@ -1015,7 +1012,6 @@ void VulkanContext::verifyPhysicalDeviceRequirements() {
     // Hardware Ray Tracing Features
     requireFeat(featAS.accelerationStructure, "Ray Tracing: accelerationStructure");
     requireFeat(featRQ.rayQuery, "Ray Tracing: rayQuery");
-    requireFeat(featPosFetch.rayTracingPositionFetch, "Ray Tracing: rayTracingPositionFetch");
 
     // DGC Features
     requireFeat(featDGC.deviceGeneratedCommands, "DGC: deviceGeneratedCommands");

@@ -106,6 +106,7 @@ private:
     std::unique_ptr<Image> m_sdkColorInput;
     std::unique_ptr<Image> m_sdkDepthInput;
     std::unique_ptr<Image> m_sdkMotionVectorsInput;
+    std::unique_ptr<Image> m_sdkReactiveInput;
     std::unique_ptr<Image> m_linearColorHistory[2];
     std::unique_ptr<Image> m_linearGuideHistory[2];
     bool m_historyValid = false;

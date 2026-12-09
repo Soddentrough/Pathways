@@ -135,7 +135,9 @@ public:
                                 VkImageView mlSkipCompactImageView = VK_NULL_HANDLE,
                                 VkBuffer envImportanceBuffer = VK_NULL_HANDLE,
                                 VkDeviceSize envImportanceSize = 0,
-                                VkAccelerationStructureKHR proxyTlas = VK_NULL_HANDLE);
+                                VkAccelerationStructureKHR proxyTlas = VK_NULL_HANDLE,
+                                VkBuffer spatialLightGridBuffer = VK_NULL_HANDLE,
+                                VkDeviceSize spatialLightGridSize = 0);
 
     /// Updates a single bindless scene texture slot live using UPDATE_AFTER_BIND.
     void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo);

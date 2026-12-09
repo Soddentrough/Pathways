@@ -320,6 +320,49 @@ struct FrameStats {
     double sec_tlas_size_kb = 0.0;
     uint32_t tlas_gpu_updates = 0;
 
+    struct TlasDomainTelemetry {
+        std::string effective_policy = "fast-trace (H-PLOC)";
+        uint32_t updates = 0;
+        uint32_t active_instances = 0;
+        uint32_t total_instances = 0;
+        uint32_t capacity = 0;
+        double tlas_size_kb = 0.0;
+        double scratch_size_kb = 0.0;
+        double prep_mean_ms = 0.0;
+        double prep_p95_ms = 0.0;
+        double prep_p99_ms = 0.0;
+        double prep_max_ms = 0.0;
+        double build_mean_ms = 0.0;
+        double build_p95_ms = 0.0;
+        double build_p99_ms = 0.0;
+        double build_max_ms = 0.0;
+        double cpu_compact_mean_ms = 0.0;
+        double cpu_compact_p99_ms = 0.0;
+        double cpu_compact_max_ms = 0.0;
+    };
+
+    struct BvhTelemetry {
+        std::string blas_build_policy = "fast-trace (H-PLOC)";
+        std::string tlas_build_policy = "fast-trace (H-PLOC)";
+        double uncompacted_blas_kb = 0.0;
+        double compacted_blas_kb = 0.0;
+        double blas_compaction_ratio = 0.0;
+        double blas_bytes_per_tri = 0.0;
+        double peak_scratch_kb = 0.0;
+        uint64_t async_blas_batches = 0;
+        double async_blas_gpu_build_mean_ms = 0.0;
+        double async_blas_gpu_build_p95_ms = 0.0;
+        double async_blas_gpu_build_p99_ms = 0.0;
+        double async_blas_gpu_build_max_ms = 0.0;
+        double async_blas_gpu_compact_mean_ms = 0.0;
+        double async_blas_gpu_compact_p95_ms = 0.0;
+        double async_blas_gpu_compact_p99_ms = 0.0;
+        double async_blas_gpu_compact_max_ms = 0.0;
+        TlasDomainTelemetry detail_tlas;
+        TlasDomainTelemetry proxy_tlas;
+    };
+    BvhTelemetry bvh_telemetry;
+
     // Open-World Streaming Telemetry
     struct OpenWorldStreamingTelemetry {
         bool active = false;

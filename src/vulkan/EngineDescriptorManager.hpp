@@ -61,6 +61,7 @@ struct WavefrontDescriptorParams {
     Buffer* materialBuffer = nullptr;
     Buffer* lightBuffer = nullptr;
     Buffer* lightTreeBuffer = nullptr;
+    std::array<Buffer*, 2> spatialLightGridBuffers = { nullptr, nullptr };
     Buffer* envImportanceBuffer = nullptr;
     Buffer* instanceBuffer = nullptr;
     Buffer* materialArchetypeBuffer = nullptr;

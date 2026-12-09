@@ -89,6 +89,9 @@ layout(push_constant) uniform PushConstants {
     WavefrontClassifyPC pc;
 };
 
+const float PATHWAYS_MAX_HIT_DEPTH = 60000.0;
+const float PATHWAYS_SKY_DEPTH     = 65504.0;
+
 void main() {
     uint fw = (pc.fullWidth > 0u) ? pc.fullWidth : pc.width;
     uint fh = (pc.fullHeight > 0u) ? pc.fullHeight : pc.height;
@@ -242,7 +245,7 @@ void main() {
 
                 if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
                     vec4 prev = imageLoad(uAccumImage, storeCoord);
-                    float outAlpha = ((pc.pad0 & 8u) != 0u && pc.sppSampleIndex == 0u) ? 10000.0 : prev.a;
+                    float outAlpha = ((pc.pad0 & 8u) != 0u && pc.sppSampleIndex == 0u) ? PATHWAYS_SKY_DEPTH : prev.a;
                     imageStore(uAccumImage, storeCoord, vec4(addFp16Stochastic(prev.rgb, skyColor, seed), outAlpha));
                 }
                 if (pc.captureMlData != 0u) {
@@ -327,8 +330,9 @@ void main() {
                 vec3 horizonSky = (pc.hasEnvMap == 1u)
                     ? (textureLod(environmentMap, directionToEquirectangular(horizonDir), 0.0).rgb * pc.envMapIntensity)
                     : vec3(0.45, 0.62, 0.88);
+                float horizonLum = dot(horizonSky, vec3(0.2126, 0.7152, 0.0722));
                 float cosSun = max(dot(direction, normalize(vec3(0.45, 0.72, 0.52))), 0.0);
-                float mieGlow = pow(cosSun, 8.0) * 0.32 * pc.envMapIntensity;
+                float mieGlow = pow(cosSun, 8.0) * 0.32 * pc.envMapIntensity * clamp(horizonLum * 2.0, 0.0, 1.0);
                 aerialInscatter = (vec3(1.0) - aerialTransmittance) * (horizonSky + vec3(1.0, 0.90, 0.72) * mieGlow);
             }
             bool wroteAerialToAccum = false;
@@ -347,7 +351,7 @@ void main() {
                 vec2 vSurface = vec2(0.0);
                 float vLinearDepthDelta = 0.0;
                 vec3 primaryNormal = vec3(0.0, 0.0, 1.0);
-                float primaryDepth = 10000.0;
+                float primaryDepth = PATHWAYS_SKY_DEPTH;
                 vec3 albedoVal = vec3(0.0);
                 vec3 emissiveVal = vec3(0.0);
                 float roughnessVal = 1.0;
@@ -371,7 +375,7 @@ void main() {
                 }
                 if (needDepth) {
                     vec3 camForward = -ubo.viewInverse[2].xyz;
-                    primaryDepth = max(dot(primaryHitPoint - ubo.position.xyz, camForward), 0.0);
+                    primaryDepth = clamp(dot(primaryHitPoint - ubo.position.xyz, camForward), 0.0, PATHWAYS_MAX_HIT_DEPTH);
                 }
                 if (packDepthInAlpha && isLocalTile && (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u)) {
                     imageStore(uAccumImage, storeCoord, vec4(aerialInscatter * invSpp, -min(primaryDepth, 65000.0)));
@@ -423,10 +427,10 @@ void main() {
                 if (pc.captureMlData != 0u) {
                     float clearcoatVal = 0.0;
                     float clearcoatRoughnessVal = 0.0;
-                    float reactiveInit = 0.0;
+                    float reactiveInit = ((instances[hitInstIdx].flags & 1u) != 0u) ? 0.85 : 0.0;
                     if (matId < pc.numMaterials) {
                         Material mat = materials[matId];
-                        reactiveInit = computeDynamicReactiveMask(mat, ubo.flags);
+                        reactiveInit = max(reactiveInit, computeDynamicReactiveMask(mat, ubo.flags));
                         bool needPrimaryGuidesForEmissive = ((pc.captureMlData & (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u) ||
                                                             (archetype != MATERIAL_ARCHETYPE_EMISSIVE);
                         vec4 baseColor = mat.albedo;
@@ -579,9 +583,8 @@ void main() {
             bool isCenterSky = (pixelCoord.x == int(fw / 2u) && pixelCoord.y == int(fh / 2u));
             vec2 vSurface = vec2(0.0);
             if (needMvStore || compactFallback) {
-                vec3 skyDirPt = origin + direction * 1000.0;
-                vec4 currClip = ubo.unjitteredViewProj * vec4(skyDirPt, 1.0);
-                vec4 prevClip = ubo.prevViewProj * vec4(skyDirPt, 1.0);
+                vec4 currClip = ubo.unjitteredViewProj * vec4(direction, 0.0);
+                vec4 prevClip = ubo.prevViewProj * vec4(direction, 0.0);
                 if (currClip.w > 1e-4) {
                     if (prevClip.w > 1e-2) {
                         vSurface = clamp((currClip.xy / currClip.w - prevClip.xy / prevClip.w) * 0.5, vec2(-2.0), vec2(2.0));
@@ -590,7 +593,7 @@ void main() {
                     }
                 }
             }
-            float primaryDepth = 10000.0;
+            float primaryDepth = PATHWAYS_SKY_DEPTH;
             vec3 primaryNormal = vec3(0.0, 0.0, 1.0);
             if (needNdStore || isCenterSky) {
                 imageStore(uNormalDepthImage, storeCoord, vec4(primaryNormal, primaryDepth));
@@ -603,7 +606,7 @@ void main() {
                     uint skyZeroDiffBit = ((pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
                     imageStore(uMlPrimaryGuideImage, storeCoord, uvec4(
                         packOct32(primaryNormal),
-                        (packHalf2x16(vec2(10000.0, 0.0)) & 0xFFFFu) | skyZeroDiffBit,
+                        (packHalf2x16(vec2(PATHWAYS_SKY_DEPTH, 0.0)) & 0xFFFFu) | skyZeroDiffBit,
                         0u,
                         0u
                     ));

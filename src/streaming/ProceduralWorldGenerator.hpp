@@ -20,6 +20,8 @@ struct ProceduralWorldConfig {
     bool enableVirtualizedClusterDags = false;
     bool enablePartitionedCellBvh = true;
     bool enableProxyBvh = true;
+    bool useFiniteRadiusLights = false;
+    uint32_t dynamicSwarmPerSector = 0u;
 };
 
 /// Deterministic, thread-safe procedural open-world sector generator using purely geometric

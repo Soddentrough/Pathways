@@ -420,9 +420,16 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
         idesc.visibilityMask = createHidden ? 0u : smi.visibilityMask;
         idesc.flags = ((sm.lodTier + 1u) << 8u) | ((smi.instanceSeed & 0xFFFFu) << 16u);
         idesc.domain = payloadHasProxy ? BvhDomain::DetailOnly : BvhDomain::Both;
-        idesc.clusterLodMeta.enabled = 2u;
-        idesc.clusterLodMeta.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
-        idesc.clusterLodMeta.selfError = 550.0f;
+        if (smi.gpuAnimated) {
+            idesc.clusterLodMeta.enabled = 3u;
+            idesc.clusterLodMeta.selfBounds = glm::vec4(smi.animParams, boundsR);
+            idesc.clusterLodMeta.selfError = smi.cullProtectDist;
+            idesc.clusterLodMeta.level = smi.instanceSeed;
+        } else {
+            idesc.clusterLodMeta.enabled = 2u;
+            idesc.clusterLodMeta.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
+            idesc.clusterLodMeta.selfError = 550.0f;
+        }
 
         InstanceHandle ih = m_registry.createInstanceWorld(idesc, smi.worldTransform);
         if (ih.isValid()) {
@@ -698,15 +705,21 @@ void WorldStreamer::evaluateEntryResidency(
         }
     }
 
-    bool allTexturesResident = true;
+    bool allTexturesUsable = true;
+    bool allTexturesFullyResident = true;
     for (TextureHandle th : entry.textures) {
+        if (!m_registry.isTextureUsable(th)) {
+            allTexturesUsable = false;
+        }
         if (m_registry.getTextureResidency(th) != ResidencyState::Resident) {
-            allTexturesResident = false;
+            allTexturesFullyResident = false;
+        }
+        if (!allTexturesUsable && !allTexturesFullyResident) {
             break;
         }
     }
 
-    if (allowHighRes && !entry.highResRequested && allTexturesResident) {
+    if (allowHighRes && !entry.highResRequested && allTexturesFullyResident) {
         bool anyUpgraded = false;
         for (size_t i = 0; i < entry.textures.size() && i < entry.highResPendingTextures.size(); ++i) {
             SectorTextureAsset& pending = entry.highResPendingTextures[i];
@@ -723,7 +736,7 @@ void WorldStreamer::evaluateEntryResidency(
         }
         entry.highResRequested = true;
         if (anyUpgraded) {
-            allTexturesResident = false;
+            allTexturesFullyResident = false;
         }
     }
 
@@ -786,9 +799,9 @@ void WorldStreamer::evaluateEntryResidency(
         }
     }
 
-    if (allMeshesResident && allTexturesResident) {
+    if (allMeshesResident && allTexturesUsable) {
         entry.stage = SectorStage::Resident;
-        if (entry.highResRequested) {
+        if (entry.highResRequested && allTexturesFullyResident) {
             entry.highResPromoted = true;
         }
     } else {
@@ -938,15 +951,16 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
     const int32_t lod0ParentR = std::max(1, (m_config.loadRadiusSectors + 1) / 2);
     const int32_t horizonParentR = std::max(1, std::max(lod0ParentR, m_config.horizonRingRadiusTiles / 2));
 
-    // 1. Automatic double-precision floating-origin rebase
+    // 1. Automatic double-precision horizontal XZ floating-origin rebase (snappedOrigin.y is always 0)
     const glm::dvec3 currentOrigin = m_registry.getWorldOrigin();
     const glm::dvec3 deltaFromOrigin = cameraWorldPos - currentOrigin;
-    const double distSqFromOrigin = glm::dot(deltaFromOrigin, deltaFromOrigin);
-    if (distSqFromOrigin > (m_config.originRebaseThresholdMeters * m_config.originRebaseThresholdMeters)) {
+    const double distSqFromOrigin = deltaFromOrigin.x * deltaFromOrigin.x + deltaFromOrigin.z * deltaFromOrigin.z;
+    const double threshSq = m_config.originRebaseThresholdMeters * m_config.originRebaseThresholdMeters;
+    if (distSqFromOrigin > threshSq) {
         glm::dvec3 snappedOrigin(static_cast<double>(camSector.x) * S, 0.0, static_cast<double>(camSector.z) * S);
         const glm::dvec3 snappedDelta = cameraWorldPos - snappedOrigin;
-        if (glm::dot(snappedDelta, snappedDelta) > (m_config.originRebaseThresholdMeters * m_config.originRebaseThresholdMeters) ||
-            snappedOrigin == currentOrigin) {
+        const double snappedDistSq = snappedDelta.x * snappedDelta.x + snappedDelta.z * snappedDelta.z;
+        if (snappedDistSq > threshSq || snappedOrigin == currentOrigin) {
             snappedOrigin = glm::dvec3(cameraWorldPos.x, 0.0, cameraWorldPos.z);
         }
         m_registry.setWorldOrigin(snappedOrigin);
@@ -996,7 +1010,11 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
         m_activeFades.clear();
     }
 
+    uint32_t unloadedSectors = 0u;
     for (auto it = m_sectors.begin(); it != m_sectors.end();) {
+        if (m_config.maxSectorsUnloadedPerFrame > 0u && unloadedSectors >= m_config.maxSectorsUnloadedPerFrame) {
+            break;
+        }
         bool unload = false;
         if (horizonEnabled) {
             const SectorCoord pCoord = floorDivPow2Coord(it->first, 1u);
@@ -1009,6 +1027,7 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
             if (it->second.stage != SectorStage::Generating) {
                 releaseSectorResources(it->second, retireTimeline);
                 m_stats.sectorsUnloadedTotal++;
+                unloadedSectors++;
             }
             it = m_sectors.erase(it);
         } else {
@@ -1018,7 +1037,14 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
 
     if (horizonEnabled) {
         const int32_t R = m_config.horizonRingRadiusTiles;
+        const uint32_t maxHorizonUnloads = (m_config.maxSectorsUnloadedPerFrame > 0u)
+            ? (m_config.maxSectorsUnloadedPerFrame * 2u)
+            : 0u;
+        uint32_t unloadedHorizon = 0u;
         for (auto it = m_horizonTiles.begin(); it != m_horizonTiles.end();) {
+            if (maxHorizonUnloads > 0u && unloadedHorizon >= maxHorizonUnloads) {
+                break;
+            }
             const uint32_t lod = it->first.lod;
             bool dropOutOfRange = (lod > m_config.horizonCascadeCount);
             if (!dropOutOfRange) {
@@ -1038,6 +1064,7 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
             if (dropOutOfRange) {
                 if (it->second.stage != SectorStage::Generating) {
                     releaseSectorResources(it->second, retireTimeline);
+                    unloadedHorizon++;
                 }
                 it = m_horizonTiles.erase(it);
             } else {
@@ -1055,6 +1082,8 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
     std::vector<EnqueueCandidate> enqueueList;
 
     if (horizonEnabled) {
+        const int32_t nearRingBase = 100 + static_cast<int32_t>(m_config.horizonCascadeCount) * 200;
+        const int32_t outerRingBase = 500 + static_cast<int32_t>(m_config.horizonCascadeCount) * 200;
         for (int32_t pz = -lod0ParentR; pz <= lod0ParentR; ++pz) {
             for (int32_t px = -lod0ParentR; px <= lod0ParentR; ++px) {
                 const SectorCoord p{ camLod1.x + px, camLod1.z + pz };
@@ -1062,15 +1091,24 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                     for (int32_t ox = 0; ox < 2; ++ox) {
                         const SectorCoord c{ p.x * 2 + ox, p.z * 2 + oz };
                         if (m_sectors.find(c) == m_sectors.end()) {
-                            enqueueList.push_back({ c, 0u, distanceSquared(c, camSector) });
+                            const int32_t cheb = chebyshevDistance(c, camSector);
+                            const int32_t d2 = distanceSquared(c, camSector);
+                            int32_t sortKey = d2;
+                            if (cheb == 2) {
+                                sortKey = nearRingBase + d2;
+                            } else if (cheb > 2) {
+                                sortKey = outerRingBase + d2;
+                            }
+                            enqueueList.push_back({ c, 0u, sortKey });
                         }
                     }
                 }
             }
         }
         const int32_t R = m_config.horizonRingRadiusTiles;
-        for (uint32_t lod = 1u; lod <= m_config.horizonCascadeCount; ++lod) {
+        for (uint32_t lod = m_config.horizonCascadeCount; lod >= 1u; --lod) {
             const SectorCoord camTile = floorDivPow2Coord(camSector, lod);
+            const int32_t invLod = static_cast<int32_t>(m_config.horizonCascadeCount - lod);
             if (lod < m_config.horizonCascadeCount) {
                 const SectorCoord camParent = floorDivPow2Coord(camSector, lod + 1u);
                 for (int32_t pz = -horizonParentR; pz <= horizonParentR; ++pz) {
@@ -1080,7 +1118,7 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                             for (int32_t ox = 0; ox < 2; ++ox) {
                                 const HorizonTileCoord tc{ p.x * 2 + ox, p.z * 2 + oz, lod };
                                 if (m_horizonTiles.find(tc) == m_horizonTiles.end()) {
-                                    const int32_t key = 10000 + static_cast<int32_t>(lod) * 200 +
+                                    const int32_t key = 100 + invLod * 200 +
                                                         distanceSquared({ tc.x, tc.z }, camTile);
                                     enqueueList.push_back({ { tc.x, tc.z }, lod, key });
                                 }
@@ -1093,7 +1131,8 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                     for (int32_t dx = -R; dx <= R; ++dx) {
                         const HorizonTileCoord tc{ camTile.x + dx, camTile.z + dz, lod };
                         if (m_horizonTiles.find(tc) == m_horizonTiles.end()) {
-                            const int32_t key = 10000 + static_cast<int32_t>(lod) * 200 + dx * dx + dz * dz;
+                            const int32_t key = 100 + invLod * 200 +
+                                                distanceSquared({ tc.x, tc.z }, camTile);
                             enqueueList.push_back({ { tc.x, tc.z }, lod, key });
                         }
                     }
@@ -1161,7 +1200,17 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                 continue;
             }
             const int32_t d2 = distanceSquared(cj.payload.coord, camSector);
-            const uint32_t basePrio = static_cast<uint32_t>(std::max<int32_t>(10, 1000 - d2 * 25));
+            uint32_t basePrio = static_cast<uint32_t>(std::max<int32_t>(10, 1000 - d2 * 25));
+            if (horizonEnabled) {
+                const int32_t cheb = chebyshevDistance(cj.payload.coord, camSector);
+                if (cheb <= 1) {
+                    basePrio = static_cast<uint32_t>(std::max<int32_t>(1100, 1200 - d2 * 30));
+                } else if (cheb == 2) {
+                    basePrio = static_cast<uint32_t>(std::max<int32_t>(520, 620 - d2 * 10));
+                } else {
+                    basePrio = static_cast<uint32_t>(std::max<int32_t>(20, 460 - d2 * 8));
+                }
+            }
             ingestPayload(it->second, std::move(cj.payload), basePrio, horizonEnabled);
             m_stats.sectorsLoadedTotal++;
         } else if (horizonEnabled) {
@@ -1174,7 +1223,8 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
             }
             const SectorCoord camTile = floorDivPow2Coord(camSector, cj.lod);
             const int32_t d2 = distanceSquared(cj.payload.coord, camTile);
-            const uint32_t basePrio = static_cast<uint32_t>(std::max<int32_t>(10, 600 - static_cast<int32_t>(cj.lod) * 50 - d2 * 20));
+            const uint32_t basePrio = static_cast<uint32_t>(
+                std::max<int32_t>(600, 760 + static_cast<int32_t>(cj.lod) * 45 - d2 * 12));
             ingestPayload(it->second, std::move(cj.payload), basePrio, true);
         }
     }

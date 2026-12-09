@@ -830,10 +830,12 @@ int main() {
         WorldStreamer streamer(scene, worldSource, wsCfg);
 
         uint64_t frameCounter = 0u;
-        auto pumpFrame = [&](const glm::dvec3& camWorldPos, const glm::dvec3& lookTargetWorld) {
+        auto pumpFrame = [&](const glm::dvec3& camWorldPos, const glm::dvec3& lookTargetWorld, bool runStreamer = true) {
             const uint64_t f = frameCounter++;
             const uint64_t completed = (f >= 2u) ? (f - 2u) : 0u;
-            streamer.update(camWorldPos, f + 1u);
+            if (runStreamer) {
+                streamer.update(camWorldPos, f + 1u);
+            }
             renderer->beginFrame(completed, f + 1u);
 
             const glm::vec3 camRel = glm::vec3(camWorldPos - renderer->worldOrigin());
@@ -913,8 +915,103 @@ int main() {
         check_true(proxyInstances > 0u && proxyInstances < detailInstances,
                    "Test 4 Proxy TLAS strictly omits detail-only foliage/DAG clusters");
 
+        // Drain any already-queued async mesh/BLAS uploads while stationary (without enqueuing new sectors)
+        for (int settle = 0; settle < 128; ++settle) {
+            pumpFrame(camWorld, lookTarget, false);
+            const auto& st = scene.getStreamingStats();
+            if (st.meshesQueued == 0u && st.meshesInFlight == 0u) {
+                break;
+            }
+            vkDeviceWaitIdle(dev);
+        }
+        // Complete all async BLAS compaction stages (Building -> Compacting -> swapHandle)
+        // and flush final compacted BLAS addresses into Proxy TLAS before testing camera motion
+        for (int flush = 0; flush < 3; ++flush) {
+            vkDeviceWaitIdle(dev);
+            pumpFrame(camWorld, lookTarget, false);
+        }
+
         // Render one additional multi-bounce frame exercising bounce >= 1 & inline shadow Proxy TLAS traversal
-        pumpFrame(camWorld + glm::dvec3(4.0, 0.0, 4.0), lookTarget);
+        pumpFrame(camWorld + glm::dvec3(4.0, 0.0, 4.0), lookTarget, false);
+
+        // Verify GpuLodCutParams hysteresis deadband + active-instance TLAS compaction on Detail & Proxy TLASes
+        {
+            GpuTlasUpdatePipeline* detailPipe = renderer->tlasUpdatePipeline();
+            GpuTlasUpdatePipeline* proxyPipe = renderer->proxyTlasUpdatePipeline();
+            check_true(detailPipe != nullptr, "Test 4 Detail TLAS pipeline valid");
+            check_true(proxyPipe != nullptr, "Test 4 Proxy TLAS pipeline valid");
+            const uint32_t detailTotalSlots = detailPipe->getInstanceCount();
+            const uint32_t proxyTotalSlots = proxyPipe->getInstanceCount();
+            check_true(detailTotalSlots > 0u, "Test 4 Detail TLAS has instances");
+            check_true(proxyTotalSlots > 0u, "Test 4 Proxy TLAS has instances");
+
+            auto runCompactedCut = [&](const glm::dvec3& worldPos, const glm::dvec3& targetPos) {
+                const uint64_t f = frameCounter++;
+                const uint64_t completed = (f >= 2u) ? (f - 2u) : 0u;
+                renderer->beginFrame(completed, f + 1u);
+
+                const glm::vec3 camRel = glm::vec3(worldPos - renderer->worldOrigin());
+                const glm::vec3 tgtRel = glm::vec3(targetPos - renderer->worldOrigin());
+                Camera cam(camRel, tgtRel, 60.0f, static_cast<float>(kWidth) / static_cast<float>(kHeight));
+                glm::vec3 fwd = glm::normalize(cam.getFront());
+
+                GpuLodCutParams cut{};
+                cut.enableGpuLodCut = true;
+                cut.errorThresholdPx = 1.0f;
+                cut.cameraPos = cam.getPosition();
+                cut.projScale = (static_cast<float>(kHeight) * 0.5f) / std::tan(glm::radians(60.0f) * 0.5f);
+                cut.cameraForward = fwd;
+                cut.frustumCullCos = std::cos(glm::radians(75.0f));
+                cut.positionDeadbandMeters = 1.5f;
+                cut.rotationDeadbandCos = std::cos(glm::radians(5.0f));
+                cut.compactActiveInstances = true;
+
+                VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkResetCommandBuffer(cmd, 0u);
+                vkBeginCommandBuffer(cmd, &bi);
+                scene.recordTlasUpdate(cmd, static_cast<uint32_t>(f & 1u), f + 1ull, &cut);
+                vkEndCommandBuffer(cmd);
+
+                VkCommandBufferSubmitInfo csi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+                csi.commandBuffer = cmd;
+                VkSubmitInfo2 si{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+                si.commandBufferInfoCount = 1u;
+                si.pCommandBufferInfos = &csi;
+                check_true(vkQueueSubmit2(gfxQueue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS, "Test 4 compacted TLAS submit ok");
+                vkQueueWaitIdle(gfxQueue);
+            };
+
+            const glm::dvec3 basePos = camWorld + glm::dvec3(4.0, 0.0, 4.0);
+            runCompactedCut(basePos, lookTarget);
+            const uint32_t updatesAfterInitial = detailPipe->getGpuUpdateCount();
+            const uint32_t proxyUpdatesAfterInitial = proxyPipe->getGpuUpdateCount();
+            const uint32_t detailActive = detailPipe->getLastActiveInstanceCount();
+            const uint32_t proxyActive = proxyPipe->getLastActiveInstanceCount();
+            std::cout << "  -> Compacted Detail TLAS: active=" << detailActive << " / " << detailTotalSlots << " slots" << std::endl;
+            std::cout << "  -> Compacted Proxy TLAS: active=" << proxyActive << " / " << proxyTotalSlots << " slots" << std::endl;
+            check_true(detailActive > 0u && detailActive < detailTotalSlots,
+                       "Test 4 Compacted Detail TLAS active count strictly smaller than total slots");
+            check_true(proxyActive > 0u && proxyActive <= proxyTotalSlots,
+                       "Test 4 Compacted Proxy TLAS active count within total slots");
+
+            // Small camera move (0.2 m) inside 1.5 m deadband must skip TLAS rebuild on both Detail and Proxy
+            runCompactedCut(basePos + glm::dvec3(0.2, 0.0, 0.0), lookTarget);
+            check_true(detailPipe->getGpuUpdateCount() == updatesAfterInitial,
+                       "Test 4 Small camera move (0.2 m) inside deadband skips Detail TLAS rebuild");
+            check_true(proxyPipe->getGpuUpdateCount() == proxyUpdatesAfterInitial,
+                       "Test 4 Small camera move (0.2 m) inside deadband skips Proxy TLAS rebuild");
+
+            // Pure camera rotation (> 20 deg yaw, 0 m translation) must skip Proxy TLAS rebuild
+            runCompactedCut(basePos, lookTarget + glm::dvec3(150.0, 0.0, -100.0));
+            check_true(proxyPipe->getGpuUpdateCount() == proxyUpdatesAfterInitial,
+                       "Test 4 Pure camera rotation skips Proxy TLAS rebuild (rotation-invariant)");
+
+            // Large camera move + pan outside 1.5 m / 5 deg deadband triggers compacted Detail TLAS update
+            runCompactedCut(basePos + glm::dvec3(30.0, 0.0, 20.0), lookTarget + glm::dvec3(50.0, 0.0, -40.0));
+            check_true(detailPipe->getGpuUpdateCount() > updatesAfterInitial,
+                       "Test 4 Large camera move outside deadband triggers Detail TLAS update");
+        }
 
         streamer.shutdown(frameCounter + 1u);
         for (int d = 0; d < 8; ++d) {

@@ -299,6 +299,44 @@ float sampleTerrainSlope(uint64_t seed, double wx, double wz, double eps) noexce
     return static_cast<float>(std::sqrt(hx * hx + hz * hz));
 }
 
+bool isBuildableStructureSite(uint64_t worldSeed, double wx, double wz, double wy) noexcept {
+    return wy <= 130.0 && sampleTerrainSlope(worldSeed, wx, wz, 10.0) <= 0.34f;
+}
+
+void appendGroundedTaperedTowerHlod(MeshDesc& mesh,
+                                    const glm::vec3& basePos,
+                                    float baseR,
+                                    float topR,
+                                    float height,
+                                    float yawRad = 0.0f)
+{
+    constexpr uint32_t kSides = 6u;
+    const float baseY = basePos.y - 1.5f;
+    const float topY = basePos.y + height;
+    glm::vec3 botPts[kSides];
+    glm::vec3 topPts[kSides];
+    for (uint32_t s = 0u; s < kSides; ++s) {
+        const float ang = yawRad + (static_cast<float>(s) / static_cast<float>(kSides)) * 6.28318530f;
+        const float ca = std::cos(ang);
+        const float sa = std::sin(ang);
+        botPts[s] = glm::vec3(basePos.x + baseR * ca, baseY, basePos.z + baseR * sa);
+        topPts[s] = glm::vec3(basePos.x + topR * ca, topY, basePos.z + topR * sa);
+    }
+    for (uint32_t s = 0u; s < kSides; ++s) {
+        const uint32_t sn = (s + 1u) % kSides;
+        appendQuad(mesh, botPts[sn], botPts[s], topPts[s], topPts[sn]);
+    }
+    const glm::vec3 topCenter(basePos.x, topY, basePos.z);
+    for (uint32_t s = 0u; s < kSides; ++s) {
+        const uint32_t sn = (s + 1u) % kSides;
+        appendTriangle(mesh, topCenter, topPts[s], topPts[sn],
+                       glm::vec3(0.0f, 1.0f, 0.0f),
+                       glm::vec3(0.0f, 1.0f, 0.0f),
+                       glm::vec3(0.0f, 1.0f, 0.0f),
+                       {0.5f, 0.5f}, {0.0f, 1.0f}, {1.0f, 1.0f});
+    }
+}
+
 glm::vec3 sampleBiomeColorWithSlope(uint64_t seed, double wx, double wz, double height, float slope) noexcept {
     const double phaseX = static_cast<double>(seed & 0xFFFFu) * 1e-4;
     const double phaseZ = static_cast<double>((seed >> 16u) & 0xFFFFu) * 1e-4;
@@ -463,26 +501,28 @@ MeshDesc buildSkirtedTerrainMesh(uint64_t worldSeed,
 
     // Perimeter skirts to guarantee zero seams across LOD ring boundaries.
     if (skirtDepth > 0.01f) {
-        auto addSkirtStrip = [&](uint32_t topIdxA, uint32_t topIdxB, const glm::vec3& edgeNormal) {
+        auto addSkirtStrip = [&](uint32_t topIdxA, uint32_t topIdxB) {
             const uint32_t bA = static_cast<uint32_t>(terrainMesh.positions.size());
             const uint32_t bB = bA + 1u;
             const glm::vec3 pA = glm::vec3(terrainMesh.positions[topIdxA]);
             const glm::vec3 pB = glm::vec3(terrainMesh.positions[topIdxB]);
+            const glm::vec3 nA = normals[topIdxA];
+            const glm::vec3 nB = normals[topIdxB];
             terrainMesh.positions.push_back(glm::vec4(pA.x, pA.y - skirtDepth, pA.z, 1.0f));
             terrainMesh.positions.push_back(glm::vec4(pB.x, pB.y - skirtDepth, pB.z, 1.0f));
-            normals.push_back(edgeNormal);
-            normals.push_back(edgeNormal);
+            normals.push_back(nA);
+            normals.push_back(nB);
             pushTerrainTri(topIdxA, topIdxB, bB);
             pushTerrainTri(topIdxA, bB, bA);
         };
         for (uint32_t ix = 0; ix < N; ++ix) {
-            addSkirtStrip(ix, ix + 1u, glm::vec3(0.0f, 0.0f, -1.0f));
+            addSkirtStrip(ix, ix + 1u);
             const uint32_t zMaxRow = N * stride;
-            addSkirtStrip(zMaxRow + ix + 1u, zMaxRow + ix, glm::vec3(0.0f, 0.0f, 1.0f));
+            addSkirtStrip(zMaxRow + ix + 1u, zMaxRow + ix);
         }
         for (uint32_t iz = 0; iz < N; ++iz) {
-            addSkirtStrip((iz + 1u) * stride, iz * stride, glm::vec3(-1.0f, 0.0f, 0.0f));
-            addSkirtStrip(iz * stride + N, (iz + 1u) * stride + N, glm::vec3(1.0f, 0.0f, 0.0f));
+            addSkirtStrip((iz + 1u) * stride, iz * stride);
+            addSkirtStrip(iz * stride + N, (iz + 1u) * stride + N);
         }
     }
 
@@ -896,7 +936,7 @@ void appendGroundedSubcellForestAssets(
 {
     const uint32_t gridN = 3u;
     const uint32_t treesPerSubcluster = (targetLod == 0u) ? 24u : 72u;
-    const float baseExtendDown = (targetLod == 0u) ? 0.8f : 1.0f;
+    const float baseExtendDown = (targetLod == 0u) ? 1.8f : 2.0f;
 
     const double cellSize = tileSize / static_cast<double>(gridN);
     const double halfCell = 0.5 * cellSize;
@@ -913,6 +953,7 @@ void appendGroundedSubcellForestAssets(
         float yaw = 0.0f;
         float hTotal = 12.0f;
         float rBase = 3.2f;
+        float baseExt = 1.8f;
     };
     std::vector<PlacedTree> placedTrees;
     placedTrees.reserve(treesPerSubcluster);
@@ -927,7 +968,7 @@ void appendGroundedSubcellForestAssets(
                 continue;
             }
             const float slope = sampleTerrainSlope(cfg.worldSeed, cxWorld, czWorld, slopeEps);
-            if (slope > 0.88f) {
+            if (slope > 0.58f) {
                 continue;
             }
 
@@ -959,15 +1000,23 @@ void appendGroundedSubcellForestAssets(
                 }
 
                 const double wy = ProceduralWorldGenerator::sampleHeight(cfg.worldSeed, wx, wz);
+                const float tSlope = sampleTerrainSlope(cfg.worldSeed, wx, wz, 3.0);
                 const float scaleH = 0.85f + 0.55f * randFloat01(rng);
                 const float scaleR = 0.85f + 0.45f * randFloat01(rng);
                 const float yaw = randFloat01(rng) * 6.28318530f;
                 const float hTotal = 12.2f * scaleH;
                 const float rBase = 3.2f * scaleR;
+                if (tSlope > 0.58f) {
+                    continue;
+                }
+                if (ProceduralWorldGenerator::sampleForestDensity(cfg.worldSeed, wx, wz, wy) < 0.14f) {
+                    continue;
+                }
+                const float treeBaseExt = std::max(baseExtendDown, 3.2f * tSlope + 0.8f);
 
-                minY = std::min(minY, wy - static_cast<double>(baseExtendDown));
+                minY = std::min(minY, wy - static_cast<double>(treeBaseExt));
                 maxY = std::max(maxY, wy + static_cast<double>(hTotal));
-                placedTrees.push_back(PlacedTree{ wx, wz, wy, scaleR, yaw, hTotal, rBase });
+                placedTrees.push_back(PlacedTree{ wx, wz, wy, scaleR, yaw, hTotal, rBase, treeBaseExt });
             }
 
             if (placedTrees.empty()) {
@@ -995,11 +1044,11 @@ void appendGroundedSubcellForestAssets(
                 const float lz = static_cast<float>(pt.wz - czWorld);
                 if (targetLod == 0u) {
                     const float trunkR = 0.50f * pt.scaleR;
-                    appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal * 0.36f, lz), fy - baseExtendDown, lx, lz, trunkR, 4u, pt.yaw);
-                    appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal * 0.72f, lz), fy + pt.hTotal * 0.15f, lx, lz, pt.rBase, 5u, pt.yaw);
+                    appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal * 0.36f, lz), fy - pt.baseExt, lx, lz, trunkR, 4u, pt.yaw);
+                    appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal * 0.72f, lz), fy - pt.baseExt * 0.25f + pt.hTotal * 0.15f, lx, lz, pt.rBase, 5u, pt.yaw);
                     appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal, lz), fy + pt.hTotal * 0.44f, lx, lz, pt.rBase * 0.72f, 4u, pt.yaw + 0.4f);
                 } else {
-                    appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal * 0.72f, lz), fy - baseExtendDown, lx, lz, pt.rBase, 4u, pt.yaw);
+                    appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal * 0.72f, lz), fy - pt.baseExt, lx, lz, pt.rBase, 4u, pt.yaw);
                     appendPyramidSidesToMesh(cellAsset.mesh, glm::vec3(lx, fy + pt.hTotal, lz), fy + pt.hTotal * 0.44f, lx, lz, pt.rBase * 0.72f, 4u, pt.yaw + 0.7854f);
                 }
 
@@ -1018,7 +1067,7 @@ void appendGroundedSubcellForestAssets(
             ClusterLodCutMetadata cellCull{};
             cellCull.enabled = 2u;
             cellCull.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
-            cellCull.selfError = 180.0f;
+            cellCull.selfError = 320.0f;
 
             const uint32_t mIdx = static_cast<uint32_t>(outPayload.meshes.size());
             outPayload.meshes.push_back(std::move(cellAsset));
@@ -1037,6 +1086,140 @@ void appendGroundedSubcellForestAssets(
             });
         }
     }
+}
+
+void appendBakedLod1ForestHlodForChildSector(
+    const ProceduralWorldConfig& cfg,
+    SectorCoord sc,
+    uint32_t foliageMatIdx,
+    BvhDomain detailDomain,
+    SectorPayload& outPayload)
+{
+    const double S = cfg.sectorSizeMeters;
+    const double childOriginX = static_cast<double>(sc.x) * S;
+    const double childOriginZ = static_cast<double>(sc.z) * S;
+    constexpr uint32_t gridN = 3u;
+    constexpr uint32_t treesPerSubcluster = 24u;
+    constexpr float baseExtendDown = 1.8f;
+
+    const double cellSize = S / static_cast<double>(gridN);
+    const double halfCell = 0.5 * cellSize;
+    const double slopeEps = std::max(3.5, halfCell * 0.35);
+    const uint32_t sideCount = 5u;
+    const double subStep = cellSize / static_cast<double>(sideCount);
+
+    struct KeptTree {
+        double wx = 0.0;
+        double wz = 0.0;
+        double wy = 0.0;
+        float yaw = 0.0f;
+        float hTotal = 12.0f;
+        float rBase = 3.2f;
+        float baseExt = 1.8f;
+    };
+    std::vector<KeptTree> keptTrees;
+    keptTrees.reserve(108u);
+    double minY = 1e9;
+    double maxY = -1e9;
+    uint32_t validIdx = 0u;
+
+    for (uint32_t gz = 0u; gz < gridN; ++gz) {
+        for (uint32_t gx = 0u; gx < gridN; ++gx) {
+            const double cxWorld = childOriginX + (static_cast<double>(gx) + 0.5) * cellSize;
+            const double czWorld = childOriginZ + (static_cast<double>(gz) + 0.5) * cellSize;
+            const double hC = ProceduralWorldGenerator::sampleHeight(cfg.worldSeed, cxWorld, czWorld);
+            const float density = ProceduralWorldGenerator::sampleForestDensity(cfg.worldSeed, cxWorld, czWorld, hC);
+            if (density < 0.16f) {
+                continue;
+            }
+            const float slope = sampleTerrainSlope(cfg.worldSeed, cxWorld, czWorld, slopeEps);
+            if (slope > 0.58f) {
+                continue;
+            }
+
+            const uint32_t actualCount = std::max(4u, static_cast<uint32_t>(std::round(static_cast<double>(treesPerSubcluster) * std::clamp(density * 1.15f, 0.35f, 1.0f))));
+            uint64_t rng = cfg.worldSeed ^ (static_cast<uint64_t>(std::llround(cxWorld * 0.25)) * 0x9e3779b97f4a7c15ull)
+                                           ^ (static_cast<uint64_t>(std::llround(czWorld * 0.25)) * 0xc2b2ae3d27d4eb4full)
+                                           ^ (uint64_t(1u) * 0x517cc1b727220a95ull);
+            (void)splitmix64(rng);
+
+            const uint32_t cellTotal = sideCount * sideCount;
+            for (uint32_t t = 0u; t < actualCount; ++t) {
+                const uint32_t slot = static_cast<uint32_t>((uint64_t(t) * 2654435761ull + splitmix64(rng)) % cellTotal);
+                const uint32_t sxIdx = slot % sideCount;
+                const uint32_t szIdx = slot / sideCount;
+                const double wx = (childOriginX + static_cast<double>(gx) * cellSize) + (static_cast<double>(sxIdx) + 0.16 + 0.68 * randFloat01(rng)) * subStep;
+                const double wz = (childOriginZ + static_cast<double>(gz) * cellSize) + (static_cast<double>(szIdx) + 0.16 + 0.68 * randFloat01(rng)) * subStep;
+
+                const double slx = wx - std::floor(wx / S) * S;
+                const double slz = wz - std::floor(wz / S) * S;
+                const double dMonSq = (slx - 0.5 * S) * (slx - 0.5 * S) + (slz - 0.5 * S) * (slz - 0.5 * S);
+                if (dMonSq < 34.0 * 34.0) {
+                    continue;
+                }
+
+                const double wy = ProceduralWorldGenerator::sampleHeight(cfg.worldSeed, wx, wz);
+                const float tSlope = sampleTerrainSlope(cfg.worldSeed, wx, wz, 3.0);
+                const float scaleH = 0.85f + 0.55f * randFloat01(rng);
+                const float scaleR = 0.85f + 0.45f * randFloat01(rng);
+                const float yaw = randFloat01(rng) * 6.28318530f;
+                const float hTotal = 12.2f * scaleH;
+                const float rBase = 3.2f * scaleR;
+                if (tSlope > 0.58f) {
+                    continue;
+                }
+                if (ProceduralWorldGenerator::sampleForestDensity(cfg.worldSeed, wx, wz, wy) < 0.14f) {
+                    continue;
+                }
+                const float treeBaseExt = std::max(baseExtendDown, 3.2f * tSlope + 0.8f);
+                if ((validIdx++ & 1u) != 0u) {
+                    continue;
+                }
+                minY = std::min(minY, wy - static_cast<double>(treeBaseExt));
+                maxY = std::max(maxY, wy + static_cast<double>(hTotal));
+                keptTrees.push_back(KeptTree{ wx, wz, wy, yaw, hTotal, rBase * 1.12f, treeBaseExt });
+            }
+        }
+    }
+
+    if (keptTrees.empty()) {
+        return;
+    }
+
+    const double sectorCenterX = childOriginX + 0.5 * S;
+    const double sectorCenterZ = childOriginZ + 0.5 * S;
+    const double midY = 0.5 * (minY + maxY);
+    const double halfY = std::max(8.0, 0.5 * (maxY - minY));
+    const float boundsR = static_cast<float>(std::sqrt(0.5 * S * S + halfY * halfY));
+
+    SectorMeshAsset hlodAsset{};
+    hlodAsset.lodLevel = 1u;
+    hlodAsset.mesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
+    hlodAsset.mesh.isOpaque = true;
+
+    for (const KeptTree& kt : keptTrees) {
+        const float lx = static_cast<float>(kt.wx - sectorCenterX);
+        const float fy = static_cast<float>(kt.wy - midY);
+        const float lz = static_cast<float>(kt.wz - sectorCenterZ);
+        appendPyramidSidesToMesh(hlodAsset.mesh, glm::vec3(lx, fy + kt.hTotal, lz), fy - kt.baseExt, lx, lz, kt.rBase, 3u, kt.yaw);
+    }
+
+    glm::dmat4 sectorXf(1.0);
+    sectorXf[3] = glm::dvec4(sectorCenterX, midY, sectorCenterZ, 1.0);
+    const uint32_t cellFlags = (2u << 8u) | (static_cast<uint32_t>((sc.x * 31 + sc.z) & 0xFF) << 16u);
+    ClusterLodCutMetadata cellCull{};
+    cellCull.enabled = 2u;
+    cellCull.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
+    cellCull.selfError = 380.0f;
+
+    const uint32_t mIdx = static_cast<uint32_t>(outPayload.meshes.size());
+    outPayload.meshes.push_back(std::move(hlodAsset));
+    outPayload.instances.push_back({ mIdx, foliageMatIdx, sectorXf, 0xFFu, cellFlags, detailDomain, cellCull });
+    outPayload.mergedTreeClusters.push_back(MergedTreeSubclusterBounds{
+        .worldCenter = glm::dvec3(sectorCenterX, midY, sectorCenterZ),
+        .boundsRadius = boundsR,
+        .treeCount = static_cast<uint32_t>(keptTrees.size())
+    });
 }
 
 void appendForestGrovesForTile(
@@ -1090,11 +1273,11 @@ void appendForestGrovesForTile(
 
             const double hC = ProceduralWorldGenerator::sampleHeight(cfg.worldSeed, wx, wz);
             const float density = ProceduralWorldGenerator::sampleForestDensity(cfg.worldSeed, wx, wz, hC);
-            if (density < 0.18f) {
+            if (density < 0.16f) {
                 continue;
             }
             const float slope = sampleTerrainSlope(cfg.worldSeed, wx, wz, slopeEps);
-            const float maxSlope = (targetLod >= 6u) ? 0.62f : 0.85f;
+            const float maxSlope = 0.60f;
             if (slope > maxSlope) {
                 continue;
             }
@@ -1187,6 +1370,88 @@ ProceduralWorldGenerator::ProceduralWorldGenerator(const ProceduralWorldConfig& 
             }
         }
     }
+
+    if (m_config.dynamicSwarmPerSector > 0u) {
+        // 100u: Cohesive swept-wing pure-geometry aerial glider (local pivot transforms, zero detached winglets)
+        {
+            MeshDesc m{};
+            m.blasPolicy = BLASBuildPolicy::StaticCompacted;
+            m.isOpaque = true;
+            appendBox(m, glm::vec3(-0.28f, -0.20f, -1.55f), glm::vec3(0.28f, 0.20f, 1.40f));
+            const glm::mat4 noseXf = glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 1.35f)),
+                                                 1.5707963f, glm::vec3(1.0f, 0.0f, 0.0f));
+            appendOctahedron(m, glm::vec3(0.0f), 0.26f, 0.75f, &noseXf);
+            const glm::mat4 lWing = glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(-0.22f, 0.0f, 0.25f)),
+                                                -0.28f, glm::vec3(0.0f, 1.0f, 0.0f));
+            const glm::mat4 rWing = glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(0.22f, 0.0f, 0.25f)),
+                                                0.28f, glm::vec3(0.0f, 1.0f, 0.0f));
+            appendBox(m, glm::vec3(-2.10f, -0.05f, -0.35f), glm::vec3(0.05f, 0.05f, 0.35f), &lWing);
+            appendBox(m, glm::vec3(-0.05f, -0.05f, -0.35f), glm::vec3(2.10f, 0.05f, 0.35f), &rWing);
+            const glm::mat4 lFin = glm::rotate(glm::translate(lWing, glm::vec3(-2.02f, 0.0f, 0.0f)),
+                                               0.25f, glm::vec3(0.0f, 0.0f, 1.0f));
+            const glm::mat4 rFin = glm::rotate(glm::translate(rWing, glm::vec3(2.02f, 0.0f, 0.0f)),
+                                               -0.25f, glm::vec3(0.0f, 0.0f, 1.0f));
+            appendBox(m, glm::vec3(-0.05f, -0.02f, -0.32f), glm::vec3(0.05f, 0.58f, 0.28f), &lFin);
+            appendBox(m, glm::vec3(-0.05f, -0.02f, -0.32f), glm::vec3(0.05f, 0.58f, 0.28f), &rFin);
+            appendBox(m, glm::vec3(-0.05f, 0.14f, -1.50f), glm::vec3(0.05f, 0.85f, -0.85f));
+            appendBox(m, glm::vec3(-0.85f, 0.08f, -1.45f), glm::vec3(0.85f, 0.16f, -0.95f));
+            m_sharedMeshes.push_back(SharedMeshPrototype{
+                .prototypeId = 100u,
+                .lodTier = 0u,
+                .treeCount = 0u,
+                .footprintRadius = 2.8f,
+                .mesh = std::move(m)
+            });
+        }
+        // 101u: Deeply rooted layered alpine boulder / rock outcrop
+        {
+            MeshDesc m{};
+            m.blasPolicy = BLASBuildPolicy::StaticCompacted;
+            m.isOpaque = true;
+            appendBox(m, glm::vec3(-1.35f, -1.80f, -1.35f), glm::vec3(1.35f, 0.55f, 1.35f));
+            appendOctahedron(m, glm::vec3(0.0f, 0.35f, 0.0f), 1.65f, 1.25f);
+            const glm::mat4 s1 = glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(0.55f, 0.20f, -0.35f)),
+                                             0.45f, glm::vec3(0.3f, 0.9f, 0.2f));
+            const glm::mat4 s2 = glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(-0.60f, 0.15f, 0.40f)),
+                                             -0.52f, glm::vec3(0.5f, 0.7f, -0.3f));
+            appendOctahedron(m, glm::vec3(0.0f), 1.15f, 0.95f, &s1);
+            appendOctahedron(m, glm::vec3(0.0f), 1.10f, 0.85f, &s2);
+            const glm::mat4 capXf = glm::rotate(glm::mat4(1.0f), 0.38f, glm::vec3(0.0f, 1.0f, 0.0f));
+            appendBox(m, glm::vec3(-0.75f, 0.25f, -0.65f), glm::vec3(0.65f, 1.35f, 0.65f), &capXf);
+            m_sharedMeshes.push_back(SharedMeshPrototype{
+                .prototypeId = 101u,
+                .lodTier = 0u,
+                .treeCount = 0u,
+                .footprintRadius = 2.2f,
+                .mesh = std::move(m)
+            });
+        }
+        // 102u: Grounded articulated outpost relay / wind-spire structure
+        {
+            MeshDesc m{};
+            m.blasPolicy = BLASBuildPolicy::StaticCompacted;
+            m.isOpaque = true;
+            appendBox(m, glm::vec3(-1.25f, -2.00f, -1.25f), glm::vec3(1.25f, 0.70f, 1.25f));
+            appendBox(m, glm::vec3(-0.85f, 0.65f, -0.85f), glm::vec3(0.85f, 1.15f, 0.85f));
+            appendBox(m, glm::vec3(-0.28f, 0.60f, -0.28f), glm::vec3(0.28f, 5.40f, 0.28f));
+            for (int d = 0; d < 4; ++d) {
+                const float yaw = 1.5707963f * float(d) + 0.7853981f;
+                glm::mat4 xf = glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+                xf = glm::translate(xf, glm::vec3(0.0f, 1.75f, 0.55f));
+                xf = glm::rotate(xf, -0.36f, glm::vec3(1.0f, 0.0f, 0.0f));
+                appendBox(m, glm::vec3(-0.12f, -1.25f, -0.12f), glm::vec3(0.12f, 1.25f, 0.12f), &xf);
+            }
+            appendBox(m, glm::vec3(-0.55f, 5.10f, -0.22f), glm::vec3(0.55f, 5.65f, 0.22f));
+            appendBox(m, glm::vec3(-0.18f, 5.30f, -0.18f), glm::vec3(1.15f, 5.85f, 0.18f));
+            m_sharedMeshes.push_back(SharedMeshPrototype{
+                .prototypeId = 102u,
+                .lodTier = 0u,
+                .treeCount = 0u,
+                .footprintRadius = 2.5f,
+                .mesh = std::move(m)
+            });
+        }
+    }
 }
 
 double ProceduralWorldGenerator::sampleHeight(uint64_t seed, double wx, double wz) noexcept {
@@ -1240,9 +1505,9 @@ float ProceduralWorldGenerator::sampleForestDensity(uint64_t seed, double wx, do
     const double n0 = valueNoise2D(seed ^ 0x7a12f5ull, wx * 0.0014, wz * 0.0014);
     const double n1 = valueNoise2D(seed ^ 0xc91e83ull, wx * 0.0038, wz * 0.0038);
     const double patch = 0.58 * n0 + 0.42 * n1;
-    // Dense conifer cover carpeting valleys & mountain flanks up to ~680-860 m treeline
-    const double treelineOffset = (n0 - 0.5) * 90.0;
-    const double elevFade = 1.0 - smoothstepD(680.0 + treelineOffset, 860.0 + treelineOffset, height);
+    // Dense conifer cover carpeting valleys & mountain flanks up to ~520-660 m timberline
+    const double treelineOffset = (n0 - 0.5) * 60.0;
+    const double elevFade = 1.0 - smoothstepD(520.0 + treelineOffset, 660.0 + treelineOffset, height);
     return static_cast<float>(std::clamp((0.40 + 0.60 * patch) * elevFade, 0.0, 1.0));
 }
 
@@ -1314,11 +1579,61 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
         out.materials.push_back(buildingMat);
 
         SectorMaterialAsset foliageMat{};
-        foliageMat.material.albedo = glm::vec4(0.16f + 0.08f * randFloat01(rng), 0.42f + 0.14f * randFloat01(rng), 0.14f, 1.0f);
-        foliageMat.material.roughness = 0.72f;
+        const float fTint = randFloat01(rng);
+        foliageMat.material.albedo = m_config.enableVirtualizedClusterDags
+            ? glm::vec4(0.115f + 0.02f * fTint, 0.275f + 0.03f * fTint, 0.105f, 1.0f)
+            : glm::vec4(0.10f + 0.05f * fTint, 0.25f + 0.08f * fTint, 0.11f, 1.0f);
+        foliageMat.material.roughness = m_config.enableVirtualizedClusterDags ? 0.73f : 0.72f;
         foliageMat.material.metallic = 0.0f;
         foliageMat.albedoTextureIndex = -1;
         out.materials.push_back(foliageMat);
+
+        if (m_config.dynamicSwarmPerSector > 0u) {
+            SectorMaterialAsset gliderMat{};
+            gliderMat.material.albedo = glm::vec4(0.28f, 0.32f, 0.38f, 1.0f);
+            gliderMat.material.roughness = 0.30f;
+            gliderMat.material.metallic = 0.70f;
+            gliderMat.albedoTextureIndex = -1;
+            out.materials.push_back(gliderMat); // material 3: aerial glider titanium
+
+            SectorMaterialAsset rockMat{};
+            rockMat.material.albedo = glm::vec4(0.34f, 0.33f, 0.31f, 1.0f);
+            rockMat.material.roughness = 0.88f;
+            rockMat.material.metallic = 0.0f;
+            rockMat.albedoTextureIndex = -1;
+            out.materials.push_back(rockMat); // material 4: alpine granite/slate outcrop
+
+            SectorMaterialAsset outpostMat{};
+            outpostMat.material.albedo = glm::vec4(0.42f, 0.39f, 0.34f, 1.0f);
+            outpostMat.material.roughness = 0.45f;
+            outpostMat.material.metallic = 0.45f;
+            outpostMat.albedoTextureIndex = -1;
+            out.materials.push_back(outpostMat); // material 5: weathered relay structure
+        }
+    }
+
+    uint32_t lanternEmissiveMatIdx = 1u;
+    uint32_t lanternCoolEmissiveMatIdx = 1u;
+    if (m_config.localLightsPerSector > 0u && m_config.useFiniteRadiusLights) {
+        SectorMaterialAsset warmLanternMat{};
+        warmLanternMat.material.albedo = glm::vec4(0.18f, 0.12f, 0.06f, 1.0f);
+        warmLanternMat.material.emissive = glm::vec4(7.5f, 4.2f, 1.5f, 1.0f);
+        warmLanternMat.material.roughness = 0.45f;
+        warmLanternMat.material.metallic = 0.0f;
+        warmLanternMat.material.type = 3u; // MATERIAL_EMISSIVE
+        warmLanternMat.albedoTextureIndex = -1;
+        lanternEmissiveMatIdx = static_cast<uint32_t>(out.materials.size());
+        out.materials.push_back(warmLanternMat);
+
+        SectorMaterialAsset coolLanternMat{};
+        coolLanternMat.material.albedo = glm::vec4(0.08f, 0.14f, 0.20f, 1.0f);
+        coolLanternMat.material.emissive = glm::vec4(2.4f, 4.8f, 7.8f, 1.0f);
+        coolLanternMat.material.roughness = 0.45f;
+        coolLanternMat.material.metallic = 0.0f;
+        coolLanternMat.material.type = 3u; // MATERIAL_EMISSIVE
+        coolLanternMat.albedoTextureIndex = -1;
+        lanternCoolEmissiveMatIdx = static_cast<uint32_t>(out.materials.size());
+        out.materials.push_back(coolLanternMat);
     }
 
     const bool useCellBvh = m_config.enableVirtualizedClusterDags && m_config.enablePartitionedCellBvh;
@@ -1363,6 +1678,9 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
     forEachSectorPlacement(
         m_config, coord, true,
         [&](double wx, double wz, double wy, double scaleXZ, double scaleY, double yaw) {
+            if (m_config.enableVirtualizedClusterDags && !isBuildableStructureSite(m_config.worldSeed, wx, wz, wy)) {
+                return;
+            }
             glm::dmat4 xf(1.0);
             xf = glm::translate(xf, glm::dvec3(wx, wy, wz));
             xf = glm::rotate(xf, yaw, glm::dvec3(0.0, 1.0, 0.0));
@@ -1430,31 +1748,143 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
     for (uint32_t b = 0; b < m_config.buildingsPerSector * 5u; ++b) (void)randFloat01(rng);
     for (uint32_t f = 0; f < m_config.foliageClustersPerSector * 3u; ++f) (void)randFloat01(rng);
 
-    // 6. Local sector area beacon lights positioned in world coordinates
-    for (uint32_t l = 0; l < m_config.localLightsPerSector; ++l) {
-        const double lx = (0.20 + 0.60 * randFloat01(rng)) * S;
-        const double lz = (0.20 + 0.60 * randFloat01(rng)) * S;
-        const double wx = originX + lx;
-        const double wz = originZ + lz;
-        const double wy = sampleHeight(m_config.worldSeed, wx, wz) + 22.0;
+    const double monWx = originX + 0.5 * S;
+    const double monWz = originZ + 0.5 * S;
+    const double monWyGround = sampleHeight(m_config.worldSeed, monWx, monWz);
+    const bool monumentPlaced = !m_config.enableVirtualizedClusterDags ||
+                                isBuildableStructureSite(m_config.worldSeed, monWx, monWz, monWyGround);
 
-        LightGPU lg{};
-        lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_AREA_QUAD));
-        lg.emission = glm::vec4(12.0f + 8.0f * randFloat01(rng), 11.0f, 9.5f, 16.0f);
-        lg.u = glm::vec4(4.0f, 0.0f, 0.0f, 0.0f);
-        lg.v = glm::vec4(0.0f, 0.0f, 4.0f, 0.0f);
-        lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+    // 6. Local sector lights positioned in world coordinates
+    if (m_config.localLightsPerSector > 0u && m_config.useFiniteRadiusLights) {
+        SectorMeshAsset lanternPostMesh{};
+        appendBox(lanternPostMesh.mesh, glm::vec3(-0.28f, -0.4f, -0.28f), glm::vec3(0.28f, 0.25f, 0.28f));
+        appendBox(lanternPostMesh.mesh, glm::vec3(-0.14f, 0.25f, -0.14f), glm::vec3(0.14f, 3.05f, 0.14f));
+        appendBox(lanternPostMesh.mesh, glm::vec3(-0.34f, 3.05f, -0.34f), glm::vec3(0.34f, 3.22f, 0.34f));
+        lanternPostMesh.mesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
+        lanternPostMesh.mesh.isOpaque = true;
+        const uint32_t postMeshIdx = static_cast<uint32_t>(out.meshes.size());
+        out.meshes.push_back(std::move(lanternPostMesh));
 
-        out.lights.push_back({ lg, glm::dvec3(wx, wy, wz) });
+        SectorMeshAsset lanternOrbMesh{};
+        appendOctahedron(lanternOrbMesh.mesh, glm::vec3(0.0f, 0.0f, 0.0f), 0.42f, 0.42f);
+        lanternOrbMesh.mesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
+        lanternOrbMesh.mesh.isOpaque = true;
+        const uint32_t orbMeshIdx = static_cast<uint32_t>(out.meshes.size());
+        out.meshes.push_back(std::move(lanternOrbMesh));
+
+        out.lights.reserve(out.lights.size() + m_config.localLightsPerSector);
+        uint32_t placed = 0u;
+
+        // 6a. Tower crown beacons (warm amber-gold uplights above each architectural tower)
+        for (size_t ti = 0; ti < towerTransforms.size() && placed < m_config.localLightsPerSector; ++ti, ++placed) {
+            const glm::dmat4& txf = towerTransforms[ti];
+            const double tx = txf[3].x;
+            const double tz = txf[3].z;
+            const double scaleY = std::max(0.5, static_cast<double>(glm::length(glm::dvec3(txf[1]))));
+            const double crownY = txf[3].y + 18.2 * scaleY;
+
+            out.instances.push_back({
+                orbMeshIdx,
+                lanternEmissiveMatIdx,
+                glm::translate(glm::dmat4(1.0), glm::dvec3(tx, crownY, tz)),
+                0xFFu
+            });
+
+            LightGPU lg{};
+            lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_SPOT));
+            lg.emission = glm::vec4(340.0f, 195.0f, 78.0f, 0.0f);
+            lg.u = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
+            lg.v = glm::vec4(0.0f, 0.0f, 1.0f, -1.0f); // Omnidirectional point light
+            lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+            lg.pad1 = glm::vec4(72.0f, 0.85f, 0.0f, 0.0f); // x = effectiveRadius, y = minSoftRadius
+            out.lights.push_back({ lg, glm::dvec3(tx, crownY + 0.65, tz) });
+        }
+
+        // 6b. Central hero monument alpine beacon (cool cyan-white accent light)
+        if (monumentPlaced && placed < m_config.localLightsPerSector) {
+            const double wy = monWyGround + 9.2;
+
+            out.instances.push_back({
+                orbMeshIdx,
+                lanternCoolEmissiveMatIdx,
+                glm::translate(glm::dmat4(1.0), glm::dvec3(monWx, wy, monWz)),
+                0xFFu
+            });
+
+            LightGPU lg{};
+            lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_SPOT));
+            lg.emission = glm::vec4(185.0f, 270.0f, 390.0f, 0.0f);
+            lg.u = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
+            lg.v = glm::vec4(0.0f, 0.0f, 1.0f, -1.0f);
+            lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+            lg.pad1 = glm::vec4(68.0f, 0.85f, 0.0f, 0.0f);
+            out.lights.push_back({ lg, glm::dvec3(monWx, wy + 0.65, monWz) });
+            placed++;
+        }
+
+        // 6c. Grounded trail / village lanterns placed on flat-to-moderate terrain slopes
+        while (placed < m_config.localLightsPerSector) {
+            double wx = originX + (0.08 + 0.84 * randFloat01(rng)) * S;
+            double wz = originZ + (0.08 + 0.84 * randFloat01(rng)) * S;
+            float slope = sampleTerrainSlope(m_config.worldSeed, wx, wz, 3.0);
+            for (int attempt = 0; attempt < 4 && slope > 0.45f; ++attempt) {
+                wx = originX + (0.08 + 0.84 * randFloat01(rng)) * S;
+                wz = originZ + (0.08 + 0.84 * randFloat01(rng)) * S;
+                slope = sampleTerrainSlope(m_config.worldSeed, wx, wz, 3.0);
+            }
+            const double groundY = sampleHeight(m_config.worldSeed, wx, wz);
+            const glm::dmat4 postXf = glm::translate(glm::dmat4(1.0), glm::dvec3(wx, groundY, wz));
+            const bool coolAccent = (randFloat01(rng) < 0.14f);
+
+            out.instances.push_back({ postMeshIdx, 1u, postXf, 0xFFu });
+            out.instances.push_back({
+                orbMeshIdx,
+                coolAccent ? lanternCoolEmissiveMatIdx : lanternEmissiveMatIdx,
+                glm::translate(glm::dmat4(1.0), glm::dvec3(wx, groundY + 3.55, wz)),
+                0xFFu
+            });
+
+            const float tint = randFloat01(rng);
+            LightGPU lg{};
+            lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_SPOT));
+            if (coolAccent) {
+                lg.emission = glm::vec4(95.0f, 195.0f, 285.0f, 0.0f);
+            } else {
+                lg.emission = glm::vec4(220.0f + 85.0f * tint, 118.0f + 62.0f * tint, 42.0f + 38.0f * tint, 0.0f);
+            }
+            lg.u = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
+            lg.v = glm::vec4(0.0f, 0.0f, 1.0f, -1.0f);
+            lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+            lg.pad1 = glm::vec4(52.0f, 0.55f, 0.0f, 0.0f);
+            out.lights.push_back({ lg, glm::dvec3(wx, groundY + 4.18, wz) });
+            placed++;
+        }
+    } else {
+        for (uint32_t l = 0; l < m_config.localLightsPerSector; ++l) {
+            const double lx = (0.20 + 0.60 * randFloat01(rng)) * S;
+            const double lz = (0.20 + 0.60 * randFloat01(rng)) * S;
+            const double wx = originX + lx;
+            const double wz = originZ + lz;
+            const double wy = sampleHeight(m_config.worldSeed, wx, wz) + 22.0;
+
+            LightGPU lg{};
+            lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_AREA_QUAD));
+            lg.emission = glm::vec4(12.0f + 8.0f * randFloat01(rng), 11.0f, 9.5f, 16.0f);
+            lg.u = glm::vec4(4.0f, 0.0f, 0.0f, 0.0f);
+            lg.v = glm::vec4(0.0f, 0.0f, 4.0f, 0.0f);
+            lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+
+            out.lights.push_back({ lg, glm::dvec3(wx, wy, wz) });
+        }
     }
 
     // 7. Virtualized Hero Monuments (Cluster-DAG when enabled, else legacy MeshletClusterBuilder)
     if (m_config.enableVirtualizedClusterDags) {
-        const double wx = originX + 0.5 * S;
-        const double wz = originZ + 0.5 * S;
-        const double wy = sampleHeight(m_config.worldSeed, wx, wz) + 6.0;
-        const glm::dmat4 monXf = glm::translate(glm::dmat4(1.0), glm::dvec3(wx, wy, wz));
-        out.dagInstances.push_back({ 2u, 1u, monXf, 0xFFu, detailDomain });
+        if (monumentPlaced) {
+            const double wy = monWyGround + 6.0;
+            const glm::dmat4 monXf = glm::translate(glm::dmat4(1.0), glm::dvec3(monWx, wy, monWz));
+            out.dagInstances.push_back({ 2u, 1u, monXf, 0xFFu, detailDomain });
+        }
 
         if (useProxyBvh) {
             // Exact terrainDag is shared across Both TLASes (0 extra BLAS, 0 valley chord error).
@@ -1473,8 +1903,10 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
                 const glm::mat4 m(localXf);
                 appendBox(proxyStruct.mesh, glm::vec3(-1.55f, 0.0f, -1.55f), glm::vec3(1.55f, 14.5f, 1.55f), &m);
             }
-            const glm::vec3 monRel(static_cast<float>(wx - originX), static_cast<float>(wy), static_cast<float>(wz - originZ));
-            appendBox(proxyStruct.mesh, monRel + glm::vec3(-2.0f), monRel + glm::vec3(2.0f));
+            if (monumentPlaced) {
+                const glm::vec3 monRel(static_cast<float>(monWx - originX), static_cast<float>(monWyGround + 6.0), static_cast<float>(monWz - originZ));
+                appendBox(proxyStruct.mesh, monRel + glm::vec3(-2.0f), monRel + glm::vec3(2.0f));
+            }
             if (!proxyStruct.mesh.triangles.empty()) {
                 const uint32_t psIdx = static_cast<uint32_t>(out.meshes.size());
                 out.meshes.push_back(std::move(proxyStruct));
@@ -1506,6 +1938,91 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
             grp.worldTransform = glm::translate(glm::dmat4(1.0), glm::dvec3(wx, wy, wz));
             grp.visibilityMask = 0xFFu;
             out.clusterLodGroups.push_back(std::move(grp));
+        }
+    }
+
+    if (m_config.dynamicSwarmPerSector > 0u) {
+        uint64_t swarmRng = out.seed ^ 0xd1b54a32d192ed03ull;
+        (void)splitmix64(swarmRng);
+        out.sharedMeshInstances.reserve(out.sharedMeshInstances.size() + m_config.dynamicSwarmPerSector);
+        for (uint32_t i = 0u; i < m_config.dynamicSwarmPerSector; ++i) {
+            const uint32_t roleBucket = i % 20u;
+            const bool isGlider = (roleBucket < 3u);     // 15% high-altitude aerial gliders
+            const bool isOutpost = (roleBucket >= 16u);  // 20% grounded outpost spires (65% boulders)
+
+            double wx = originX + (0.04 + 0.92 * randFloat01(swarmRng)) * S;
+            double wz = originZ + (0.04 + 0.92 * randFloat01(swarmRng)) * S;
+            const double uScale = randFloat01(swarmRng);
+            const double uYaw = randFloat01(swarmRng);
+            const double uAlt = randFloat01(swarmRng);
+            const float uOrbit = randFloat01(swarmRng);
+            const float uBob = randFloat01(swarmRng);
+            const float uSpeed = randFloat01(swarmRng);
+            const uint32_t seedHash = static_cast<uint32_t>(splitmix64(swarmRng) & 0xFFFFu);
+
+            uint32_t protoId = 101u;
+            uint32_t matIdx = 4u;
+            double wy = 0.0;
+            double scale = 1.0;
+            bool gpuAnim = false;
+            glm::vec3 animParams(0.0f);
+
+            if (isGlider) {
+                protoId = 100u;
+                matIdx = 3u;
+                double maxLocalH = sampleHeight(m_config.worldSeed, wx, wz);
+                for (double dx : { -24.0, 0.0, 24.0 }) {
+                    for (double dz : { -24.0, 0.0, 24.0 }) {
+                        maxLocalH = std::max(maxLocalH, sampleHeight(m_config.worldSeed, wx + dx, wz + dz));
+                    }
+                }
+                wy = maxLocalH + 55.0 + 95.0 * uAlt;
+                scale = 0.90 + 0.70 * uScale;
+                gpuAnim = true;
+                animParams = glm::vec3(8.0f + 10.0f * uOrbit, 2.0f + 3.0f * uBob, 0.45f + 0.70f * uSpeed);
+            } else {
+                float slope = sampleTerrainSlope(m_config.worldSeed, wx, wz, 4.0);
+                for (int attempt = 0; attempt < 3 && slope > 0.52f; ++attempt) {
+                    wx = originX + (0.04 + 0.92 * randFloat01(swarmRng)) * S;
+                    wz = originZ + (0.04 + 0.92 * randFloat01(swarmRng)) * S;
+                    slope = sampleTerrainSlope(m_config.worldSeed, wx, wz, 4.0);
+                }
+                if (slope > 0.60f) {
+                    continue;
+                }
+                const double groundH = sampleHeight(m_config.worldSeed, wx, wz);
+                if (isOutpost && slope <= 0.35f) {
+                    protoId = 102u;
+                    matIdx = 5u;
+                    scale = 0.75 + 0.55 * uScale;
+                    wy = groundH - 0.35 - static_cast<double>(slope) * scale * 1.4;
+                    gpuAnim = true;
+                    animParams = glm::vec3(0.0f, 0.0f, 0.35f + 0.55f * uSpeed);
+                } else {
+                    protoId = 101u;
+                    matIdx = 4u;
+                    scale = 0.65 + 1.05 * uScale;
+                    wy = groundH - 0.35 - static_cast<double>(slope) * scale * 1.4;
+                    gpuAnim = false;
+                }
+            }
+
+            const double yaw = 6.28318530718 * uYaw;
+            glm::dmat4 xf(1.0);
+            xf = glm::translate(xf, glm::dvec3(wx, wy, wz));
+            xf = glm::rotate(xf, yaw, glm::dvec3(0.0, 1.0, 0.0));
+            xf = glm::scale(xf, glm::dvec3(scale));
+
+            out.sharedMeshInstances.push_back(SectorSharedMeshInstance{
+                .prototypeId = protoId,
+                .materialIndex = matIdx,
+                .worldTransform = xf,
+                .visibilityMask = 0xFFu,
+                .instanceSeed = seedHash,
+                .gpuAnimated = gpuAnim,
+                .animParams = animParams,
+                .cullProtectDist = 420.0f
+            });
         }
     }
 
@@ -1563,29 +2080,66 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
         out.materials.push_back(terrainMat);
 
         SectorMaterialAsset structureHlodMat{};
-        structureHlodMat.material.albedo = texturedHlodStructures ? glm::vec4(1.0f) : glm::vec4(0.56f, 0.58f, 0.62f, 1.0f);
-        structureHlodMat.material.roughness = texturedHlodStructures ? 0.35f : 0.48f;
-        structureHlodMat.material.metallic = texturedHlodStructures ? 0.25f : 0.15f;
-        structureHlodMat.albedoTextureIndex = texturedHlodStructures ? 1 : -1;
+        if (texturedHlodStructures) {
+            structureHlodMat.material.albedo = glm::vec4(1.0f);
+            structureHlodMat.material.roughness = 0.35f;
+            structureHlodMat.material.metallic = 0.25f;
+            structureHlodMat.albedoTextureIndex = 1;
+        } else if (m_config.enableVirtualizedClusterDags) {
+            structureHlodMat.material.albedo = glm::vec4(0.46f, 0.49f, 0.56f, 1.0f);
+            structureHlodMat.material.roughness = 0.38f;
+            structureHlodMat.material.metallic = 0.22f;
+            structureHlodMat.albedoTextureIndex = -1;
+        } else {
+            structureHlodMat.material.albedo = glm::vec4(0.56f, 0.58f, 0.62f, 1.0f);
+            structureHlodMat.material.roughness = 0.48f;
+            structureHlodMat.material.metallic = 0.15f;
+            structureHlodMat.albedoTextureIndex = -1;
+        }
         out.materials.push_back(structureHlodMat);
 
         SectorMaterialAsset canopyHlodMat{};
         canopyHlodMat.material.albedo = m_config.enableVirtualizedClusterDags
-            ? glm::vec4(0.14f, 0.38f, 0.11f, 1.0f)
+            ? glm::vec4(0.125f, 0.290f, 0.105f, 1.0f)
             : glm::vec4(0.18f, 0.42f, 0.16f, 1.0f);
-        canopyHlodMat.material.roughness = m_config.enableVirtualizedClusterDags ? 0.74f : 0.78f;
+        canopyHlodMat.material.roughness = m_config.enableVirtualizedClusterDags ? 0.73f : 0.78f;
         canopyHlodMat.material.metallic = 0.0f;
         canopyHlodMat.albedoTextureIndex = -1;
         out.materials.push_back(canopyHlodMat);
+    }
+
+    uint32_t warmBeaconMatIdx = 1u;
+    uint32_t coolBeaconMatIdx = 1u;
+    const bool emitHorizonBeacons = (m_config.localLightsPerSector > 0u && m_config.useFiniteRadiusLights && lod <= 2u);
+    if (emitHorizonBeacons) {
+        SectorMaterialAsset warmLanternMat{};
+        warmLanternMat.material.albedo = glm::vec4(0.18f, 0.12f, 0.06f, 1.0f);
+        warmLanternMat.material.emissive = glm::vec4(7.5f, 4.2f, 1.5f, 1.0f);
+        warmLanternMat.material.roughness = 0.45f;
+        warmLanternMat.material.metallic = 0.0f;
+        warmLanternMat.material.type = 3u;
+        warmLanternMat.albedoTextureIndex = -1;
+        warmBeaconMatIdx = static_cast<uint32_t>(out.materials.size());
+        out.materials.push_back(warmLanternMat);
+
+        SectorMaterialAsset coolLanternMat{};
+        coolLanternMat.material.albedo = glm::vec4(0.08f, 0.14f, 0.20f, 1.0f);
+        coolLanternMat.material.emissive = glm::vec4(2.4f, 4.8f, 7.8f, 1.0f);
+        coolLanternMat.material.roughness = 0.45f;
+        coolLanternMat.material.metallic = 0.0f;
+        coolLanternMat.material.type = 3u;
+        coolLanternMat.albedoTextureIndex = -1;
+        coolBeaconMatIdx = static_cast<uint32_t>(out.materials.size());
+        out.materials.push_back(coolLanternMat);
     }
 
     const bool useCellBvh = m_config.enableVirtualizedClusterDags && m_config.enablePartitionedCellBvh;
     const bool useProxyBvh = m_config.enableVirtualizedClusterDags && m_config.enableProxyBvh;
     const BvhDomain detailDomain = useProxyBvh ? BvhDomain::DetailOnly : BvhDomain::Both;
 
-    // 2. Skirted terrain tile in local [0..tileSize] coordinates
+    // 2. Skirted terrain tile in local [0..tileSize] coordinates (dyadic power-of-2 grid: LOD 1 = 64 aligns 1:1 with LOD 0 = 32)
     const uint32_t subDiv = m_config.enableVirtualizedClusterDags
-        ? std::max(48u, m_config.terrainSubdivisions)
+        ? ((lod == 1u) ? 64u : 32u)
         : std::max(8u, m_config.terrainSubdivisions);
     const float skirtDepth = m_config.enableVirtualizedClusterDags
         ? std::min(160.0f, std::max(18.0f, 12.0f * static_cast<float>(spanSectors)))
@@ -1624,10 +2178,17 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
         }
     }
 
-    // 3. Partitioned Spatial Subcell Forest BLASes (LOD 0..1) + Compact Shared Groves (LOD 2..6) + HLOD structures.
+    // 3. Exact child-aligned Baked Forest HLODs (LOD 1) + Compact Shared Groves (LOD 2..6) + HLOD structures.
+    const int32_t baseSx = coord.x * spanSectors;
+    const int32_t baseSz = coord.z * spanSectors;
     if (m_config.enableVirtualizedClusterDags) {
         if (useCellBvh && lod == 1u) {
-            appendGroundedSubcellForestAssets(m_config, 1u, originX, originZ, tileSize, 2u, detailDomain, false, out);
+            for (int32_t dz = 0; dz < spanSectors; ++dz) {
+                for (int32_t dx = 0; dx < spanSectors; ++dx) {
+                    appendBakedLod1ForestHlodForChildSector(
+                        m_config, SectorCoord{ baseSx + dx, baseSz + dz }, 2u, detailDomain, out);
+                }
+            }
         } else {
             appendForestGrovesForTile(m_config, lod, originX, originZ, tileSize, m_sharedMeshes, out.sharedMeshInstances);
         }
@@ -1648,8 +2209,15 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
         treesHlod.mesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
         treesHlod.mesh.isOpaque = true;
 
-        const int32_t baseSx = coord.x * spanSectors;
-        const int32_t baseSz = coord.z * spanSectors;
+        SectorMeshAsset warmBeaconsHlod{};
+        warmBeaconsHlod.lodLevel = lod;
+        warmBeaconsHlod.mesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
+        warmBeaconsHlod.mesh.isOpaque = true;
+
+        SectorMeshAsset coolBeaconsHlod{};
+        coolBeaconsHlod.lodLevel = lod;
+        coolBeaconsHlod.mesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
+        coolBeaconsHlod.mesh.isOpaque = true;
 
         if (lod <= 2u) {
             // Preserve individual deterministic trees & towers cleanly across LOD 0 -> LOD 1 -> LOD 2
@@ -1658,12 +2226,21 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
             for (int32_t dz = 0; dz < spanSectors; ++dz) {
                 for (int32_t dx = 0; dx < spanSectors; ++dx) {
                     const SectorCoord sc{ baseSx + dx, baseSz + dz };
+                    uint32_t sectorBeacons = 0u;
                     forEachSectorPlacement(
                         m_config, sc, true,
                         [&](double wx, double wz, double wy, double scaleXZ, double scaleY, double yaw) {
                             if (m_config.enableVirtualizedClusterDags &&
-                                (wy > 130.0 || sampleTerrainSlope(m_config.worldSeed, wx, wz, 10.0) > 0.34f)) {
+                                !isBuildableStructureSite(m_config.worldSeed, wx, wz, wy)) {
                                 return;
+                            }
+                            if (emitHorizonBeacons && sectorBeacons < m_config.localLightsPerSector) {
+                                const double crownY = wy + 18.2 * scaleY;
+                                appendOctahedron(
+                                    warmBeaconsHlod.mesh,
+                                    glm::vec3(static_cast<float>(wx - originX), static_cast<float>(crownY), static_cast<float>(wz - originZ)),
+                                    0.50f, 0.50f);
+                                sectorBeacons++;
                             }
                             if (useDagRootHlod) {
                                 glm::dmat4 relXf(1.0);
@@ -1697,7 +2274,6 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                         },
                         [&](double wx, double wz, double wy, double s) {
                             if (m_config.enableVirtualizedClusterDags) {
-                                // Handled cleanly by dense instanced SharedMeshPrototype forest groves above.
                                 (void)wx; (void)wz; (void)wy; (void)s;
                             } else {
                                 const glm::vec3 basePos(static_cast<float>(wx - originX), static_cast<float>(wy), static_cast<float>(wz - originZ));
@@ -1711,7 +2287,7 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                         const double wx = (static_cast<double>(sc.x) + 0.5) * S;
                         const double wz = (static_cast<double>(sc.z) + 0.5) * S;
                         const double wyGround = sampleHeight(m_config.worldSeed, wx, wz);
-                        if (wyGround <= 130.0 && sampleTerrainSlope(m_config.worldSeed, wx, wz, 10.0) <= 0.34f) {
+                        if (isBuildableStructureSite(m_config.worldSeed, wx, wz, wyGround)) {
                             const double wy = wyGround + 6.0;
                             const glm::mat4 m = glm::translate(glm::mat4(1.0f),
                                 glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wy), static_cast<float>(wz - originZ)));
@@ -1723,19 +2299,35 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                                 const glm::vec3 monRel(static_cast<float>(wx - originX), static_cast<float>(wy), static_cast<float>(wz - originZ));
                                 appendBox(towersProxy.mesh, monRel + glm::vec3(-2.0f), monRel + glm::vec3(2.0f));
                             }
+                            if (emitHorizonBeacons && sectorBeacons < m_config.localLightsPerSector) {
+                                appendOctahedron(
+                                    coolBeaconsHlod.mesh,
+                                    glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wyGround + 9.2), static_cast<float>(wz - originZ)),
+                                    0.50f, 0.50f);
+                            }
                         }
                     } else if (m_config.enableMeshletClusterLods) {
                         const double wx = (static_cast<double>(sc.x) + 0.5) * S;
                         const double wz = (static_cast<double>(sc.z) + 0.5) * S;
-                        const double wy = sampleHeight(m_config.worldSeed, wx, wz) + 6.0;
-                        appendOctahedron(towersHlod.mesh, glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wy), static_cast<float>(wz - originZ)), 5.0f, 5.0f);
+                        const double wyGround = sampleHeight(m_config.worldSeed, wx, wz);
+                        if (!m_config.enableVirtualizedClusterDags ||
+                            isBuildableStructureSite(m_config.worldSeed, wx, wz, wyGround)) {
+                            const double wy = wyGround + 6.0;
+                            appendOctahedron(towersHlod.mesh, glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wy), static_cast<float>(wz - originZ)), 5.0f, 5.0f);
+                            if (emitHorizonBeacons && sectorBeacons < m_config.localLightsPerSector) {
+                                appendOctahedron(
+                                    coolBeaconsHlod.mesh,
+                                    glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wyGround + 9.2), static_cast<float>(wz - originZ)),
+                                    0.50f, 0.50f);
+                            }
+                        }
                     }
                 }
             }
         } else if (lod == 3u) {
-            // Up to 2 tallest trees & tallest 1 tower per sector (<= 128 pyramids + 64 prisms)
+            // Up to 2 tallest trees & tallest buildable tower + monument HLOD per sector
             struct TreePick { double wx = 0.0; double wz = 0.0; double s = 0.0; };
-            struct TowerPick { bool valid = false; double wx = 0.0; double wz = 0.0; double sXZ = 1.0; double sY = 0.0; double yaw = 0.0; };
+            struct TowerPick { bool valid = false; double wx = 0.0; double wz = 0.0; double wy = 0.0; double sXZ = 1.0; double sY = 0.0; double yaw = 0.0; };
 
             for (int32_t dz = 0; dz < spanSectors; ++dz) {
                 for (int32_t dx = 0; dx < spanSectors; ++dx) {
@@ -1743,10 +2335,14 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                     TreePick bestTrees[2]{};
                     TowerPick bestTower{};
                     forEachSectorPlacement(
-                        m_config, sc, false,
-                        [&](double wx, double wz, double /*wy*/, double scaleXZ, double scaleY, double yaw) {
+                        m_config, sc, m_config.enableVirtualizedClusterDags,
+                        [&](double wx, double wz, double wy, double scaleXZ, double scaleY, double yaw) {
+                            if (m_config.enableVirtualizedClusterDags &&
+                                !isBuildableStructureSite(m_config.worldSeed, wx, wz, wy)) {
+                                return;
+                            }
                             if (!bestTower.valid || scaleY > bestTower.sY) {
-                                bestTower = { true, wx, wz, scaleXZ, scaleY, yaw };
+                                bestTower = { true, wx, wz, wy, scaleXZ, scaleY, yaw };
                             }
                         },
                         [&](double wx, double wz, double /*wy*/, double s) {
@@ -1759,17 +2355,39 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                         }
                     );
                     if (bestTower.valid) {
-                        const double wy = sampleHeight(m_config.worldSeed, bestTower.wx, bestTower.wz);
-                        if (!m_config.enableVirtualizedClusterDags ||
-                            (wy <= 130.0 && sampleTerrainSlope(m_config.worldSeed, bestTower.wx, bestTower.wz, 12.0) <= 0.34f)) {
-                            appendGroundedTowerPrism(towersHlod.mesh,
-                                                     glm::vec3(static_cast<float>(bestTower.wx - originX), static_cast<float>(wy), static_cast<float>(bestTower.wz - originZ)),
-                                                     static_cast<float>(bestTower.sXZ) * 3.8f,
-                                                     static_cast<float>(bestTower.sY) * 18.0f,
-                                                     static_cast<float>(bestTower.yaw));
+                        const double wy = m_config.enableVirtualizedClusterDags
+                            ? bestTower.wy
+                            : sampleHeight(m_config.worldSeed, bestTower.wx, bestTower.wz);
+                        const glm::vec3 basePos(
+                            static_cast<float>(bestTower.wx - originX),
+                            static_cast<float>(wy),
+                            static_cast<float>(bestTower.wz - originZ));
+                        if (m_config.enableVirtualizedClusterDags) {
+                            appendGroundedTaperedTowerHlod(
+                                towersHlod.mesh, basePos,
+                                static_cast<float>(bestTower.sXZ) * 3.35f,
+                                static_cast<float>(bestTower.sXZ) * 2.35f,
+                                static_cast<float>(bestTower.sY) * 19.2f,
+                                static_cast<float>(bestTower.yaw));
+                        } else {
+                            appendGroundedTowerPrism(
+                                towersHlod.mesh, basePos,
+                                static_cast<float>(bestTower.sXZ) * 3.8f,
+                                static_cast<float>(bestTower.sY) * 18.0f,
+                                static_cast<float>(bestTower.yaw));
                         }
                     }
-                    if (!m_config.enableVirtualizedClusterDags) {
+                    if (m_config.enableVirtualizedClusterDags) {
+                        const double wx = (static_cast<double>(sc.x) + 0.5) * S;
+                        const double wz = (static_cast<double>(sc.z) + 0.5) * S;
+                        const double wyGround = sampleHeight(m_config.worldSeed, wx, wz);
+                        if (isBuildableStructureSite(m_config.worldSeed, wx, wz, wyGround)) {
+                            appendOctahedron(
+                                towersHlod.mesh,
+                                glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wyGround + 6.0), static_cast<float>(wz - originZ)),
+                                5.0f, 5.0f);
+                        }
+                    } else {
                         for (int slot = 0; slot < 2; ++slot) {
                             if (bestTrees[slot].s <= 0.0) continue;
                             const double wy = sampleHeight(m_config.worldSeed, bestTrees[slot].wx, bestTrees[slot].wz);
@@ -1782,7 +2400,7 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                 }
             }
         } else {
-            // LOD 4 (16x16 sectors, ~2.6-5.1 km): compact vertical woodland tufts (8x8) & landmark spires (6x6)
+            // LOD 4 (16x16 sectors, ~2.6-5.1 km): compact vertical woodland tufts (8x8) & tapered landmark spires (6x6)
             struct TuftCell {
                 uint32_t count = 0u;
                 double sumX = 0.0;
@@ -1793,6 +2411,7 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                 bool valid = false;
                 double wx = 0.0;
                 double wz = 0.0;
+                double wy = 0.0;
                 double scaleXZ = 1.0;
                 double scaleY = 1.0;
                 double yaw = 0.0;
@@ -1813,11 +2432,15 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                 for (int32_t dx = 0; dx < spanSectors; ++dx) {
                     const SectorCoord sc{ baseSx + dx, baseSz + dz };
                     forEachSectorPlacement(
-                        m_config, sc, false,
-                        [&](double wx, double wz, double /*wy*/, double scaleXZ, double scaleY, double yaw) {
+                        m_config, sc, m_config.enableVirtualizedClusterDags,
+                        [&](double wx, double wz, double wy, double scaleXZ, double scaleY, double yaw) {
+                            if (m_config.enableVirtualizedClusterDags &&
+                                !isBuildableStructureSite(m_config.worldSeed, wx, wz, wy)) {
+                                return;
+                            }
                             LandmarkCell& cur = landmarkCells[cellIndexFor(wx - originX, wz - originZ, kLandmarkGrid)];
                             if (!cur.valid || scaleY > cur.scaleY) {
-                                cur = { true, wx, wz, scaleXZ, scaleY, yaw };
+                                cur = { true, wx, wz, wy, scaleXZ, scaleY, yaw };
                             }
                         },
                         [&](double wx, double wz, double /*wy*/, double s) {
@@ -1847,16 +2470,27 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
 
             for (const LandmarkCell& lm : landmarkCells) {
                 if (!lm.valid) continue;
-                const double wy = sampleHeight(m_config.worldSeed, lm.wx, lm.wz);
-                if (m_config.enableVirtualizedClusterDags &&
-                    (wy > 130.0 || sampleTerrainSlope(m_config.worldSeed, lm.wx, lm.wz, 20.0) > 0.34f)) {
-                    continue;
+                const double wy = m_config.enableVirtualizedClusterDags
+                    ? lm.wy
+                    : sampleHeight(m_config.worldSeed, lm.wx, lm.wz);
+                const glm::vec3 basePos(
+                    static_cast<float>(lm.wx - originX),
+                    static_cast<float>(wy),
+                    static_cast<float>(lm.wz - originZ));
+                if (m_config.enableVirtualizedClusterDags) {
+                    appendGroundedTaperedTowerHlod(
+                        towersHlod.mesh, basePos,
+                        static_cast<float>(lm.scaleXZ) * 3.35f,
+                        static_cast<float>(lm.scaleXZ) * 2.35f,
+                        static_cast<float>(lm.scaleY) * 19.2f,
+                        static_cast<float>(lm.yaw));
+                } else {
+                    appendGroundedTowerPrism(
+                        towersHlod.mesh, basePos,
+                        static_cast<float>(lm.scaleXZ) * 4.5f,
+                        static_cast<float>(lm.scaleY) * 18.5f,
+                        static_cast<float>(lm.yaw));
                 }
-                appendGroundedTowerPrism(towersHlod.mesh,
-                                         glm::vec3(static_cast<float>(lm.wx - originX), static_cast<float>(wy), static_cast<float>(lm.wz - originZ)),
-                                         static_cast<float>(lm.scaleXZ) * 4.5f,
-                                         static_cast<float>(lm.scaleY) * 18.5f,
-                                         static_cast<float>(lm.yaw));
             }
         }
 
@@ -1877,6 +2511,16 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
             const uint32_t meshIdx = static_cast<uint32_t>(out.meshes.size());
             out.meshes.push_back(std::move(treesHlod));
             out.instances.push_back({ meshIdx, 2u, tileXf, 0xFFu, 0u, detailDomain });
+        }
+        if (!warmBeaconsHlod.mesh.triangles.empty()) {
+            const uint32_t meshIdx = static_cast<uint32_t>(out.meshes.size());
+            out.meshes.push_back(std::move(warmBeaconsHlod));
+            out.instances.push_back({ meshIdx, warmBeaconMatIdx, tileXf, 0xFFu, 0u, BvhDomain::DetailOnly });
+        }
+        if (!coolBeaconsHlod.mesh.triangles.empty()) {
+            const uint32_t meshIdx = static_cast<uint32_t>(out.meshes.size());
+            out.meshes.push_back(std::move(coolBeaconsHlod));
+            out.instances.push_back({ meshIdx, coolBeaconMatIdx, tileXf, 0xFFu, 0u, BvhDomain::DetailOnly });
         }
     }
 

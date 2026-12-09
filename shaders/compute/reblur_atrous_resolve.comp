@@ -66,9 +66,9 @@ void loadApronTexel(ivec2 tileOrigin, ivec2 imgMax, uint idx) {
 
     uvec2 pg = imageLoad(uPackedGeom, gCoord).xy;
     float rawD = unpackHalf2x16(pg.y).x;
-    float z = reblurSanitizeScalar(rawD, 10000.0);
+    float z = reblurSanitizeScalar(rawD, REBLUR_SKY_SENTINEL);
     if (reblurIsSky(z)) {
-        s_wnd[ay][ax]    = reblurPackHalf4(vec4(0.0, 1.0, 0.0, 10000.0));
+        s_wnd[ay][ax]    = reblurPackHalf4(vec4(0.0, 1.0, 0.0, REBLUR_SKY_SENTINEL));
         s_diff[ay][ax]   = uvec2(0u);
         s_spec[ay][ax]   = uvec2(0u);
         s_rflags[ay][ax] = 127u | (1u << 7u);

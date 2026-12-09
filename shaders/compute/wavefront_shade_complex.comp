@@ -108,6 +108,8 @@ layout(std430, binding = 25) readonly buffer LightTreeBuffer {
     LightTreeNode lightNodes[];
 };
 
+#include "spatial_light_grid_common.glsl"
+
 #ifndef ENABLE_RESTIR_PT
 #define ENABLE_RESTIR_PT 0
 #endif
@@ -856,7 +858,11 @@ void main() {
                             candValid = true;
                         }
                     } else {
-                        if ((ubo.flags & (1 << 7)) != 0 && pc.numLights > 1u) {
+                        if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+                            if (!sampleSpatialLightGrid(hitPoint, seed, candLightIdx, candSelectPdf)) {
+                                continue;
+                            }
+                        } else if ((ubo.flags & (1 << 7)) != 0 && pc.numLights > 1u) {
                             SAMPLE_LIGHT_TREE(pc.numLights, hitPoint, hitNormal, seed, candLightIdx, candSelectPdf);
                         } else {
                             SAMPLE_LIGHT_ALIAS(pc.numLights, seed, candLightIdx, candSelectPdf);
@@ -880,7 +886,9 @@ void main() {
                             candDist = length(toLight);
                             candDir = toLight / max(candDist, 1e-4);
                             float cosLight = dot(-candDir, candLight.normal.xyz);
-                            if (cosLight > 0.0) {
+                            float rangeWin = evalLightRangeWindow(candDist, candLight.pad1.x);
+                            if (cosLight > 0.0 && rangeWin > 0.0) {
+                                candEmission *= rangeWin;
                                 candPdf = (candDist * candDist) / (candLight.emission.w * cosLight);
                                 candValid = true;
                             }
@@ -889,9 +897,10 @@ void main() {
                             candDist = length(toLight);
                             candDir = toLight / max(candDist, 1e-4);
                             float cosSpot = dot(-candDir, candLight.normal.xyz);
-                            if (cosSpot >= candLight.v.w) {
-                                float spotFactor = clamp((cosSpot - candLight.v.w) / max(candLight.u.w - candLight.v.w, 1e-4), 0.0, 1.0);
-                                candEmission *= spotFactor / max(candDist * candDist, 1e-4);
+                            float spotFactor = evalSpotLightFactor(cosSpot, candLight.u.w, candLight.v.w);
+                            float rangeWin = evalLightRangeWindow(candDist, candLight.pad1.x);
+                            if (spotFactor > 0.0 && rangeWin > 0.0) {
+                                candEmission *= (spotFactor * rangeWin) / max(candDist * candDist, evalLightMinDistSq(candLight));
                                 candValid = true;
                             }
                         } else if (uint(candLight.position.w) == 2u /* DIRECTIONAL */) {
@@ -1047,7 +1056,7 @@ void main() {
             if (!pathTerminated && enableDirect && !deltaBranch && hasAnyNEE) {
                 bool enableInlineShadows = ((ubo.flags & (1 << 6)) != 0) && (bounce == 0u);
                 uint effNumLights = restirEffectiveLightCount(pc.numLights);
-                uint M = (bounce == 0u && effNumLights > 1u) ? min(effNumLights, 4u) : 1u;
+                uint M = (bounce == 0u && effNumLights > 1u) ? min(effNumLights, ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) ? 2u : 4u) : 1u;
 #if ENABLE_RESTIR_PT
                 bool allowDiRestirMis = (pc.captureMlData != 0u) ? enableRestirFlag : enableRestirPT;
                 diRestirMisActive = allowDiRestirMis && !isMlDenoiserDi && (bounce == 0u) && ((ubo.flags & (1u << 10)) == 0u);

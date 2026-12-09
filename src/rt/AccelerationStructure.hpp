@@ -6,6 +6,7 @@
 #include <vector>
 #include <deque>
 #include <memory>
+#include <string>
 #include <glm/glm.hpp>
 
 namespace pathways {
@@ -15,6 +16,50 @@ class DeletionQueue;
 enum class BLASBuildPolicy : uint8_t {
     StaticCompacted = 0,
     DynamicUpdatable = 1
+};
+
+enum class AsBuildPreference : uint8_t {
+    FastTrace = 0,
+    FastBuild = 1,
+    Auto = 2
+};
+
+inline const char* asBuildPreferenceName(AsBuildPreference pref) noexcept {
+    switch (pref) {
+        case AsBuildPreference::FastBuild:
+            return "fast-build (LBVH)";
+        case AsBuildPreference::Auto:
+            return "auto (scale-aware)";
+        case AsBuildPreference::FastTrace:
+        default:
+            return "fast-trace (H-PLOC)";
+    }
+}
+
+inline AsBuildPreference parseAsBuildPreference(const std::string& val) noexcept {
+    if (val == "auto") {
+        return AsBuildPreference::Auto;
+    }
+    if (val == "fast-build" || val == "fast_build" || val == "lbvh") {
+        return AsBuildPreference::FastBuild;
+    }
+    return AsBuildPreference::FastTrace;
+}
+
+struct BvhAsyncBlasMetrics {
+    uint64_t batchesCompleted = 0;
+    uint32_t trianglesBuilt = 0;
+    double uncompactedBlasKb = 0.0;
+    double compactedBlasKb = 0.0;
+    double peakScratchKb = 0.0;
+    double gpuBuildMeanMs = 0.0;
+    double gpuBuildP95Ms = 0.0;
+    double gpuBuildP99Ms = 0.0;
+    double gpuBuildMaxMs = 0.0;
+    double gpuCompactMeanMs = 0.0;
+    double gpuCompactP95Ms = 0.0;
+    double gpuCompactP99Ms = 0.0;
+    double gpuCompactMaxMs = 0.0;
 };
 
 struct ASGeometryInput {
@@ -108,6 +153,12 @@ public:
     [[nodiscard]] size_t getPendingAsyncBlasBatchCount() const noexcept { return m_pendingAsyncBatches.size(); }
 
     // Dynamic updatable BLAS (PREFER_FAST_BUILD | ALLOW_UPDATE) for skinned/deforming geometry
+    struct BlasBatchUpdateEntry {
+        ASGeometryInput geometry{};
+        AccelerationStructure* blas = nullptr;
+        bool updateMode = true;
+    };
+
     VkAccelerationStructureBuildSizesInfoKHR getBLASBuildSizes(
         const std::vector<ASGeometryInput>& geometries,
         BLASBuildPolicy policy = BLASBuildPolicy::DynamicUpdatable);
@@ -117,8 +168,12 @@ public:
                           AccelerationStructure* blas,
                           Buffer* scratchBuffer,
                           bool updateMode = true);
+    void recordUpdateBLASBatch(VkCommandBuffer cmd,
+                               const std::vector<BlasBatchUpdateEntry>& entries,
+                               Buffer* sharedScratchBuffer);
 
-    std::unique_ptr<AccelerationStructure> buildTLAS(const std::vector<ASInstanceInput>& instances);
+    std::unique_ptr<AccelerationStructure> buildTLAS(const std::vector<ASInstanceInput>& instances,
+                                                     bool allowUpdate = true);
 
     // Timeline semaphore state for async builds
     [[nodiscard]] VkSemaphore getTimelineSemaphore() const noexcept { return m_timelineSemaphore; }
@@ -127,16 +182,42 @@ public:
     void waitTimeline(uint64_t value, uint64_t timeoutNs = 5'000'000'000ull) const;
 
     // GPU-timeline TLAS sizing, allocation, and build / update (refit)
-    VkAccelerationStructureBuildSizesInfoKHR getTLASBuildSizes(uint32_t instanceCount);
-    std::unique_ptr<AccelerationStructure> createTLAS(uint32_t instanceCount);
+    static constexpr uint32_t DEFAULT_TLAS_FAST_BUILD_THRESHOLD = 262144u;
+    VkAccelerationStructureBuildSizesInfoKHR getTLASBuildSizes(uint32_t instanceCount,
+                                                               bool allowUpdate = true,
+                                                               AsBuildPreference prefOverride = AsBuildPreference::Auto);
+    std::unique_ptr<AccelerationStructure> createTLAS(uint32_t instanceCount,
+                                                      bool allowUpdate = true,
+                                                      AsBuildPreference prefOverride = AsBuildPreference::Auto);
     void recordBuildTLAS(VkCommandBuffer cmd,
                          Buffer* instanceBuffer,
                          uint32_t instanceCount,
                          Buffer* scratchBuffer,
                          AccelerationStructure* dstTlas,
-                         bool updateMode = false);
+                         bool updateMode = false,
+                         bool allowUpdate = true,
+                         AsBuildPreference prefOverride = AsBuildPreference::Auto);
 
-    // Telemetry stats
+    // Telemetry stats & build preferences
+    void setTimestampPeriod(float nsPerTick) noexcept { m_timestampPeriod = nsPerTick; }
+    void setBlasBuildPreference(AsBuildPreference pref) noexcept { m_blasBuildPref = pref; }
+    void setTlasBuildPreference(AsBuildPreference pref) noexcept { m_tlasBuildPref = pref; }
+    void setTlasFastBuildThreshold(uint32_t threshold) noexcept { m_tlasFastBuildThreshold = threshold; }
+    [[nodiscard]] AsBuildPreference getBlasBuildPreference() const noexcept { return m_blasBuildPref; }
+    [[nodiscard]] AsBuildPreference getTlasBuildPreference() const noexcept { return m_tlasBuildPref; }
+    [[nodiscard]] uint32_t getTlasFastBuildThreshold() const noexcept { return m_tlasFastBuildThreshold; }
+    [[nodiscard]] AsBuildPreference resolveDynamicTlasPreference(uint32_t capacity) const noexcept {
+        if (m_tlasBuildPref == AsBuildPreference::FastBuild) {
+            return AsBuildPreference::FastBuild;
+        }
+        if (m_tlasBuildPref == AsBuildPreference::FastTrace) {
+            return AsBuildPreference::FastTrace;
+        }
+        return (capacity >= m_tlasFastBuildThreshold) ? AsBuildPreference::FastBuild : AsBuildPreference::FastTrace;
+    }
+    [[nodiscard]] double getPeakScratchKb() const noexcept { return static_cast<double>(m_peakScratchBytes) / 1024.0; }
+    [[nodiscard]] BvhAsyncBlasMetrics getAsyncBlasMetrics() const;
+
     void resetStats() {
         m_lastBlasBuildTimeMs = 0.0;
         m_blasSizeKb = 0.0;
@@ -146,6 +227,10 @@ public:
         m_lastTlasBuildTimeMs = 0.0;
         m_tlasSizeKb = 0.0;
         m_tlasInstances = 0;
+        m_peakScratchBytes = 0;
+        m_asyncBatchesCompleted = 0;
+        m_asyncGpuBuildMsSamples.clear();
+        m_asyncGpuCompactMsSamples.clear();
     }
     double getLastBlasBuildTimeMs() const { return m_lastBlasBuildTimeMs; }
     double getBlasSizeKb() const { return m_blasSizeKb; }
@@ -166,6 +251,8 @@ private:
         AsyncBatchState state = AsyncBatchState::Building;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkQueryPool queryPool = VK_NULL_HANDLE;
+        VkQueryPool tsBuildQueryPool = VK_NULL_HANDLE;
+        VkQueryPool tsCompactQueryPool = VK_NULL_HANDLE;
         std::shared_ptr<Buffer> scratchBuffer;
         std::shared_ptr<Buffer> initialPoolBuffer;
         std::shared_ptr<Buffer> compactPoolBuffer;
@@ -211,6 +298,14 @@ private:
     double m_lastTlasBuildTimeMs = 0.0;
     double m_tlasSizeKb = 0.0;
     uint32_t m_tlasInstances = 0;
+    float m_timestampPeriod = 0.0f;
+    AsBuildPreference m_blasBuildPref = AsBuildPreference::FastTrace;
+    AsBuildPreference m_tlasBuildPref = AsBuildPreference::FastTrace;
+    uint32_t m_tlasFastBuildThreshold = DEFAULT_TLAS_FAST_BUILD_THRESHOLD;
+    VkDeviceSize m_peakScratchBytes = 0;
+    uint64_t m_asyncBatchesCompleted = 0;
+    std::vector<double> m_asyncGpuBuildMsSamples;
+    std::vector<double> m_asyncGpuCompactMsSamples;
 
     VkDevice m_device = VK_NULL_HANDLE;
     VmaAllocator m_allocator = VK_NULL_HANDLE;

@@ -107,6 +107,11 @@ float misLightSelectPdf(uint lightIdx, vec3 x, uint numLights) {
     float pExplicit = (numLights > 0u) ? max(1.0 - envNeeSelectProb(), 0.0) : 0.0;
     if (pExplicit <= 0.0) return 0.0;
     if (numLights <= 1u) return pExplicit;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+    if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+        return spatialLightGridSelectPdf(lightIdx, x) * pExplicit;
+    }
+#endif
     float condPdf = ((ubo.flags & UBO_FLAG_LIGHT_TREE) != 0u)
         ? lightTreeSelectPdf(lightIdx, x)
         : max(lights[lightIdx].sampling.z, 1e-20);

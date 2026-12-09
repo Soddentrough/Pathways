@@ -185,6 +185,24 @@ void TransferManager::beginBatch() {
     m_pendingDstAccessMask = VK_ACCESS_2_NONE;
 }
 
+void TransferManager::recordPreTransferBarrier(VkPipelineStageFlags2 srcStage) {
+    VkCommandBuffer cmd = activeCmd();
+    if (isTransferOnlyQueue()) {
+        return;
+    }
+
+    VkMemoryBarrier2 barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    barrier.srcStageMask = srcStage;
+    barrier.srcAccessMask = VK_ACCESS_2_NONE;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_NONE;
+
+    VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 VkCommandBuffer TransferManager::activeCmd() const {
     if (!m_activeBatch) {
         throw std::runtime_error("TransferManager: Upload recorded outside beginBatch()/submitBatch()!");

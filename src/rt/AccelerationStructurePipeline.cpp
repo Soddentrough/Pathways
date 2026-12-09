@@ -30,13 +30,17 @@ void AccelerationStructurePipeline::build(
     uint32_t numOpaqueTriangles,
     Buffer* positionBuffer,
     SceneGeometryPipeline* geomPipeline,
-    VkDeviceAddress defaultTriangleBufferAddress
+    VkDeviceAddress defaultTriangleBufferAddress,
+    AsBuildPreference blasPref,
+    AsBuildPreference tlasPref
 ) {
     reset();
 
     m_asManager = std::make_unique<AccelerationStructureManager>(
         m_device, m_allocator, m_queue, m_queueFamily
     );
+    m_asManager->setBlasBuildPreference(blasPref);
+    m_asManager->setTlasBuildPreference(tlasPref);
 
     struct MonoBucket {
         uint32_t firstTri = 0;
@@ -142,6 +146,8 @@ void AccelerationStructurePipeline::build(
         return false;
     };
 
+    const bool allowTlasUpdate = (!sceneData.animatedInstances.empty() || sceneData.isMineshaftCoaster);
+
     if (!sceneData.blasRanges.empty()) {
         // Multi-BLAS path: Batch all BLAS builds into a single GPU dispatch & compaction pass
         m_asManager->resetStats();
@@ -234,7 +240,7 @@ void AccelerationStructurePipeline::build(
             asInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
             m_asInstances.push_back(asInst);
         }
-        m_tlas = m_asManager->buildTLAS(m_asInstances);
+        m_tlas = m_asManager->buildTLAS(m_asInstances, allowTlasUpdate);
         if (!m_tlas) {
             throw std::runtime_error("Hardware Ray Tracing Multi-BLAS TLAS build failed.");
         }
@@ -289,7 +295,7 @@ void AccelerationStructurePipeline::build(
             m_asInstances.push_back(inst);
         }
 
-        m_tlas = m_asManager->buildTLAS(m_asInstances);
+        m_tlas = m_asManager->buildTLAS(m_asInstances, allowTlasUpdate);
         if (!m_tlas) {
             throw std::runtime_error("Hardware Ray Tracing TLAS build failed.");
         }

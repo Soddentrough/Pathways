@@ -353,6 +353,13 @@ bool evalStandardDirectNEEScaled(
             }
         } else {
             float explicitPickPdf = 1.0;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+            if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+                if (!sampleSpatialLightGrid(hitPoint, seed, lightIdx, explicitPickPdf)) {
+                    continue;
+                }
+            } else
+#endif
             if (useLightTree) {
                 SAMPLE_LIGHT_TREE(numLights, hitPoint, hitNormal, seed, lightIdx, explicitPickPdf);
             } else {
@@ -376,9 +383,17 @@ bool evalStandardDirectNEEScaled(
                 float thetaCos = dot(-lightDir, light.normal.xyz);
                 float innerCos = light.u.w;
                 float outerCos = light.v.w;
-                if (thetaCos >= outerCos) {
-                    float spotAtten = clamp((thetaCos - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0);
-                    candEmission *= spotAtten / distSq;
+                float spotAtten = (outerCos <= -0.99)
+                    ? 1.0
+                    : ((thetaCos >= outerCos) ? clamp((thetaCos - outerCos) / max(innerCos - outerCos, 1e-4), 0.0, 1.0) : 0.0);
+                float rangeWin = 1.0;
+                float minDistSq = 1e-4;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                rangeWin = evalLightRangeWindow(lightDist, light.pad1.x);
+                minDistSq = evalLightMinDistSq(light);
+#endif
+                if (spotAtten > 0.0 && rangeWin > 0.0) {
+                    candEmission *= (spotAtten * rangeWin) / max(distSq, minDistSq);
                     candPdfSolidAngle = 1.0;
                     validCand = true;
                 }
@@ -394,7 +409,12 @@ bool evalStandardDirectNEEScaled(
                 lightDist = sqrt(distSq);
                 lightDir = toLight / lightDist;
                 float cosLight = dot(light.normal.xyz, -lightDir);
-                if (cosLight > 0.0 && light.emission.w > 0.0) {
+                float rangeWin = 1.0;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                rangeWin = evalLightRangeWindow(lightDist, light.pad1.x);
+#endif
+                if (cosLight > 0.0 && light.emission.w > 0.0 && rangeWin > 0.0) {
+                    candEmission *= rangeWin;
                     candPdfSolidAngle = distSq / max(light.emission.w * cosLight, 1e-12);
                     validCand = true;
                 }

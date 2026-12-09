@@ -12,7 +12,7 @@ Execution Modes (Native 4K UHD 3840x2160, 1 SPP, 4 Bounces):
 
 Hardware Telemetry:
   Real-time GPU socket power (W), core clocks (MHz), clock stability, and temperatures
-  sampled via `/opt/rocm/core-10.0/bin/amd-smi metric -p -c -t --json`.
+  sampled via `/opt/rocm/bin/amd-smi metric -p -c -t --json`.
 """
 
 import sys
@@ -25,6 +25,8 @@ import argparse
 import threading
 
 AMD_SMI_PATHS = [
+    "/opt/rocm/bin/amd-smi",
+    "/opt/rocm/core-10.1/bin/amd-smi",
     "/opt/rocm/core-10.0/bin/amd-smi",
     "/home/naoki/.local/bin/amd-smi"
 ]

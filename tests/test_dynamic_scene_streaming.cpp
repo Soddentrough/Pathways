@@ -668,6 +668,91 @@ int main() {
                   << ", BLAS refits=" << blasRefitCount << ", 0 validation errors)." << std::endl;
     }
 
+    // -------------------------------------------------------------------------
+    // TEST 4: prevTransform Motion Vectors & Origin-Rebase Camera Continuity
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "\n[TEST 4] prevTransform Motion Vectors & Origin-Rebase Camera Continuity" << std::endl;
+
+        DeletionQueue deletionQueue;
+        SamplerCache samplerCache(device);
+        TransferManager transfer(device, allocator, queue, queueFamily, 8ull * 1024ull * 1024ull);
+        AccelerationStructureManager asMgr(device, allocator, queue, queueFamily);
+
+        DynamicSceneServices services{
+            .device = device,
+            .allocator = allocator,
+            .transfer = &transfer,
+            .samplers = &samplerCache,
+            .asManager = &asMgr,
+            .deletionQueue = &deletionQueue
+        };
+        DynamicSceneRegistry registry(services);
+
+        MeshHandle boxMesh = registry.createMesh(makeFacingQuadMesh(-0.5f, 0.5f, -0.5f, 0.5f, 0.0f));
+        MaterialHandle boxMat = registry.createMaterial(makeDiffuseMat({ 0.7f, 0.5f, 0.3f }));
+        const glm::dmat4 xf0 = glm::translate(glm::dmat4(1.0), glm::dvec3(200.0, 50.0, -120.0));
+        InstanceHandle inst = registry.createInstanceWorld({
+            .mesh = boxMesh,
+            .material = boxMat
+        }, xf0);
+        check_true(inst.isValid() && inst.index < registry.getGpuInstances().size(),
+                   "Instance slot must be populated in m_gpuInstances");
+
+        auto matNear = [](const glm::mat4& a, const glm::mat4& b, float eps = 1e-4f) -> bool {
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    if (std::abs(a[c][r] - b[c][r]) > eps) return false;
+                }
+            }
+            return true;
+        };
+
+        // 1. Static instance creation: invTransform == transform (M_{t-1} == M_t, NOT glm::inverse)
+        const InstanceGPU& g0 = registry.getGpuInstances()[inst.index];
+        check_true(matNear(g0.transform, glm::mat4(xf0)) && matNear(g0.invTransform, g0.transform),
+                   "Newly created instance must have gpu.invTransform == gpu.transform");
+
+        // 2. Transform update: invTransform == oldTransform, then settle after advanceFramePrevTransforms()
+        const glm::dmat4 xf1 = glm::translate(glm::dmat4(1.0), glm::dvec3(212.0, 55.0, -110.0));
+        check_true(registry.updateInstanceWorldTransform(inst, xf1), "updateInstanceWorldTransform must succeed");
+        const InstanceGPU& g1 = registry.getGpuInstances()[inst.index];
+        check_true(matNear(g1.transform, glm::mat4(xf1)) && matNear(g1.invTransform, glm::mat4(xf0)),
+                   "Moved instance must retain oldTransform in gpu.invTransform before advance");
+
+        registry.advanceFramePrevTransforms();
+        const InstanceGPU& g2 = registry.getGpuInstances()[inst.index];
+        check_true(matNear(g2.transform, glm::mat4(xf1)) && matNear(g2.invTransform, glm::mat4(xf1)),
+                   "advanceFramePrevTransforms() must settle gpu.invTransform == newTransform");
+
+        // 3. Origin rebase invariance across registry & Camera::shiftOrigin
+        Camera cam(glm::vec3(210.0f, 60.0f, -80.0f), glm::vec3(212.0f, 55.0f, -110.0f), 60.0f, 16.0f / 9.0f);
+        cam.advanceFrame();
+        const glm::mat4 oldPrevVP = cam.getPrevViewProjMatrix();
+        const glm::vec4 worldPtPre(212.0f, 55.0f, -110.0f, 1.0f);
+        const glm::vec4 oldClip = oldPrevVP * worldPtPre;
+
+        const glm::dvec3 newOrigin(1280.0, 0.0, 0.0);
+        registry.setWorldOrigin(newOrigin);
+        cam.shiftOrigin(glm::vec3(newOrigin));
+
+        const glm::dmat4 expectedRelXf = glm::translate(glm::dmat4(1.0), glm::dvec3(212.0 - 1280.0, 55.0, -110.0));
+        const InstanceGPU& g3 = registry.getGpuInstances()[inst.index];
+        check_true(matNear(g3.transform, glm::mat4(expectedRelXf)) && matNear(g3.invTransform, glm::mat4(expectedRelXf)),
+                   "setWorldOrigin must shift both transform[3] and invTransform[3] identically");
+
+        const glm::mat4 newPrevVP = cam.getPrevViewProjMatrix();
+        const glm::vec4 worldPtPost = worldPtPre - glm::vec4(glm::vec3(newOrigin), 0.0f);
+        const glm::vec4 newClip = newPrevVP * worldPtPost;
+        const float clipDiff = glm::length(newClip - oldClip);
+        check_true(clipDiff < 1e-3f,
+                   "Camera::shiftOrigin must preserve exact prevViewProj reprojection across rebases");
+
+        deletionQueue.flushAll();
+        std::cout << "  -> prevTransform MV contract & origin-rebase continuity verified (clipDelta="
+                  << clipDiff << ")." << std::endl;
+    }
+
     std::cout << "\n[SUCCESS] All DynamicSceneRegistry, BDA geometry & streaming tests passed!" << std::endl;
     return 0;
 }

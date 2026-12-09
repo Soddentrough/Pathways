@@ -95,6 +95,12 @@ public:
         EnvImportanceTable* outImportance = nullptr
     );
 
+    static std::unique_ptr<Texture> createProceduralDuskHdrSky(
+        VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+        uint32_t width = 1024, uint32_t height = 512,
+        EnvImportanceTable* outImportance = nullptr
+    );
+
     static std::unique_ptr<Texture> createProceduralStudioHdrSky(
         VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
         uint32_t width = 1024, uint32_t height = 512,

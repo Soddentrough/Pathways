@@ -7,7 +7,8 @@
 
 #include "rgb9e5.glsl"
 
-const float REBLUR_SKY_DEPTH     = 9999.0;
+const float REBLUR_SKY_DEPTH     = 65000.0;
+const float REBLUR_SKY_SENTINEL  = 65504.0;
 const float REBLUR_ALBEDO_FLOOR  = 0.02;
 const float REBLUR_MAX_FP16      = 65000.0;
 const float REBLUR_LOG2E         = 1.4426950408889634;
@@ -131,7 +132,7 @@ void reblurUnpackCompactPrimary(
 ) {
     viewNormal  = reblurUnpackOct32(pg.x);
     float rawD  = unpackHalf2x16(pg.y).x;
-    linDepth    = reblurSanitizeScalar(rawD, 10000.0);
+    linDepth    = reblurSanitizeScalar(rawD, REBLUR_SKY_SENTINEL);
     transBit    = (pg.y & (1u << 16u)) != 0u;
     zeroDiffBit = (pg.y & (1u << 17u)) != 0u;
     vec4 albR   = unpackUnorm4x8(pg.z);
@@ -199,7 +200,7 @@ struct ReblurGeom {
 };
 
 uvec2 reblurPackGeom(vec3 worldN, float depth, float rough, bool zeroDiff, bool isTrans, float diffHitT) {
-    uint d16 = packHalf2x16(vec2(clamp(reblurSanitizeScalar(depth, 10000.0), 0.0, 65504.0), 0.0)) & 0xFFFFu;
+    uint d16 = packHalf2x16(vec2(clamp(reblurSanitizeScalar(depth, REBLUR_SKY_SENTINEL), 0.0, REBLUR_SKY_SENTINEL), 0.0)) & 0xFFFFu;
     uint r7  = uint(clamp(reblurSanitizeScalar(rough, 1.0), 0.0, 1.0) * 127.0 + 0.5) & 0x7Fu;
     uint h7  = reblurEncodeDiffHit7(diffHitT) & 0x7Fu;
     uint wordY = d16
@@ -214,7 +215,7 @@ ReblurGeom reblurUnpackGeom(uvec2 packed) {
     ReblurGeom g;
     g.worldN   = reblurUnpackOct32(packed.x);
     float rawD = unpackHalf2x16(packed.y).x;
-    g.depth    = reblurSanitizeScalar(rawD, 10000.0);
+    g.depth    = reblurSanitizeScalar(rawD, REBLUR_SKY_SENTINEL);
     g.rough    = float((packed.y >> 16u) & 0x7Fu) * (1.0 / 127.0);
     g.zeroDiff = (packed.y & (1u << 23u)) != 0u;
     g.isTrans  = (packed.y & (1u << 24u)) != 0u;
@@ -225,7 +226,7 @@ ReblurGeom reblurUnpackGeom(uvec2 packed) {
 // Lightweight partial unpack (depth + worldN only) to keep VGPR count minimal in inner loops
 void reblurUnpackGeomND(uvec2 packed, out vec3 worldN, out float depth) {
     float rawD = unpackHalf2x16(packed.y).x;
-    depth  = reblurSanitizeScalar(rawD, 10000.0);
+    depth  = reblurSanitizeScalar(rawD, REBLUR_SKY_SENTINEL);
     worldN = reblurUnpackOct32(packed.x);
 }
 

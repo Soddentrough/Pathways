@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -32,8 +34,21 @@ struct ClusterLodMetaGPU {
     vec4 parentBounds; // xyz = parent group local bounding sphere center, w = radius
     float selfError;   // geometric error threshold in meters
     float parentError; // parent group geometric error in meters (1e30 for root)
-    uint enabled;      // 0 = bypass DAG cut (always active), 1 = evaluate GPU DAG cut
+    uint enabled;      // 0 = bypass DAG cut (always active), 1 = evaluate GPU DAG cut, 2 = frustum cull
     uint level;        // DAG level
+};
+
+// 160-byte InstanceGPU matching ProceduralScene.hpp / wavefront_common.glsl
+struct InstanceGPU {
+    uint firstTriangle;
+    uint numOpaqueTriangles;
+    uint materialOffset;
+    uint flags;
+    mat4 transform;
+    mat4 invTransform; // Previous-frame object-to-world M_{t-1}
+    uint64_t triangleBufferAddress;
+    uint meshId;
+    uint pad0;
 };
 
 layout(std430, binding = 0) readonly buffer InputInstancesBuffer {
@@ -48,10 +63,21 @@ layout(std430, binding = 2) readonly buffer LodMetaBuffer {
     ClusterLodMetaGPU lodMeta[];
 };
 
+layout(std430, binding = 3) buffer CompactCountersBuffer {
+    uint activeCount;
+    uint inactiveCount;
+    uint pad0;
+    uint pad1;
+};
+
+layout(std430, binding = 4) buffer ShaderInstancesBuffer {
+    InstanceGPU shaderInstances[];
+};
+
 layout(push_constant) uniform PushConstants {
     uint instanceCount;
-    uint updateMode;      // 0 = full init (transform + metadata + BLAS), 1 = refit transform only
-    uint enableGpuLodCut; // 0 = bypass, 1 = evaluate screen-space error DAG cut
+    uint updateMode;      // 0 = direct full write, 1 = direct refit write, 2 = Wave32 dual-end subgroup compaction
+    uint enableGpuLodCut; // 0 = bypass, 1 = evaluate screen-space error DAG cut / frustum cull
     float errorThresholdPx;
     float camPosX;
     float camPosY;
@@ -61,75 +87,179 @@ layout(push_constant) uniform PushConstants {
     float camFwdY;
     float camFwdZ;
     float frustumCullCos;
+    float simTime;
+    float prevSimTime;
+    uint writeAnimPrevTransform;
 } pc;
+
+mat4 evalGpuAnimTransform(mat4 baseMat, ClusterLodMetaGPU m, float t) {
+    float seed = float(m.level & 65535u) * 0.000958738;
+    float ang = t * m.selfBounds.z + seed;
+    float orbitR = m.selfBounds.x;
+    float bobA = m.selfBounds.y;
+    vec3 offset = vec3(
+        cos(ang) * orbitR,
+        sin(ang * 1.7 + seed * 1.3) * bobA,
+        sin(ang) * orbitR
+    );
+    float cy = cos(-ang);
+    float sy = sin(-ang);
+    mat3 rotY = mat3(
+        vec3(cy, 0.0, -sy),
+        vec3(0.0, 1.0, 0.0),
+        vec3(sy, 0.0, cy)
+    );
+    mat4 res = baseMat;
+    res[0].xyz = rotY * baseMat[0].xyz;
+    res[1].xyz = rotY * baseMat[1].xyz;
+    res[2].xyz = rotY * baseMat[2].xyz;
+    res[3].xyz += offset;
+    return res;
+}
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.instanceCount) {
-        return;
-    }
+    bool inBounds = (idx < pc.instanceCount);
+    bool isActive = false;
+    bool isInactive = false;
 
-    mat4 worldMat = inInstances[idx].transform;
-    mat4 T = transpose(worldMat);
+    VkAccelerationStructureInstanceKHR packedInst;
+    packedInst.transformRow0 = vec4(0.0);
+    packedInst.transformRow1 = vec4(0.0);
+    packedInst.transformRow2 = vec4(0.0);
+    packedInst.instanceCustomIndexAndMask = 0u;
+    packedInst.instanceShaderBindingTableRecordOffsetAndFlags = 0u;
+    packedInst.accelerationStructureReference = uint64_t(0);
 
-    outInstances[idx].transformRow0 = T[0];
-    outInstances[idx].transformRow1 = T[1];
-    outInstances[idx].transformRow2 = T[2];
+    if (inBounds) {
+        ASInstanceInputGPU src = inInstances[idx];
+        mat4 worldMat = src.transform;
+        mat4 T = transpose(worldMat);
 
-    uint outMask = inInstances[idx].mask & 0xFFu;
-    uint64_t outBlas = (outMask != 0u) ? inInstances[idx].blasAddress : uint64_t(0);
+        uint outMask = src.mask & 0xFFu;
+        uint64_t outBlas = (outMask != 0u) ? src.blasAddress : uint64_t(0);
 
-    if (pc.enableGpuLodCut != 0u && outMask != 0u && outBlas != uint64_t(0)) {
-        ClusterLodMetaGPU m = lodMeta[idx];
-        if (m.enabled == 1u) {
-            vec3 camPos = vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
-            float s0 = dot(worldMat[0].xyz, worldMat[0].xyz);
-            float s1 = dot(worldMat[1].xyz, worldMat[1].xyz);
-            float s2 = dot(worldMat[2].xyz, worldMat[2].xyz);
-            float maxScale = sqrt(max(max(s0, s1), max(s2, 1e-12)));
+        if (pc.enableGpuLodCut != 0u && outMask != 0u && outBlas != uint64_t(0)) {
+            ClusterLodMetaGPU m = lodMeta[idx];
+            if (m.enabled == 1u) {
+                vec3 camPos = vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+                float s0 = dot(worldMat[0].xyz, worldMat[0].xyz);
+                float s1 = dot(worldMat[1].xyz, worldMat[1].xyz);
+                float s2 = dot(worldMat[2].xyz, worldMat[2].xyz);
+                float maxScale = sqrt(max(max(s0, s1), max(s2, 1e-12)));
 
-            vec3 selfWorldC = (worldMat * vec4(m.selfBounds.xyz, 1.0)).xyz;
-            float selfWorldR = m.selfBounds.w * maxScale;
-            float selfDist = max(length(camPos - selfWorldC) - selfWorldR, 1e-3);
-            float selfErrPx = ((m.selfError * maxScale) / selfDist) * pc.projScale;
+                vec3 selfWorldC = (worldMat * vec4(m.selfBounds.xyz, 1.0)).xyz;
+                float selfWorldR = m.selfBounds.w * maxScale;
+                float selfDist = max(length(camPos - selfWorldC) - selfWorldR, 1e-3);
+                float selfErrPx = ((m.selfError * maxScale) / selfDist) * pc.projScale;
 
-            bool selfFineEnough = (selfErrPx <= pc.errorThresholdPx);
-            bool parentTooCoarse = true;
-            if (m.parentError < 1e20) {
-                vec3 parentWorldC = (worldMat * vec4(m.parentBounds.xyz, 1.0)).xyz;
-                float parentWorldR = m.parentBounds.w * maxScale;
-                float parentDist = max(length(camPos - parentWorldC) - parentWorldR, 1e-3);
-                float parentErrPx = ((m.parentError * maxScale) / parentDist) * pc.projScale;
-                parentTooCoarse = (parentErrPx > pc.errorThresholdPx);
-            }
+                bool selfFineEnough = (selfErrPx <= pc.errorThresholdPx);
+                bool parentTooCoarse = true;
+                if (m.parentError < 1e20) {
+                    vec3 parentWorldC = (worldMat * vec4(m.parentBounds.xyz, 1.0)).xyz;
+                    float parentWorldR = m.parentBounds.w * maxScale;
+                    float parentDist = max(length(camPos - parentWorldC) - parentWorldR, 1e-3);
+                    float parentErrPx = ((m.parentError * maxScale) / parentDist) * pc.projScale;
+                    parentTooCoarse = (parentErrPx > pc.errorThresholdPx);
+                }
 
-            if (!(selfFineEnough && parentTooCoarse)) {
-                outMask = 0u;
-                outBlas = uint64_t(0);
-            }
-        } else if (m.enabled == 2u && pc.frustumCullCos > -1.0) {
-            vec3 worldC = worldMat[3].xyz;
-            float worldR = m.selfBounds.w;
-            vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
-            float dist = length(toObj);
-            if (dist > m.selfError + worldR) {
-                vec3 camFwd = vec3(pc.camFwdX, pc.camFwdY, pc.camFwdZ);
-                float fwdProj = dot(toObj, camFwd);
-                if (fwdProj + worldR < dist * pc.frustumCullCos) {
+                if (!(selfFineEnough && parentTooCoarse)) {
                     outMask = 0u;
                     outBlas = uint64_t(0);
                 }
+            } else if (m.enabled == 2u && pc.frustumCullCos > -1.0) {
+                vec3 worldC = worldMat[3].xyz;
+                float worldR = m.selfBounds.w;
+                vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+                float dist = length(toObj);
+                if (dist > m.selfError + worldR) {
+                    vec3 camFwd = vec3(pc.camFwdX, pc.camFwdY, pc.camFwdZ);
+                    float fwdProj = dot(toObj, camFwd);
+                    if (fwdProj + worldR < dist * pc.frustumCullCos) {
+                        outMask = 0u;
+                        outBlas = uint64_t(0);
+                    }
+                }
+            } else if (m.enabled == 3u) {
+                worldMat = evalGpuAnimTransform(src.transform, m, pc.simTime);
+                T = transpose(worldMat);
+
+                if (pc.writeAnimPrevTransform != 0u) {
+                    mat4 prevMat = evalGpuAnimTransform(src.transform, m, pc.prevSimTime);
+                    shaderInstances[src.customIndex].transform = worldMat;
+                    shaderInstances[src.customIndex].invTransform = prevMat;
+                }
+
+                if (pc.frustumCullCos > -1.0) {
+                    vec3 worldC = worldMat[3].xyz;
+                    float worldR = m.selfBounds.w;
+                    vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+                    float dist = length(toObj);
+                    if (dist > m.selfError + worldR) {
+                        vec3 camFwd = vec3(pc.camFwdX, pc.camFwdY, pc.camFwdZ);
+                        float fwdProj = dot(toObj, camFwd);
+                        if (fwdProj + worldR < dist * pc.frustumCullCos) {
+                            outMask = 0u;
+                            outBlas = uint64_t(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (outMask != 0u && outBlas != uint64_t(0)) {
+            isActive = true;
+            packedInst.transformRow0 = T[0];
+            packedInst.transformRow1 = T[1];
+            packedInst.transformRow2 = T[2];
+            uint customIndex = src.customIndex & 0x00FFFFFFu;
+            packedInst.instanceCustomIndexAndMask = customIndex | ((outMask & 0xFFu) << 24u);
+            uint sbtOffset = src.hitGroupId & 0x00FFFFFFu;
+            packedInst.instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | ((src.flags & 0xFFu) << 24u);
+            packedInst.accelerationStructureReference = outBlas;
+        } else {
+            isInactive = true;
+            // Preserve transforms in 1:1 non-compacted mode for refit consistency
+            if (pc.updateMode != 2u) {
+                packedInst.transformRow0 = T[0];
+                packedInst.transformRow1 = T[1];
+                packedInst.transformRow2 = T[2];
+                uint customIndex = src.customIndex & 0x00FFFFFFu;
+                packedInst.instanceCustomIndexAndMask = customIndex;
+                uint sbtOffset = src.hitGroupId & 0x00FFFFFFu;
+                packedInst.instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | ((src.flags & 0xFFu) << 24u);
+                packedInst.accelerationStructureReference = uint64_t(0);
             }
         }
     }
 
-    uint customIndex = inInstances[idx].customIndex & 0x00FFFFFFu;
-    uint mask = (outMask & 0xFFu) << 24u;
-    outInstances[idx].instanceCustomIndexAndMask = customIndex | mask;
+    if (pc.updateMode == 2u) {
+        // Uniform subgroup control flow: no thread returns early prior to subgroup ops.
+        uvec4 activeBallot = subgroupBallot(isActive);
+        uint activeWaveCount = subgroupBallotBitCount(activeBallot);
+        uint activeBase = 0u;
+        if (subgroupElect() && activeWaveCount > 0u) {
+            activeBase = atomicAdd(activeCount, activeWaveCount);
+        }
+        activeBase = subgroupBroadcastFirst(activeBase);
+        if (isActive) {
+            uint dst = activeBase + subgroupBallotExclusiveBitCount(activeBallot);
+            outInstances[dst] = packedInst;
+        }
 
-    uint sbtOffset = inInstances[idx].hitGroupId & 0x00FFFFFFu;
-    uint flags = (inInstances[idx].flags & 0xFFu) << 24u;
-    outInstances[idx].instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | flags;
-
-    outInstances[idx].accelerationStructureReference = outBlas;
+        uvec4 inactiveBallot = subgroupBallot(isInactive);
+        uint inactiveWaveCount = subgroupBallotBitCount(inactiveBallot);
+        uint inactiveBase = 0u;
+        if (subgroupElect() && inactiveWaveCount > 0u) {
+            inactiveBase = atomicAdd(inactiveCount, inactiveWaveCount);
+        }
+        inactiveBase = subgroupBroadcastFirst(inactiveBase);
+        if (isInactive) {
+            uint tailIdx = inactiveBase + subgroupBallotExclusiveBitCount(inactiveBallot);
+            uint dst = (pc.instanceCount - 1u) - tailIdx;
+            outInstances[dst] = packedInst;
+        }
+    } else if (inBounds) {
+        outInstances[idx] = packedInst;
+    }
 }

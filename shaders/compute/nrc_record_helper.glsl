@@ -152,6 +152,12 @@ void nrcEmitSelfTrainingRecord(
             if (((ubo.flags & UBO_FLAG_DIRECT_LIGHT) != 0u) && pc.numLights > 0u) {
                 uint lIdx = 0u;
                 float lSelPdf = 1.0;
+                bool lPicked = true;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+                    lPicked = sampleSpatialLightGrid(tailPos, seed, lIdx, lSelPdf);
+                } else
+#endif
                 if ((ubo.flags & UBO_FLAG_LIGHT_TREE) != 0u && pc.numLights > 1u) {
                     SAMPLE_LIGHT_TREE(pc.numLights, tailPos, tailN, seed, lIdx, lSelPdf);
                 } else {
@@ -166,7 +172,9 @@ void nrcEmitSelfTrainingRecord(
                 bool lValid = false;
 
                 uint lType = uint(L.position.w);
-                if (lType == 0u || lType == 3u) {
+                if (!lPicked) {
+                    lValid = false;
+                } else if (lType == 0u || lType == 3u) {
                     vec2 uv = randVec2(seed);
                     if (lType == 3u) {
                         float r1 = sqrt(uv.x);
@@ -177,7 +185,12 @@ void nrcEmitSelfTrainingRecord(
                     lDist = length(toL);
                     lDir = toL / max(lDist, 1e-4);
                     float cosL = dot(-lDir, L.normal.xyz);
-                    if (cosL > 0.0) {
+                    float rWin = 1.0;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                    rWin = evalLightRangeWindow(lDist, L.pad1.x);
+#endif
+                    if (cosL > 0.0 && rWin > 0.0) {
+                        lEm *= rWin;
                         lPdf = (lDist * lDist) / max(L.emission.w * cosL, 1e-12);
                         lValid = true;
                     }
@@ -186,9 +199,17 @@ void nrcEmitSelfTrainingRecord(
                     lDist = length(toL);
                     lDir = toL / max(lDist, 1e-4);
                     float cosSpot = dot(-lDir, L.normal.xyz);
-                    if (cosSpot >= L.v.w) {
-                        float spotFactor = clamp((cosSpot - L.v.w) / max(L.u.w - L.v.w, 1e-4), 0.0, 1.0);
-                        lEm *= spotFactor / max(lDist * lDist, 1e-4);
+                    float spotFactor = (L.v.w <= -0.99)
+                        ? 1.0
+                        : ((cosSpot >= L.v.w) ? clamp((cosSpot - L.v.w) / max(L.u.w - L.v.w, 1e-4), 0.0, 1.0) : 0.0);
+                    float rWin = 1.0;
+                    float mDistSq = 1e-4;
+#ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
+                    rWin = evalLightRangeWindow(lDist, L.pad1.x);
+                    mDistSq = evalLightMinDistSq(L);
+#endif
+                    if (spotFactor > 0.0 && rWin > 0.0) {
+                        lEm *= (spotFactor * rWin) / max(lDist * lDist, mDistSq);
                         lValid = true;
                     }
                 } else if (lType == 2u) {

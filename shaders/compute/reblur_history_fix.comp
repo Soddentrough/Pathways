@@ -44,9 +44,9 @@ shared uvec2 s_meta[TILE_DIM][TILE_STRIDE]; // fp16x4: rough, float(flags: b0=ze
 float loadTileLDS(ivec2 globalCoord, int lx, int ly) {
     uvec2 pg = imageLoad(uPackedGeom, globalCoord).xy;
     float rawD = unpackHalf2x16(pg.y).x;
-    float z = reblurSanitizeScalar(rawD, 10000.0);
+    float z = reblurSanitizeScalar(rawD, REBLUR_SKY_SENTINEL);
     if (reblurIsSky(z)) {
-        s_wnd[ly][lx]  = reblurPackHalf4(vec4(0.0, 1.0, 0.0, 10000.0));
+        s_wnd[ly][lx]  = reblurPackHalf4(vec4(0.0, 1.0, 0.0, REBLUR_SKY_SENTINEL));
         s_diff[ly][lx] = uvec2(0u);
         s_spec[ly][lx] = uvec2(0u);
         s_meta[ly][lx] = reblurPackHalf4(vec4(1.0, 1.0, REBLUR_MAX_DIFF_HIST, REBLUR_MAX_SPEC_HIST));

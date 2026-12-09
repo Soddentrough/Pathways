@@ -91,6 +91,7 @@ layout(std430, binding = 25) readonly buffer LightTreeBuffer {
     LightTreeNode lightNodes[];
 };
 
+#include "spatial_light_grid_common.glsl"
 #include "mis_common.glsl"
 #include "bsdf_standard.glsl"
 

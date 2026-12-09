@@ -509,4 +509,17 @@ void Camera::advanceFrame() {
     m_hasPrevViewProj = true;
 }
 
+void Camera::shiftOrigin(const glm::vec3& originDelta) {
+    m_position -= originDelta;
+    m_centralTarget -= originDelta;
+    m_orbitPivot -= originDelta;
+    m_defaultPosition -= originDelta;
+    m_defaultTarget -= originDelta;
+    if (m_hasPrevViewProj) {
+        const glm::mat4 shift = glm::translate(glm::mat4(1.0f), originDelta);
+        m_prevView = m_prevView * shift;
+        m_prevViewProj = m_prevViewProj * shift;
+    }
+}
+
 } // namespace pathways

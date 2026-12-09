@@ -566,6 +566,63 @@ std::unique_ptr<Texture> Texture::createProceduralHdrSky(
     return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawPtr);
 }
 
+namespace {
+
+void splatSphericalGaussianStar(
+    std::vector<glm::vec4>& pixels,
+    uint32_t width,
+    uint32_t height,
+    const glm::vec3& starDir,
+    const glm::vec3& starRadiance,
+    float sigmaTexels
+) {
+    if (width == 0u || height == 0u) return;
+    constexpr float PI = 3.14159265358979323846f;
+    const float theta = std::acos(std::clamp(starDir.y, -1.0f, 1.0f));
+    const float phi = std::atan2(starDir.z, starDir.x);
+    const float u = phi / (2.0f * PI) + 0.5f;
+    const float v = theta / PI;
+
+    const float pixelRad = PI / static_cast<float>(height);
+    const float sigmaRad = sigmaTexels * pixelRad;
+    const float maxAngle = 2.6f * sigmaRad;
+    const float twoSigmaSqRad = 2.0f * sigmaRad * sigmaRad;
+
+    const int cy = static_cast<int>(v * static_cast<float>(height));
+    const int cx = static_cast<int>(u * static_cast<float>(width));
+    const int ky = std::min(4, static_cast<int>(std::ceil(maxAngle / pixelRad)));
+    const float sinTheta = std::max(1e-3f, std::sin(theta));
+    const int kx = std::min({
+        static_cast<int>(width / 2u),
+        24,
+        static_cast<int>(std::ceil(maxAngle / (sinTheta * (2.0f * PI / static_cast<float>(width)))))
+    });
+
+    for (int dy = -ky; dy <= ky; ++dy) {
+        const int py = cy + dy;
+        if (py < 0 || py >= static_cast<int>(height)) continue;
+        const float pv = (static_cast<float>(py) + 0.5f) / static_cast<float>(height);
+        const float pTheta = pv * PI;
+        const float pSin = std::sin(pTheta);
+        const float pCos = std::cos(pTheta);
+
+        for (int dx = -kx; dx <= kx; ++dx) {
+            const int px = ((cx + dx) % static_cast<int>(width) + static_cast<int>(width)) % static_cast<int>(width);
+            const float pu = (static_cast<float>(px) + 0.5f) / static_cast<float>(width);
+            const float pPhi = (pu * 2.0f - 1.0f) * PI;
+            const glm::vec3 pDir(pSin * std::cos(pPhi), pCos, pSin * std::sin(pPhi));
+            const float ang = std::acos(std::clamp(glm::dot(pDir, starDir), -1.0f, 1.0f));
+            if (ang >= maxAngle) continue;
+
+            const float window = 0.5f * (1.0f + std::cos(PI * ang / maxAngle));
+            const float w = std::exp(-(ang * ang) / twoSigmaSqRad) * window;
+            pixels[static_cast<size_t>(py) * width + static_cast<size_t>(px)] += glm::vec4(starRadiance * w, 0.0f);
+        }
+    }
+}
+
+} // namespace
+
 std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
     VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
     uint32_t width, uint32_t height, EnvImportanceTable* outImportance
@@ -599,14 +656,14 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
                 glm::vec3 horizonColor(0.0080f, 0.0050f, 0.0150f);
                 radiance = glm::mix(horizonColor, zenithColor, skyFactor);
 
-                // 2. Urban horizon light pollution (cyber cyan, magenta, and amber glows from the megacity)
+                // 2. Subtle horizon atmospheric glow (toned down for natural alpine night skies)
                 float haze = std::exp(-dir.y * 11.0f);
                 float cyanGlow = std::max(0.0f, std::sin(phi * 2.0f + 0.8f));
                 float magentaGlow = std::max(0.0f, std::cos(phi * 3.0f - 1.2f));
                 float amberGlow = std::max(0.0f, std::sin(phi * 1.5f + 2.5f));
-                glm::vec3 cityLight = (glm::vec3(0.006f, 0.022f, 0.032f) * cyanGlow +
-                                       glm::vec3(0.028f, 0.004f, 0.018f) * magentaGlow +
-                                       glm::vec3(0.022f, 0.014f, 0.003f) * amberGlow) * haze;
+                glm::vec3 cityLight = 0.5f * (glm::vec3(0.006f, 0.022f, 0.032f) * cyanGlow +
+                                              glm::vec3(0.028f, 0.004f, 0.018f) * magentaGlow +
+                                              glm::vec3(0.022f, 0.014f, 0.003f) * amberGlow) * haze;
                 radiance += cityLight;
 
                 // 3. Cyber Lunar Body (HDR Moon) with limb-darkening and atmospheric Mie halo
@@ -628,34 +685,26 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
         }
     }
 
-    // 4. Procedural Starfield: 2,400 deterministic stars with continuous sub-pixel Gaussian falloff
-    // Completely eliminates blocky/square pixel artifacts and cell boundary clipping
+    // 4. Procedural Starfield: 4,000 stars uniformly sampled on the upper hemisphere
+    // with spherical angular Gaussian splats so stars remain crisp circles at any latitude.
     uint32_t rngState = 0x853c49e6u;
     auto lcg = [&rngState]() -> float {
         rngState = rngState * 1664525u + 1013904223u;
         return static_cast<float>(rngState & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
     };
 
-    for (int s = 0; s < 2400; ++s) {
-        float u = lcg();
-        float elev = lcg();
-        if (elev < 0.04f) continue; // Keep above immediate horizon haze
-        float v = (1.0f - elev) * 0.5f; // Upper hemisphere: v in [0, 0.48]
-
-        float phi = (u * 2.0f - 1.0f) * PI;
-        float theta = v * PI;
-        glm::vec3 sDir(
-            std::sin(theta) * std::cos(phi),
-            std::cos(theta),
-            std::sin(theta) * std::sin(phi)
-        );
+    for (int s = 0; s < 4000; ++s) {
+        const float cosTheta = 0.06f + 0.94f * lcg();
+        const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+        const float phi = (lcg() * 2.0f - 1.0f) * PI;
+        const glm::vec3 sDir(sinTheta * std::cos(phi), cosTheta, sinTheta * std::sin(phi));
 
         if (glm::dot(sDir, moonDir) > 0.995f) continue;
 
-        float magRnd = lcg();
-        float brightness = 0.25f + 1.25f * std::pow(magRnd, 4.0f);
+        const float magRnd = lcg();
+        const float brightness = 0.18f + 1.85f * std::pow(magRnd, 5.5f);
 
-        float colorRnd = lcg();
+        const float colorRnd = lcg();
         glm::vec3 starColor;
         if (colorRnd < 0.45f) {
             starColor = glm::vec3(0.85f, 0.95f, 1.4f); // B-class blue-white
@@ -667,35 +716,8 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
             starColor = glm::vec3(1.5f, 0.7f, 0.5f);   // M-class crimson giant
         }
 
-        float cx = u * static_cast<float>(width);
-        float cy = v * static_cast<float>(height);
-        float sigma = 0.50f + 0.15f * (brightness > 1.0f ? 1.0f : 0.0f);
-        float twoSigmaSq = 2.0f * sigma * sigma;
-        float maxR = 2.4f * sigma;
-
-        int cyi = static_cast<int>(cy);
-        int cxi = static_cast<int>(cx);
-        int ky = std::min(static_cast<int>(std::ceil(maxR)), 3);
-
-        for (int dy = -ky; dy <= ky; ++dy) {
-            int py = cyi + dy;
-            if (py < 0 || py >= static_cast<int>(height)) continue;
-            float latFactor = std::max(0.15f, std::sin(static_cast<float>(py + 0.5f) / static_cast<float>(height) * PI));
-            float dY = static_cast<float>(py) + 0.5f - cy;
-
-            int curKx = std::min(static_cast<int>(std::ceil(maxR / latFactor)), 6);
-            for (int dx = -curKx; dx <= curKx; ++dx) {
-                int px = (cxi + dx + static_cast<int>(width)) % static_cast<int>(width);
-                float dX = (static_cast<float>(cxi + dx) + 0.5f - cx) * latFactor;
-                float dist = std::sqrt(dX * dX + dY * dY);
-                if (dist >= maxR) continue;
-
-                // Hann-windowed Gaussian taper: continuously and smoothly vanishes to 0 at maxR
-                float window = 0.5f * (1.0f + std::cos(PI * dist / maxR));
-                float w = std::exp(-dist * dist / twoSigmaSq) * window;
-                pixels[py * width + px] += glm::vec4(starColor * (brightness * w), 0.0f);
-            }
-        }
+        const float sigmaTexels = (brightness > 0.9f) ? 0.52f : 0.38f;
+        splatSphericalGaussianStar(pixels, width, height, sDir, starColor * brightness, sigmaTexels);
     }
 
     const float* rawNightPtr = &pixels[0].x;
@@ -703,6 +725,84 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
         *outImportance = buildEnvImportanceTable(rawNightPtr, width, height);
     }
     return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawNightPtr);
+}
+
+std::unique_ptr<Texture> Texture::createProceduralDuskHdrSky(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
+) {
+    std::vector<glm::vec4> pixels(width * height);
+    const float PI = 3.14159265358979323846f;
+    glm::vec3 sunDir = glm::normalize(glm::vec3(-0.75f, 0.14f, 0.64f));
+
+    for (uint32_t y = 0; y < height; ++y) {
+        float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height);
+        float theta = v * PI;
+        float cosTheta = std::cos(theta);
+        float sinTheta = std::sin(theta);
+
+        for (uint32_t x = 0; x < width; ++x) {
+            float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width);
+            float phi = (u * 2.0f - 1.0f) * PI;
+
+            glm::vec3 dir = glm::normalize(glm::vec3(
+                sinTheta * std::cos(phi),
+                cosTheta,
+                sinTheta * std::sin(phi)
+            ));
+
+            glm::vec3 radiance(0.0f);
+            if (dir.y > 0.0f) {
+                float elev = std::pow(dir.y, 0.45f);
+                glm::vec3 horizonColor(0.28f, 0.12f, 0.10f);
+                glm::vec3 midSky(0.06f, 0.055f, 0.14f);
+                glm::vec3 zenithColor(0.010f, 0.014f, 0.042f);
+                glm::vec3 skyBase = (elev < 0.35f)
+                    ? glm::mix(horizonColor, midSky, elev / 0.35f)
+                    : glm::mix(midSky, zenithColor, (elev - 0.35f) / 0.65f);
+
+                float cosSun = std::max(glm::dot(dir, sunDir), 0.0f);
+                float sunsetAzimuth = std::pow(cosSun, 3.0f) * std::exp(-dir.y * 5.0f);
+                skyBase += glm::vec3(0.55f, 0.22f, 0.05f) * sunsetAzimuth;
+
+                // Soft setting solar disk and Mie corona
+                float sunDot = glm::dot(dir, sunDir);
+                if (sunDot > 0.9994f) {
+                    float limb = std::pow((sunDot - 0.9994f) / (1.0f - 0.9994f), 0.45f);
+                    skyBase += glm::vec3(24.0f, 11.5f, 4.0f) * (0.45f + 0.55f * limb);
+                }
+                float g = 0.88f;
+                float mie = 0.16f * (1.0f - g * g) / std::pow(1.0f + g * g - 2.0f * g * sunDot, 1.5f);
+                radiance = skyBase + glm::vec3(0.65f, 0.26f, 0.08f) * mie;
+            } else {
+                float groundFactor = std::clamp(-dir.y, 0.0f, 1.0f);
+                radiance = glm::mix(glm::vec3(0.10f, 0.055f, 0.045f), glm::vec3(0.012f, 0.012f, 0.018f), std::sqrt(groundFactor));
+            }
+
+            pixels[y * width + x] = glm::vec4(radiance, 1.0f);
+        }
+    }
+
+    // Subtle early evening stars near zenith
+    uint32_t rngState = 0x517cc1b7u;
+    auto lcg = [&rngState]() -> float {
+        rngState = rngState * 1664525u + 1013904223u;
+        return static_cast<float>(rngState & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+    };
+    for (int s = 0; s < 600; ++s) {
+        const float cosTheta = 0.45f + 0.55f * lcg();
+        const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+        const float phi = (lcg() * 2.0f - 1.0f) * PI;
+        const glm::vec3 sDir(sinTheta * std::cos(phi), cosTheta, sinTheta * std::sin(phi));
+        const float bright = 0.14f + 0.55f * std::pow(lcg(), 3.0f);
+        splatSphericalGaussianStar(pixels, width, height, sDir, glm::vec3(0.85f, 0.92f, 1.15f) * bright, 0.40f);
+    }
+
+    const float* rawDuskPtr = &pixels[0].x;
+    if (outImportance) {
+        *outImportance = buildEnvImportanceTable(rawDuskPtr, width, height);
+    }
+    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawDuskPtr);
 }
 
 std::unique_ptr<Texture> Texture::createProceduralStudioHdrSky(

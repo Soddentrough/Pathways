@@ -174,10 +174,10 @@ def run_rga_analysis(rga_bin=DEFAULT_RGA_BIN, spv_dir=DEFAULT_SPV_DIR, tmp_dir="
                 s_spill = int(row.get("SGPR_SPILLS", 0))
                 isa = int(row.get("ISA_SIZE", 0))
 
-                # RDNA 4 Wave32 hardware register allocation formula:
-                # 512 physical 32-bit registers per SIMD32. Chunk allocation granularity: 8 VGPRs.
-                alloc_vgpr = math.ceil(vgpr / 8.0) * 8 if vgpr > 0 else 8
-                waves_vgpr = min(16, math.floor(512 / alloc_vgpr)) if alloc_vgpr > 0 else 16
+                # RDNA3/4 Wave32 hardware register allocation formula:
+                # 1,536 32-bit VGPRs per SIMD32, allocated in 24-VGPR granules (cliffs at 96/120/144/168/192).
+                alloc_vgpr = math.ceil(vgpr / 24.0) * 24 if vgpr > 0 else 24
+                waves_vgpr = min(16, 1536 // alloc_vgpr) if alloc_vgpr > 0 else 16
                 occupancy_pct = (waves_vgpr / 16.0) * 100.0
 
                 rga_results[item["id"]] = {

@@ -147,7 +147,9 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
             params.mlSkipCompactImage ? params.mlSkipCompactImage->getImageView() : VK_NULL_HANDLE,
             params.envImportanceBuffer ? params.envImportanceBuffer->getBuffer() : VK_NULL_HANDLE,
             params.envImportanceBuffer ? params.envImportanceBuffer->getSize() : 0,
-            params.proxyTlasHandle
+            params.proxyTlasHandle,
+            params.spatialLightGridBuffers[slot] ? params.spatialLightGridBuffers[slot]->getBuffer() : VK_NULL_HANDLE,
+            params.spatialLightGridBuffers[slot] ? params.spatialLightGridBuffers[slot]->getSize() : 0
         );
     }
 

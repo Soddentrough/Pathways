@@ -262,7 +262,8 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 53, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortMetaBuffer
         { 54, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortKeysBuffer
         { 55, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortedIndicesBuffer
-        { 56, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr } // proxyTopLevelAS
+        { 56, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }, // proxyTopLevelAS
+        { 57, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // SpatialLightGridBuffer
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -531,7 +532,9 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
                                                VkImageView mlSkipCompactImageView,
                                                VkBuffer envImportanceBuffer,
                                                VkDeviceSize envImportanceSize,
-                                               VkAccelerationStructureKHR proxyTlas) {
+                                               VkAccelerationStructureKHR proxyTlas,
+                                               VkBuffer spatialLightGridBuffer,
+                                               VkDeviceSize spatialLightGridSize) {
     if (frameSlot >= 2) frameSlot = 0;
     if (accumImageView == VK_NULL_HANDLE) return;
 
@@ -610,6 +613,10 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
     VkBuffer actualEnvImp = (envImportanceBuffer != VK_NULL_HANDLE) ? envImportanceBuffer : m_dummyReservoir->getBuffer();
     VkDeviceSize actualEnvImpSize = (envImportanceBuffer != VK_NULL_HANDLE && envImportanceSize > 0) ? envImportanceSize : VK_WHOLE_SIZE;
     VkDescriptorBufferInfo envImpInfo{ actualEnvImp, 0, actualEnvImpSize };
+
+    VkBuffer actualSpatialLightGrid = (spatialLightGridBuffer != VK_NULL_HANDLE) ? spatialLightGridBuffer : m_dummyReservoir->getBuffer();
+    VkDeviceSize actualSpatialLightGridSize = (spatialLightGridBuffer != VK_NULL_HANDLE && spatialLightGridSize > 0) ? spatialLightGridSize : VK_WHOLE_SIZE;
+    VkDescriptorBufferInfo spatialLightGridInfo{ actualSpatialLightGrid, 0, actualSpatialLightGridSize };
 
     VkBuffer actualInstanceBuffer = (instanceBuffer != VK_NULL_HANDLE) ? instanceBuffer : m_dummyReservoir->getBuffer();
     VkDeviceSize actualInstanceSize = (instanceBuffer != VK_NULL_HANDLE && instanceSize > 0) ? instanceSize : VK_WHOLE_SIZE;
@@ -720,6 +727,7 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
         if (mlSkipCompactView != VK_NULL_HANDLE) {
             writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 52, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSkipCompactImageInfo, nullptr, nullptr });
         }
+        writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 57, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &spatialLightGridInfo, nullptr });
 
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }

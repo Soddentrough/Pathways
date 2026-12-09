@@ -404,7 +404,17 @@ void Config::printUsage(const char* progName) {
               << "  --world-lod-error <px>  Target GPU Cluster-DAG screen-space error threshold in px (default: 1.0)\n"
               << "  --world-cluster-debug <0|1|2> Cluster visualization: 0=off, 1=DAG LOD levels, 2=cluster IDs\n"
               << "  --no-world-proxy-bvh    Disable Dual-TLAS Detail/Proxy BVH split in open-world mode\n"
-              << "  --no-world-cell-bvh     Disable Partitioned Spatial Cell Forest BLASes in open-world mode\n\n"
+              << "  --no-world-cell-bvh     Disable Partitioned Spatial Cell Forest BLASes in open-world mode\n"
+              << "  --world-stress <mode>   Launch pure-geometry BVH stress world: streaming-churn-100k | sah-torture\n"
+              << "  --world-dynamic-swarm <N> Spawn N GPU-animated opaque pure-geometry instances per LOD 0 sector (default: 0)\n"
+              << "  --world-deform-meshes <N> Spawn N unique GPU-deforming ALLOW_UPDATE BLAS meshes (0..512, default: 0)\n"
+              << "  --world-deform-rebuild-cadence <K> Periodic full BLAS rebuild cadence for deforming meshes (0 = pure refit)\n"
+              << "  --world-time <mode>     Open-world time-of-day preset: day (default) | dusk | night\n"
+              << "  --world-lights <N>      Local lights per LOD 0 sector (0..128; auto: 0 in day, 8 in dusk/night)\n"
+              << "  --bvh-blas-policy <p>   Static BLAS build preference: fast-trace (H-PLOC, default) | fast-build (LBVH)\n"
+              << "  --bvh-tlas-policy <p>   TLAS build preference: auto (scale-aware, default) | fast-trace (H-PLOC) | fast-build (LBVH)\n"
+              << "  --bvh-tlas-fast-build-threshold <N> Auto TLAS switch threshold in instance capacity (default: 262144)\n"
+              << "  --bvh-force-tlas-rebuild Force per-frame open-world TLAS rebuild for steady-state profiling\n\n"
               << "Camera & Navigation:\n"
               << "  --adaptive-speed        Enable distance-adaptive camera speed (smooth approach) [default: enabled]\n"
               << "  --no-adaptive-speed     Disable distance-adaptive camera speed (constant velocity)\n"
@@ -1880,6 +1890,104 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--world-cell-bvh") {
             cfg.world_partitioned_cell_bvh = true;
+            continue;
+        }
+        if (arg == "--world-stress" && i + 1 < argc) {
+            cfg.open_world = true;
+            cfg.world_stress_mode = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--world-stress=")) {
+            cfg.open_world = true;
+            cfg.world_stress_mode = arg.substr(arg.find('=') + 1);
+            continue;
+        }
+        if (arg == "--world-dynamic-swarm" && i + 1 < argc) {
+            cfg.world_dynamic_swarm = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 4096u);
+            if (cfg.world_dynamic_swarm > 0u) cfg.open_world = true;
+            continue;
+        }
+        if (arg.starts_with("--world-dynamic-swarm=")) {
+            cfg.world_dynamic_swarm = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 4096u);
+            if (cfg.world_dynamic_swarm > 0u) cfg.open_world = true;
+            continue;
+        }
+        if (arg == "--world-deform-meshes" && i + 1 < argc) {
+            cfg.world_deform_meshes = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 512u);
+            if (cfg.world_deform_meshes > 0u) cfg.open_world = true;
+            continue;
+        }
+        if (arg.starts_with("--world-deform-meshes=")) {
+            cfg.world_deform_meshes = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 512u);
+            if (cfg.world_deform_meshes > 0u) cfg.open_world = true;
+            continue;
+        }
+        if (arg == "--world-deform-rebuild-cadence" && i + 1 < argc) {
+            cfg.world_deform_rebuild_cadence = static_cast<uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg.starts_with("--world-deform-rebuild-cadence=")) {
+            cfg.world_deform_rebuild_cadence = static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1)));
+            continue;
+        }
+        if (arg == "--world-time" && i + 1 < argc) {
+            std::string t = argv[++i];
+            std::transform(t.begin(), t.end(), t.begin(), ::tolower);
+            if (t == "day" || t == "dusk" || t == "night") {
+                cfg.world_time = t;
+                cfg.open_world = true;
+            } else {
+                throw std::runtime_error("Unknown --world-time '" + t + "' (expected day, dusk, or night)");
+            }
+            continue;
+        }
+        if (arg.starts_with("--world-time=")) {
+            std::string t = arg.substr(arg.find('=') + 1);
+            std::transform(t.begin(), t.end(), t.begin(), ::tolower);
+            if (t == "day" || t == "dusk" || t == "night") {
+                cfg.world_time = t;
+                cfg.open_world = true;
+            } else {
+                throw std::runtime_error("Unknown --world-time '" + t + "' (expected day, dusk, or night)");
+            }
+            continue;
+        }
+        if (arg == "--world-lights" && i + 1 < argc) {
+            cfg.world_lights_per_sector = std::clamp(static_cast<int32_t>(std::stoi(argv[++i])), 0, 128);
+            if (cfg.world_lights_per_sector > 0) cfg.open_world = true;
+            continue;
+        }
+        if (arg.starts_with("--world-lights=")) {
+            cfg.world_lights_per_sector = std::clamp(static_cast<int32_t>(std::stoi(arg.substr(arg.find('=') + 1))), 0, 128);
+            if (cfg.world_lights_per_sector > 0) cfg.open_world = true;
+            continue;
+        }
+        if (arg == "--bvh-blas-policy" && i + 1 < argc) {
+            cfg.bvh_blas_policy = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--bvh-blas-policy=")) {
+            cfg.bvh_blas_policy = arg.substr(arg.find('=') + 1);
+            continue;
+        }
+        if (arg == "--bvh-tlas-policy" && i + 1 < argc) {
+            cfg.bvh_tlas_policy = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--bvh-tlas-policy=")) {
+            cfg.bvh_tlas_policy = arg.substr(arg.find('=') + 1);
+            continue;
+        }
+        if (arg == "--bvh-tlas-fast-build-threshold" && i + 1 < argc) {
+            cfg.bvh_tlas_fast_build_threshold = static_cast<uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg.starts_with("--bvh-tlas-fast-build-threshold=")) {
+            cfg.bvh_tlas_fast_build_threshold = static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1)));
+            continue;
+        }
+        if (arg == "--bvh-force-tlas-rebuild") {
+            cfg.bvh_force_tlas_rebuild = true;
             continue;
         }
         if (arg == "--transparent-shadows") {

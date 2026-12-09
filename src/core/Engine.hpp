@@ -35,6 +35,8 @@
 #include "video/VideoBillboardManager.hpp"
 #include "scene/SceneGeometryPipeline.hpp"
 #include "rt/GpuTlasUpdatePipeline.hpp"
+#include "rt/SpatialLightGridPipeline.hpp"
+#include "rt/GpuDeformBlasPipeline.hpp"
 #include "rt/AccelerationStructurePipeline.hpp"
 #include "core/TelemetryReporter.hpp"
 #include "vulkan/RenderTargetManager.hpp"
@@ -48,6 +50,7 @@
 #include "scene/DynamicSceneRegistry.hpp"
 #include "streaming/WorldStreamer.hpp"
 #include "streaming/ProceduralWorldGenerator.hpp"
+#include "streaming/BvhStressSectorSource.hpp"
 #include "streaming/UsdPayloadSectorSource.hpp"
 
 #include <memory>
@@ -310,6 +313,10 @@ private:
     std::unique_ptr<AccelerationStructureManager> m_openWorldAsManager;
     std::unique_ptr<AccelerationStructureManager> m_asyncAsManager;
     std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldProxyTlasUpdate;
+    std::unique_ptr<SpatialLightGridPipeline> m_spatialLightGrid;
+    std::unique_ptr<GpuDeformBlasPipeline> m_deformBlasPipeline;
+    std::vector<MeshHandle> m_openWorldDeformMeshes;
+    std::vector<InstanceHandle> m_openWorldDeformInstances;
     std::unique_ptr<DynamicSceneRegistry> m_dynamicScene;
     std::unique_ptr<IWorldSectorSource> m_worldSectorSource;
     std::unique_ptr<WorldStreamer> m_worldStreamer;
@@ -319,6 +326,9 @@ private:
     std::unique_ptr<Texture> m_openWorldBlueNoise;
     LightHandle m_openWorldSunLight{};
     glm::dvec3 m_openWorldOrigin{0.0, 0.0, 0.0};
+    float m_openWorldSimTimeSec = 0.0f;
+    float m_prevOpenWorldSimTimeSec = 0.0f;
+    bool m_resetRawAccumOnly = false;
     VkAccelerationStructureKHR m_openWorldLastTlasHandle = VK_NULL_HANDLE;
     VkAccelerationStructureKHR m_openWorldLastProxyTlasHandle = VK_NULL_HANDLE;
     size_t m_openWorldLastTexCount = 0u;

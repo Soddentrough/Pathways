@@ -154,6 +154,7 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/wavefront_shadow.comp
     ${SHADER_DIR}/compute/wavefront_tail_megakernel.comp
     ${SHADER_DIR}/compute/update_tlas_instances.comp
+    ${SHADER_DIR}/compute/build_light_grid.comp
     ${SHADER_DIR}/compute/nrc_encode_infer.comp
     ${SHADER_DIR}/compute/nrc_train.comp
     ${SHADER_DIR}/compute/nrc_resolve.comp
@@ -290,6 +291,9 @@ add_specialized_wf_shader(wavefront_shade_complex_sec_restir.comp wavefront_shad
 add_specialized_wf_shader(wavefront_shade_dielectric_restir.comp wavefront_shade_dielectric.comp -DENABLE_RESTIR_PT=1 -DENABLE_NRC=1)
 add_specialized_wf_shader(wavefront_shade_dielectric_sec_restir.comp wavefront_shade_dielectric.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1 -DENABLE_NRC=1)
 add_specialized_wf_shader(wavefront_shade_emissive_restir.comp wavefront_shade_emissive.comp -DENABLE_RESTIR_PT=1)
+
+add_specialized_wf_shader(deform_mesh_vertices.comp deform_mesh.comp -DDEFORM_PASS=0)
+add_specialized_wf_shader(deform_mesh_normals.comp deform_mesh.comp -DDEFORM_PASS=1)
 
 # Upways 5.0 Turbo Variant H INT8 QAT shaders
 add_specialized_wf_shader(upways_v5t_prep.int8.comp upways_v5t_prep.comp -DUPWAYS_PRECISION_MODE=1)
@@ -786,6 +790,16 @@ add_test(NAME AsyncStreaming COMMAND test_async_streaming WORKING_DIRECTORY ${CM
 add_executable(test_open_world_streaming tests/test_open_world_streaming.cpp)
 target_link_libraries(test_open_world_streaming PRIVATE pathways_core)
 add_test(NAME OpenWorldStreaming COMMAND test_open_world_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Camera-Centered Spatial Light Grid & Zero-Stall Many-Light Streaming Test (pure pathways_core)
+add_executable(test_spatial_light_grid tests/test_spatial_light_grid.cpp)
+target_link_libraries(test_spatial_light_grid PRIVATE pathways_core)
+add_test(NAME SpatialLightGrid COMMAND test_spatial_light_grid WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Batched GPU Deforming ALLOW_UPDATE BLAS Refit & Baked HLOD Continuity Test (pure pathways_core)
+add_executable(test_deform_blas_hlod tests/test_deform_blas_hlod.cpp)
+target_link_libraries(test_deform_blas_hlod PRIVATE pathways_core)
+add_test(NAME DeformBlasHlod COMMAND test_deform_blas_hlod WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Virtualized Meshlet-Cluster LOD & OpenUSD Payload Sector Streaming Test (pure pathways_core)
 add_executable(test_virtualized_geometry_streaming tests/test_virtualized_geometry_streaming.cpp)

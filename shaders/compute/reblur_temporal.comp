@@ -58,10 +58,10 @@ shared uvec2 s_aux[TILE_DIM][TILE_STRIDE];     // fp16x4: remodDiffLum, remodSpe
 void loadTexelToLDS(ivec2 globalCoord, int lx, int ly) {
     uvec4 pg = imageLoad(uMlPrimaryGuide, globalCoord);
     float rawD = unpackHalf2x16(pg.y).x;
-    float z = reblurSanitizeScalar(rawD, 10000.0);
+    float z = reblurSanitizeScalar(rawD, REBLUR_SKY_SENTINEL);
 
     if (reblurIsSky(z)) {
-        s_worldND[ly][lx] = reblurPackHalf4(vec4(0.0, 1.0, 0.0, 10000.0));
+        s_worldND[ly][lx] = reblurPackHalf4(vec4(0.0, 1.0, 0.0, REBLUR_SKY_SENTINEL));
         s_diff[ly][lx]    = uvec2(0u);
         s_spec[ly][lx]    = uvec2(0u);
         s_aux[ly][lx]     = reblurPackHalf4(vec4(0.0, 0.0, 1.0, 1.0));
@@ -71,6 +71,7 @@ void loadTexelToLDS(ivec2 globalCoord, int lx, int ly) {
     vec3  viewN       = reblurUnpackOct32(pg.x);
     bool  transBit    = (pg.y & (1u << 16u)) != 0u;
     bool  zeroDiffBit = (pg.y & (1u << 17u)) != 0u;
+    bool  isReactive  = ((pg.y >> 24u) & 0xFFu) >= 128u;
     vec4  albR        = unpackUnorm4x8(pg.z);
     vec4  sAlb        = unpackUnorm4x8(pg.w);
     vec3  rawDiffAlb  = albR.rgb;
@@ -120,7 +121,8 @@ void loadTexelToLDS(ivec2 globalCoord, int lx, int ly) {
     uint flags = (isEmissive ? 2u : 0u)
                | (isMirrorOrGlass ? 4u : 0u)
                | (transBit ? 8u : 0u)
-               | (zeroDiffAlb ? 16u : 0u);
+               | (zeroDiffAlb ? 16u : 0u)
+               | (isReactive ? 32u : 0u);
 
     s_worldND[ly][lx] = reblurPackHalf4(vec4(worldN, z));
     s_diff[ly][lx]    = reblurPackHalf4(vec4(demodDiff, rawDiffHitT));
@@ -138,7 +140,7 @@ bool validateSurfaceTapRaw(
     out float diffHitT)
 {
     diffHitT = 0.0;
-    float qDepth = reblurSanitizeScalar(unpackHalf2x16(rawG.y).x, 10000.0);
+    float qDepth = reblurSanitizeScalar(unpackHalf2x16(rawG.y).x, REBLUR_SKY_SENTINEL);
     if (reblurIsSky(qDepth)) {
         return false;
     }
@@ -173,7 +175,7 @@ bool validateSpecVmvTapRaw(
     uvec2 rawG,
     float qRawHitS)
 {
-    float qDepth = reblurSanitizeScalar(unpackHalf2x16(rawG.y).x, 10000.0);
+    float qDepth = reblurSanitizeScalar(unpackHalf2x16(rawG.y).x, REBLUR_SKY_SENTINEL);
     if (reblurIsSky(qDepth)) {
         return false;
     }
@@ -312,10 +314,11 @@ void main() {
     bool isMirrorOrGlass = (cFlags & 4u) != 0u;
     bool isTransmissive  = (cFlags & 8u) != 0u;
     bool cZeroDiff       = (cFlags & 16u) != 0u;
+    bool cReactive       = (cFlags & 32u) != 0u;
 
     // Sky fast-path
     if (isSky || reblurIsSky(currZ)) {
-        imageStore(uOutPackedGeom,  coord, uvec4(reblurPackGeom(vec3(0.0, 1.0, 0.0), 10000.0, 1.0, true, false, 0.0), 0u, 0u));
+        imageStore(uOutPackedGeom,  coord, uvec4(reblurPackGeom(vec3(0.0, 1.0, 0.0), REBLUR_SKY_SENTINEL, 1.0, true, false, 0.0), 0u, 0u));
         imageStore(uOutHistDiff,    coord, vec4(0.0));
         imageStore(uOutHistSpec,    coord, vec4(0.0));
         imageStore(uOutHistMeta,    coord, reblurPackMeta(pc.maxDiffHistory, pc.maxSpecHistory, 0.0, 0.0));
@@ -758,6 +761,9 @@ void main() {
         if (isDynamic) {
             maxDiffN = min(maxDiffN, 12.0);
         }
+        if (cReactive) {
+            maxDiffN = min(maxDiffN, 4.0);
+        }
         nDiff = clamp(prevNDiff + 1.0, 1.0, maxDiffN);
         float alphaD = 1.0 / nDiff;
 
@@ -994,6 +1000,9 @@ void main() {
             : mix(movingSpecBase, 10.0, fastPanBlend);
         if (isDynamic) {
             maxSpecN = min(maxSpecN, 8.0);
+        }
+        if (cReactive) {
+            maxSpecN = min(maxSpecN, 4.0);
         }
         nSpec = clamp(prevNSpec + 1.0, 1.0, maxSpecN);
         float alphaS = 1.0 / nSpec;

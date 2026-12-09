@@ -131,7 +131,6 @@ bool prepareNormalizedMeshData(
     outRec.numOpaqueTriangles = isOpaque ? triCount : 0u;
     outRec.blasPolicy = blasPolicy;
     outRec.isOpaque = isOpaque;
-    outRec.cpuTriangles = std::move(tris);
     outPositions = std::move(positions);
     outIndices = std::move(indices);
     return true;
@@ -194,6 +193,9 @@ DynamicSceneRegistry::DynamicSceneRegistry(const DynamicSceneServices& services)
 }
 
 DynamicSceneRegistry::~DynamicSceneRegistry() {
+    if (m_services.transfer) {
+        m_services.transfer->waitIdle();
+    }
     m_proxyTlas.reset();
     m_tlas.reset();
     m_instanceBuffer.reset();
@@ -216,6 +218,7 @@ DynamicSceneRegistry::~DynamicSceneRegistry() {
     releaseAllTableSlots(m_materials);
     releaseAllTableSlots(m_textures);
     releaseAllTableSlots(m_meshes);
+    m_meshInstances.clear();
 
     m_dummyWhiteTexture.reset();
     m_dummySsbo.reset();
@@ -223,6 +226,9 @@ DynamicSceneRegistry::~DynamicSceneRegistry() {
 
 void DynamicSceneRegistry::attachTlasUpdatePipeline(GpuTlasUpdatePipeline* tlasPipe) noexcept {
     m_tlasUpdate = tlasPipe;
+    if (m_tlasUpdate && m_instanceBuffer) {
+        m_tlasUpdate->setShaderInstanceBuffer(m_instanceBuffer.get());
+    }
 }
 
 void DynamicSceneRegistry::attachProxyTlasUpdatePipeline(GpuTlasUpdatePipeline* proxyTlasPipe) noexcept {
@@ -253,18 +259,22 @@ MeshHandle DynamicSceneRegistry::createMesh(const MeshDesc& desc) {
     const std::vector<uint32_t>& sharedQueues =
         (m_services.bufferSharingQueueFamilies.size() > 1) ? m_services.bufferSharingQueueFamilies : emptyQueues;
 
+    const VkBufferUsageFlags dynamicStorageBit =
+        (desc.blasPolicy == BLASBuildPolicy::DynamicUpdatable) ? VkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) : VkBufferUsageFlags(0u);
     rec.vertexBuffer = std::make_unique<Buffer>(
         m_services.allocator, vBytes,
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        dynamicStorageBit,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, 0, 0, sharedQueues
     );
     rec.indexBuffer = std::make_unique<Buffer>(
         m_services.allocator, iBytes,
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        dynamicStorageBit,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, 0, 0, sharedQueues
     );
     rec.shadeTriangleBuffer = std::make_unique<Buffer>(
@@ -309,6 +319,10 @@ MeshHandle DynamicSceneRegistry::createMesh(const MeshDesc& desc) {
         }
     } else {
         rec.blas = m_services.asManager->buildBLAS({ geom });
+        if (desc.blasPolicy == BLASBuildPolicy::StaticCompacted) {
+            rec.vertexBuffer.reset();
+            rec.indexBuffer.reset();
+        }
     }
 
     rec.cachedBlasAddress = rec.blas ? rec.blas->getDeviceAddress() : 0;
@@ -413,7 +427,6 @@ bool DynamicSceneRegistry::refitDynamicMesh(
         VkBufferCopy triCopy{ 0, 0, tBytes };
         vkCmdCopyBuffer(cmd, triStaging->getBuffer(), rec->shadeTriangleBuffer->getBuffer(), 1, &triCopy);
         deferBufferRetirement(std::move(triStaging), retireTimeline);
-        rec->cpuTriangles = *optionalNewTris;
     }
 
     recordPipelineBarrier2(
@@ -450,6 +463,9 @@ bool DynamicSceneRegistry::destroyMesh(MeshHandle mesh, uint64_t retireTimeline)
     DynamicMeshRecord old{};
     if (!m_meshes.release(mesh, &old)) {
         return false;
+    }
+    if (mesh.index < m_meshInstances.size()) {
+        m_meshInstances[mesh.index].clear();
     }
 
     setMeshVramBytes(old, 0ull);
@@ -754,6 +770,11 @@ ResidencyState DynamicSceneRegistry::getTextureResidency(TextureHandle tex) cons
     return rec ? rec->residency : ResidencyState::Unloaded;
 }
 
+bool DynamicSceneRegistry::isTextureUsable(TextureHandle tex) const noexcept {
+    const auto* rec = m_textures.get(tex);
+    return rec != nullptr && (rec->residency == ResidencyState::Resident || rec->texture != nullptr);
+}
+
 void DynamicSceneRegistry::touchTexture(TextureHandle tex, uint64_t frame) noexcept {
     if (auto* rec = m_textures.get(tex)) {
         rec->lastUsedFrame = std::max(rec->lastUsedFrame, frame);
@@ -842,10 +863,48 @@ bool DynamicSceneRegistry::destroyMaterial(MaterialHandle matHandle, uint64_t /*
     return true;
 }
 
+void DynamicSceneRegistry::setSpatialLightGridMode(bool enabled) {
+    if (m_spatialLightGridMode == enabled) {
+        return;
+    }
+    m_spatialLightGridMode = enabled;
+    m_packedLights.clear();
+    m_packedLightOwners.clear();
+    m_packedLightTree.clear();
+    if (enabled) {
+        m_lights.forEachAlive([&](LightHandle h, DynamicLightRecord& rec) {
+            insertPackedLightRecord(h, rec);
+        });
+        m_allLightsDirty = !m_packedLights.empty();
+        m_lightsDirty = !m_packedLights.empty();
+    } else {
+        m_lightsDirty = (m_lights.aliveCount() > 0u);
+    }
+}
+
+void DynamicSceneRegistry::markLightGpuSlotDirty(uint32_t lightIndex) noexcept {
+    m_dirtyLightMin = std::min(m_dirtyLightMin, lightIndex);
+    m_dirtyLightMax = std::max(m_dirtyLightMax, lightIndex);
+}
+
+void DynamicSceneRegistry::insertPackedLightRecord(LightHandle handle, DynamicLightRecord& rec) {
+    rec.light.sampling = glm::vec4(1.0f, 0.0f, 1.0f, calculateLightFlux(rec.light));
+    const uint32_t slotIdx = static_cast<uint32_t>(m_packedLights.size());
+    rec.packedGpuIndex = slotIdx;
+    m_packedLights.push_back(rec.light);
+    m_packedLightOwners.push_back(handle);
+    markLightGpuSlotDirty(slotIdx);
+}
+
 LightHandle DynamicSceneRegistry::createLight(const LightGPU& light) {
     DynamicLightRecord rec{};
     rec.light = light;
     LightHandle handle = m_lights.emplace(std::move(rec));
+    if (m_spatialLightGridMode) {
+        if (DynamicLightRecord* stored = m_lights.get(handle)) {
+            insertPackedLightRecord(handle, *stored);
+        }
+    }
     m_lightsDirty = true;
     return handle;
 }
@@ -860,6 +919,11 @@ LightHandle DynamicSceneRegistry::createLightWorld(const LightGPU& light, const 
         rec.light.position = glm::vec4(glm::vec3(worldPosition - m_worldOrigin), light.position.w);
     }
     LightHandle handle = m_lights.emplace(std::move(rec));
+    if (m_spatialLightGridMode) {
+        if (DynamicLightRecord* stored = m_lights.get(handle)) {
+            insertPackedLightRecord(handle, *stored);
+        }
+    }
     m_lightsDirty = true;
     return handle;
 }
@@ -870,13 +934,34 @@ bool DynamicSceneRegistry::updateLight(LightHandle lightHandle, const LightGPU& 
         return false;
     }
     rec->light = light;
+    if (m_spatialLightGridMode && rec->packedGpuIndex < m_packedLights.size()) {
+        rec->light.sampling = glm::vec4(1.0f, 0.0f, 1.0f, calculateLightFlux(rec->light));
+        m_packedLights[rec->packedGpuIndex] = rec->light;
+        markLightGpuSlotDirty(rec->packedGpuIndex);
+    }
     m_lightsDirty = true;
     return true;
 }
 
 bool DynamicSceneRegistry::destroyLight(LightHandle lightHandle, uint64_t /*retireTimeline*/) {
-    if (!m_lights.release(lightHandle)) {
+    DynamicLightRecord old{};
+    if (!m_lights.release(lightHandle, &old)) {
         return false;
+    }
+    if (m_spatialLightGridMode && old.packedGpuIndex < m_packedLights.size()) {
+        const uint32_t rmIdx = old.packedGpuIndex;
+        const size_t backIdx = m_packedLights.size() - 1u;
+        if (rmIdx != backIdx) {
+            const LightHandle movedHandle = m_packedLightOwners[backIdx];
+            m_packedLights[rmIdx] = m_packedLights[backIdx];
+            m_packedLightOwners[rmIdx] = movedHandle;
+            if (DynamicLightRecord* movedRec = m_lights.get(movedHandle)) {
+                movedRec->packedGpuIndex = rmIdx;
+            }
+            markLightGpuSlotDirty(rmIdx);
+        }
+        m_packedLights.pop_back();
+        m_packedLightOwners.pop_back();
     }
     m_lightsDirty = true;
     return true;
@@ -903,6 +988,7 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     rec.material = desc.material;
     rec.worldTransform = worldTransform;
     rec.transform = relTransform;
+    rec.prevTransform = relTransform;
     rec.desiredVisibilityMask = desc.visibilityMask;
     rec.visibilityMask = meshReady ? desc.visibilityMask : 0u;
     rec.flags = desc.flags;
@@ -917,6 +1003,7 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     InstanceHandle handle = m_instances.emplace(std::move(rec));
     auto* stored = m_instances.get(handle);
     stored->selfHandle = handle;
+    attachInstanceToMesh(desc.mesh, handle);
 
     ASInstanceInput asIn{};
     asIn.blasAddress = meshReady ? meshRec->cachedBlasAddress : 0ull;
@@ -947,9 +1034,7 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     }
     if (inProxy && m_proxyTlasUpdate) {
         proxyTlasSlot = m_proxyTlasUpdate->addInstance(asIn, m_services.asManager, m_services.deletionQueue, m_lastTickFrame + 1ull);
-        if (desc.clusterLodMeta.enabled != 0u) {
-            m_proxyTlasUpdate->setInstanceClusterLodMeta(proxyTlasSlot, stored->clusterLodMeta);
-        }
+        m_proxyTlasUpdate->setInstanceClusterLodMeta(proxyTlasSlot, stored->clusterLodMeta);
     }
     stored->tlasSlot = tlasSlot;
     stored->proxyTlasSlot = proxyTlasSlot;
@@ -972,6 +1057,10 @@ bool DynamicSceneRegistry::updateInstanceWorldTransform(InstanceHandle inst, con
     }
     rec->worldTransform = worldTransform;
     rec->transform = computeRelativeTransform(worldTransform);
+    if (!rec->pendingPrevAdvance) {
+        rec->pendingPrevAdvance = true;
+        m_movedInstanceSlots.push_back(inst.index);
+    }
     refreshInstanceGpuSlot(inst.index);
 
     if (rec->tlasSlot != UINT32_MAX) {
@@ -1008,9 +1097,12 @@ bool DynamicSceneRegistry::updateInstanceMesh(InstanceHandle inst, MeshHandle ne
             oldMeshRec->instanceRefCount--;
         }
     }
+    detachInstanceFromMesh(rec->mesh, inst, rec->meshInstanceListIndex);
+    rec->meshInstanceListIndex = UINT32_MAX;
     newMeshRec->instanceRefCount++;
 
     rec->mesh = newMesh;
+    attachInstanceToMesh(newMesh, inst);
     rec->visibilityMask = rec->desiredVisibilityMask;
     refreshInstanceGpuSlot(inst.index);
 
@@ -1051,6 +1143,15 @@ bool DynamicSceneRegistry::setInstanceVisibilityMask(InstanceHandle inst, uint32
     const bool meshReady = meshRec && (meshRec->residency == ResidencyState::Resident) && meshRec->cachedBlasAddress != 0;
     const uint32_t effectiveMask = meshReady ? visibilityMask : 0u;
     rec->visibilityMask = effectiveMask;
+
+    constexpr uint32_t kInstFlagLodFading = 1u;
+    const uint32_t newFlags = (effectiveMask != 0u && effectiveMask != 0xFFu)
+        ? (rec->flags | kInstFlagLodFading)
+        : (rec->flags & ~kInstFlagLodFading);
+    if (newFlags != rec->flags) {
+        rec->flags = newFlags;
+        refreshInstanceGpuSlot(inst.index);
+    }
 
     if (rec->tlasSlot != UINT32_MAX) {
         if (m_tlasUpdate) {
@@ -1104,6 +1205,7 @@ bool DynamicSceneRegistry::destroyInstance(InstanceHandle inst, uint64_t /*retir
             meshRec->instanceRefCount--;
         }
     }
+    detachInstanceFromMesh(old.mesh, inst, old.meshInstanceListIndex);
 
     if (old.tlasSlot != UINT32_MAX) {
         if (m_tlasUpdate) {
@@ -1120,6 +1222,7 @@ bool DynamicSceneRegistry::destroyInstance(InstanceHandle inst, uint64_t /*retir
 
     if (inst.index < m_gpuInstances.size()) {
         m_gpuInstances[inst.index] = InstanceGPU{};
+        markInstanceGpuSlotDirty(inst.index);
         m_instancesDirty = true;
     }
     return true;
@@ -1129,10 +1232,18 @@ void DynamicSceneRegistry::setWorldOrigin(const glm::dvec3& origin) {
     if (origin == m_worldOrigin) {
         return;
     }
+    const glm::vec3 originDelta = glm::vec3(origin - m_worldOrigin);
     m_worldOrigin = origin;
+    bool touchedInstances = false;
     m_instances.forEachAlive([&](InstanceHandle h, DynamicInstanceRecord& rec) {
         rec.transform = computeRelativeTransform(rec.worldTransform);
-        refreshInstanceGpuSlot(h.index);
+        rec.prevTransform[3] -= glm::vec4(originDelta, 0.0f);
+        if (h.index < m_gpuInstances.size()) {
+            InstanceGPU& gpu = m_gpuInstances[h.index];
+            gpu.transform = rec.transform;
+            gpu.invTransform = rec.prevTransform;
+            touchedInstances = true;
+        }
         if (rec.tlasSlot != UINT32_MAX) {
             if (m_tlasUpdate) {
                 m_tlasUpdate->setInstanceTransform(rec.tlasSlot, rec.transform);
@@ -1145,12 +1256,39 @@ void DynamicSceneRegistry::setWorldOrigin(const glm::dvec3& origin) {
             m_proxyTlasUpdate->setInstanceTransform(rec.proxyTlasSlot, rec.transform);
         }
     });
+    if (touchedInstances) {
+        m_allInstancesDirty = true;
+        m_instancesDirty = true;
+    }
     m_lights.forEachAlive([&](LightHandle /*lh*/, DynamicLightRecord& rec) {
         if (rec.hasWorldPosition) {
             rec.light.position = glm::vec4(glm::vec3(rec.worldPosition - m_worldOrigin), rec.light.position.w);
+            if (m_spatialLightGridMode && rec.packedGpuIndex < m_packedLights.size()) {
+                m_packedLights[rec.packedGpuIndex].position = rec.light.position;
+                m_allLightsDirty = true;
+            }
             m_lightsDirty = true;
         }
     });
+}
+
+void DynamicSceneRegistry::advanceFramePrevTransforms() {
+    if (m_movedInstanceSlots.empty()) {
+        return;
+    }
+    const auto& slots = m_instances.slots();
+    for (uint32_t idx : m_movedInstanceSlots) {
+        if (idx >= slots.size() || !slots[idx].occupied) {
+            continue;
+        }
+        DynamicInstanceRecord& rec = const_cast<DynamicInstanceRecord&>(slots[idx].entry);
+        rec.pendingPrevAdvance = false;
+        if (rec.prevTransform != rec.transform) {
+            rec.prevTransform = rec.transform;
+            refreshInstanceGpuSlot(idx);
+        }
+    }
+    m_movedInstanceSlots.clear();
 }
 
 void DynamicSceneRegistry::pollAsyncUpdates(uint64_t currentTimeline) {
@@ -1193,6 +1331,10 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
                 rec->residency = ResidencyState::Resident;
                 rec->lastUsedFrame = currentTimeline;
                 rec->cachedBlasAddress = rec->blas ? rec->blas->getDeviceAddress() : 0;
+                if (rec->blasPolicy == BLASBuildPolicy::StaticCompacted) {
+                    deferBufferRetirement(std::move(rec->vertexBuffer), currentTimeline);
+                    deferBufferRetirement(std::move(rec->indexBuffer), currentTimeline);
+                }
                 setMeshVramBytes(*rec, computeMeshVramBytes(m_services.allocator, *rec));
                 newlyPromotedMeshIndices.push_back(mh.index);
                 m_streamingStats.meshesPromotedTotal++;
@@ -1204,32 +1346,38 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
     }
 
     if (!newlyPromotedMeshIndices.empty()) {
-        m_instances.forEachAlive([&](InstanceHandle ih, DynamicInstanceRecord& instRec) {
-            if (std::find(newlyPromotedMeshIndices.begin(), newlyPromotedMeshIndices.end(), instRec.mesh.index) ==
-                newlyPromotedMeshIndices.end()) {
-                return;
+        for (uint32_t meshIdx : newlyPromotedMeshIndices) {
+            if (meshIdx >= m_meshInstances.size()) {
+                continue;
             }
-            const DynamicMeshRecord* mRec = m_meshes.get(instRec.mesh);
-            if (!mRec || mRec->residency != ResidencyState::Resident || mRec->cachedBlasAddress == 0) {
-                return;
-            }
-            instRec.visibilityMask = instRec.desiredVisibilityMask;
-            refreshInstanceGpuSlot(ih.index);
-            if (instRec.tlasSlot != UINT32_MAX) {
-                if (m_tlasUpdate) {
-                    m_tlasUpdate->setInstanceBlasAddress(instRec.tlasSlot, mRec->cachedBlasAddress);
-                    m_tlasUpdate->setInstanceVisibilityMask(instRec.tlasSlot, instRec.visibilityMask);
-                } else if (instRec.tlasSlot < m_fallbackTlasInputs.size()) {
-                    m_fallbackTlasInputs[instRec.tlasSlot].blasAddress = mRec->cachedBlasAddress;
-                    m_fallbackTlasInputs[instRec.tlasSlot].mask = instRec.visibilityMask;
-                    m_fallbackTlasDirty = true;
+            for (InstanceHandle ih : m_meshInstances[meshIdx]) {
+                DynamicInstanceRecord* instRecPtr = m_instances.get(ih);
+                if (!instRecPtr || instRecPtr->mesh.index != meshIdx) {
+                    continue;
+                }
+                DynamicInstanceRecord& instRec = *instRecPtr;
+                const DynamicMeshRecord* mRec = m_meshes.get(instRec.mesh);
+                if (!mRec || mRec->residency != ResidencyState::Resident || mRec->cachedBlasAddress == 0) {
+                    continue;
+                }
+                instRec.visibilityMask = instRec.desiredVisibilityMask;
+                refreshInstanceGpuSlot(ih.index);
+                if (instRec.tlasSlot != UINT32_MAX) {
+                    if (m_tlasUpdate) {
+                        m_tlasUpdate->setInstanceBlasAddress(instRec.tlasSlot, mRec->cachedBlasAddress);
+                        m_tlasUpdate->setInstanceVisibilityMask(instRec.tlasSlot, instRec.visibilityMask);
+                    } else if (instRec.tlasSlot < m_fallbackTlasInputs.size()) {
+                        m_fallbackTlasInputs[instRec.tlasSlot].blasAddress = mRec->cachedBlasAddress;
+                        m_fallbackTlasInputs[instRec.tlasSlot].mask = instRec.visibilityMask;
+                        m_fallbackTlasDirty = true;
+                    }
+                }
+                if (instRec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
+                    m_proxyTlasUpdate->setInstanceBlasAddress(instRec.proxyTlasSlot, mRec->cachedBlasAddress);
+                    m_proxyTlasUpdate->setInstanceVisibilityMask(instRec.proxyTlasSlot, instRec.visibilityMask);
                 }
             }
-            if (instRec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
-                m_proxyTlasUpdate->setInstanceBlasAddress(instRec.proxyTlasSlot, mRec->cachedBlasAddress);
-                m_proxyTlasUpdate->setInstanceVisibilityMask(instRec.proxyTlasSlot, instRec.visibilityMask);
-            }
-        });
+        }
     }
 
     // 4. Advance StagingDma textures whose DMA transfer ticket completed
@@ -1295,35 +1443,38 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
     uint32_t frameBlasBuilds = 0u;
     uint32_t frameTexUploads = 0u;
 
+    const bool blasQueueFull = asyncAs && (asyncAs->getPendingAsyncBlasBatchCount() >= 3u);
     std::vector<MeshHandle> selectedMeshes;
-    std::vector<MeshHandle> remainingMeshes;
-    for (MeshHandle mh : m_queuedMeshes) {
-        const DynamicMeshRecord* rec = m_meshes.get(mh);
-        if (!rec) continue;
-        const VkDeviceSize itemBytes =
-            rec->pendingPositions.size() * sizeof(glm::vec4) +
-            rec->pendingIndices.size() * sizeof(uint32_t) +
-            rec->pendingShadeTris.size() * sizeof(TriangleShadeGPU);
-        const uint32_t itemTris = rec->triangleCount;
+    if (!blasQueueFull) {
+        std::vector<MeshHandle> remainingMeshes;
+        for (MeshHandle mh : m_queuedMeshes) {
+            const DynamicMeshRecord* rec = m_meshes.get(mh);
+            if (!rec) continue;
+            const VkDeviceSize itemBytes =
+                rec->pendingPositions.size() * sizeof(glm::vec4) +
+                rec->pendingIndices.size() * sizeof(uint32_t) +
+                rec->pendingShadeTris.size() * sizeof(TriangleShadeGPU);
+            const uint32_t itemTris = rec->triangleCount;
 
-        const bool forceFirst = selectedMeshes.empty() && (frameTexUploads == 0u);
-        const bool bytesOk = (m_budget.maxUploadBytesPerFrame == 0ull) ||
-                             (frameUploadBytes + itemBytes <= m_budget.maxUploadBytesPerFrame);
-        const bool trisOk = (m_budget.maxBlasTrianglesPerFrame == 0u) ||
-                            (frameBlasTris + itemTris <= m_budget.maxBlasTrianglesPerFrame);
-        const bool buildsOk = (m_budget.maxBlasBuildsPerFrame == 0u) ||
-                              (frameBlasBuilds + 1u <= m_budget.maxBlasBuildsPerFrame);
+            const bool forceFirst = selectedMeshes.empty() && (frameTexUploads == 0u);
+            const bool bytesOk = (m_budget.maxUploadBytesPerFrame == 0ull) ||
+                                 (frameUploadBytes + itemBytes <= m_budget.maxUploadBytesPerFrame);
+            const bool trisOk = (m_budget.maxBlasTrianglesPerFrame == 0u) ||
+                                (frameBlasTris + itemTris <= m_budget.maxBlasTrianglesPerFrame);
+            const bool buildsOk = (m_budget.maxBlasBuildsPerFrame == 0u) ||
+                                  (frameBlasBuilds + 1u <= m_budget.maxBlasBuildsPerFrame);
 
-        if (forceFirst || (bytesOk && trisOk && buildsOk)) {
-            selectedMeshes.push_back(mh);
-            frameUploadBytes += itemBytes;
-            frameBlasTris += itemTris;
-            frameBlasBuilds++;
-        } else {
-            remainingMeshes.push_back(mh);
+            if (forceFirst || (bytesOk && trisOk && buildsOk)) {
+                selectedMeshes.push_back(mh);
+                frameUploadBytes += itemBytes;
+                frameBlasTris += itemTris;
+                frameBlasBuilds++;
+            } else {
+                remainingMeshes.push_back(mh);
+            }
         }
+        m_queuedMeshes = std::move(remainingMeshes);
     }
-    m_queuedMeshes = std::move(remainingMeshes);
 
     std::vector<TextureHandle> selectedTextures;
     std::vector<TextureHandle> remainingTextures;
@@ -1375,18 +1526,22 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
             const VkDeviceSize iBytes = rec->pendingIndices.size() * sizeof(uint32_t);
             const VkDeviceSize tBytes = rec->pendingShadeTris.size() * sizeof(TriangleShadeGPU);
 
+            const VkBufferUsageFlags dynamicStorageBit =
+                (rec->blasPolicy == BLASBuildPolicy::DynamicUpdatable) ? VkBufferUsageFlags(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) : VkBufferUsageFlags(0u);
             rec->vertexBuffer = std::make_unique<Buffer>(
                 m_services.allocator, vBytes,
                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                dynamicStorageBit,
                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, 0, 0, sharedQueues
             );
             rec->indexBuffer = std::make_unique<Buffer>(
                 m_services.allocator, iBytes,
                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                dynamicStorageBit,
                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, 0, 0, sharedQueues
             );
             rec->shadeTriangleBuffer = std::make_unique<Buffer>(
@@ -1586,7 +1741,7 @@ void DynamicSceneRegistry::recordStreamingBarriers(VkCommandBuffer graphicsCmd, 
 bool DynamicSceneRegistry::flushUploads(uint64_t currentTimeline) {
     bool descriptorsDirty = false;
 
-    if (m_lightsDirty) {
+    if (m_lightsDirty && !m_spatialLightGridMode) {
         rebuildPackedLights();
     }
 
@@ -1610,12 +1765,17 @@ bool DynamicSceneRegistry::flushUploads(uint64_t currentTimeline) {
 
     if (m_lightsDirty && !m_packedLights.empty()) {
         const VkDeviceSize lBytes = m_packedLights.size() * sizeof(LightGPU);
-        const VkDeviceSize ltBytes = std::max<VkDeviceSize>(sizeof(LightTreeNodeGPU), m_packedLightTree.size() * sizeof(LightTreeNodeGPU));
         bool realloc = false;
         ensureStorageBufferCapacity(m_lightBuffer, lBytes, currentTimeline, realloc);
+        if (realloc && m_spatialLightGridMode) {
+            m_allLightsDirty = true;
+        }
         descriptorsDirty |= realloc;
-        ensureStorageBufferCapacity(m_lightTreeBuffer, ltBytes, currentTimeline, realloc);
-        descriptorsDirty |= realloc;
+        if (!m_spatialLightGridMode) {
+            const VkDeviceSize ltBytes = std::max<VkDeviceSize>(sizeof(LightTreeNodeGPU), m_packedLightTree.size() * sizeof(LightTreeNodeGPU));
+            ensureStorageBufferCapacity(m_lightTreeBuffer, ltBytes, currentTimeline, realloc);
+            descriptorsDirty |= realloc;
+        }
         needLightUpload = true;
     }
 
@@ -1623,41 +1783,101 @@ bool DynamicSceneRegistry::flushUploads(uint64_t currentTimeline) {
         const VkDeviceSize instBytes = m_gpuInstances.size() * sizeof(InstanceGPU);
         bool realloc = false;
         ensureStorageBufferCapacity(m_instanceBuffer, instBytes, currentTimeline, realloc);
+        if (realloc) {
+            m_allInstancesDirty = true;
+            if (m_tlasUpdate) {
+                m_tlasUpdate->setShaderInstanceBuffer(m_instanceBuffer.get());
+            }
+        }
+        if (m_tlasUpdate && m_tlasUpdate->getGpuAnimatedActiveCount() > 0u) {
+            m_tlasUpdate->markDirty();
+        }
         descriptorsDirty |= realloc;
         needInstUpload = true;
     }
 
     if (needMatUpload || needLightUpload || needInstUpload) {
         m_services.transfer->beginBatch();
+        m_services.transfer->recordPreTransferBarrier();
         if (needMatUpload) {
-            m_services.transfer->uploadBuffer(*m_materialBuffer, m_gpuMaterials.data(),
-                                              m_gpuMaterials.size() * sizeof(MaterialGPU));
-            m_services.transfer->uploadBuffer(*m_shadeMaterialBuffer, m_gpuShadeMaterials.data(),
-                                              m_gpuShadeMaterials.size() * sizeof(ShadeMaterialGPU));
-            m_services.transfer->uploadBuffer(*m_materialArchetypeBuffer, m_gpuMaterialArchetypes.data(),
-                                              m_gpuMaterialArchetypes.size() * sizeof(uint32_t));
+            m_services.transfer->uploadBuffer(
+                *m_materialBuffer, m_gpuMaterials.data(),
+                m_gpuMaterials.size() * sizeof(MaterialGPU), 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            m_services.transfer->uploadBuffer(
+                *m_shadeMaterialBuffer, m_gpuShadeMaterials.data(),
+                m_gpuShadeMaterials.size() * sizeof(ShadeMaterialGPU), 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            m_services.transfer->uploadBuffer(
+                *m_materialArchetypeBuffer, m_gpuMaterialArchetypes.data(),
+                m_gpuMaterialArchetypes.size() * sizeof(uint32_t), 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
             m_materialsDirty = false;
         }
         if (needLightUpload) {
-            m_services.transfer->uploadBuffer(*m_lightBuffer, m_packedLights.data(),
-                                              m_packedLights.size() * sizeof(LightGPU));
-            if (!m_packedLightTree.empty()) {
-                m_services.transfer->uploadBuffer(*m_lightTreeBuffer, m_packedLightTree.data(),
-                                                  m_packedLightTree.size() * sizeof(LightTreeNodeGPU));
+            if (!m_spatialLightGridMode || m_allLightsDirty || m_dirtyLightMin > m_dirtyLightMax) {
+                if (!m_spatialLightGridMode || m_allLightsDirty) {
+                    m_services.transfer->uploadBuffer(
+                        *m_lightBuffer, m_packedLights.data(),
+                        m_packedLights.size() * sizeof(LightGPU), 0,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                }
+            } else if (m_dirtyLightMin < m_packedLights.size()) {
+                const uint32_t spanEnd = std::min<uint32_t>(m_dirtyLightMax, static_cast<uint32_t>(m_packedLights.size()) - 1u);
+                const VkDeviceSize lightOffset = static_cast<VkDeviceSize>(m_dirtyLightMin) * sizeof(LightGPU);
+                const VkDeviceSize spanBytes = static_cast<VkDeviceSize>(spanEnd - m_dirtyLightMin + 1u) * sizeof(LightGPU);
+                m_services.transfer->uploadBuffer(
+                    *m_lightBuffer, m_packedLights.data() + m_dirtyLightMin,
+                    spanBytes, lightOffset,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
             }
+            if (!m_spatialLightGridMode && !m_packedLightTree.empty()) {
+                m_services.transfer->uploadBuffer(
+                    *m_lightTreeBuffer, m_packedLightTree.data(),
+                    m_packedLightTree.size() * sizeof(LightTreeNodeGPU), 0,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            }
+            m_dirtyLightMin = UINT32_MAX;
+            m_dirtyLightMax = 0u;
+            m_allLightsDirty = false;
             m_lightsDirty = false;
         }
         if (needInstUpload) {
-            m_services.transfer->uploadBuffer(*m_instanceBuffer, m_gpuInstances.data(),
-                                              m_gpuInstances.size() * sizeof(InstanceGPU));
+            if (m_allInstancesDirty || m_dirtyInstanceMin > m_dirtyInstanceMax ||
+                m_dirtyInstanceMax >= m_gpuInstances.size()) {
+                m_services.transfer->uploadBuffer(
+                    *m_instanceBuffer, m_gpuInstances.data(),
+                    m_gpuInstances.size() * sizeof(InstanceGPU), 0,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            } else {
+                const VkDeviceSize instOffset = static_cast<VkDeviceSize>(m_dirtyInstanceMin) * sizeof(InstanceGPU);
+                const VkDeviceSize spanBytes =
+                    static_cast<VkDeviceSize>(m_dirtyInstanceMax - m_dirtyInstanceMin + 1u) * sizeof(InstanceGPU);
+                m_services.transfer->uploadBuffer(
+                    *m_instanceBuffer, m_gpuInstances.data() + m_dirtyInstanceMin,
+                    spanBytes, instOffset,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            }
+            m_dirtyInstanceMin = UINT32_MAX;
+            m_dirtyInstanceMax = 0u;
+            m_allInstancesDirty = false;
             m_instancesDirty = false;
         }
         const uint64_t ticket = m_services.transfer->submitBatch();
-        m_services.transfer->wait(ticket);
+        if (m_services.transfer->isTransferOnlyQueue() ||
+            m_services.transfer->getQueueFamily() != m_services.graphicsQueueFamily) {
+            m_services.transfer->wait(ticket);
+        }
     } else {
         m_materialsDirty = false;
         m_lightsDirty = false;
+        m_dirtyLightMin = UINT32_MAX;
+        m_dirtyLightMax = 0u;
+        m_allLightsDirty = false;
         m_instancesDirty = false;
+        m_dirtyInstanceMin = UINT32_MAX;
+        m_dirtyInstanceMax = 0u;
+        m_allInstancesDirty = false;
     }
 
     return descriptorsDirty;
@@ -1680,8 +1900,18 @@ void DynamicSceneRegistry::recordTlasUpdate(
         if (m_proxyTlasUpdate && m_proxyTlasUpdate->getInstanceCount() > 0u) {
             m_proxyTlasUpdate->ensureTlasMatchesCapacity(m_services.asManager, m_proxyTlas, m_services.deletionQueue, currentTimeline);
             if (m_proxyTlas && (m_proxyTlasUpdate->needsGpuUpdate() || (lodCut && lodCut->enableGpuLodCut))) {
+                GpuLodCutParams proxyCut{};
+                const GpuLodCutParams* proxyCutPtr = nullptr;
+                if (lodCut) {
+                    proxyCut = *lodCut;
+                    // Proxy TLAS serves bounce >= 1 GI and sun shadow rays in all directions:
+                    // never frustum-cull behind camera and never rebuild on pure camera rotation.
+                    proxyCut.frustumCullCos = -2.0f;
+                    proxyCut.rotationDeadbandCos = -2.0f;
+                    proxyCutPtr = &proxyCut;
+                }
                 const bool proxyUpdateMode = !m_proxyTlasUpdate->requiresFullTlasRebuild();
-                m_proxyTlasUpdate->recordGpuTlasUpdate(cmd, frameSlot, m_services.asManager, m_proxyTlas.get(), proxyUpdateMode, lodCut);
+                m_proxyTlasUpdate->recordGpuTlasUpdate(cmd, frameSlot, m_services.asManager, m_proxyTlas.get(), proxyUpdateMode, proxyCutPtr);
             }
         }
         return;
@@ -1731,6 +1961,36 @@ VkDeviceAddress DynamicSceneRegistry::getMeshShadeTriangleAddress(MeshHandle h) 
 VkDeviceAddress DynamicSceneRegistry::getMeshBlasAddress(MeshHandle h) const noexcept {
     const auto* rec = m_meshes.get(h);
     return rec ? rec->cachedBlasAddress : 0;
+}
+
+VkDeviceAddress DynamicSceneRegistry::getMeshVertexBufferAddress(MeshHandle h) const noexcept {
+    const auto* rec = m_meshes.get(h);
+    return (rec && rec->vertexBuffer) ? rec->vertexBuffer->getDeviceAddress(m_services.device) : 0;
+}
+
+VkDeviceAddress DynamicSceneRegistry::getMeshIndexBufferAddress(MeshHandle h) const noexcept {
+    const auto* rec = m_meshes.get(h);
+    return (rec && rec->indexBuffer) ? rec->indexBuffer->getDeviceAddress(m_services.device) : 0;
+}
+
+AccelerationStructure* DynamicSceneRegistry::getMeshBlas(MeshHandle h) const noexcept {
+    const auto* rec = m_meshes.get(h);
+    return rec ? rec->blas.get() : nullptr;
+}
+
+uint32_t DynamicSceneRegistry::getMeshVertexCount(MeshHandle h) const noexcept {
+    const auto* rec = m_meshes.get(h);
+    return rec ? rec->vertexCount : 0u;
+}
+
+uint32_t DynamicSceneRegistry::getMeshTriangleCount(MeshHandle h) const noexcept {
+    const auto* rec = m_meshes.get(h);
+    return rec ? rec->triangleCount : 0u;
+}
+
+bool DynamicSceneRegistry::isMeshOpaque(MeshHandle h) const noexcept {
+    const auto* rec = m_meshes.get(h);
+    return rec ? rec->isOpaque : true;
 }
 
 uint32_t DynamicSceneRegistry::getInstanceTlasSlot(InstanceHandle h) const noexcept {
@@ -1820,26 +2080,33 @@ void DynamicSceneRegistry::propagateBlasAddressUpdates() {
         return;
     }
 
-    m_instances.forEachAlive([&](InstanceHandle /*ih*/, DynamicInstanceRecord& instRec) {
-        if (std::find(changedMeshes.begin(), changedMeshes.end(), instRec.mesh.index) == changedMeshes.end()) {
-            return;
+    for (uint32_t meshIdx : changedMeshes) {
+        if (meshIdx >= m_meshInstances.size()) {
+            continue;
         }
-        const DynamicMeshRecord* mRec = m_meshes.get(instRec.mesh);
-        if (!mRec || mRec->cachedBlasAddress == 0 || mRec->residency != ResidencyState::Resident) {
-            return;
-        }
-        if (instRec.tlasSlot != UINT32_MAX) {
-            if (m_tlasUpdate) {
-                m_tlasUpdate->setInstanceBlasAddress(instRec.tlasSlot, mRec->cachedBlasAddress);
-            } else if (instRec.tlasSlot < m_fallbackTlasInputs.size()) {
-                m_fallbackTlasInputs[instRec.tlasSlot].blasAddress = mRec->cachedBlasAddress;
-                m_fallbackTlasDirty = true;
+        for (InstanceHandle ih : m_meshInstances[meshIdx]) {
+            DynamicInstanceRecord* instRecPtr = m_instances.get(ih);
+            if (!instRecPtr || instRecPtr->mesh.index != meshIdx) {
+                continue;
+            }
+            DynamicInstanceRecord& instRec = *instRecPtr;
+            const DynamicMeshRecord* mRec = m_meshes.get(instRec.mesh);
+            if (!mRec || mRec->cachedBlasAddress == 0 || mRec->residency != ResidencyState::Resident) {
+                continue;
+            }
+            if (instRec.tlasSlot != UINT32_MAX) {
+                if (m_tlasUpdate) {
+                    m_tlasUpdate->setInstanceBlasAddress(instRec.tlasSlot, mRec->cachedBlasAddress);
+                } else if (instRec.tlasSlot < m_fallbackTlasInputs.size()) {
+                    m_fallbackTlasInputs[instRec.tlasSlot].blasAddress = mRec->cachedBlasAddress;
+                    m_fallbackTlasDirty = true;
+                }
+            }
+            if (instRec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
+                m_proxyTlasUpdate->setInstanceBlasAddress(instRec.proxyTlasSlot, mRec->cachedBlasAddress);
             }
         }
-        if (instRec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
-            m_proxyTlasUpdate->setInstanceBlasAddress(instRec.proxyTlasSlot, mRec->cachedBlasAddress);
-        }
-    });
+    }
 }
 
 void DynamicSceneRegistry::finalizeTexturePromotion(TextureHandle handle, DynamicTextureRecord& rec, uint64_t currentTimeline) {
@@ -1980,6 +2247,55 @@ void DynamicSceneRegistry::pushTextureSlotToPipelines(uint32_t slotIndex, const 
     }
 }
 
+void DynamicSceneRegistry::attachInstanceToMesh(MeshHandle mesh, InstanceHandle inst) {
+    if (!mesh.isValid() || !inst.isValid()) {
+        return;
+    }
+    if (mesh.index >= m_meshInstances.size()) {
+        m_meshInstances.resize(static_cast<size_t>(mesh.index) + 1u);
+    }
+    auto& list = m_meshInstances[mesh.index];
+    const uint32_t pos = static_cast<uint32_t>(list.size());
+    list.push_back(inst);
+    if (DynamicInstanceRecord* rec = m_instances.get(inst)) {
+        rec->meshInstanceListIndex = pos;
+    }
+}
+
+void DynamicSceneRegistry::detachInstanceFromMesh(MeshHandle mesh, InstanceHandle inst, uint32_t hintListIdx) noexcept {
+    if (!mesh.isValid() || mesh.index >= m_meshInstances.size()) {
+        return;
+    }
+    auto& list = m_meshInstances[mesh.index];
+    size_t pos = list.size();
+    if (hintListIdx < list.size() && list[hintListIdx] == inst) {
+        pos = hintListIdx;
+    } else {
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i] == inst) {
+                pos = i;
+                break;
+            }
+        }
+    }
+    if (pos < list.size()) {
+        const size_t backIdx = list.size() - 1u;
+        if (pos != backIdx) {
+            const InstanceHandle swapped = list[backIdx];
+            list[pos] = swapped;
+            if (DynamicInstanceRecord* movedRec = m_instances.get(swapped)) {
+                movedRec->meshInstanceListIndex = static_cast<uint32_t>(pos);
+            }
+        }
+        list.pop_back();
+    }
+}
+
+void DynamicSceneRegistry::markInstanceGpuSlotDirty(uint32_t instIndex) noexcept {
+    m_dirtyInstanceMin = std::min(m_dirtyInstanceMin, instIndex);
+    m_dirtyInstanceMax = std::max(m_dirtyInstanceMax, instIndex);
+}
+
 void DynamicSceneRegistry::refreshInstanceGpuSlot(uint32_t instIndex) {
     if (instIndex >= m_gpuInstances.size()) {
         return;
@@ -2000,22 +2316,26 @@ void DynamicSceneRegistry::refreshInstanceGpuSlot(uint32_t instIndex) {
     gpu.materialOffset = m_materials.isAlive(rec.material) ? rec.material.index : rec.materialOffsetOverride;
     gpu.flags = rec.flags;
     gpu.transform = rec.transform;
-    gpu.invTransform = glm::inverse(rec.transform);
+    gpu.invTransform = rec.prevTransform;
     gpu.triangleBufferAddress = meshRec->cachedShadeTriAddress;
     gpu.meshId = rec.mesh.index;
     gpu.pad0 = 0u;
 
     m_gpuInstances[instIndex] = gpu;
+    markInstanceGpuSlotDirty(instIndex);
     m_instancesDirty = true;
 }
 
 void DynamicSceneRegistry::rebuildPackedLights() {
     m_packedLights.clear();
+    m_packedLightOwners.clear();
     m_packedLightTree.clear();
+    m_lightTreeRebuildCount++;
 
-    m_lights.forEachAlive([&](LightHandle /*h*/, DynamicLightRecord& rec) {
+    m_lights.forEachAlive([&](LightHandle h, DynamicLightRecord& rec) {
         rec.packedGpuIndex = static_cast<uint32_t>(m_packedLights.size());
         m_packedLights.push_back(rec.light);
+        m_packedLightOwners.push_back(h);
     });
 
     if (!m_packedLights.empty()) {

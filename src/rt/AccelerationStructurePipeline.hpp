@@ -28,7 +28,9 @@ public:
         uint32_t numOpaqueTriangles,
         Buffer* positionBuffer,
         SceneGeometryPipeline* geomPipeline,
-        VkDeviceAddress defaultTriangleBufferAddress = 0
+        VkDeviceAddress defaultTriangleBufferAddress = 0,
+        AsBuildPreference blasPref = AsBuildPreference::FastTrace,
+        AsBuildPreference tlasPref = AsBuildPreference::FastTrace
     );
 
     /// Resets all acceleration structures and buffers.

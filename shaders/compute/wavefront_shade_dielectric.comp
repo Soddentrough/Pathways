@@ -61,6 +61,8 @@ layout(std430, binding = 25) readonly buffer LightTreeBuffer {
     LightTreeNode lightNodes[];
 };
 
+#include "spatial_light_grid_common.glsl"
+
 #ifndef ENABLE_RESTIR_PT
 #define ENABLE_RESTIR_PT 0
 #endif
@@ -149,23 +151,22 @@ layout(push_constant) uniform PushConstants {
 
 #if !IS_SECONDARY_BOUNCE
 void writeDielectricPsrSkyGuides(ivec2 pixelCoord, vec3 rayDir, uint captureMlData) {
-    vec3 skyVirtPos = ubo.position.xyz + rayDir * 1000.0;
-    vec4 cClip = ubo.unjitteredViewProj * vec4(skyVirtPos, 1.0);
-    vec4 pClip = ubo.prevViewProj * vec4(skyVirtPos, 1.0);
+    vec4 cClip = ubo.unjitteredViewProj * vec4(rayDir, 0.0);
+    vec4 pClip = ubo.prevViewProj * vec4(rayDir, 0.0);
     vec2 vSky = (cClip.w > 1e-4 && pClip.w > 1e-2)
         ? clamp((cClip.xy / cClip.w - pClip.xy / pClip.w) * 0.5, vec2(-2.0), vec2(2.0))
         : vec2(0.0);
     bool isCompact = (captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
     if (!isCompact || ((captureMlData & ML_CAPTURE_WRITE_LEGACY_GBUF_BIT) != 0u)) {
-        imageStore(uNormalDepthImage, pixelCoord, vec4(0.0, 0.0, 1.0, 10000.0));
-        imageStore(uMotionVectorImage, pixelCoord, vec4(vSky, 0.0, 10000.0));
+        imageStore(uNormalDepthImage, pixelCoord, vec4(0.0, 0.0, 1.0, 65504.0));
+        imageStore(uMotionVectorImage, pixelCoord, vec4(vSky, 0.0, 65504.0));
     }
     if (captureMlData != 0u) {
         if (isCompact) {
             uint skyZeroDiffBit = ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
             imageStore(uMlPrimaryGuideImage, pixelCoord, uvec4(
                 packOct32(vec3(0.0, 0.0, 1.0)),
-                (packHalf2x16(vec2(10000.0, 0.0)) & 0xFFFFu) | (1u << 16u) | skyZeroDiffBit,
+                (packHalf2x16(vec2(65504.0, 0.0)) & 0xFFFFu) | (1u << 16u) | skyZeroDiffBit,
                 packUnorm4x8(vec4(0.0, 0.0, 0.0, 0.12)),
                 0u
             ));

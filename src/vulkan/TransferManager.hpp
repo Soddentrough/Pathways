@@ -62,6 +62,11 @@ public:
     /// Begins a batched transfer command buffer. Must be paired with submitBatch().
     void beginBatch();
 
+    /// Records an execution-only WAR barrier before overwriting buffers read by prior GPU passes on this queue.
+    void recordPreTransferBarrier(
+        VkPipelineStageFlags2 srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+
     /// Records a staged host-to-device buffer upload into the active batch.
     void uploadBuffer(Buffer& dst, const void* srcData, VkDeviceSize size, VkDeviceSize dstOffset = 0,
                       VkPipelineStageFlags2 dstStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,

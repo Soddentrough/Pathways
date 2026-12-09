@@ -142,6 +142,9 @@ struct SectorSharedMeshInstance {
     glm::dmat4 worldTransform{1.0};
     uint32_t visibilityMask = 0xFFu;
     uint32_t instanceSeed = 0u;
+    bool gpuAnimated = false;
+    glm::vec3 animParams{0.0f}; // x = orbitRadius (m), y = bobAmplitude (m), z = angularSpeed (rad/s)
+    float cullProtectDist = 550.0f;
 };
 
 struct MergedTreeSubclusterBounds {

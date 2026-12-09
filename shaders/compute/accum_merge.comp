@@ -209,17 +209,17 @@ void main() {
         bool mergeMl = (pc.mergeGbuffers & 16u) != 0u;
 
         if (baseGbufMode == 3u) {
-            float primaryDepth = (secVal.a < 0.0) ? (-secVal.a) : 10000.0;
+            float primaryDepth = (secVal.a < 0.0) ? (-secVal.a) : 65504.0;
             vec2 vSurface = vec2(0.0);
             float vLinearDepthDelta = 0.0;
             if (pc.cameraMoved != 0u) {
                 vec2 uv = (vec2(pixelCoord) + vec2(0.5)) / vec2(float(pc.width), float(pc.height));
                 vec2 currNdc = (uv * 2.0 - 1.0) + vec2(pc.ndcJitterX, pc.ndcJitterY);
-                float zEff = (primaryDepth >= 9999.0) ? 1000.0 : primaryDepth;
+                float zEff = (primaryDepth >= 65000.0) ? 1000.0 : primaryDepth;
                 vec4 prevClip = pc.reprojMat * vec4(currNdc.x * zEff, currNdc.y * zEff, zEff, 1.0);
                 if (prevClip.w > 1e-2) {
                     vSurface = clamp((currNdc - prevClip.xy / prevClip.w) * 0.5, vec2(-2.0), vec2(2.0));
-                    if (primaryDepth < 9999.0) {
+                    if (primaryDepth < 65000.0) {
                         vLinearDepthDelta = prevClip.w - zEff;
                     }
                 } else {

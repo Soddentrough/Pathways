@@ -64,7 +64,7 @@ void main() {
     // Signed view-space Z (GLM lookAt looks along -Z, so foreground hits have z_view = -primaryDepth < 0).
     // Sky/miss pixels (depth <= 0 or >= farZ) fall outside linearDepthBounds [nearZ, farZ] for passthrough.
     float posDepth = (isnan(nd.w) || isinf(nd.w)) ? 0.0 : nd.w;
-    bool isSky = (posDepth <= 0.0 || posDepth >= pc.farZ);
+    bool isSky = (posDepth <= 0.0 || posDepth >= 65000.0 || posDepth >= pc.farZ);
     float signedDepth = isSky ? -1e6 : -posDepth;
     imageStore(uOutLinearDepth, px, vec4(signedDepth, 0.0, 0.0, 0.0));
 

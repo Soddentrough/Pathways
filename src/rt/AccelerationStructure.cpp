@@ -8,6 +8,40 @@
 
 namespace pathways {
 
+namespace {
+
+void computeSampleStats(std::vector<double> samples,
+                        double& outMean,
+                        double& outP95,
+                        double& outP99,
+                        double& outMax) {
+    outMean = 0.0;
+    outP95 = 0.0;
+    outP99 = 0.0;
+    outMax = 0.0;
+    if (samples.empty()) {
+        return;
+    }
+    double sum = 0.0;
+    for (double v : samples) {
+        sum += v;
+    }
+    outMean = sum / static_cast<double>(samples.size());
+    std::sort(samples.begin(), samples.end());
+    auto pct = [&](double q) -> double {
+        const double idx = q * static_cast<double>(samples.size() - 1);
+        const size_t lo = static_cast<size_t>(idx);
+        const size_t hi = std::min(samples.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        return samples[lo] * (1.0 - frac) + samples[hi] * frac;
+    };
+    outP95 = pct(0.95);
+    outP99 = pct(0.99);
+    outMax = samples.back();
+}
+
+} // namespace
+
 AccelerationStructure::AccelerationStructure(VkDevice device, VmaAllocator allocator)
     : m_device(device), m_allocator(allocator) {}
 
@@ -119,6 +153,16 @@ AccelerationStructureManager::AccelerationStructureManager(VkDevice device, VmaA
 
 AccelerationStructureManager::~AccelerationStructureManager() {
     waitAllAsyncBlasBuilds(nullptr, 0);
+    for (auto& batch : m_pendingAsyncBatches) {
+        if (batch.tsBuildQueryPool != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(m_device, batch.tsBuildQueryPool, nullptr);
+            batch.tsBuildQueryPool = VK_NULL_HANDLE;
+        }
+        if (batch.tsCompactQueryPool != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(m_device, batch.tsCompactQueryPool, nullptr);
+            batch.tsCompactQueryPool = VK_NULL_HANDLE;
+        }
+    }
     if (m_timelineSemaphore != VK_NULL_HANDLE) {
         vkDestroySemaphore(m_device, m_timelineSemaphore, nullptr);
         m_timelineSemaphore = VK_NULL_HANDLE;
@@ -257,9 +301,13 @@ void AccelerationStructureManager::populateBlasGeometry(
     outBuildInfo = {};
     outBuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     outBuildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    const VkBuildAccelerationStructureFlagsKHR staticPrefFlag =
+        (m_blasBuildPref == AsBuildPreference::FastBuild)
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     outBuildInfo.flags = (policy == BLASBuildPolicy::DynamicUpdatable)
         ? (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
-        : (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR);
+        : (staticPrefFlag | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR);
     outBuildInfo.geometryCount = static_cast<uint32_t>(outGeoms.size());
     outBuildInfo.pGeometries = outGeoms.data();
 
@@ -311,6 +359,7 @@ AccelerationStructureManager::AsyncBlasBatch AccelerationStructureManager::launc
     if (totalScratchSize == 0) {
         totalScratchSize = scratchAlignment;
     }
+    m_peakScratchBytes = std::max(m_peakScratchBytes, totalScratchSize + scratchAlignment);
 
     batch.scratchBuffer = std::make_shared<Buffer>(
         m_allocator, totalScratchSize + scratchAlignment,
@@ -368,6 +417,14 @@ AccelerationStructureManager::AsyncBlasBatch AccelerationStructureManager::launc
             batch.queryPool = VK_NULL_HANDLE;
         }
     }
+    if (m_timestampPeriod > 0.0f) {
+        VkQueryPoolCreateInfo tsQpInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        tsQpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        tsQpInfo.queryCount = 2u;
+        if (vkCreateQueryPool(m_device, &tsQpInfo, nullptr, &batch.tsBuildQueryPool) != VK_SUCCESS) {
+            batch.tsBuildQueryPool = VK_NULL_HANDLE;
+        }
+    }
 
     VkCommandBufferAllocateInfo cmdAlloc{};
     cmdAlloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -384,12 +441,20 @@ AccelerationStructureManager::AsyncBlasBatch AccelerationStructureManager::launc
     if (batch.queryPool != VK_NULL_HANDLE) {
         vkCmdResetQueryPool(batch.cmd, batch.queryPool, 0, numBlases);
     }
+    if (batch.tsBuildQueryPool != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(batch.cmd, batch.tsBuildQueryPool, 0, 2u);
+        vkCmdWriteTimestamp2(batch.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, batch.tsBuildQueryPool, 0u);
+    }
 
     std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> pRangeInfosList(numBlases);
     for (uint32_t i = 0; i < numBlases; ++i) {
         pRangeInfosList[i] = allAsBuildRanges[i].data();
     }
     pfn_vkCmdBuildAccelerationStructuresKHR(batch.cmd, numBlases, buildInfos.data(), pRangeInfosList.data());
+
+    if (batch.tsBuildQueryPool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp2(batch.cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, batch.tsBuildQueryPool, 1u);
+    }
 
     VkMemoryBarrier2 barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -513,11 +578,25 @@ bool AccelerationStructureManager::recordCompactionStage(AsyncBlasBatch& batch, 
         return true;
     }
 
+    if (m_timestampPeriod > 0.0f) {
+        VkQueryPoolCreateInfo tsQpInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        tsQpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        tsQpInfo.queryCount = 2u;
+        if (vkCreateQueryPool(m_device, &tsQpInfo, nullptr, &batch.tsCompactQueryPool) != VK_SUCCESS) {
+            batch.tsCompactQueryPool = VK_NULL_HANDLE;
+        }
+    }
+
     vkResetCommandBuffer(batch.cmd, 0);
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(batch.cmd, &beginInfo);
+
+    if (batch.tsCompactQueryPool != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(batch.cmd, batch.tsCompactQueryPool, 0, 2u);
+        vkCmdWriteTimestamp2(batch.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, batch.tsCompactQueryPool, 0u);
+    }
 
     for (uint32_t i = 0; i < numBlases; ++i) {
         if (batch.isCompacted[i]) {
@@ -528,6 +607,10 @@ bool AccelerationStructureManager::recordCompactionStage(AsyncBlasBatch& batch, 
             copyInfo.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
             pfn_vkCmdCopyAccelerationStructureKHR(batch.cmd, &copyInfo);
         }
+    }
+
+    if (batch.tsCompactQueryPool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp2(batch.cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, batch.tsCompactQueryPool, 1u);
     }
 
     VkMemoryBarrier2 copyBarrier{};
@@ -594,6 +677,32 @@ std::vector<std::unique_ptr<AccelerationStructure>> AccelerationStructureManager
 
     if (batch.queryPool != VK_NULL_HANDLE) {
         vkDestroyQueryPool(m_device, batch.queryPool, nullptr);
+    }
+    if (batch.tsBuildQueryPool != VK_NULL_HANDLE) {
+        uint64_t ts[2] = { 0, 0 };
+        if (m_timestampPeriod > 0.0f &&
+            vkGetQueryPoolResults(m_device, batch.tsBuildQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            ts[1] > ts[0]) {
+            const double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(m_timestampPeriod) * 1e-6;
+            if (ms < 10000.0) {
+                m_asyncGpuBuildMsSamples.push_back(ms);
+            }
+        }
+        vkDestroyQueryPool(m_device, batch.tsBuildQueryPool, nullptr);
+        batch.tsBuildQueryPool = VK_NULL_HANDLE;
+    }
+    if (batch.tsCompactQueryPool != VK_NULL_HANDLE) {
+        uint64_t ts[2] = { 0, 0 };
+        if (m_timestampPeriod > 0.0f &&
+            vkGetQueryPoolResults(m_device, batch.tsCompactQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            ts[1] > ts[0]) {
+            const double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(m_timestampPeriod) * 1e-6;
+            if (ms < 10000.0) {
+                m_asyncGpuCompactMsSamples.push_back(ms);
+            }
+        }
+        vkDestroyQueryPool(m_device, batch.tsCompactQueryPool, nullptr);
+        batch.tsCompactQueryPool = VK_NULL_HANDLE;
     }
     if (batch.cmd != VK_NULL_HANDLE) {
         vkFreeCommandBuffers(m_device, m_commandPool, 1, &batch.cmd);
@@ -670,6 +779,19 @@ uint32_t AccelerationStructureManager::pollAsyncBlasBuildsInternal(DeletionQueue
                 ++it;
                 continue;
             }
+            if (batch.tsBuildQueryPool != VK_NULL_HANDLE) {
+                uint64_t ts[2] = { 0, 0 };
+                if (m_timestampPeriod > 0.0f &&
+                    vkGetQueryPoolResults(m_device, batch.tsBuildQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                    ts[1] > ts[0]) {
+                    const double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(m_timestampPeriod) * 1e-6;
+                    if (ms < 10000.0) {
+                        m_asyncGpuBuildMsSamples.push_back(ms);
+                    }
+                }
+                vkDestroyQueryPool(m_device, batch.tsBuildQueryPool, nullptr);
+                batch.tsBuildQueryPool = VK_NULL_HANDLE;
+            }
             batch.scratchBuffer.reset();
 
             if (!recordCompactionStage(batch, waitForQueries)) {
@@ -685,6 +807,7 @@ uint32_t AccelerationStructureManager::pollAsyncBlasBuildsInternal(DeletionQueue
                     vkFreeCommandBuffers(m_device, m_commandPool, 1, &batch.cmd);
                     batch.cmd = VK_NULL_HANDLE;
                 }
+                m_asyncBatchesCompleted++;
                 it = m_pendingAsyncBatches.erase(it);
                 finalizedBatches++;
                 continue;
@@ -695,6 +818,19 @@ uint32_t AccelerationStructureManager::pollAsyncBlasBuildsInternal(DeletionQueue
             if (!isTimelineComplete(batch.compactTimeline)) {
                 ++it;
                 continue;
+            }
+            if (batch.tsCompactQueryPool != VK_NULL_HANDLE) {
+                uint64_t ts[2] = { 0, 0 };
+                if (m_timestampPeriod > 0.0f &&
+                    vkGetQueryPoolResults(m_device, batch.tsCompactQueryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                    ts[1] > ts[0]) {
+                    const double ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(m_timestampPeriod) * 1e-6;
+                    if (ms < 10000.0) {
+                        m_asyncGpuCompactMsSamples.push_back(ms);
+                    }
+                }
+                vkDestroyQueryPool(m_device, batch.tsCompactQueryPool, nullptr);
+                batch.tsCompactQueryPool = VK_NULL_HANDLE;
             }
 
             const uint32_t numBlases = static_cast<uint32_t>(batch.targets.size());
@@ -741,6 +877,7 @@ uint32_t AccelerationStructureManager::pollAsyncBlasBuildsInternal(DeletionQueue
                 batch.cmd = VK_NULL_HANDLE;
             }
 
+            m_asyncBatchesCompleted++;
             it = m_pendingAsyncBatches.erase(it);
             finalizedBatches++;
             continue;
@@ -918,6 +1055,94 @@ void AccelerationStructureManager::recordUpdateBLAS(
     vkCmdPipelineBarrier2(cmd, &postDep);
 }
 
+void AccelerationStructureManager::recordUpdateBLASBatch(
+    VkCommandBuffer cmd,
+    const std::vector<BlasBatchUpdateEntry>& entries,
+    Buffer* sharedScratchBuffer)
+{
+    if (!cmd || entries.empty() || !sharedScratchBuffer) {
+        return;
+    }
+
+    const size_t n = entries.size();
+    std::vector<std::vector<VkAccelerationStructureGeometryKHR>> allGeoms(n);
+    std::vector<std::vector<VkAccelerationStructureBuildRangeInfoKHR>> allRanges(n);
+    std::vector<std::vector<uint32_t>> allMaxPrims(n);
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> buildInfos;
+    std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> rangePtrs;
+    buildInfos.reserve(n);
+    rangePtrs.reserve(n);
+
+    constexpr VkDeviceSize alignment = 256;
+    const VkDeviceAddress scratchBase = sharedScratchBuffer->getDeviceAddress(m_device);
+    const VkDeviceAddress alignedStart = (scratchBase + (alignment - 1)) & ~(alignment - 1);
+    const VkDeviceSize alignLead = alignedStart - scratchBase;
+    VkDeviceSize scratchOffset = alignLead;
+    const VkDeviceSize scratchCapacity = sharedScratchBuffer->getSize();
+
+    for (size_t i = 0; i < n; ++i) {
+        const BlasBatchUpdateEntry& entry = entries[i];
+        if (!entry.blas || entry.blas->getHandle() == VK_NULL_HANDLE || entry.geometry.triangleCount == 0) {
+            continue;
+        }
+
+        const size_t slot = buildInfos.size();
+        VkAccelerationStructureBuildGeometryInfoKHR info{};
+        VkAccelerationStructureBuildSizesInfoKHR sizeInfo{};
+        populateBlasGeometry({ entry.geometry }, BLASBuildPolicy::DynamicUpdatable,
+                             allGeoms[slot], allRanges[slot], allMaxPrims[slot], info, sizeInfo);
+
+        const VkDeviceSize reqScratch = std::max<VkDeviceSize>(
+            alignment, std::max(sizeInfo.buildScratchSize, sizeInfo.updateScratchSize));
+        const VkDeviceSize alignedSlice = (reqScratch + (alignment - 1)) & ~(alignment - 1);
+        if (scratchOffset + alignedSlice > scratchCapacity) {
+            Logger::error("recordUpdateBLASBatch: shared scratch overflow (need >= {}, cap={})",
+                          scratchOffset + alignedSlice, scratchCapacity);
+            return;
+        }
+
+        info.mode = entry.updateMode
+            ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        info.srcAccelerationStructure = entry.updateMode ? entry.blas->getHandle() : VK_NULL_HANDLE;
+        info.dstAccelerationStructure = entry.blas->getHandle();
+        info.scratchData.deviceAddress = scratchBase + scratchOffset;
+        scratchOffset += alignedSlice;
+
+        buildInfos.push_back(info);
+        rangePtrs.push_back(allRanges[slot].data());
+    }
+
+    if (buildInfos.empty()) {
+        return;
+    }
+
+    VkMemoryBarrier2 preBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    preBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    preBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    preBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    preBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
+
+    VkDependencyInfo preDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    preDep.memoryBarrierCount = 1;
+    preDep.pMemoryBarriers = &preBarrier;
+    vkCmdPipelineBarrier2(cmd, &preDep);
+
+    pfn_vkCmdBuildAccelerationStructuresKHR(
+        cmd, static_cast<uint32_t>(buildInfos.size()), buildInfos.data(), rangePtrs.data());
+
+    VkMemoryBarrier2 postBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    postBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    postBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    postBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    postBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+
+    VkDependencyInfo postDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    postDep.memoryBarrierCount = 1;
+    postDep.pMemoryBarriers = &postBarrier;
+    vkCmdPipelineBarrier2(cmd, &postDep);
+}
+
 std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildBLAS(const std::vector<ASGeometryInput>& geometries) {
     auto results = buildBLASBatch({ geometries });
     if (results.empty()) {
@@ -926,7 +1151,8 @@ std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildBLAS(c
     return std::move(results[0]);
 }
 
-std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildTLAS(const std::vector<ASInstanceInput>& instances) {
+std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildTLAS(const std::vector<ASInstanceInput>& instances,
+                                                                               bool allowUpdate) {
     std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
     for (const auto& inst : instances) {
         VkAccelerationStructureInstanceKHR vkInst{};
@@ -966,10 +1192,15 @@ std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildTLAS(c
     tlasGeom.geometry.instances.arrayOfPointers = VK_FALSE;
     tlasGeom.geometry.instances.data.deviceAddress = instanceBuffer.getDeviceAddress(m_device);
 
+    const VkBuildAccelerationStructureFlagsKHR tlasPrefFlag =
+        (m_tlasBuildPref == AsBuildPreference::FastBuild)
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
     buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    buildInfo.flags = tlasPrefFlag |
+                      (allowUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0);
     buildInfo.geometryCount = 1;
     buildInfo.pGeometries = &tlasGeom;
 
@@ -1002,6 +1233,7 @@ std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildTLAS(c
 
     // Allocate Scratch buffer with 256-byte alignment per Vulkan spec VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03710
     constexpr VkDeviceSize scratchAlignment = 256;
+    m_peakScratchBytes = std::max(m_peakScratchBytes, sizeInfo.buildScratchSize + scratchAlignment);
     Buffer scratchBuffer(
         m_allocator, sizeInfo.buildScratchSize + scratchAlignment,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -1071,7 +1303,9 @@ std::unique_ptr<AccelerationStructure> AccelerationStructureManager::buildTLAS(c
     return result;
 }
 
-VkAccelerationStructureBuildSizesInfoKHR AccelerationStructureManager::getTLASBuildSizes(uint32_t instanceCount) {
+VkAccelerationStructureBuildSizesInfoKHR AccelerationStructureManager::getTLASBuildSizes(uint32_t instanceCount,
+                                                                                           bool allowUpdate,
+                                                                                           AsBuildPreference prefOverride) {
     VkAccelerationStructureGeometryKHR tlasGeom{};
     tlasGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     tlasGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -1080,10 +1314,18 @@ VkAccelerationStructureBuildSizesInfoKHR AccelerationStructureManager::getTLASBu
     tlasGeom.geometry.instances.arrayOfPointers = VK_FALSE;
     tlasGeom.geometry.instances.data.deviceAddress = 0;
 
+    const AsBuildPreference effPref = (prefOverride == AsBuildPreference::Auto)
+        ? resolveDynamicTlasPreference(instanceCount)
+        : prefOverride;
+    const VkBuildAccelerationStructureFlagsKHR tlasPrefFlag =
+        (effPref == AsBuildPreference::FastBuild)
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
     buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    buildInfo.flags = tlasPrefFlag |
+                      (allowUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0);
     buildInfo.geometryCount = 1;
     buildInfo.pGeometries = &tlasGeom;
 
@@ -1096,8 +1338,10 @@ VkAccelerationStructureBuildSizesInfoKHR AccelerationStructureManager::getTLASBu
     return sizeInfo;
 }
 
-std::unique_ptr<AccelerationStructure> AccelerationStructureManager::createTLAS(uint32_t instanceCount) {
-    auto sizeInfo = getTLASBuildSizes(instanceCount);
+std::unique_ptr<AccelerationStructure> AccelerationStructureManager::createTLAS(uint32_t instanceCount,
+                                                                                bool allowUpdate,
+                                                                                AsBuildPreference prefOverride) {
+    auto sizeInfo = getTLASBuildSizes(instanceCount, allowUpdate, prefOverride);
 
     auto tlasBuffer = std::make_unique<Buffer>(
         m_allocator, sizeInfo.accelerationStructureSize,
@@ -1132,14 +1376,16 @@ void AccelerationStructureManager::recordBuildTLAS(VkCommandBuffer cmd,
                                                    uint32_t instanceCount,
                                                    Buffer* scratchBuffer,
                                                    AccelerationStructure* dstTlas,
-                                                   bool updateMode) {
+                                                   bool updateMode,
+                                                   bool allowUpdate,
+                                                   AsBuildPreference prefOverride) {
     if (!instanceBuffer || !scratchBuffer || !dstTlas || instanceCount == 0) return;
 
-    // 1. Pipeline barrier: Wait for GPU instance updates (compute shader) to write out instances
+    // 1. Pipeline barrier: Wait for GPU instance updates (compute shader or host staging copy) to write out instances
     VkBufferMemoryBarrier2 instBarrier{};
     instBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-    instBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    instBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    instBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    instBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     instBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
     instBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
     instBarrier.buffer = instanceBuffer->getBuffer();
@@ -1161,12 +1407,21 @@ void AccelerationStructureManager::recordBuildTLAS(VkCommandBuffer cmd,
     tlasGeom.geometry.instances.arrayOfPointers = VK_FALSE;
     tlasGeom.geometry.instances.data.deviceAddress = instanceBuffer->getDeviceAddress(m_device);
 
+    const bool effectiveUpdate = updateMode && allowUpdate;
+    const AsBuildPreference effPref = (prefOverride == AsBuildPreference::Auto)
+        ? resolveDynamicTlasPreference(instanceCount)
+        : prefOverride;
+    const VkBuildAccelerationStructureFlagsKHR tlasPrefFlag =
+        (effPref == AsBuildPreference::FastBuild)
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
     buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-    buildInfo.mode = updateMode ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-    buildInfo.srcAccelerationStructure = updateMode ? dstTlas->getHandle() : VK_NULL_HANDLE;
+    buildInfo.flags = tlasPrefFlag |
+                      (allowUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0);
+    buildInfo.mode = effectiveUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.srcAccelerationStructure = effectiveUpdate ? dstTlas->getHandle() : VK_NULL_HANDLE;
     buildInfo.dstAccelerationStructure = dstTlas->getHandle();
     buildInfo.geometryCount = 1;
     buildInfo.pGeometries = &tlasGeom;
@@ -1198,6 +1453,18 @@ void AccelerationStructureManager::recordBuildTLAS(VkCommandBuffer cmd,
     postDep.memoryBarrierCount = 1;
     postDep.pMemoryBarriers = &postBarrier;
     vkCmdPipelineBarrier2(cmd, &postDep);
+}
+
+BvhAsyncBlasMetrics AccelerationStructureManager::getAsyncBlasMetrics() const {
+    BvhAsyncBlasMetrics m{};
+    m.batchesCompleted = m_asyncBatchesCompleted;
+    m.trianglesBuilt = m_blasTriangles;
+    m.uncompactedBlasKb = m_uncompactedBlasSizeKb;
+    m.compactedBlasKb = m_blasSizeKb;
+    m.peakScratchKb = static_cast<double>(m_peakScratchBytes) / 1024.0;
+    computeSampleStats(m_asyncGpuBuildMsSamples, m.gpuBuildMeanMs, m.gpuBuildP95Ms, m.gpuBuildP99Ms, m.gpuBuildMaxMs);
+    computeSampleStats(m_asyncGpuCompactMsSamples, m.gpuCompactMeanMs, m.gpuCompactP95Ms, m.gpuCompactP99Ms, m.gpuCompactMaxMs);
+    return m;
 }
 
 } // namespace pathways

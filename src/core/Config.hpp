@@ -320,6 +320,16 @@ struct Config {
     uint32_t world_cluster_debug_mode = 0u; // 0 = Off, 1 = DAG LOD Levels, 2 = Cluster IDs
     bool world_proxy_bvh = true;          // Dual-TLAS Detail/Proxy BVH split for bounce >= 1 & distant shadow rays
     bool world_partitioned_cell_bvh = true; // Grounded per-tile spatial cell forest BLASes for close/midground rings
+    std::string world_stress_mode = "";   // Optional pure-geometry BVH stress source ("streaming-churn-100k", "sah-torture")
+    uint32_t world_dynamic_swarm = 0;     // Opt-in GPU-animated pure-geometry dynamic swarm instances per LOD 0 sector (0 = off)
+    uint32_t world_deform_meshes = 0;     // Number of unique DynamicUpdatable BLASes deformed on GPU each frame (0..512)
+    uint32_t world_deform_rebuild_cadence = 0; // Periodic full BLAS rebuild cadence in frames for deforming meshes (0 = pure refit)
+    std::string world_time = "day";       // Open-world time-of-day preset: "day" | "dusk" | "night"
+    int32_t world_lights_per_sector = -1; // Local lights per LOD 0 sector (-1 = auto: 0 for day, 8 for dusk/night)
+    std::string bvh_blas_policy = "fast-trace"; // Static BLAS build policy: "fast-trace" (H-PLOC) | "fast-build" (LBVH)
+    std::string bvh_tlas_policy = "auto";       // TLAS build policy: "auto" (scale-aware) | "fast-trace" (H-PLOC) | "fast-build" (LBVH)
+    uint32_t bvh_tlas_fast_build_threshold = 262144; // Dynamic TLAS instance capacity threshold for auto -> fast-build (LBVH)
+    bool bvh_force_tlas_rebuild = false;        // Force per-frame TLAS compaction + rebuild for steady-state stress profiling
 
     static Config parse(int argc, char* argv[]);
     static void printUsage(const char* progName);

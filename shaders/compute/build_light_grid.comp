@@ -1,0 +1,109 @@
+#version 460
+#include "spatial_light_grid_shared.glsl"
+
+layout(local_size_x = 64) in;
+
+struct Light {
+    vec4 position;
+    vec4 emission;
+    vec4 u;
+    vec4 v;
+    vec4 normal;
+    vec4 sampling;
+    vec4 pad0;
+    vec4 pad1;
+};
+
+layout(std430, binding = 0) readonly buffer LightsBuffer {
+    Light lights[];
+};
+
+layout(std430, binding = 1) coherent buffer SpatialLightGridBuffer {
+    SpatialLightGridHeader header;
+    SpatialLightGridCell cells[];
+} grid;
+
+layout(push_constant) uniform PushConstants {
+    SpatialLightGridBuildPC pc;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx == 0u) {
+        grid.header.gridOriginAndCellSize = pc.gridOriginAndCellSize;
+        grid.header.gridDimsAndGlobalCount.xyz = uvec3(SLG_GRID_DIM_X, SLG_GRID_DIM_Y, SLG_GRID_DIM_Z);
+        grid.header.statsAndParams.x = pc.numLights;
+    }
+
+    if (idx >= pc.numLights) {
+        return;
+    }
+
+    Light light = lights[idx];
+    float lum = dot(light.emission.rgb, vec3(0.2126, 0.7152, 0.0722));
+    if (lum <= 1e-7) {
+        return;
+    }
+
+    uint lightType = uint(light.position.w + 0.5);
+    float effRadius = light.pad1.x;
+    if (lightType == 2u || effRadius <= 0.0) {
+        uint slot = atomicAdd(grid.header.gridDimsAndGlobalCount.w, 1u);
+        if (slot < SLG_MAX_GLOBAL_LIGHTS) {
+            grid.header.globalLightIndices[slot] = idx;
+        }
+        return;
+    }
+
+    vec3 center = light.position.xyz;
+    float r = effRadius;
+    if (lightType == 0u) {
+        center += 0.5 * (light.u.xyz + light.v.xyz);
+        r += 0.5 * length(light.u.xyz + light.v.xyz);
+    } else if (lightType == 3u) {
+        center += (light.u.xyz + light.v.xyz) * 0.33333334;
+        r += max(length(light.u.xyz), length(light.v.xyz));
+    }
+
+    vec3 gridOrigin = pc.gridOriginAndCellSize.xyz;
+    float cellSize = pc.gridOriginAndCellSize.w;
+    if (cellSize <= 0.0) {
+        return;
+    }
+
+    ivec3 dims = ivec3(SLG_GRID_DIM_X, SLG_GRID_DIM_Y, SLG_GRID_DIM_Z);
+    ivec3 cMin = ivec3(floor((center - vec3(r) - gridOrigin) / cellSize));
+    ivec3 cMax = ivec3(floor((center + vec3(r) - gridOrigin) / cellSize));
+
+    if (any(lessThan(cMax, ivec3(0))) || any(greaterThanEqual(cMin, dims))) {
+        return;
+    }
+
+    cMin = clamp(cMin, ivec3(0), dims - ivec3(1));
+    cMax = clamp(cMax, ivec3(0), dims - ivec3(1));
+
+    float rSq = r * r;
+    for (int cz = cMin.z; cz <= cMax.z; ++cz) {
+        for (int cy = cMin.y; cy <= cMax.y; ++cy) {
+            for (int cx = cMin.x; cx <= cMax.x; ++cx) {
+                vec3 boxMin = gridOrigin + vec3(float(cx), float(cy), float(cz)) * cellSize;
+                vec3 boxMax = boxMin + vec3(cellSize);
+                vec3 closest = clamp(center, boxMin, boxMax);
+                vec3 d = center - closest;
+                if (dot(d, d) > rSq) {
+                    continue;
+                }
+
+                uint cellIdx = (uint(cz) * SLG_GRID_DIM_Y + uint(cy)) * SLG_GRID_DIM_X + uint(cx);
+                uint slot = atomicAdd(grid.cells[cellIdx].count, 1u);
+                atomicMax(grid.header.statsAndParams.w, slot + 1u);
+                if (slot < SLG_MAX_LIGHTS_PER_CELL) {
+                    grid.cells[cellIdx].lightIndices[slot] = idx;
+                    atomicAdd(grid.header.statsAndParams.z, 1u);
+                } else {
+                    atomicAdd(grid.header.statsAndParams.y, 1u);
+                }
+            }
+        }
+    }
+}

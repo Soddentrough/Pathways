@@ -14,7 +14,7 @@ struct CameraUniform {
     uint32_t frameIndex;
     uint32_t spp;
     uint32_t maxBounces;
-    uint32_t flags; // bit 0: direct, 1: indirect, 2: specular, 3: refraction, 4: shadows, 5: hasNonOpaque, 6: inlinePrimaryShadows, 7: lightTree, 8: caustics, 9: restir_pt, 10: alphaMask (ALPHA_MODE_MASK), 11: delta_unroll, 12: dynamicVideoBypass, 15: aerialPerspective, 16: stochasticLod, 20: shadowDenoiser, 21: taa, 23: accumulation reset (ReSTIR history kill; camera motion alone no longer sets it), 24: restir_pt_indirect, 25: reference_mode, 26: transparent_shadows, 27: alphaShadow (any alphaMode != OPAQUE)
+    uint32_t flags; // bit 0: direct, 1: indirect, 2: specular, 3: refraction, 4: shadows, 5: hasNonOpaque, 6: inlinePrimaryShadows, 7: lightTree, 8: caustics, 9: restir_pt, 10: alphaMask (ALPHA_MODE_MASK), 11: delta_unroll, 12: dynamicVideoBypass, 15: aerialPerspective, 16: stochasticLod, 20: shadowDenoiser, 21: taa, 22: spatialLightGrid, 23: accumulation reset (ReSTIR history kill; camera motion alone no longer sets it), 24: restir_pt_indirect, 25: reference_mode, 26: transparent_shadows, 27: alphaShadow (any alphaMode != OPAQUE)
     glm::mat4 unjitteredViewProj;
     glm::vec4 jitterOffset; // xy = pixel jitter [-0.5, 0.5], zw = NDC jitter
 };
@@ -130,6 +130,7 @@ public:
 
     void advanceFrame();
     void updatePrevMatrices() { advanceFrame(); }
+    void shiftOrigin(const glm::vec3& originDelta);
 
     bool hasMoved() const { return m_moved; }
     void resetMoved() { m_moved = false; }

@@ -130,7 +130,6 @@ struct DynamicMeshRecord {
     std::unique_ptr<Buffer> shadeTriangleBuffer;
     std::unique_ptr<Buffer> updateScratchBuffer;
     std::shared_ptr<AccelerationStructure> blas;
-    std::vector<TriangleGPU> cpuTriangles;
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
     uint32_t triangleCount = 0;
@@ -197,8 +196,11 @@ struct DynamicInstanceRecord {
     MaterialHandle material{};
     uint32_t tlasSlot = UINT32_MAX;
     uint32_t proxyTlasSlot = UINT32_MAX;
+    uint32_t meshInstanceListIndex = UINT32_MAX;
     glm::dmat4 worldTransform{1.0};
     glm::mat4 transform{1.0f};
+    glm::mat4 prevTransform{1.0f};
+    bool pendingPrevAdvance = false;
     uint32_t visibilityMask = 0xFFu;
     uint32_t desiredVisibilityMask = 0xFFu;
     uint32_t flags = 0u;
@@ -262,6 +264,7 @@ public:
                                        const std::vector<MipUploadSlice>& mips,
                                        uint32_t priority = 100u);
     [[nodiscard]] ResidencyState getTextureResidency(TextureHandle tex) const noexcept;
+    [[nodiscard]] bool isTextureUsable(TextureHandle tex) const noexcept;
     void touchTexture(TextureHandle tex, uint64_t frame) noexcept;
     void pinTexture(TextureHandle tex, bool pinned) noexcept;
     bool destroyTexture(TextureHandle tex, uint64_t retireTimeline);
@@ -278,8 +281,10 @@ public:
     bool destroyMaterial(MaterialHandle matHandle, uint64_t retireTimeline = 0);
 
     // -------------------------------------------------------------------------
-    // Light Lifecycle (alias table + light tree)
+    // Light Lifecycle (alias table + light tree, or O(1) spatial light grid)
     // -------------------------------------------------------------------------
+    void setSpatialLightGridMode(bool enabled);
+    [[nodiscard]] bool isSpatialLightGridMode() const noexcept { return m_spatialLightGridMode; }
     LightHandle createLight(const LightGPU& light);
     LightHandle createLightWorld(const LightGPU& light, const glm::dvec3& worldPosition);
     bool updateLight(LightHandle lightHandle, const LightGPU& light);
@@ -300,6 +305,7 @@ public:
     bool destroyInstance(InstanceHandle inst, uint64_t retireTimeline = 0);
 
     void setWorldOrigin(const glm::dvec3& origin);
+    void advanceFramePrevTransforms();
     [[nodiscard]] glm::dvec3 getWorldOrigin() const noexcept { return m_worldOrigin; }
 
     // -------------------------------------------------------------------------
@@ -341,6 +347,12 @@ public:
 
     [[nodiscard]] VkDeviceAddress getMeshShadeTriangleAddress(MeshHandle h) const noexcept;
     [[nodiscard]] VkDeviceAddress getMeshBlasAddress(MeshHandle h) const noexcept;
+    [[nodiscard]] VkDeviceAddress getMeshVertexBufferAddress(MeshHandle h) const noexcept;
+    [[nodiscard]] VkDeviceAddress getMeshIndexBufferAddress(MeshHandle h) const noexcept;
+    [[nodiscard]] AccelerationStructure* getMeshBlas(MeshHandle h) const noexcept;
+    [[nodiscard]] uint32_t getMeshVertexCount(MeshHandle h) const noexcept;
+    [[nodiscard]] uint32_t getMeshTriangleCount(MeshHandle h) const noexcept;
+    [[nodiscard]] bool isMeshOpaque(MeshHandle h) const noexcept;
     [[nodiscard]] uint32_t getInstanceTlasSlot(InstanceHandle h) const noexcept;
     [[nodiscard]] uint32_t getInstanceProxyTlasSlot(InstanceHandle h) const noexcept;
     [[nodiscard]] uint32_t getProxyTlasInstanceCount() const noexcept;
@@ -351,7 +363,10 @@ public:
     [[nodiscard]] Buffer* getMaterialArchetypeBuffer() const noexcept { return m_materialArchetypeBuffer ? m_materialArchetypeBuffer.get() : m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getLightBuffer() const noexcept { return m_lightBuffer ? m_lightBuffer.get() : m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getLightTreeBuffer() const noexcept { return m_lightTreeBuffer ? m_lightTreeBuffer.get() : m_dummySsbo.get(); }
+    [[nodiscard]] const std::vector<LightGPU>& getPackedLights() const noexcept { return m_packedLights; }
+    [[nodiscard]] uint64_t getLightTreeRebuildCount() const noexcept { return m_lightTreeRebuildCount; }
     [[nodiscard]] Buffer* getInstanceBuffer() const noexcept { return m_instanceBuffer ? m_instanceBuffer.get() : m_dummySsbo.get(); }
+    [[nodiscard]] const std::vector<InstanceGPU>& getGpuInstances() const noexcept { return m_gpuInstances; }
     [[nodiscard]] AccelerationStructure* getTlas() const noexcept { return m_tlas.get(); }
     [[nodiscard]] VkAccelerationStructureKHR getTlasHandle() const noexcept { return m_tlas ? m_tlas->getHandle() : VK_NULL_HANDLE; }
     [[nodiscard]] AccelerationStructure* getProxyTlas() const noexcept { return m_proxyTlas.get(); }
@@ -385,6 +400,11 @@ private:
     void updateStreamingStats();
     void setMeshVramBytes(DynamicMeshRecord& rec, VkDeviceSize newBytes) noexcept;
     void setTextureVramBytes(DynamicTextureRecord& rec, VkDeviceSize newBytes) noexcept;
+    void attachInstanceToMesh(MeshHandle mesh, InstanceHandle inst);
+    void detachInstanceFromMesh(MeshHandle mesh, InstanceHandle inst, uint32_t hintListIdx = UINT32_MAX) noexcept;
+    void markInstanceGpuSlotDirty(uint32_t instIndex) noexcept;
+    void markLightGpuSlotDirty(uint32_t lightIndex) noexcept;
+    void insertPackedLightRecord(LightHandle handle, DynamicLightRecord& rec);
 
     DynamicSceneServices m_services{};
     WavefrontPipeline* m_wavefront = nullptr;
@@ -409,6 +429,7 @@ private:
     std::vector<ShadeMaterialGPU> m_gpuShadeMaterials;
     std::vector<uint32_t> m_gpuMaterialArchetypes;
     std::vector<LightGPU> m_packedLights;
+    std::vector<LightHandle> m_packedLightOwners;
     std::vector<LightTreeNodeGPU> m_packedLightTree;
     std::vector<InstanceGPU> m_gpuInstances;
     std::vector<uint32_t> m_freeFallbackTlasSlots;
@@ -425,8 +446,17 @@ private:
 
     bool m_materialsDirty = false;
     bool m_lightsDirty = false;
+    bool m_allLightsDirty = false;
+    bool m_spatialLightGridMode = false;
     bool m_instancesDirty = false;
+    bool m_allInstancesDirty = false;
     bool m_fallbackTlasDirty = false;
+    uint32_t m_dirtyLightMin = UINT32_MAX;
+    uint32_t m_dirtyLightMax = 0u;
+    uint64_t m_lightTreeRebuildCount = 0u;
+    uint32_t m_dirtyInstanceMin = UINT32_MAX;
+    uint32_t m_dirtyInstanceMax = 0u;
+    std::vector<std::vector<InstanceHandle>> m_meshInstances;
     uint32_t m_totalTriangleCount = 0;
     uint32_t m_totalOpaqueTriangleCount = 0;
 
@@ -442,6 +472,7 @@ private:
     std::vector<TextureHandle> m_queuedTextures;
     std::vector<TextureHandle> m_inFlightTextures;
     std::vector<PendingImageAcquire> m_pendingImageAcquires;
+    std::vector<uint32_t> m_movedInstanceSlots;
 };
 
 } // namespace pathways

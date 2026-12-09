@@ -603,7 +603,7 @@ void DenoiserPipeline::recordDenoise(
         pc.width = m_width;
         pc.height = m_height;
         pc.nearZ = std::max(cameraMatrices.nearZ, 0.001f);
-        pc.farZ = std::max(cameraMatrices.farZ, pc.nearZ + 1.0f);
+        pc.farZ = std::min(std::max(cameraMatrices.farZ, pc.nearZ + 1.0f), 64000.0f);
         pc.viewInverse = cameraMatrices.viewInverse;
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_prepPipeline);
@@ -653,9 +653,11 @@ void DenoiserPipeline::recordDenoise(
         };
         std::memcpy(&dispatchDesc.view, &cameraMatrices.view[0][0], sizeof(dispatchDesc.view));
         std::memcpy(&dispatchDesc.projection, &cameraMatrices.projection[0][0], sizeof(dispatchDesc.projection));
+        const float effNearZ = std::max(cameraMatrices.nearZ, 0.001f);
+        const float effFarZ = std::min(std::max(cameraMatrices.farZ, effNearZ + 1.0f), 64000.0f);
         dispatchDesc.linearDepthBounds = {
-            std::max(cameraMatrices.nearZ, 0.001f),
-            std::max(cameraMatrices.farZ, cameraMatrices.nearZ + 1.0f)
+            effNearZ,
+            effFarZ
         };
         dispatchDesc.renderSize = { m_width, m_height };
         dispatchDesc.frameIndex = m_ffxFrameIndex++;

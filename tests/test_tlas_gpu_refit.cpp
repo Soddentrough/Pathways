@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <cassert>
 #include <cstddef>
+#include <cstring>
+#include <set>
 #include <glm/gtc/matrix_transform.hpp>
 #include <vulkan/vulkan.h>
 
@@ -219,11 +221,193 @@ int main() {
             check_true(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit GPU TLAS refit");
             vkQueueWaitIdle(queue);
 
+            check_true(gpuTlas.getGpuUpdateCount() == 2, "GPU TLAS update counter must record both rebuild and refit");
+
+            // [TEST 5] C1 Wave32 Dual-End Subgroup-Compacted Null-Tail TLAS (100 total mixed active/culled)
+            std::cout << "[TEST 5] Wave32 Dual-End Subgroup-Compacted Null-Tail TLAS (100 total mixed active/culled)..." << std::endl;
+            {
+                constexpr uint32_t kTotalInsts = 100u;
+                std::vector<ASInstanceInput> compactInputs(kTotalInsts);
+                for (uint32_t i = 0u; i < kTotalInsts; ++i) {
+                    compactInputs[i].blasAddress = realBlasAddr;
+                    compactInputs[i].transform = glm::translate(glm::mat4(1.0f), glm::vec3(float(i), 0.0f, 10.0f));
+                    compactInputs[i].customIndex = 1000u + i;
+                    compactInputs[i].mask = 0xFFu;
+                    compactInputs[i].hitGroupId = 0u;
+                    compactInputs[i].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+                }
+
+                GpuTlasUpdatePipeline compactTlas(device, allocator, vkCtx.hasSubgroupSizeControl());
+                compactTlas.initBuffers(compactInputs, &asMgr);
+                compactTlas.createPipeline(spv);
+                compactTlas.updateDescriptors();
+
+                std::set<uint32_t> expectedActiveCustomIndices;
+                for (uint32_t i = 0u; i < kTotalInsts; ++i) {
+                    ClusterLodCutMetadata meta{};
+                    bool expectActive = true;
+                    if (i % 11u == 1u) {
+                        // Inactive via mask = 0
+                        compactTlas.setInstanceVisibilityMask(i, 0u);
+                        expectActive = false;
+                    } else if (i % 11u == 3u) {
+                        // Inactive via null BLAS address
+                        compactTlas.setInstanceBlasAddress(i, 0ull);
+                        expectActive = false;
+                    } else if (i % 5u == 2u) {
+                        // DAG LOD cut: fail (too coarse, selfErrPx > threshold)
+                        meta.enabled = 1u;
+                        meta.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+                        meta.parentBounds = glm::vec4(0.0f, 0.0f, 0.0f, 2.0f);
+                        meta.selfError = 5.0f;
+                        meta.parentError = 10.0f;
+                        compactTlas.setInstanceClusterLodMeta(i, meta);
+                        expectActive = false;
+                    } else if (i % 7u == 4u) {
+                        // Frustum cull: fail (object behind camera at z = -20)
+                        compactTlas.setInstanceTransform(i, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -20.0f)));
+                        meta.enabled = 2u;
+                        meta.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+                        meta.selfError = 2.0f;
+                        compactTlas.setInstanceClusterLodMeta(i, meta);
+                        expectActive = false;
+                    } else if (i % 3u == 0u) {
+                        // DAG LOD cut: pass
+                        meta.enabled = 1u;
+                        meta.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+                        meta.parentBounds = glm::vec4(0.0f, 0.0f, 0.0f, 2.0f);
+                        meta.selfError = 0.001f;
+                        meta.parentError = 5.0f;
+                        compactTlas.setInstanceClusterLodMeta(i, meta);
+                    }
+
+                    if (expectActive) {
+                        expectedActiveCustomIndices.insert(1000u + i);
+                    }
+                }
+
+                auto compactTlasAs = asMgr.createTLAS(kTotalInsts, false);
+                compactTlas.setAllowTlasUpdate(false);
+
+                GpuLodCutParams lodCut{};
+                lodCut.enableGpuLodCut = true;
+                lodCut.errorThresholdPx = 1.0f;
+                lodCut.cameraPos = glm::vec3(0.0f, 0.0f, 0.0f);
+                lodCut.projScale = 500.0f;
+                lodCut.cameraForward = glm::vec3(0.0f, 0.0f, 1.0f);
+                lodCut.frustumCullCos = 0.5f;
+                lodCut.compactActiveInstances = true;
+
+                VkCommandBufferBeginInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkResetCommandBuffer(cmd, 0);
+                vkBeginCommandBuffer(cmd, &cbi);
+                compactTlas.recordGpuTlasUpdate(cmd, 0u, &asMgr, compactTlasAs.get(), false, &lodCut);
+                vkEndCommandBuffer(cmd);
+
+                check_true(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit C1 GPU compaction + TLAS build");
+                vkQueueWaitIdle(queue);
+
+                const uint32_t gpuActiveCount = compactTlas.getLastActiveInstanceCount();
+                const uint32_t expectedActive = static_cast<uint32_t>(expectedActiveCustomIndices.size());
+                std::cout << "  -> C1 GPU compacted active instances: " << gpuActiveCount
+                          << " / " << kTotalInsts << " (expected " << expectedActive << ")" << std::endl;
+                check_true(gpuActiveCount == expectedActive, "C1 active instance count must match CPU predicate count");
+
+                const VkDeviceSize instBufBytes = kTotalInsts * sizeof(VkAccelerationStructureInstanceKHR);
+                Buffer readbackBuf(
+                    allocator, instBufBytes,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+                );
+                vkResetCommandBuffer(cmd, 0);
+                vkBeginCommandBuffer(cmd, &cbi);
+                VkBufferCopy rbCopy{ 0u, 0u, instBufBytes };
+                vkCmdCopyBuffer(cmd, compactTlas.getInstanceBuffer()->getBuffer(), readbackBuf.getBuffer(), 1u, &rbCopy);
+                vkEndCommandBuffer(cmd);
+                check_true(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit instance readback");
+                vkQueueWaitIdle(queue);
+
+                readbackBuf.invalidate(0, instBufBytes);
+                std::vector<VkAccelerationStructureInstanceKHR> hostInsts(kTotalInsts);
+                std::memcpy(hostInsts.data(), readbackBuf.map(), instBufBytes);
+
+                std::set<uint32_t> observedActive;
+                for (uint32_t i = 0u; i < gpuActiveCount; ++i) {
+                    check_true(hostInsts[i].accelerationStructureReference == realBlasAddr,
+                               "Active front entry must have valid non-zero BLAS handle");
+                    check_true(hostInsts[i].mask == 0xFFu, "Active front entry must have non-zero mask");
+                    observedActive.insert(hostInsts[i].instanceCustomIndex);
+                }
+                check_true(observedActive == expectedActiveCustomIndices,
+                           "Active front entries must equal exact set of unculled customIndex values");
+
+                for (uint32_t i = gpuActiveCount; i < kTotalInsts; ++i) {
+                    check_true(hostInsts[i].accelerationStructureReference == 0ull,
+                               "Null-tail entry must have zero accelerationStructureReference");
+                    check_true(hostInsts[i].mask == 0u, "Null-tail entry must have zero mask");
+                }
+            }
+
+            // [TEST 6] C2 Scale-Aware Auto TLAS Policy Threshold Transition
+            std::cout << "[TEST 6] Scale-Aware Auto TLAS Policy Threshold Transition (32 -> 128)..." << std::endl;
+            {
+                asMgr.setTlasBuildPreference(AsBuildPreference::Auto);
+                asMgr.setTlasFastBuildThreshold(64u);
+                check_true(asMgr.resolveDynamicTlasPreference(32u) == AsBuildPreference::FastTrace,
+                           "Below threshold (32 < 64) must resolve FastTrace (H-PLOC)");
+                check_true(asMgr.resolveDynamicTlasPreference(64u) == AsBuildPreference::FastBuild,
+                           "At/above threshold (64 >= 64) must resolve FastBuild (LBVH)");
+
+                std::vector<ASInstanceInput> smallInsts(32u);
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    smallInsts[i].blasAddress = realBlasAddr;
+                    smallInsts[i].transform = glm::translate(glm::mat4(1.0f), glm::vec3(float(i), 0.0f, 0.0f));
+                    smallInsts[i].customIndex = i;
+                }
+                GpuTlasUpdatePipeline autoTlas(device, allocator, vkCtx.hasSubgroupSizeControl());
+                autoTlas.setAllowTlasUpdate(false);
+                autoTlas.initBuffers(smallInsts, &asMgr);
+                autoTlas.createPipeline(spv);
+                autoTlas.updateDescriptors();
+                check_true(autoTlas.getEffectiveTlasPreference() == AsBuildPreference::FastTrace,
+                           "32-instance pipeline under threshold=64 must select FastTrace");
+
+                std::unique_ptr<AccelerationStructure> autoTlasAs;
+                autoTlas.ensureTlasMatchesCapacity(&asMgr, autoTlasAs);
+
+                // Grow to 128 instances (>= threshold 64) -> must switch to FastBuild and rebuild TLAS cleanly
+                for (uint32_t i = 32u; i < 128u; ++i) {
+                    ASInstanceInput extra{};
+                    extra.blasAddress = realBlasAddr;
+                    extra.transform = glm::translate(glm::mat4(1.0f), glm::vec3(float(i), 0.0f, 0.0f));
+                    extra.customIndex = i;
+                    autoTlas.addInstance(extra, &asMgr);
+                }
+                autoTlas.ensureTlasMatchesCapacity(&asMgr, autoTlasAs);
+                check_true(autoTlas.getEffectiveTlasPreference() == AsBuildPreference::FastBuild,
+                           "Grown pipeline (capacity >= 64) must transition to FastBuild (LBVH)");
+
+                VkCommandBufferBeginInfo abi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                abi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkResetCommandBuffer(cmd, 0);
+                vkBeginCommandBuffer(cmd, &abi);
+                autoTlas.recordGpuTlasUpdate(cmd, 0u, &asMgr, autoTlasAs.get(), false);
+                vkEndCommandBuffer(cmd);
+                check_true(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit C2 Auto transition build");
+                vkQueueWaitIdle(queue);
+                check_true(autoTlas.getTimingMetrics(autoTlasAs.get()).effectivePolicy == AsBuildPreference::FastBuild,
+                           "Telemetry metrics must report FastBuild effective policy after Auto transition");
+
+                asMgr.setTlasBuildPreference(AsBuildPreference::FastTrace);
+                asMgr.setTlasFastBuildThreshold(AccelerationStructureManager::DEFAULT_TLAS_FAST_BUILD_THRESHOLD);
+            }
+
             vkDestroyCommandPool(device, cmdPool, nullptr);
 
-            check_true(gpuTlas.getGpuUpdateCount() == 2, "GPU TLAS update counter must record both rebuild and refit");
-            check_true(vkCtx.getValidationErrors() == 0, "Zero Vulkan validation errors during GPU TLAS rebuild + refit");
-            std::cout << "  -> Live GPU-timeline TLAS rebuild + refit & cross-GPU blasAddress preservation verified (0 validation errors)." << std::endl;
+            check_true(vkCtx.getValidationErrors() == 0, "Zero Vulkan validation errors during GPU TLAS rebuild + refit + C1 compaction");
+            std::cout << "  -> Live GPU-timeline TLAS rebuild + refit + C1 Wave32 compaction verified (0 validation errors)." << std::endl;
         }
     }
 
