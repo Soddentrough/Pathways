@@ -284,8 +284,8 @@ std::vector<float> UpwaysV6Engine::AdaLnTable::evaluateMods(
         base[r] = acc;
     }
 
-    std::vector<float> out(3u * 1152u);
-    for (size_t b = 0u; b < 3u; ++b) {
+    std::vector<float> out(2u * 1152u);
+    for (size_t b = 0u; b < 2u; ++b) {
         for (size_t i = 0u; i < 1152u; ++i) {
             const float v = base[i] + blkBias[b * 1152u + i];
             out[b * 1152u + i] = halfToFloat(floatToHalf(v));
@@ -421,7 +421,7 @@ UpwaysV6Engine::~UpwaysV6Engine() {
         }
     };
 
-    destroyPipe(m_prepPipeline);
+    for (VkPipeline& p : m_prepPipelines) destroyPipe(p);
     for (VkPipeline& p : m_s1Pipelines) destroyPipe(p);
     for (VkPipeline& p : m_s2EncPipelines) destroyPipe(p);
     for (VkPipeline& p : m_s3FlowPipelines) destroyPipe(p);
@@ -563,7 +563,7 @@ void UpwaysV6Engine::initRenderResources(uint32_t slotMask) {
             m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
         );
         m_geomL0[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32_UINT, kStorageOnlyUsage
         );
         m_momentsL0[s] = std::make_unique<Image>(
             m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
@@ -603,7 +603,7 @@ void UpwaysV6Engine::initRenderResources(uint32_t slotMask) {
         if (!m_adaBuf[s]) {
             m_adaBuf[s] = std::make_unique<Buffer>(
                 m_allocator,
-                3ULL * 1152ULL * sizeof(float),
+                2ULL * 1152ULL * sizeof(float),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
@@ -716,6 +716,10 @@ void UpwaysV6Engine::ensureActiveSlotSized() {
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+    constexpr VkImageUsageFlags kStorageOnlyUsage =
+        VK_IMAGE_USAGE_STORAGE_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
     m_accDiffL0[curr] = std::make_unique<Image>(
         m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
     );
@@ -723,7 +727,7 @@ void UpwaysV6Engine::ensureActiveSlotSized() {
         m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
     );
     m_geomL0[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32_UINT, kStorageOnlyUsage
     );
     m_momentsL0[curr] = std::make_unique<Image>(
         m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
@@ -838,7 +842,7 @@ void UpwaysV6Engine::createDescriptorSetLayouts() {
 
     m_prepDescLayout = makeSetLayout(m_device, {
         S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
-        C_TEX, C_TEX, C_TEX, C_TEX,
+        C_TEX, C_TEX, S_IMG, C_TEX,
         S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
         S_BUF, S_BUF, S_BUF, S_BUF
     });
@@ -860,7 +864,7 @@ void UpwaysV6Engine::createDescriptorSetLayouts() {
         S_BUF, S_BUF, S_BUF, S_BUF, S_BUF
     });
     m_l0ResDescLayout = makeSetLayout(m_device, {
-        C_TEX, C_TEX, C_TEX, C_TEX, C_TEX,
+        C_TEX, C_TEX, S_IMG, C_TEX, C_TEX,
         S_IMG, S_IMG,
         S_BUF, S_BUF, S_BUF,
         S_IMG, S_IMG,
@@ -1044,7 +1048,7 @@ void UpwaysV6Engine::refreshDescriptors() {
         addImgView(ds, 5u, skipCompactView);
         addTex(ds, 6u, m_accDiffL0[prev].get());
         addTex(ds, 7u, m_accSpecL0[prev].get());
-        addTex(ds, 8u, m_geomL0[prev].get());
+        addImg(ds, 8u, m_geomL0[prev].get());
         addTex(ds, 9u, m_momentsL0[prev].get());
         addImg(ds, 10u, m_accDiffL0[curr].get());
         addImg(ds, 11u, m_accSpecL0[curr].get());
@@ -1155,7 +1159,7 @@ void UpwaysV6Engine::refreshDescriptors() {
             VkDescriptorSet l0Ds = m_l0ResDescSets[curr][pack];
             addTex(l0Ds, 0u, m_accDiffL0[curr].get());
             addTex(l0Ds, 1u, m_accSpecL0[curr].get());
-            addTex(l0Ds, 2u, m_geomL0[curr].get());
+            addImg(l0Ds, 2u, m_geomL0[curr].get());
             addTex(l0Ds, 3u, m_geomL1.get());
             addTex(l0Ds, 4u, m_geomL2.get());
             addImg(l0Ds, 5u, m_remodL0.get());
@@ -1256,7 +1260,7 @@ void UpwaysV6Engine::createPipelines(
         std::filesystem::create_directories(cacheDir, ec);
         if (!ec) {
             cachePath = cacheDir / std::format(
-                "upways_v62_vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
+                "upways_v63_vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
                 props.vendorID,
                 props.deviceID,
                 upwaysPrecisionName(m_precision)
@@ -1344,7 +1348,12 @@ void UpwaysV6Engine::createPipelines(
     };
 
     try {
-        m_prepPipeline = createComputePipe(prepMod, m_prepPipeLayout, true, false, nullptr);
+        for (uint32_t ds = 0u; ds < 2u; ++ds) {
+            const uint32_t l2DsSpec = ds;
+            const VkSpecializationMapEntry entry{ 0u, 0u, sizeof(uint32_t) };
+            const VkSpecializationInfo specInfo{ 1u, &entry, sizeof(uint32_t), &l2DsSpec };
+            m_prepPipelines[ds] = createComputePipe(prepMod, m_prepPipeLayout, true, false, &specInfo);
+        }
 
         for (uint32_t s = 0; s < NUM_S1_STAGES; ++s) {
             const uint32_t stageId = s;
@@ -1410,7 +1419,7 @@ void UpwaysV6Engine::createPipelines(
             std::vector<uint8_t> outCache(cacheBytes);
             if (vkGetPipelineCacheData(m_device, m_pipelineCache, &cacheBytes, outCache.data()) == VK_SUCCESS) {
                 std::filesystem::path tmpPath = cacheDir / std::format(
-                    "upways_v62_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
+                    "upways_v63_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
                     props.vendorID,
                     props.deviceID,
                     static_cast<unsigned long>(std::chrono::steady_clock::now().time_since_epoch().count())
@@ -1638,9 +1647,10 @@ void UpwaysV6Engine::recordFrame(
 
     // Pass 1: Prep (L0 bilateral temporal EMA + L1/L2 subgroup pooled pyramid inputs)
     dispatchStage(
-        m_prepPipeline, m_prepPipeLayout, m_prepDescSets[curr],
+        m_prepPipelines[m_dims.l2Downshift], m_prepPipeLayout, m_prepDescSets[curr],
         m_dims.w0, m_dims.h0, m_dims.w1, m_dims.h1,
-        divCeil(m_dims.w1 * 2u, 16u), divCeil(m_dims.h1 * 2u, 8u)
+        divCeil(m_dims.w1 * 2u, 16u), divCeil(m_dims.h1 * 2u, 8u),
+        m_dims.l2Downshift, 0u
     );
 
     if (m_queryPool != VK_NULL_HANDLE) {
@@ -1674,10 +1684,11 @@ void UpwaysV6Engine::recordFrame(
     dispatchStage(
         m_s2EncPipelines[1], m_s2EncPipeLayout, m_s2Enc1DescSets[curr],
         m_dims.w3, m_dims.h3, m_dims.w3, m_dims.h3,
-        divCeil(m_dims.w3, 14u), divCeil(m_dims.h3, 6u)
+        divCeil(m_dims.w3, 14u), divCeil(m_dims.h3, 6u),
+        m_dims.l2Downshift, 0u
     );
 
-    // Stage 3: Sana-Flow (1-step linearized flow @ dynamic L4 tokens, 3 blocks)
+    // Stage 3: Sana-Flow (1-step linearized flow @ dynamic L4 tokens, 2 blocks)
     const uint32_t s3Gx = divCeil(m_dims.w4, 8u);
     const uint32_t s3Gy = divCeil(m_dims.h4, 4u);
     const uint32_t s3NumWgs = s3Gx * s3Gy;
@@ -1690,7 +1701,7 @@ void UpwaysV6Engine::recordFrame(
         m_dims.w3, m_dims.h3, m_dims.w4, m_dims.h4,
         s3Gx, s3Gy, m_dims.s3Downshift, 0u
     );
-    for (uint32_t b = 0u; b < 3u; ++b) {
+    for (uint32_t b = 0u; b < 2u; ++b) {
         dispatchStage(
             m_s3FlowPipelines[1], m_s3FlowPipeLayout, m_s3FlowDescSets[curr][1],
             m_dims.w4, m_dims.h4, m_dims.w4, m_dims.h4,
@@ -1741,7 +1752,8 @@ void UpwaysV6Engine::recordFrame(
     dispatchStage(
         m_l0ResPipeline, m_l0ResPipeLayout, m_l0ResDescSets[curr][packSlot],
         m_dims.w0, m_dims.h0, m_outputWidth, m_outputHeight,
-        divCeil(m_dims.w0, 16u), divCeil(m_dims.h0, 8u)
+        divCeil(m_dims.w0, 16u), divCeil(m_dims.h0, 8u),
+        m_dims.l2Downshift, 0u
     );
 
     if (m_queryPool != VK_NULL_HANDLE) {

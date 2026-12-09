@@ -20,6 +20,7 @@ class Image;
 struct UpwaysV6Dims {
     uint32_t w0 = 1u, h0 = 1u;
     uint32_t w1 = 1u, h1 = 1u;
+    uint32_t l2Downshift = 0u;
     uint32_t w2 = 1u, h2 = 1u;
     uint32_t w3 = 1u, h3 = 1u;
     uint32_t s3Downshift = 0u;
@@ -31,10 +32,13 @@ struct UpwaysV6Dims {
     UpwaysV6Dims d{};
     d.w0 = (lrW > 0u) ? lrW : 1u;
     d.h0 = (lrH > 0u) ? lrH : 1u;
+    d.l2Downshift = (d.w0 > 2880u || d.h0 > 1620u) ? 1u : 0u;
     d.w1 = (d.w0 + 1u) >> 1u;
     d.h1 = (d.h0 + 1u) >> 1u;
-    d.w2 = (d.w1 + 1u) >> 1u;
-    d.h2 = (d.h1 + 1u) >> 1u;
+    const uint32_t w2Nat = (d.w1 + 1u) >> 1u;
+    const uint32_t h2Nat = (d.h1 + 1u) >> 1u;
+    d.w2 = d.l2Downshift ? ((w2Nat + 1u) >> 1u) : w2Nat;
+    d.h2 = d.l2Downshift ? ((h2Nat + 1u) >> 1u) : h2Nat;
     d.w3 = (d.w2 + 1u) >> 1u;
     d.h3 = (d.h2 + 1u) >> 1u;
     if (d.w3 > 320u || d.h3 > 180u) {
@@ -53,7 +57,7 @@ struct UpwaysV6Dims {
 }
 
 /**
- * Upways v6.2 ("GenSS-RT-v6.2", 1,002,148 params, 1,141,776 B FP8/INT8)
+ * Upways v6.3 ("GenSS-RT-v6.3", 738,340 params, 862,992 B FP8/INT8)
  * Pure Wave32 Cooperative Matrix WMMA + Sana Linear-Attention Flow Spatiotemporal Denoiser & SR Engine.
  */
 class UpwaysV6Engine {
@@ -144,7 +148,8 @@ public:
     [[nodiscard]] bool isHistoryValid() const { return m_historyValid; }
     [[nodiscard]] UpwaysComputePrecision getPrecision() const { return m_precision; }
     [[nodiscard]] bool isInitialized() const {
-        return m_prepPipeline != VK_NULL_HANDLE &&
+        return m_prepPipelines[0] != VK_NULL_HANDLE &&
+               m_prepPipelines[1] != VK_NULL_HANDLE &&
                m_s1Pipelines[0] != VK_NULL_HANDLE &&
                m_s2EncPipelines[0] != VK_NULL_HANDLE &&
                m_s3FlowPipelines[0] != VK_NULL_HANDLE &&
@@ -161,7 +166,7 @@ private:
         std::array<float, 64u> fc1B{};
         std::array<float, 1152u * 64u> fc2W{};
         std::array<float, 1152u> fc2B{};
-        std::array<float, 3u * 1152u> blkBias{};
+        std::array<float, 2u * 1152u> blkBias{};
 
         void loadFromFp16Bytes(const uint8_t* ptr);
         [[nodiscard]] std::vector<float> evaluateMods(float t, float log2Sx, float log2Sy, float jx, float jy) const;
@@ -300,7 +305,7 @@ private:
     VkPipelineLayout m_l0ResPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_s4HrPipeLayout = VK_NULL_HANDLE;
 
-    VkPipeline                                     m_prepPipeline = VK_NULL_HANDLE;
+    std::array<VkPipeline, 2>                      m_prepPipelines{};
     std::array<VkPipeline, NUM_S1_STAGES>          m_s1Pipelines{};
     std::array<VkPipeline, NUM_S2_ENC_STAGES>      m_s2EncPipelines{};
     std::array<VkPipeline, NUM_S3_FLOW_STAGES>     m_s3FlowPipelines{};

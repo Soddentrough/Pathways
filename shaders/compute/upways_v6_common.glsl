@@ -515,4 +515,44 @@ void demodulateAndFoldV6(
     }
 }
 
+vec2 octEncodeV6(vec3 n) {
+    vec3 an = abs(n);
+    float invL1 = 1.0 / max(an.x + an.y + an.z, 1e-8);
+    vec2 e = n.xy * invL1;
+    if (n.z < 0.0) {
+        float ox = (1.0 - abs(e.y)) * (e.x >= 0.0 ? 1.0 : -1.0);
+        float oy = (1.0 - abs(e.x)) * (e.y >= 0.0 ? 1.0 : -1.0);
+        e = vec2(ox, oy);
+    }
+    return clamp(e, vec2(-1.0), vec2(1.0));
+}
+
+vec3 octDecodeV6(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        float ox = (1.0 - abs(v.y)) * (v.x >= 0.0 ? 1.0 : -1.0);
+        float oy = (1.0 - abs(v.x)) * (v.y >= 0.0 ? 1.0 : -1.0);
+        v.x = ox;
+        v.y = oy;
+    }
+    return v * inversesqrt(dot(v, v));
+}
+
+uint packGeomL0V6(vec3 nrm, float packedZ) {
+    vec2 e = octEncodeV6(nrm);
+    ivec2 q = clamp(ivec2(roundEven(e * 127.0)), ivec2(-127), ivec2(127));
+    uvec2 u = uvec2(q) & uvec2(0xFFu);
+    uint pz16 = packHalf2x16(vec2(packedZ, 0.0)) & 0xFFFFu;
+    return u.x | (u.y << 8u) | (pz16 << 16u);
+}
+
+void unpackGeomL0V6(uint g, out vec3 nrm, out float packedZ) {
+    vec2 e = vec2(
+        float(bitfieldExtract(int(g), 0, 8)),
+        float(bitfieldExtract(int(g), 8, 8))
+    ) * (1.0 / 127.0);
+    nrm = octDecodeV6(e);
+    packedZ = unpackHalf2x16(g >> 16u).x;
+}
+
 #endif // UPWAYS_V6_COMMON_GLSL

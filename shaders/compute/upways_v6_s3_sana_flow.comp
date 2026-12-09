@@ -40,7 +40,7 @@ const uint SF_W8_OFF_QKV      = 0u;
 const uint SF_W8_OFF_PROJ     = 27648u;
 const uint SF_W8_OFF_FFN_UP   = 36864u;
 const uint SF_W8_OFF_FFN_DN   = 55296u;
-const uint SF_W8_UNPATCH_BASE = SF_W8_BLK_BASE + 3u * SF_W8_BLK_STRIDE;
+const uint SF_W8_UNPATCH_BASE = SF_W8_BLK_BASE + 2u * SF_W8_BLK_STRIDE;
 
 const uint SF_V4_PATCH_S      = 0u;
 const uint SF_V4_PATCH_B      = 48u;
@@ -56,7 +56,7 @@ const uint SF_V4_OFF_FFNDW_W  = 576u;  // 9 * 48 = 432 vec4
 const uint SF_V4_OFF_FFNDW_B  = 1008u; // 48 vec4
 const uint SF_V4_OFF_FFNDN_S  = 1056u;
 const uint SF_V4_OFF_FFNDN_B  = 1104u;
-const uint SF_V4_UNPATCH_S    = SF_V4_BLK_BASE + 3u * SF_V4_BLK_STRIDE;
+const uint SF_V4_UNPATCH_S    = SF_V4_BLK_BASE + 2u * SF_V4_BLK_STRIDE;
 const uint SF_V4_UNPATCH_B    = SF_V4_UNPATCH_S + 32u;
 
 const uint SF_ADA_BLK_STRIDE  = 288u; // 6 * 48 vec4

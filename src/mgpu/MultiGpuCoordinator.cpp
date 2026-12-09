@@ -395,13 +395,13 @@ bool MultiGpuCoordinator::updateUpwaysBandBalance(
     }
     ++m_upwaysBandBalance.samplesInWindow;
 
-    if (m_upwaysBandBalance.samplesInWindow < 3u) {
+    if (m_upwaysBandBalance.samplesInWindow < 2u) {
         return false;
     }
 
     const double diffMs = std::abs(m_upwaysBandBalance.emaSecMs - m_upwaysBandBalance.emaPrimMs);
     const double relImb = diffMs / std::max(m_upwaysBandBalance.emaPrimMs + m_upwaysBandBalance.emaSecMs, 0.1);
-    if (relImb <= 0.07 || diffMs <= 0.30) {
+    if (relImb <= 0.05 || diffMs <= 0.20) {
         m_upwaysBandBalance.consecutiveImbalanceFrames = 0u;
         return false;
     }
@@ -415,14 +415,14 @@ bool MultiGpuCoordinator::updateUpwaysBandBalance(
     }
 
     ++m_upwaysBandBalance.consecutiveImbalanceFrames;
-    if (m_upwaysBandBalance.consecutiveImbalanceFrames < 3u) {
+    if (m_upwaysBandBalance.consecutiveImbalanceFrames < 2u) {
         return false;
     }
 
     const double f = std::clamp(static_cast<double>(m_upwaysBandBalance.topFraction), 0.30, 0.70);
     const double denom = (1.0 - f) * m_upwaysBandBalance.emaPrimMs + f * m_upwaysBandBalance.emaSecMs;
     const double fStar = (denom > 1e-6) ? ((f * m_upwaysBandBalance.emaSecMs) / denom) : f;
-    const double delta = std::clamp(0.65 * (fStar - f), -0.12, 0.12);
+    const double delta = std::clamp(0.65 * (fStar - f), -0.15, 0.15);
     const float fCand = static_cast<float>(std::clamp(f + delta, 0.30, 0.70));
 
     const uint32_t effHrH = std::max(1u, fullHrH);
@@ -444,7 +444,7 @@ bool MultiGpuCoordinator::updateUpwaysBandBalance(
     m_upwaysBandBalance.emaSecMs = 0.0;
     m_upwaysBandBalance.samplesInWindow = 0u;
     m_upwaysBandBalance.consecutiveImbalanceFrames = 0u;
-    m_upwaysBandBalance.cooldownFrames = 20u;
+    m_upwaysBandBalance.cooldownFrames = 6u;
     ++m_upwaysBandBalance.adjustmentCount;
 
     Logger::info(
