@@ -820,6 +820,11 @@ add_executable(test_deform_blas_hlod tests/test_deform_blas_hlod.cpp)
 target_link_libraries(test_deform_blas_hlod PRIVATE pathways_core)
 add_test(NAME DeformBlasHlod COMMAND test_deform_blas_hlod WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# Cooked Binary Streaming, GPU BLAS Slab Pool, VRAM Mip-Demotion & Indirect TLAS Test (pure pathways_core)
+add_executable(test_cooked_streaming_slab_pool tests/test_cooked_streaming_slab_pool.cpp)
+target_link_libraries(test_cooked_streaming_slab_pool PRIVATE pathways_core)
+add_test(NAME CookedStreamingSlabPool COMMAND test_cooked_streaming_slab_pool WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
 # Virtualized Meshlet-Cluster LOD & OpenUSD Payload Sector Streaming Test (pure pathways_core)
 add_executable(test_virtualized_geometry_streaming tests/test_virtualized_geometry_streaming.cpp)
 target_link_libraries(test_virtualized_geometry_streaming PRIVATE pathways_core)

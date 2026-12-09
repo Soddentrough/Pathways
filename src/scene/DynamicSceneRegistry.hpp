@@ -16,6 +16,7 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -82,6 +83,7 @@ struct StreamingStats {
     uint64_t meshesPromotedTotal = 0;
     uint64_t meshesEvictedTotal = 0;
     uint64_t texturesPromotedTotal = 0;
+    uint64_t texturesDemotedTotal = 0;
     uint64_t texturesEvictedTotal = 0;
     VkDeviceSize trackedMeshVramBytes = 0;
     VkDeviceSize trackedTextureVramBytes = 0;
@@ -157,15 +159,18 @@ struct DynamicMeshRecord {
 struct DynamicTextureRecord {
     std::unique_ptr<Texture> texture;
     std::unique_ptr<Texture> pendingTexture;
+    std::unique_ptr<Texture> lowResFallback;
     VkDescriptorImageInfo descriptorInfo{};
 
     ResidencyState residency = ResidencyState::Resident;
     uint64_t transferTicket = 0;
     uint64_t lastUsedFrame = 0;
     uint32_t priority = 0;
+    uint32_t materialRefCount = 0;
     bool evictable = true;
     bool pinned = false;
     bool isUpgrade = false;
+    bool isHighResResident = false;
     VkDeviceSize vramBytes = 0;
 
     uint32_t pendingWidth = 0;
@@ -181,6 +186,8 @@ struct DynamicMaterialRecord {
     MaterialGPU cpuMaterial{};
     ShadeMaterialGPU shadeMaterial{};
     uint32_t archetype = MATERIAL_ARCHETYPE_STANDARD;
+    std::array<TextureHandle, 14> boundTextures{};
+    uint32_t boundTextureCount = 0;
 };
 
 struct DynamicLightRecord {
@@ -267,6 +274,7 @@ public:
     [[nodiscard]] bool isTextureUsable(TextureHandle tex) const noexcept;
     void touchTexture(TextureHandle tex, uint64_t frame) noexcept;
     void pinTexture(TextureHandle tex, bool pinned) noexcept;
+    bool demoteTextureToLowRes(TextureHandle handle, uint64_t retireTimeline);
     bool destroyTexture(TextureHandle tex, uint64_t retireTimeline);
     [[nodiscard]] uint32_t getTextureShaderId(TextureHandle tex) const noexcept;
     [[nodiscard]] const std::vector<VkDescriptorImageInfo>& getBindlessDescriptorInfos() const noexcept {
@@ -402,6 +410,8 @@ private:
     void setTextureVramBytes(DynamicTextureRecord& rec, VkDeviceSize newBytes) noexcept;
     void attachInstanceToMesh(MeshHandle mesh, InstanceHandle inst);
     void detachInstanceFromMesh(MeshHandle mesh, InstanceHandle inst, uint32_t hintListIdx = UINT32_MAX) noexcept;
+    void attachMaterialTextures(DynamicMaterialRecord& rec);
+    void detachMaterialTextures(DynamicMaterialRecord& rec) noexcept;
     void markInstanceGpuSlotDirty(uint32_t instIndex) noexcept;
     void markLightGpuSlotDirty(uint32_t lightIndex) noexcept;
     void insertPackedLightRecord(LightHandle handle, DynamicLightRecord& rec);

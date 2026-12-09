@@ -395,6 +395,8 @@ void Config::printUsage(const char* progName) {
               << "Open-World Streaming:\n"
               << "  --open-world            Launch interactive procedural open-world sector streaming mode\n"
               << "  --usd-world <path.usda> Launch interactive OpenUSD Payload open-world streaming mode (/World/Sector_<x>_<z>)\n"
+              << "  --cook-world <dir>      Cook open-world sectors & horizon cascades to compressed .pwchunk/.pwmanifest on disk\n"
+              << "  --cooked-world <dir>    Stream pre-cooked .pwchunk/.pwmanifest sectors asynchronously from disk\n"
               << "  --world-radius <int>    Sector streaming radius around camera [1..8] (default: 2 -> 5x5 sectors)\n"
               << "  --world-sector-size <m> Sector width/depth in meters [32..1000] (default: 160.0)\n"
               << "  --world-cascades <0..8> Cascaded horizon LOD rings (default: 6 -> ~25+ km draw distance, 0 = off)\n"
@@ -1960,6 +1962,26 @@ Config Config::parse(int argc, char* argv[]) {
         if (arg.starts_with("--world-lights=")) {
             cfg.world_lights_per_sector = std::clamp(static_cast<int32_t>(std::stoi(arg.substr(arg.find('=') + 1))), 0, 128);
             if (cfg.world_lights_per_sector > 0) cfg.open_world = true;
+            continue;
+        }
+        if (arg == "--cook-world" && i + 1 < argc) {
+            cfg.cook_world_dir = argv[++i];
+            cfg.open_world = true;
+            continue;
+        }
+        if (arg.starts_with("--cook-world=")) {
+            cfg.cook_world_dir = arg.substr(arg.find('=') + 1);
+            cfg.open_world = true;
+            continue;
+        }
+        if (arg == "--cooked-world" && i + 1 < argc) {
+            cfg.cooked_world_dir = argv[++i];
+            cfg.open_world = true;
+            continue;
+        }
+        if (arg.starts_with("--cooked-world=")) {
+            cfg.cooked_world_dir = arg.substr(arg.find('=') + 1);
+            cfg.open_world = true;
             continue;
         }
         if (arg == "--bvh-blas-policy" && i + 1 < argc) {

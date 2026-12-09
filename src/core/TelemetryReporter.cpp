@@ -1574,6 +1574,45 @@ void TelemetryReporter::printExecutionSummary() const {
                          df.meshCount, df.totalTriangles, df.refitCount, df.rebuildCount, df.scratchKb);
         }
     }
+    if (m_engine->m_dynamicScene) {
+        const auto& dsStats = m_engine->m_dynamicScene->getStreamingStats();
+        Logger::info("  Streaming VRAM:      tracked={:.2f} MB (mesh={:.2f} MB, tex={:.2f} MB) | demotedTex={} | evictedMesh={} | evictedTex={}",
+                     static_cast<double>(dsStats.trackedTotalVramBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(dsStats.trackedMeshVramBytes) / (1024.0 * 1024.0),
+                     static_cast<double>(dsStats.trackedTextureVramBytes) / (1024.0 * 1024.0),
+                     dsStats.texturesDemotedTotal,
+                     dsStats.meshesEvictedTotal,
+                     dsStats.texturesEvictedTotal);
+    }
+    if (m_engine->m_asyncAsManager || m_engine->m_openWorldAsManager) {
+        AccelerationStructureManager* slabMgr = m_engine->m_asyncAsManager ? m_engine->m_asyncAsManager.get() : m_engine->m_openWorldAsManager.get();
+        if (slabMgr) {
+            const BlasSlabPoolStats sp = slabMgr->getBlasSlabPoolStats();
+            if (sp.totalSubAllocs > 0ull) {
+                Logger::info("  BLAS Slab Pool:      slabs={} | allocated={:.2f}/{:.2f} MB (peak={:.2f} MB) | leases={} | subAllocs={} | frees={} | frag={:.1f}%",
+                             sp.slabCount,
+                             static_cast<double>(sp.allocatedBytes) / (1024.0 * 1024.0),
+                             static_cast<double>(sp.totalSlabBytes) / (1024.0 * 1024.0),
+                             static_cast<double>(sp.peakAllocatedBytes) / (1024.0 * 1024.0),
+                             sp.activeLeases, sp.totalSubAllocs, sp.totalFrees, sp.fragmentationPct);
+            }
+        }
+    }
+    if (m_engine->m_tlasUpdatePipeline && m_engine->m_tlasUpdatePipeline->getIndirectTlasBuildCount() > 0ull) {
+        Logger::info("  Indirect TLAS Builds: {} (VK_KHR_acceleration_structure indirect range)",
+                     m_engine->m_tlasUpdatePipeline->getIndirectTlasBuildCount());
+    }
+    if (m_engine->m_cookedWorldSource) {
+        const CookedStreamingStats cs = m_engine->m_cookedWorldSource->getStats();
+        const double avgReadMs = (cs.chunksLoadedFromDisk > 0ull)
+            ? (cs.totalReadTimeMs / static_cast<double>(cs.chunksLoadedFromDisk))
+            : 0.0;
+        Logger::info("  Cooked Streaming:    diskChunks={} (fallback={}, checksumErr={}) | read={:.2f} MB (uncomp={:.2f} MB) | avgRead={:.3f} ms",
+                     cs.chunksLoadedFromDisk, cs.chunksFallbackGenerated, cs.checksumFailures,
+                     static_cast<double>(cs.diskCompressedBytesRead) / (1024.0 * 1024.0),
+                     static_cast<double>(cs.diskUncompressedBytesRead) / (1024.0 * 1024.0),
+                     avgReadMs);
+    }
     Logger::info("  Total Frames Rendered: {} | Validation Errors: {}", m_engine->m_totalFramesRendered, m_engine->m_context->getValidationErrors());
     Logger::info("========================================================================================");
 }

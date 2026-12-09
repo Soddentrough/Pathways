@@ -50,7 +50,9 @@ VkDeviceSize computeTextureVramBytes(VmaAllocator allocator, const DynamicTextur
         if (!t || !t->getImageObj()) return 0ull;
         return queryAllocationSizeBytes(allocator, t->getImageObj()->getAllocation());
     };
-    return texBytes(rec.texture.get()) + texBytes(rec.pendingTexture.get());
+    return texBytes(rec.texture.get()) +
+           texBytes(rec.pendingTexture.get()) +
+           texBytes(rec.lowResFallback.get());
 }
 
 bool prepareNormalizedMeshData(
@@ -802,7 +804,34 @@ bool DynamicSceneRegistry::destroyTexture(TextureHandle tex, uint64_t retireTime
 
     deferTextureRetirement(std::move(old.pendingTexture), retireTimeline);
     deferTextureRetirement(std::move(old.texture), retireTimeline);
+    deferTextureRetirement(std::move(old.lowResFallback), retireTimeline);
+    old.isHighResResident = false;
     updateStreamingStats();
+    return true;
+}
+
+bool DynamicSceneRegistry::demoteTextureToLowRes(TextureHandle handle, uint64_t retireTimeline) {
+    DynamicTextureRecord* rec = m_textures.get(handle);
+    if (!rec ||
+        rec->residency != ResidencyState::Resident ||
+        !rec->isHighResResident ||
+        !rec->lowResFallback) {
+        return false;
+    }
+
+    if (rec->texture) {
+        deferTextureRetirement(std::move(rec->texture), retireTimeline);
+    }
+    rec->texture = std::move(rec->lowResFallback);
+    rec->isHighResResident = false;
+    rec->descriptorInfo = rec->texture->getDescriptorInfo();
+    setTextureVramBytes(*rec, computeTextureVramBytes(m_services.allocator, *rec));
+
+    if (handle.index < m_bindlessTexInfos.size()) {
+        m_bindlessTexInfos[handle.index] = rec->descriptorInfo;
+    }
+    pushTextureSlotToPipelines(handle.index, rec->descriptorInfo);
+    m_streamingStats.texturesDemotedTotal++;
     return true;
 }
 
@@ -813,11 +842,58 @@ uint32_t DynamicSceneRegistry::getTextureShaderId(TextureHandle tex) const noexc
     return tex.index + 1u;
 }
 
+void DynamicSceneRegistry::attachMaterialTextures(DynamicMaterialRecord& rec) {
+    rec.boundTextureCount = 0u;
+    rec.boundTextures.fill(TextureHandle{});
+    const uint32_t shaderIds[14] = {
+        rec.cpuMaterial.albedoTex,
+        rec.cpuMaterial.normalTex,
+        rec.cpuMaterial.mrTex,
+        rec.cpuMaterial.emissiveTex,
+        rec.cpuMaterial.occlusionTex,
+        rec.cpuMaterial.transmissionTex,
+        rec.cpuMaterial.thicknessTex,
+        rec.cpuMaterial.clearcoatTex,
+        rec.cpuMaterial.clearcoatRoughnessTex,
+        rec.cpuMaterial.clearcoatNormalTex,
+        rec.cpuMaterial.specularTex,
+        rec.cpuMaterial.anisotropyTex,
+        rec.cpuMaterial.sheenTex,
+        rec.cpuMaterial.diffuseTransmissionTex
+    };
+    auto& slots = m_textures.slots();
+    for (uint32_t shaderId : shaderIds) {
+        if (shaderId == 0u) {
+            continue;
+        }
+        const uint32_t slotIdx = shaderId - 1u;
+        if (slotIdx < slots.size() && slots[slotIdx].occupied) {
+            slots[slotIdx].entry.materialRefCount++;
+            if (rec.boundTextureCount < rec.boundTextures.size()) {
+                rec.boundTextures[rec.boundTextureCount++] = TextureHandle{ slotIdx, slots[slotIdx].generation };
+            }
+        }
+    }
+}
+
+void DynamicSceneRegistry::detachMaterialTextures(DynamicMaterialRecord& rec) noexcept {
+    for (uint32_t i = 0u; i < rec.boundTextureCount; ++i) {
+        if (auto* trec = m_textures.get(rec.boundTextures[i])) {
+            if (trec->materialRefCount > 0u) {
+                trec->materialRefCount--;
+            }
+        }
+        rec.boundTextures[i] = TextureHandle{};
+    }
+    rec.boundTextureCount = 0u;
+}
+
 MaterialHandle DynamicSceneRegistry::createMaterial(const MaterialGPU& mat) {
     DynamicMaterialRecord rec{};
     rec.cpuMaterial = mat;
     rec.shadeMaterial = createShadeMaterial(mat);
     rec.archetype = computeMaterialArchetype(mat);
+    attachMaterialTextures(rec);
 
     MaterialHandle handle = m_materials.emplace(std::move(rec));
     const size_t needed = m_materials.slotCapacity();
@@ -839,9 +915,11 @@ bool DynamicSceneRegistry::updateMaterial(MaterialHandle matHandle, const Materi
     if (!rec) {
         return false;
     }
+    detachMaterialTextures(*rec);
     rec->cpuMaterial = mat;
     rec->shadeMaterial = createShadeMaterial(mat);
     rec->archetype = computeMaterialArchetype(mat);
+    attachMaterialTextures(*rec);
 
     m_gpuMaterials[matHandle.index] = rec->cpuMaterial;
     m_gpuShadeMaterials[matHandle.index] = rec->shadeMaterial;
@@ -851,9 +929,11 @@ bool DynamicSceneRegistry::updateMaterial(MaterialHandle matHandle, const Materi
 }
 
 bool DynamicSceneRegistry::destroyMaterial(MaterialHandle matHandle, uint64_t /*retireTimeline*/) {
-    if (!m_materials.release(matHandle)) {
+    DynamicMaterialRecord old{};
+    if (!m_materials.release(matHandle, &old)) {
         return false;
     }
+    detachMaterialTextures(old);
     if (matHandle.index < m_gpuMaterials.size()) {
         m_gpuMaterials[matHandle.index] = MaterialGPU{};
         m_gpuShadeMaterials[matHandle.index] = createShadeMaterial(m_gpuMaterials[matHandle.index]);
@@ -2110,9 +2190,14 @@ void DynamicSceneRegistry::propagateBlasAddressUpdates() {
 }
 
 void DynamicSceneRegistry::finalizeTexturePromotion(TextureHandle handle, DynamicTextureRecord& rec, uint64_t currentTimeline) {
+    const bool wasUpgrade = rec.isUpgrade;
     if (rec.pendingTexture) {
         if (rec.texture) {
-            deferTextureRetirement(std::move(rec.texture), currentTimeline);
+            if (wasUpgrade && !rec.lowResFallback) {
+                rec.lowResFallback = std::move(rec.texture);
+            } else {
+                deferTextureRetirement(std::move(rec.texture), currentTimeline);
+            }
         }
         rec.texture = std::move(rec.pendingTexture);
     }
@@ -2123,6 +2208,7 @@ void DynamicSceneRegistry::finalizeTexturePromotion(TextureHandle handle, Dynami
     rec.descriptorInfo = rec.texture->getDescriptorInfo();
     rec.residency = ResidencyState::Resident;
     rec.isUpgrade = false;
+    rec.isHighResResident = wasUpgrade;
     rec.lastUsedFrame = std::max(rec.lastUsedFrame, currentTimeline);
     setTextureVramBytes(rec, computeTextureVramBytes(m_services.allocator, rec));
 
@@ -2140,6 +2226,42 @@ void DynamicSceneRegistry::enforceVramBudget(uint64_t currentTimeline) {
         return;
     }
 
+    // Pass 1: Non-destructive texture mip-demotion (drop hi-res mips back to low-res tail)
+    struct DemoteCandidate {
+        TextureHandle tex{};
+        uint64_t lastUsedFrame = 0u;
+        uint32_t priority = 0u;
+    };
+    std::vector<DemoteCandidate> demoteCandidates;
+    m_textures.forEachAlive([&](TextureHandle h, const DynamicTextureRecord& rec) {
+        if (rec.residency == ResidencyState::Resident &&
+            rec.isHighResResident &&
+            rec.lowResFallback &&
+            rec.evictable &&
+            !rec.pinned) {
+            demoteCandidates.push_back({ h, rec.lastUsedFrame, rec.priority });
+        }
+    });
+
+    std::sort(demoteCandidates.begin(), demoteCandidates.end(), [](const DemoteCandidate& a, const DemoteCandidate& b) {
+        if (a.lastUsedFrame != b.lastUsedFrame) {
+            return a.lastUsedFrame < b.lastUsedFrame;
+        }
+        return a.priority < b.priority;
+    });
+
+    for (const auto& dc : demoteCandidates) {
+        if (getTrackedStreamingVramBytes() <= softCap) {
+            break;
+        }
+        (void)demoteTextureToLowRes(dc.tex, currentTimeline);
+    }
+
+    if (getTrackedStreamingVramBytes() <= softCap) {
+        return;
+    }
+
+    // Pass 2: LRU eviction of unreferenced meshes and remaining evictable textures
     struct EvictCandidate {
         bool isMesh = false;
         MeshHandle mesh{};
@@ -2157,7 +2279,7 @@ void DynamicSceneRegistry::enforceVramBudget(uint64_t currentTimeline) {
     });
     m_textures.forEachAlive([&](TextureHandle h, const DynamicTextureRecord& rec) {
         if (rec.residency == ResidencyState::Resident &&
-            rec.evictable && !rec.pinned && rec.vramBytes > 0ull) {
+            rec.evictable && !rec.pinned && rec.materialRefCount == 0u && rec.vramBytes > 0ull) {
             candidates.push_back({ false, MeshHandle{}, h, rec.lastUsedFrame, rec.priority });
         }
     });

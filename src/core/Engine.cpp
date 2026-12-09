@@ -1892,6 +1892,7 @@ void Engine::initOpenWorldScene() {
     m_openWorldAsManager->setBlasBuildPreference(blasPref);
     m_openWorldAsManager->setTlasBuildPreference(tlasPref);
     m_openWorldAsManager->setTlasFastBuildThreshold(m_config.bvh_tlas_fast_build_threshold);
+    m_openWorldAsManager->setIndirectBuildSupported(m_context->hasAsIndirectBuild());
     if (m_context->hasDedicatedAsyncCompute()) {
         m_asyncAsManager = std::make_unique<AccelerationStructureManager>(
             device, allocator, m_context->getAsyncComputeQueue(), asyncComputeFamily, asSharingFamilies
@@ -1900,6 +1901,7 @@ void Engine::initOpenWorldScene() {
         m_asyncAsManager->setBlasBuildPreference(blasPref);
         m_asyncAsManager->setTlasBuildPreference(tlasPref);
         m_asyncAsManager->setTlasFastBuildThreshold(m_config.bvh_tlas_fast_build_threshold);
+        m_asyncAsManager->setIndirectBuildSupported(m_context->hasAsIndirectBuild());
     }
 
     DynamicSceneServices services{
@@ -2024,6 +2026,7 @@ void Engine::initOpenWorldScene() {
     sun.v = glm::vec4(0.0f, 0.0f, 1.0f, 0.0f);
     m_openWorldSunLight = m_dynamicScene->createLight(sun);
 
+    std::shared_ptr<IWorldSectorSource> baseSectorSource;
     if (!m_config.world_stress_mode.empty()) {
         BvhStressConfig stressCfg{};
         if (m_config.world_stress_mode == "sah-torture" || m_config.world_stress_mode == "sah_torture") {
@@ -2034,19 +2037,19 @@ void Engine::initOpenWorldScene() {
             throw std::runtime_error("Unknown --world-stress mode '" + m_config.world_stress_mode + "' (expected streaming-churn-100k or sah-torture)");
         }
         stressCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
-        m_worldSectorSource = std::make_unique<BvhStressSectorSource>(stressCfg);
+        baseSectorSource = std::make_shared<BvhStressSectorSource>(stressCfg);
     } else if (!m_config.usd_world_path.empty()) {
         UsdPayloadWorldConfig usdCfg{};
         usdCfg.rootStagePath = m_config.usd_world_path;
         usdCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
         usdCfg.enableMeshletClusterLods = true;
-        auto usdSrc = std::make_unique<UsdPayloadSectorSource>(usdCfg);
+        auto usdSrc = std::make_shared<UsdPayloadSectorSource>(usdCfg);
         if (!usdSrc->isOpen()) {
             throw std::runtime_error("Failed to open OpenUSD Payload world stage: " + m_config.usd_world_path);
         }
         Logger::info("Open-World OpenUSD Payload Source: '{}' ({} sectors indexed)",
                      m_config.usd_world_path, usdSrc->indexedSectorCount());
-        m_worldSectorSource = std::move(usdSrc);
+        baseSectorSource = std::move(usdSrc);
     } else {
         ProceduralWorldConfig procCfg{};
         procCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
@@ -2066,7 +2069,44 @@ void Engine::initOpenWorldScene() {
         procCfg.enablePartitionedCellBvh = m_config.world_partitioned_cell_bvh;
         procCfg.enableProxyBvh = m_config.world_proxy_bvh;
         procCfg.dynamicSwarmPerSector = m_config.world_dynamic_swarm;
-        m_worldSectorSource = std::make_unique<ProceduralWorldGenerator>(procCfg);
+        baseSectorSource = std::make_shared<ProceduralWorldGenerator>(procCfg);
+    }
+
+    if (!m_config.cook_world_dir.empty()) {
+        CookedWorldCookConfig cookCfg{};
+        cookCfg.outputDir = m_config.cook_world_dir;
+        const glm::vec3 cookRefPos = m_config.camera_pos.value_or(glm::vec3(0.0f, 0.0f, -72.0f));
+        const double cookSectorSize = std::max(1.0, static_cast<double>(m_config.world_sector_size));
+        cookCfg.centerSector = SectorCoord{
+            static_cast<int32_t>(std::floor(static_cast<double>(cookRefPos.x) / cookSectorSize)),
+            static_cast<int32_t>(std::floor(static_cast<double>(cookRefPos.z) / cookSectorSize))
+        };
+        cookCfg.loadRadiusSectors = m_config.world_load_radius;
+        cookCfg.horizonCascadeCount = m_config.world_stress_mode.empty() ? m_config.world_horizon_cascades : 0u;
+        cookCfg.horizonRingRadiusTiles = 2;
+        cookCfg.workerThreads = 8u;
+        const CookedWorldCookStats cs = cookWorldToDirectory(*baseSectorSource, cookCfg);
+        const double rawMb = static_cast<double>(cs.uncompressedBytes) / (1024.0 * 1024.0);
+        const double compMb = static_cast<double>(cs.compressedBytes) / (1024.0 * 1024.0);
+        const double ratio = (cs.uncompressedBytes > 0ull)
+            ? (static_cast<double>(cs.compressedBytes) / static_cast<double>(cs.uncompressedBytes))
+            : 1.0;
+        Logger::info("Cooked Open-World to '{}': {} LOD0 sectors + {} horizon tiles | {:.2f} MB -> {:.2f} MB ({:.2f}x) in {:.1f} ms",
+                     m_config.cook_world_dir, cs.sectorsCooked, cs.horizonTilesCooked, rawMb, compMb, ratio, cs.elapsedMs);
+    }
+
+    m_cookedWorldSource = nullptr;
+    if (!m_config.cooked_world_dir.empty()) {
+        auto cookedSrc = std::make_shared<CookedBinarySectorSource>(m_config.cooked_world_dir, baseSectorSource);
+        if (!cookedSrc->isValid()) {
+            throw std::runtime_error("Failed to load cooked world manifest from: " + m_config.cooked_world_dir);
+        }
+        Logger::info("Cooked Binary Sector Source Active: '{}' ({} chunks indexed)",
+                     m_config.cooked_world_dir, cookedSrc->indexedChunkCount());
+        m_cookedWorldSource = cookedSrc.get();
+        m_worldSectorSource = std::move(cookedSrc);
+    } else {
+        m_worldSectorSource = std::move(baseSectorSource);
     }
 
     WorldStreamerConfig wsCfg{};

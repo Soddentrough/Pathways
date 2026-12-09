@@ -761,10 +761,20 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
         featQueryNext = &descHeapQuery.pNext;
     }
 #endif
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeaturesQuery{};
+    asFeaturesQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    if (m_hasRayTracing) {
+        *featQueryNext = &asFeaturesQuery;
+        featQueryNext = &asFeaturesQuery.pNext;
+    }
 
     VkPhysicalDeviceFeatures2 feat2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     feat2.pNext = &vk11Features;
     vkGetPhysicalDeviceFeatures2(m_physicalDevice, &feat2);
+
+    if (m_hasRayTracing) {
+        m_hasAsIndirectBuild = (asFeaturesQuery.accelerationStructureIndirectBuild == VK_TRUE);
+    }
 
     if (m_hasPositionFetch && !posFetchQuery.rayTracingPositionFetch) {
         m_hasPositionFetch = false;
@@ -910,11 +920,12 @@ void VulkanContext::selectPhysicalDevice(const Config& config, VkSurfaceKHR surf
                  m_hasInt8CoopMatrix ? "SUPPORTED" : "NOT FOUND",
                  m_hasFp8CoopMatrix ? "SUPPORTED" : "NOT FOUND",
                  m_hasMutableDescriptorType ? "SUPPORTED" : "NOT FOUND");
-    Logger::info("Resource Layer Capabilities -> DescriptorHeap: {}, UpdateAfterBind: {}, HostImageCopy: {}, DGF: {}",
+    Logger::info("Resource Layer Capabilities -> DescriptorHeap: {}, UpdateAfterBind: {}, HostImageCopy: {}, DGF: {}, IndirectAS: {}",
                  m_hasDescriptorHeap ? "SUPPORTED" : "NOT FOUND",
                  hasUpdateAfterBind() ? "SUPPORTED" : "NOT FOUND",
                  hasHostImageCopy() ? "SUPPORTED" : "NOT FOUND",
-                 m_hasDenseGeometryFormat ? "SUPPORTED" : "NOT FOUND");
+                 m_hasDenseGeometryFormat ? "SUPPORTED" : "NOT FOUND",
+                 m_hasAsIndirectBuild ? "SUPPORTED" : "NOT FOUND");
     if (m_hasDGC) {
         if ((dgcProps.supportedIndirectCommandsShaderStagesPipelineBinding & VK_SHADER_STAGE_COMPUTE_BIT) ||
             (dgcProps.supportedIndirectCommandsShaderStagesShaderBinding & VK_SHADER_STAGE_COMPUTE_BIT)) {
@@ -1428,6 +1439,7 @@ void VulkanContext::createLogicalDevice(const Config& config) {
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures{};
     asFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
     asFeatures.accelerationStructure = VK_TRUE;
+    asFeatures.accelerationStructureIndirectBuild = m_hasAsIndirectBuild ? VK_TRUE : VK_FALSE;
 
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{};
     rayQueryFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;

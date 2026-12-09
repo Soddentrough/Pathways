@@ -182,7 +182,9 @@ void GpuTlasUpdatePipeline::ensureCounterBuffers() {
             COUNTER_SLOT_STRIDE * 2u,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
             0,
             256
@@ -489,7 +491,7 @@ void GpuTlasUpdatePipeline::updateDescriptorSlot(uint32_t slot) {
         VkDescriptorBufferInfo inInfo{ m_tlasInputInstancesBuffer->getBuffer(), 0, VK_WHOLE_SIZE };
         VkDescriptorBufferInfo outInfo{ m_tlasInstanceBuffer->getBuffer(), 0, VK_WHOLE_SIZE };
         VkDescriptorBufferInfo metaInfo{ m_lodMetaBuffer->getBuffer(), 0, VK_WHOLE_SIZE };
-        VkDescriptorBufferInfo cntInfo{ m_tlasCounterBuffer->getBuffer(), VkDeviceSize(s) * COUNTER_SLOT_STRIDE, 16u };
+        VkDescriptorBufferInfo cntInfo{ m_tlasCounterBuffer->getBuffer(), VkDeviceSize(s) * COUNTER_SLOT_STRIDE, 32u };
         VkDescriptorBufferInfo shaderInstInfo{
             m_shaderInstanceBuffer ? m_shaderInstanceBuffer->getBuffer() : m_tlasCounterBuffer->getBuffer(),
             0,
@@ -660,13 +662,13 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
             cntPre.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
             cntPre.buffer = m_tlasCounterBuffer->getBuffer();
             cntPre.offset = counterOffset;
-            cntPre.size = 8u;
+            cntPre.size = 32u;
             VkDependencyInfo cntDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
             cntDep.bufferMemoryBarrierCount = 1;
             cntDep.pBufferMemoryBarriers = &cntPre;
             vkCmdPipelineBarrier2(cmd, &cntDep);
 
-            vkCmdFillBuffer(cmd, m_tlasCounterBuffer->getBuffer(), counterOffset, 8u, 0u);
+            vkCmdFillBuffer(cmd, m_tlasCounterBuffer->getBuffer(), counterOffset, 32u, 0u);
             issuedTransfer = true;
         }
     }
@@ -691,7 +693,10 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
     }
 
     const bool effectiveUpdateMode = m_allowTlasUpdate && updateMode && !requiresFullTlasRebuild() && !lodCutActive && !hadLodToggle;
-    const uint32_t shaderUpdateMode = useCompactedPath ? 2u : (effectiveUpdateMode ? 1u : 0u);
+    const bool useIndirectTlasBuild = useCompactedPath && asManager->supportsIndirectBuild();
+    const uint32_t shaderUpdateMode = useIndirectTlasBuild
+        ? 3u
+        : (useCompactedPath ? 2u : (effectiveUpdateMode ? 1u : 0u));
 
     if (m_descSetDirty[slot]) {
         updateDescriptorSlot(slot);
@@ -820,7 +825,16 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
     }
 
     const bool tlasBuildUpdateFlag = useCompactedPath ? false : effectiveUpdateMode;
-    asManager->recordBuildTLAS(cmd, m_tlasInstanceBuffer.get(), m_tlasInstanceCount, m_tlasScratchBuffer.get(), tlas, tlasBuildUpdateFlag, m_allowTlasUpdate, m_effectiveTlasPref);
+    if (useIndirectTlasBuild && m_tlasCounterBuffer) {
+        const VkDeviceSize counterOffset = VkDeviceSize(slot) * COUNTER_SLOT_STRIDE;
+        asManager->recordBuildTLASIndirect(
+            cmd, m_tlasInstanceBuffer.get(), m_tlasInstanceCount,
+            m_tlasCounterBuffer.get(), counterOffset, m_tlasScratchBuffer.get(),
+            tlas, m_allowTlasUpdate, m_effectiveTlasPref);
+        m_indirectTlasBuildCount++;
+    } else {
+        asManager->recordBuildTLAS(cmd, m_tlasInstanceBuffer.get(), m_tlasInstanceCount, m_tlasScratchBuffer.get(), tlas, tlasBuildUpdateFlag, m_allowTlasUpdate, m_effectiveTlasPref);
+    }
 
     if (m_tsQueryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, m_tsQueryPool, slot * 4u + 2u);

@@ -116,6 +116,11 @@ public:
     [[nodiscard]] Buffer* getInstanceBuffer() const noexcept { return m_tlasInstanceBuffer.get(); }
     [[nodiscard]] Buffer* getInputInstancesBuffer() const noexcept { return m_tlasInputInstancesBuffer.get(); }
     [[nodiscard]] Buffer* getScratchBuffer() const noexcept { return m_tlasScratchBuffer.get(); }
+    [[nodiscard]] Buffer* getCounterBuffer() const noexcept { return m_tlasCounterBuffer.get(); }
+    [[nodiscard]] VkDeviceSize getLastCounterOffset() const noexcept {
+        return VkDeviceSize(m_lastWrittenSlot % 2u) * COUNTER_SLOT_STRIDE;
+    }
+    [[nodiscard]] uint64_t getIndirectTlasBuildCount() const noexcept { return m_indirectTlasBuildCount; }
     void setShaderInstanceBuffer(Buffer* shaderInstBuf) noexcept {
         if (m_shaderInstanceBuffer != shaderInstBuf) {
             m_shaderInstanceBuffer = shaderInstBuf;
@@ -198,6 +203,7 @@ private:
     float m_lastLodSimTimeSec = -1.0f;
     float m_lastLodPrevSimTimeSec = -1.0f;
     uint32_t m_tlasGpuUpdateCount = 0;
+    uint64_t m_indirectTlasBuildCount = 0;
     uint32_t m_fullRebuildCadence = 60;
     uint32_t m_refitsSinceFullRebuild = 0;
     uint32_t m_lastUploadedInputRanges = 0;

@@ -204,6 +204,7 @@ public:
     }
     bool hasHostImageCopy() const { return m_vk14Features.hostImageCopy == VK_TRUE; }
     bool hasDenseGeometryFormat() const { return m_hasDenseGeometryFormat; }
+    bool hasAsIndirectBuild() const { return m_hasAsIndirectBuild; }
     bool hasUnifiedImageLayouts() const { return m_hasUnifiedImageLayouts; }
     bool hasPipelineExecutableProperties() const { return m_hasPipelineExecutableProperties; }
     bool hasShaderMaximalReconvergence() const { return m_hasShaderMaximalReconvergence; }
@@ -298,6 +299,7 @@ private:
     bool m_hasPositionFetch = false;
     bool m_hasDescriptorHeap = false;
     bool m_hasDenseGeometryFormat = false;
+    bool m_hasAsIndirectBuild = false;
 #ifdef VK_EXT_descriptor_heap
     VkPhysicalDeviceDescriptorHeapPropertiesEXT m_descriptorHeapProperties{};
 #endif

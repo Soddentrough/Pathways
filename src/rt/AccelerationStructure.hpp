@@ -2,6 +2,7 @@
 
 #include <vulkan/vulkan.h>
 #include "vulkan/Buffer.hpp"
+#include "rt/GpuBlasSlabPool.hpp"
 #include <chrono>
 #include <vector>
 #include <deque>
@@ -108,6 +109,7 @@ public:
     struct RetiredAS {
         VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
         std::shared_ptr<Buffer> buffer;
+        std::shared_ptr<BlasSlabLease> slabLease;
     };
 
     VkAccelerationStructureKHR getHandle() const { return m_handle; }
@@ -115,8 +117,16 @@ public:
     VkDeviceSize getSize() const noexcept { return m_size; }
     Buffer* getBuffer() { return m_buffer.get(); }
 
-    void setHandle(VkAccelerationStructureKHR handle, VkDeviceAddress addr, std::shared_ptr<Buffer> buffer, VkDeviceSize size = 0);
-    RetiredAS swapHandle(VkAccelerationStructureKHR handle, VkDeviceAddress addr, std::shared_ptr<Buffer> buffer, VkDeviceSize size = 0);
+    void setHandle(VkAccelerationStructureKHR handle,
+                   VkDeviceAddress addr,
+                   std::shared_ptr<Buffer> buffer,
+                   VkDeviceSize size = 0,
+                   std::shared_ptr<BlasSlabLease> slabLease = nullptr);
+    RetiredAS swapHandle(VkAccelerationStructureKHR handle,
+                       VkDeviceAddress addr,
+                       std::shared_ptr<Buffer> buffer,
+                       VkDeviceSize size = 0,
+                       std::shared_ptr<BlasSlabLease> slabLease = nullptr);
 
 private:
     void release();
@@ -127,6 +137,7 @@ private:
     VkDeviceAddress m_deviceAddress = 0;
     VkDeviceSize m_size = 0;
     std::shared_ptr<Buffer> m_buffer;
+    std::shared_ptr<BlasSlabLease> m_slabLease;
 };
 
 class AccelerationStructureManager {
@@ -197,9 +208,22 @@ public:
                          bool updateMode = false,
                          bool allowUpdate = true,
                          AsBuildPreference prefOverride = AsBuildPreference::Auto);
+    void recordBuildTLASIndirect(VkCommandBuffer cmd,
+                                 Buffer* instanceBuffer,
+                                 uint32_t maxInstanceCount,
+                                 Buffer* indirectRangeBuffer,
+                                 VkDeviceSize indirectRangeOffset,
+                                 Buffer* scratchBuffer,
+                                 AccelerationStructure* dstTlas,
+                                 bool allowUpdate = false,
+                                 AsBuildPreference prefOverride = AsBuildPreference::Auto);
 
     // Telemetry stats & build preferences
     void setTimestampPeriod(float nsPerTick) noexcept { m_timestampPeriod = nsPerTick; }
+    void setIndirectBuildSupported(bool supported) noexcept { m_supportsIndirectBuild = supported; }
+    [[nodiscard]] bool supportsIndirectBuild() const noexcept {
+        return m_supportsIndirectBuild && (pfn_vkCmdBuildAccelerationStructuresIndirectKHR != nullptr);
+    }
     void setBlasBuildPreference(AsBuildPreference pref) noexcept { m_blasBuildPref = pref; }
     void setTlasBuildPreference(AsBuildPreference pref) noexcept { m_tlasBuildPref = pref; }
     void setTlasFastBuildThreshold(uint32_t threshold) noexcept { m_tlasFastBuildThreshold = threshold; }
@@ -217,6 +241,7 @@ public:
     }
     [[nodiscard]] double getPeakScratchKb() const noexcept { return static_cast<double>(m_peakScratchBytes) / 1024.0; }
     [[nodiscard]] BvhAsyncBlasMetrics getAsyncBlasMetrics() const;
+    [[nodiscard]] BlasSlabPoolStats getBlasSlabPoolStats() const;
 
     void resetStats() {
         m_lastBlasBuildTimeMs = 0.0;
@@ -256,6 +281,7 @@ private:
         std::shared_ptr<Buffer> scratchBuffer;
         std::shared_ptr<Buffer> initialPoolBuffer;
         std::shared_ptr<Buffer> compactPoolBuffer;
+        std::vector<std::shared_ptr<BlasSlabLease>> compactSlabLeases;
         std::vector<VkAccelerationStructureKHR> initialBlasHandles;
         std::vector<VkAccelerationStructureKHR> compactBlasHandles;
         std::vector<VkDeviceSize> initialSizes;
@@ -303,6 +329,7 @@ private:
     AsBuildPreference m_tlasBuildPref = AsBuildPreference::FastTrace;
     uint32_t m_tlasFastBuildThreshold = DEFAULT_TLAS_FAST_BUILD_THRESHOLD;
     VkDeviceSize m_peakScratchBytes = 0;
+    bool m_supportsIndirectBuild = false;
     uint64_t m_asyncBatchesCompleted = 0;
     std::vector<double> m_asyncGpuBuildMsSamples;
     std::vector<double> m_asyncGpuCompactMsSamples;
@@ -316,12 +343,14 @@ private:
     VkSemaphore m_timelineSemaphore = VK_NULL_HANDLE;
     uint64_t m_timelineValue = 0;
     std::deque<AsyncBlasBatch> m_pendingAsyncBatches;
+    std::unique_ptr<GpuBlasSlabPool> m_blasSlabPool;
 
     // Vulkan KHR function pointers
     PFN_vkCreateAccelerationStructureKHR pfn_vkCreateAccelerationStructureKHR = nullptr;
     PFN_vkDestroyAccelerationStructureKHR pfn_vkDestroyAccelerationStructureKHR = nullptr;
     PFN_vkGetAccelerationStructureBuildSizesKHR pfn_vkGetAccelerationStructureBuildSizesKHR = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR pfn_vkCmdBuildAccelerationStructuresKHR = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresIndirectKHR pfn_vkCmdBuildAccelerationStructuresIndirectKHR = nullptr;
     PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_vkGetAccelerationStructureDeviceAddressKHR = nullptr;
     PFN_vkCmdWriteAccelerationStructuresPropertiesKHR pfn_vkCmdWriteAccelerationStructuresPropertiesKHR = nullptr;
     PFN_vkCmdCopyAccelerationStructureKHR pfn_vkCmdCopyAccelerationStructureKHR = nullptr;

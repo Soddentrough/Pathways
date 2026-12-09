@@ -63,11 +63,16 @@ layout(std430, binding = 2) readonly buffer LodMetaBuffer {
     ClusterLodMetaGPU lodMeta[];
 };
 
+// Bytes [0..15] match VkAccelerationStructureBuildRangeInfoKHR directly for vkCmdBuildAccelerationStructuresIndirectKHR.
 layout(std430, binding = 3) buffer CompactCountersBuffer {
-    uint activeCount;
+    uint activeCount;       // primitiveCount
+    uint primitiveOffset;   // 0
+    uint firstVertex;       // 0
+    uint transformOffset;   // 0
     uint inactiveCount;
     uint pad0;
     uint pad1;
+    uint pad2;
 };
 
 layout(std430, binding = 4) buffer ShaderInstancesBuffer {
@@ -76,7 +81,7 @@ layout(std430, binding = 4) buffer ShaderInstancesBuffer {
 
 layout(push_constant) uniform PushConstants {
     uint instanceCount;
-    uint updateMode;      // 0 = direct full write, 1 = direct refit write, 2 = Wave32 dual-end subgroup compaction
+    uint updateMode;      // 0 = direct full, 1 = direct refit, 2 = Wave32 dual-end, 3 = Wave32 indirect active-only
     uint enableGpuLodCut; // 0 = bypass, 1 = evaluate screen-space error DAG cut / frustum cull
     float errorThresholdPx;
     float camPosX;
@@ -233,7 +238,7 @@ void main() {
         }
     }
 
-    if (pc.updateMode == 2u) {
+    if (pc.updateMode == 2u || pc.updateMode == 3u) {
         // Uniform subgroup control flow: no thread returns early prior to subgroup ops.
         uvec4 activeBallot = subgroupBallot(isActive);
         uint activeWaveCount = subgroupBallotBitCount(activeBallot);
@@ -247,17 +252,19 @@ void main() {
             outInstances[dst] = packedInst;
         }
 
-        uvec4 inactiveBallot = subgroupBallot(isInactive);
-        uint inactiveWaveCount = subgroupBallotBitCount(inactiveBallot);
-        uint inactiveBase = 0u;
-        if (subgroupElect() && inactiveWaveCount > 0u) {
-            inactiveBase = atomicAdd(inactiveCount, inactiveWaveCount);
-        }
-        inactiveBase = subgroupBroadcastFirst(inactiveBase);
-        if (isInactive) {
-            uint tailIdx = inactiveBase + subgroupBallotExclusiveBitCount(inactiveBallot);
-            uint dst = (pc.instanceCount - 1u) - tailIdx;
-            outInstances[dst] = packedInst;
+        if (pc.updateMode == 2u) {
+            uvec4 inactiveBallot = subgroupBallot(isInactive);
+            uint inactiveWaveCount = subgroupBallotBitCount(inactiveBallot);
+            uint inactiveBase = 0u;
+            if (subgroupElect() && inactiveWaveCount > 0u) {
+                inactiveBase = atomicAdd(inactiveCount, inactiveWaveCount);
+            }
+            inactiveBase = subgroupBroadcastFirst(inactiveBase);
+            if (isInactive) {
+                uint tailIdx = inactiveBase + subgroupBallotExclusiveBitCount(inactiveBallot);
+                uint dst = (pc.instanceCount - 1u) - tailIdx;
+                outInstances[dst] = packedInst;
+            }
         }
     } else if (inBounds) {
         outInstances[idx] = packedInst;

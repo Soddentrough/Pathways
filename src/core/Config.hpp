@@ -310,6 +310,8 @@ struct Config {
     // Open-World Streaming Mode (Procedural or OpenUSD Payload sectors)
     bool open_world = false;             // Enable interactive open-world streaming mode (--open-world)
     std::string usd_world_path = "";     // Optional root OpenUSD stage with /World/Sector_<x>_<z> payloads (--usd-world <path>)
+    std::string cook_world_dir = "";     // Optional offline cook target directory (--cook-world <dir>)
+    std::string cooked_world_dir = "";   // Optional pre-cooked .pwchunk streaming directory (--cooked-world <dir>)
     int32_t world_load_radius = 2;       // Sector load radius in sectors (2 -> 5x5 = 25 sectors around camera)
     float world_sector_size = 160.0f;    // Sector width/depth in meters (default: 160.0 m)
     uint32_t world_horizon_cascades = 6; // Cascaded horizon LOD rings beyond LOD 0 (default: 6 -> ~25+ km draw distance, 0 = disabled)

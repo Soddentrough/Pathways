@@ -5,6 +5,7 @@
 #include <cstring>
 #include <chrono>
 #include <algorithm>
+#include <array>
 
 namespace pathways {
 
@@ -56,6 +57,7 @@ AccelerationStructure::AccelerationStructure(AccelerationStructure&& other) noex
     m_deviceAddress = other.m_deviceAddress;
     m_size = other.m_size;
     m_buffer = std::move(other.m_buffer);
+    m_slabLease = std::move(other.m_slabLease);
 
     other.m_device = VK_NULL_HANDLE;
     other.m_allocator = VK_NULL_HANDLE;
@@ -73,6 +75,7 @@ AccelerationStructure& AccelerationStructure::operator=(AccelerationStructure&& 
         m_deviceAddress = other.m_deviceAddress;
         m_size = other.m_size;
         m_buffer = std::move(other.m_buffer);
+        m_slabLease = std::move(other.m_slabLease);
 
         other.m_device = VK_NULL_HANDLE;
         other.m_allocator = VK_NULL_HANDLE;
@@ -86,26 +89,31 @@ AccelerationStructure& AccelerationStructure::operator=(AccelerationStructure&& 
 void AccelerationStructure::setHandle(VkAccelerationStructureKHR handle,
                                       VkDeviceAddress addr,
                                       std::shared_ptr<Buffer> buffer,
-                                      VkDeviceSize size) {
+                                      VkDeviceSize size,
+                                      std::shared_ptr<BlasSlabLease> slabLease) {
     release();
     m_handle = handle;
     m_deviceAddress = addr;
     m_size = (size > 0) ? size : (buffer ? buffer->getSize() : 0);
     m_buffer = std::move(buffer);
+    m_slabLease = std::move(slabLease);
 }
 
 AccelerationStructure::RetiredAS AccelerationStructure::swapHandle(VkAccelerationStructureKHR handle,
                                                                    VkDeviceAddress addr,
                                                                    std::shared_ptr<Buffer> buffer,
-                                                                   VkDeviceSize size) {
+                                                                   VkDeviceSize size,
+                                                                   std::shared_ptr<BlasSlabLease> slabLease) {
     RetiredAS retired;
     retired.handle = m_handle;
     retired.buffer = std::move(m_buffer);
+    retired.slabLease = std::move(m_slabLease);
 
     m_handle = handle;
     m_deviceAddress = addr;
     m_size = (size > 0) ? size : (buffer ? buffer->getSize() : 0);
     m_buffer = std::move(buffer);
+    m_slabLease = std::move(slabLease);
     return retired;
 }
 
@@ -119,6 +127,7 @@ void AccelerationStructure::release() {
     }
     m_deviceAddress = 0;
     m_size = 0;
+    m_slabLease.reset();
     m_buffer.reset();
 }
 
@@ -149,6 +158,9 @@ AccelerationStructureManager::AccelerationStructureManager(VkDevice device, VmaA
     if (vkCreateSemaphore(m_device, &semInfo, nullptr, &m_timelineSemaphore) != VK_SUCCESS) {
         throw std::runtime_error("AccelerationStructureManager: failed to create timeline semaphore!");
     }
+
+    m_blasSlabPool = std::make_unique<GpuBlasSlabPool>(
+        m_allocator, 32ull * 1024ull * 1024ull, m_sharedQueueFamilies);
 }
 
 AccelerationStructureManager::~AccelerationStructureManager() {
@@ -178,6 +190,7 @@ void AccelerationStructureManager::loadFunctionPointers() {
     pfn_vkDestroyAccelerationStructureKHR = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(m_device, "vkDestroyAccelerationStructureKHR");
     pfn_vkGetAccelerationStructureBuildSizesKHR = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(m_device, "vkGetAccelerationStructureBuildSizesKHR");
     pfn_vkCmdBuildAccelerationStructuresKHR = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(m_device, "vkCmdBuildAccelerationStructuresKHR");
+    pfn_vkCmdBuildAccelerationStructuresIndirectKHR = (PFN_vkCmdBuildAccelerationStructuresIndirectKHR)vkGetDeviceProcAddr(m_device, "vkCmdBuildAccelerationStructuresIndirectKHR");
     pfn_vkGetAccelerationStructureDeviceAddressKHR = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(m_device, "vkGetAccelerationStructureDeviceAddressKHR");
     pfn_vkCmdWriteAccelerationStructuresPropertiesKHR = (PFN_vkCmdWriteAccelerationStructuresPropertiesKHR)vkGetDeviceProcAddr(m_device, "vkCmdWriteAccelerationStructuresPropertiesKHR");
     pfn_vkCmdCopyAccelerationStructureKHR = (PFN_vkCmdCopyAccelerationStructureKHR)vkGetDeviceProcAddr(m_device, "vkCmdCopyAccelerationStructureKHR");
@@ -529,46 +542,81 @@ bool AccelerationStructureManager::recordCompactionStage(AsyncBlasBatch& batch, 
     }
 
     constexpr VkDeviceSize blasAlignment = 256;
-    std::vector<VkDeviceSize> compactOffsets(numBlases, 0);
-    VkDeviceSize totalCompactSize = 0;
+    batch.compactSlabLeases.assign(numBlases, nullptr);
     uint32_t numEligibleCompact = 0;
 
     for (uint32_t i = 0; i < numBlases; ++i) {
         if (batch.compactedSizes[i] > 0 && batch.compactedSizes[i] < batch.initialSizes[i]) {
-            compactOffsets[i] = totalCompactSize;
-            const VkDeviceSize alignedCompact = (batch.compactedSizes[i] + (blasAlignment - 1)) & ~(blasAlignment - 1);
-            totalCompactSize += alignedCompact;
             numEligibleCompact++;
         }
     }
 
-    if (numEligibleCompact == 0 || totalCompactSize == 0) {
+    if (numEligibleCompact == 0) {
         return true;
     }
 
-    const std::vector<uint32_t> emptyQueues{};
-    const std::vector<uint32_t>& poolQueues = (m_sharedQueueFamilies.size() > 1) ? m_sharedQueueFamilies : emptyQueues;
-    batch.compactPoolBuffer = std::make_shared<Buffer>(
-        m_allocator, totalCompactSize,
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, blasAlignment, 0, poolQueues
-    );
-
+    std::vector<VkDeviceSize> compactOffsets(numBlases, 0);
     uint32_t numCompacted = 0;
-    for (uint32_t i = 0; i < numBlases; ++i) {
-        if (batch.compactedSizes[i] > 0 && batch.compactedSizes[i] < batch.initialSizes[i]) {
-            VkAccelerationStructureCreateInfoKHR compactCreateInfo{};
-            compactCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
-            compactCreateInfo.buffer = batch.compactPoolBuffer->getBuffer();
-            compactCreateInfo.offset = compactOffsets[i];
-            compactCreateInfo.size = batch.compactedSizes[i];
-            compactCreateInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (m_blasSlabPool) {
+        for (uint32_t i = 0; i < numBlases; ++i) {
+            if (batch.compactedSizes[i] > 0 && batch.compactedSizes[i] < batch.initialSizes[i]) {
+                auto lease = m_blasSlabPool->allocate(batch.compactedSizes[i], blasAlignment);
+                if (!lease || !lease->slabBuffer) {
+                    continue;
+                }
+                VkAccelerationStructureCreateInfoKHR compactCreateInfo{};
+                compactCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+                compactCreateInfo.buffer = lease->slabBuffer->getBuffer();
+                compactCreateInfo.offset = lease->offset;
+                compactCreateInfo.size = batch.compactedSizes[i];
+                compactCreateInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
-            VkAccelerationStructureKHR compactHandle = VK_NULL_HANDLE;
-            if (pfn_vkCreateAccelerationStructureKHR(m_device, &compactCreateInfo, nullptr, &compactHandle) == VK_SUCCESS) {
-                batch.compactBlasHandles[i] = compactHandle;
-                batch.isCompacted[i] = true;
-                numCompacted++;
+                VkAccelerationStructureKHR compactHandle = VK_NULL_HANDLE;
+                if (pfn_vkCreateAccelerationStructureKHR(m_device, &compactCreateInfo, nullptr, &compactHandle) == VK_SUCCESS) {
+                    batch.compactBlasHandles[i] = compactHandle;
+                    batch.compactSlabLeases[i] = std::move(lease);
+                    batch.isCompacted[i] = true;
+                    numCompacted++;
+                }
+            }
+        }
+    } else {
+        VkDeviceSize totalCompactSize = 0;
+        for (uint32_t i = 0; i < numBlases; ++i) {
+            if (batch.compactedSizes[i] > 0 && batch.compactedSizes[i] < batch.initialSizes[i]) {
+                compactOffsets[i] = totalCompactSize;
+                const VkDeviceSize alignedCompact = (batch.compactedSizes[i] + (blasAlignment - 1)) & ~(blasAlignment - 1);
+                totalCompactSize += alignedCompact;
+            }
+        }
+
+        if (totalCompactSize == 0) {
+            return true;
+        }
+
+        const std::vector<uint32_t> emptyQueues{};
+        const std::vector<uint32_t>& poolQueues = (m_sharedQueueFamilies.size() > 1) ? m_sharedQueueFamilies : emptyQueues;
+        batch.compactPoolBuffer = std::make_shared<Buffer>(
+            m_allocator, totalCompactSize,
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, blasAlignment, 0, poolQueues
+        );
+
+        for (uint32_t i = 0; i < numBlases; ++i) {
+            if (batch.compactedSizes[i] > 0 && batch.compactedSizes[i] < batch.initialSizes[i]) {
+                VkAccelerationStructureCreateInfoKHR compactCreateInfo{};
+                compactCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+                compactCreateInfo.buffer = batch.compactPoolBuffer->getBuffer();
+                compactCreateInfo.offset = compactOffsets[i];
+                compactCreateInfo.size = batch.compactedSizes[i];
+                compactCreateInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+
+                VkAccelerationStructureKHR compactHandle = VK_NULL_HANDLE;
+                if (pfn_vkCreateAccelerationStructureKHR(m_device, &compactCreateInfo, nullptr, &compactHandle) == VK_SUCCESS) {
+                    batch.compactBlasHandles[i] = compactHandle;
+                    batch.isCompacted[i] = true;
+                    numCompacted++;
+                }
             }
         }
     }
@@ -655,7 +703,11 @@ std::vector<std::unique_ptr<AccelerationStructure>> AccelerationStructureManager
 
     for (uint32_t i = 0; i < numBlases; ++i) {
         VkAccelerationStructureKHR finalHandle = batch.isCompacted[i] ? batch.compactBlasHandles[i] : batch.initialBlasHandles[i];
-        std::shared_ptr<Buffer> finalBuf = batch.isCompacted[i] ? batch.compactPoolBuffer : batch.initialPoolBuffer;
+        std::shared_ptr<BlasSlabLease> finalLease =
+            (batch.isCompacted[i] && i < batch.compactSlabLeases.size()) ? batch.compactSlabLeases[i] : nullptr;
+        std::shared_ptr<Buffer> finalBuf = batch.isCompacted[i]
+            ? (finalLease ? finalLease->slabBuffer : batch.compactPoolBuffer)
+            : batch.initialPoolBuffer;
         VkDeviceSize finalSize = batch.isCompacted[i] ? batch.compactedSizes[i] : batch.initialSizes[i];
 
         if (batch.isCompacted[i]) {
@@ -669,7 +721,7 @@ std::vector<std::unique_ptr<AccelerationStructure>> AccelerationStructureManager
         const VkDeviceAddress blasAddr = pfn_vkGetAccelerationStructureDeviceAddressKHR(m_device, &addressInfo);
 
         results[i] = std::make_unique<AccelerationStructure>(m_device, m_allocator);
-        results[i]->setHandle(finalHandle, blasAddr, std::move(finalBuf), finalSize);
+        results[i]->setHandle(finalHandle, blasAddr, std::move(finalBuf), finalSize, std::move(finalLease));
 
         totalFinalKb += finalSize / 1024.0;
         m_blasCompacted = m_blasCompacted && batch.isCompacted[i];
@@ -843,22 +895,29 @@ uint32_t AccelerationStructureManager::pollAsyncBlasBuildsInternal(DeletionQueue
                 addrInfo.accelerationStructure = batch.compactBlasHandles[i];
                 const VkDeviceAddress newAddr = pfn_vkGetAccelerationStructureDeviceAddressKHR(m_device, &addrInfo);
 
+                std::shared_ptr<BlasSlabLease> lease =
+                    (i < batch.compactSlabLeases.size()) ? batch.compactSlabLeases[i] : nullptr;
+                std::shared_ptr<Buffer> finalBuf = lease ? lease->slabBuffer : batch.compactPoolBuffer;
                 auto retired = batch.targets[i]->swapHandle(
-                    batch.compactBlasHandles[i], newAddr, batch.compactPoolBuffer, batch.compactedSizes[i]);
+                    batch.compactBlasHandles[i], newAddr, std::move(finalBuf), batch.compactedSizes[i], std::move(lease));
 
                 if (deletionQueue) {
                     VkDevice dev = m_device;
                     auto pfnDestroy = pfn_vkDestroyAccelerationStructureKHR;
-                    deletionQueue->defer(currentFrame, [dev, pfnDestroy, handle = retired.handle, buf = std::move(retired.buffer)]() mutable {
-                        if (handle != VK_NULL_HANDLE && pfnDestroy) {
-                            pfnDestroy(dev, handle, nullptr);
-                        }
-                        buf.reset();
-                    });
+                    deletionQueue->defer(
+                        currentFrame,
+                        [dev, pfnDestroy, handle = retired.handle, leaseRetired = std::move(retired.slabLease), buf = std::move(retired.buffer)]() mutable {
+                            if (handle != VK_NULL_HANDLE && pfnDestroy) {
+                                pfnDestroy(dev, handle, nullptr);
+                            }
+                            leaseRetired.reset();
+                            buf.reset();
+                        });
                 } else {
                     if (retired.handle != VK_NULL_HANDLE && pfn_vkDestroyAccelerationStructureKHR) {
                         pfn_vkDestroyAccelerationStructureKHR(m_device, retired.handle, nullptr);
                     }
+                    retired.slabLease.reset();
                     retired.buffer.reset();
                 }
 
@@ -1455,6 +1514,98 @@ void AccelerationStructureManager::recordBuildTLAS(VkCommandBuffer cmd,
     vkCmdPipelineBarrier2(cmd, &postDep);
 }
 
+void AccelerationStructureManager::recordBuildTLASIndirect(VkCommandBuffer cmd,
+                                                           Buffer* instanceBuffer,
+                                                           uint32_t maxInstanceCount,
+                                                           Buffer* indirectRangeBuffer,
+                                                           VkDeviceSize indirectRangeOffset,
+                                                           Buffer* scratchBuffer,
+                                                           AccelerationStructure* dstTlas,
+                                                           bool allowUpdate,
+                                                           AsBuildPreference prefOverride) {
+    if (!supportsIndirectBuild() || !instanceBuffer || !indirectRangeBuffer || !scratchBuffer || !dstTlas || maxInstanceCount == 0) {
+        return;
+    }
+
+    // 1. Barrier: wait for compute shader writes to both instances & indirect VkAccelerationStructureBuildRangeInfoKHR
+    std::array<VkBufferMemoryBarrier2, 2> barriers{};
+    barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barriers[0].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barriers[0].dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    barriers[0].dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    barriers[0].buffer = instanceBuffer->getBuffer();
+    barriers[0].offset = 0;
+    barriers[0].size = VK_WHOLE_SIZE;
+
+    barriers[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    barriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barriers[1].srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    barriers[1].dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+    barriers[1].buffer = indirectRangeBuffer->getBuffer();
+    barriers[1].offset = indirectRangeOffset;
+    barriers[1].size = sizeof(VkAccelerationStructureBuildRangeInfoKHR);
+
+    VkDependencyInfo preDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    preDep.bufferMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+    preDep.pBufferMemoryBarriers = barriers.data();
+    vkCmdPipelineBarrier2(cmd, &preDep);
+
+    // 2. Geometry & indirect build specification
+    VkAccelerationStructureGeometryKHR tlasGeom{};
+    tlasGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    tlasGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    tlasGeom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    tlasGeom.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    tlasGeom.geometry.instances.arrayOfPointers = VK_FALSE;
+    tlasGeom.geometry.instances.data.deviceAddress = instanceBuffer->getDeviceAddress(m_device);
+
+    const AsBuildPreference effPref = (prefOverride == AsBuildPreference::Auto)
+        ? resolveDynamicTlasPreference(maxInstanceCount)
+        : prefOverride;
+    const VkBuildAccelerationStructureFlagsKHR tlasPrefFlag =
+        (effPref == AsBuildPreference::FastBuild)
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
+    buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    buildInfo.flags = tlasPrefFlag |
+                      (allowUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0);
+    buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.srcAccelerationStructure = VK_NULL_HANDLE;
+    buildInfo.dstAccelerationStructure = dstTlas->getHandle();
+    buildInfo.geometryCount = 1;
+    buildInfo.pGeometries = &tlasGeom;
+
+    constexpr VkDeviceSize scratchAlignment = 256;
+    const VkDeviceAddress rawScratch = scratchBuffer->getDeviceAddress(m_device);
+    buildInfo.scratchData.deviceAddress = (rawScratch + (scratchAlignment - 1)) & ~(scratchAlignment - 1);
+
+    const VkDeviceAddress indirectAddr = indirectRangeBuffer->getDeviceAddress(m_device) + indirectRangeOffset;
+    const uint32_t indirectStride = sizeof(VkAccelerationStructureBuildRangeInfoKHR);
+    const uint32_t maxPrimCount = maxInstanceCount;
+    const uint32_t* pMaxPrim = &maxPrimCount;
+
+    pfn_vkCmdBuildAccelerationStructuresIndirectKHR(
+        cmd, 1u, &buildInfo, &indirectAddr, &indirectStride, &pMaxPrim);
+
+    // 3. Post-barrier
+    VkMemoryBarrier2 postBarrier{};
+    postBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    postBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    postBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    postBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    postBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+
+    VkDependencyInfo postDep{};
+    postDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    postDep.memoryBarrierCount = 1;
+    postDep.pMemoryBarriers = &postBarrier;
+    vkCmdPipelineBarrier2(cmd, &postDep);
+}
+
 BvhAsyncBlasMetrics AccelerationStructureManager::getAsyncBlasMetrics() const {
     BvhAsyncBlasMetrics m{};
     m.batchesCompleted = m_asyncBatchesCompleted;
@@ -1465,6 +1616,10 @@ BvhAsyncBlasMetrics AccelerationStructureManager::getAsyncBlasMetrics() const {
     computeSampleStats(m_asyncGpuBuildMsSamples, m.gpuBuildMeanMs, m.gpuBuildP95Ms, m.gpuBuildP99Ms, m.gpuBuildMaxMs);
     computeSampleStats(m_asyncGpuCompactMsSamples, m.gpuCompactMeanMs, m.gpuCompactP95Ms, m.gpuCompactP99Ms, m.gpuCompactMaxMs);
     return m;
+}
+
+BlasSlabPoolStats AccelerationStructureManager::getBlasSlabPoolStats() const {
+    return m_blasSlabPool ? m_blasSlabPool->getStats() : BlasSlabPoolStats{};
 }
 
 } // namespace pathways

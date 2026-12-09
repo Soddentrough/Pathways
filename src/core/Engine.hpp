@@ -52,6 +52,7 @@
 #include "streaming/ProceduralWorldGenerator.hpp"
 #include "streaming/BvhStressSectorSource.hpp"
 #include "streaming/UsdPayloadSectorSource.hpp"
+#include "streaming/CookedBinarySectorSource.hpp"
 
 #include <memory>
 #include <vector>
@@ -318,7 +319,8 @@ private:
     std::vector<MeshHandle> m_openWorldDeformMeshes;
     std::vector<InstanceHandle> m_openWorldDeformInstances;
     std::unique_ptr<DynamicSceneRegistry> m_dynamicScene;
-    std::unique_ptr<IWorldSectorSource> m_worldSectorSource;
+    std::shared_ptr<IWorldSectorSource> m_worldSectorSource;
+    const CookedBinarySectorSource* m_cookedWorldSource = nullptr;
     std::unique_ptr<WorldStreamer> m_worldStreamer;
     std::unique_ptr<Texture> m_openWorldEnvMap;
     std::unique_ptr<Buffer> m_openWorldEnvImportanceBuffer;
