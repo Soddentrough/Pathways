@@ -824,7 +824,7 @@ void UpwaysV6Engine::createDescriptorSetLayouts() {
         S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
         C_TEX, C_TEX, S_IMG, C_TEX,
         S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
-        S_BUF, S_BUF, S_BUF, S_BUF
+        S_BUF, S_BUF, S_BUF, S_BUF, S_BUF
     });
     m_s1DescLayout = makeSetLayout(m_device, {
         S_BUF, S_BUF, S_BUF, S_BUF, S_BUF, S_BUF, S_BUF
@@ -1043,6 +1043,7 @@ void UpwaysV6Engine::refreshDescriptors() {
         addBuf(ds, 20u, m_actPool[1].get());
         addBuf(ds, 21u, m_actPool[2].get());
         addBuf(ds, 22u, m_actPool[6].get());
+        addBuf(ds, 23u, m_actPool[9].get());
     }
 
     // Stage 1: Illumination Pyramid (stages 0, 1, 2)

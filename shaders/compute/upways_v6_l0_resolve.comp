@@ -2,9 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #include "upways_v6_common.glsl"
 
-// Upways v6.3 Stage 2d: L0 9-Tap Firefly-Immune Edge-Stopped Bilateral Filter + Joint-Bilateral L2/L1 Upsampling
+// Upways v6.3 Stage 2d: L0 13-Tap Firefly-Immune Edge-Stopped Bilateral Filter + Joint-Bilateral L2/L1 Upsampling
 //                       + L-Modulated Chroma Guard + Learned Blend + L0 Remodulation
-// Dispatched at L0 (W0 x H0) in 16x8 workgroups with 18x10 LDS tile (4,320 B, Waves=16.0).
+// Dispatched at L0 (W0 x H0) in 16x8 workgroups with 20x12 LDS tile (6,720 B, Waves=16.0).
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0)                     uniform sampler2D uAccDiffL0Tex;
@@ -21,11 +21,11 @@ layout(set = 0, binding = 10, rgba16f)  writeonly uniform image2D  uCleanRadLr;
 layout(set = 0, binding = 11, rgba16f)  writeonly uniform image2D  uOutputColor;
 layout(set = 0, binding = 12)           writeonly buffer BandPackOut   { uint rgb9e5[]; } g_bandPackOut;
 
-// 18x10 = 180 L0 pixels * 28 B = 5,040 B LDS <= 16,384 B (keeps Waves=16.0)
-shared f16vec4 s_accD[180];
-shared f16vec4 s_accS[180];
-shared f16vec4 s_geom[180];
-shared f16vec2 s_luma[180];
+// 20x12 = 240 L0 pixels * 28 B = 6,720 B LDS <= 8,192 B (keeps Waves=16.0)
+shared f16vec4 s_accD[240];
+shared f16vec4 s_accS[240];
+shared f16vec4 s_geom[240];
+shared f16vec2 s_luma[240];
 
 void main() {
     uint t  = gl_LocalInvocationIndex; // 0..127
@@ -43,13 +43,13 @@ void main() {
     int wgX = int(gl_WorkGroupID.x * 16u);
     int wgY = int(gl_WorkGroupID.y * 8u);
 
-    // Cooperatively load 18x10 LDS tile (radius 1 around 16x8 WG), decoding R32UI geom once per tile entry
+    // Cooperatively load 20x12 LDS tile (radius 2 around 16x8 WG), decoding R32UI geom once per tile entry
     for (uint pass = 0u; pass < 2u; ++pass) {
         uint ap = pass * 128u + t;
-        if (ap < 180u) {
-            int ty = int(ap / 18u);
-            int tx = int(ap) - ty * 18;
-            ivec2 q = clamp(ivec2(wgX - 1 + tx, wgY - 1 + ty), ivec2(0), ivec2(W0 - 1, H0 - 1));
+        if (ap < 240u) {
+            int ty = int(ap / 20u);
+            int tx = int(ap) - ty * 20;
+            ivec2 q = clamp(ivec2(wgX - 2 + tx, wgY - 2 + ty), ivec2(0), ivec2(W0 - 1, H0 - 1));
             vec4 d4 = texelFetch(uAccDiffL0Tex, q, 0);
             vec4 s4 = texelFetch(uAccSpecL0Tex, q, 0);
             vec3 accD = clampFp16Rgb(d4.rgb);
@@ -70,7 +70,7 @@ void main() {
         return;
     }
 
-    int cTileIdx = (ly + 1) * 18 + (lx + 1);
+    int cTileIdx = (ly + 2) * 20 + (lx + 2);
     vec4  cD4    = vec4(s_accD[cTileIdx]);
     vec4  cS4    = vec4(s_accS[cTileIdx]);
     vec4  cG4    = vec4(s_geom[cTileIdx]);
@@ -100,17 +100,17 @@ void main() {
         return;
     }
 
-    vec3  aSeff  = r1.rgb;
-    bool  isDiel = (r1.a > 0.5);
-    vec2  vars   = unpackHalf2x16(rm.w);
-    float varD   = max(vars.x, 0.0);
-    float varS   = max(vars.y, 0.0);
-    float rough  = float((rm.x >> 24u) & 0x7Fu) * (1.0 / 127.0);
+    vec3  aSeff    = r1.rgb;
+    bool  cIsTrans = (cS4.a < 0.0) || (r1.a > 0.5);
+    vec2  vars     = unpackHalf2x16(rm.w);
+    float varD     = max(vars.x, 0.0);
+    float varS     = max(vars.y, 0.0);
+    float rough    = float((rm.x >> 24u) & 0x7Fu) * (1.0 / 127.0);
 
     vec3  cAccD  = cD4.rgb;
     float nD     = max(cD4.a, 1.0);
     vec3  cAccS  = cS4.rgb;
-    float nS     = max(cS4.a, 1.0);
+    float nS     = max(abs(cS4.a), 1.0);
     vec3  n0     = cG4.rgb;
     float pkZ0   = cG4.a;
     float z0     = max(abs(pkZ0), 1e-4);
@@ -118,12 +118,18 @@ void main() {
     float lD0    = cLum.x;
     float lS0    = cLum.y;
 
+    float seD    = sqrt(varD / nD);
+    float seS    = sqrt(varS / nS);
     float sigmaD = max(sqrt(varD) * 2.5, 0.08 * inversesqrt(nD)) + 0.02;
-    bool  tightS = isDiel || (rough < 0.08);
-    float spSpecDen = max(0.15 + 4.0 * rough, 0.15);
-    float sigmaS = tightS
-        ? (0.04 + 0.6 * sqrt(varS) * inversesqrt(nS))
-        : (max(sqrt(varS) * 2.5, 0.08 * inversesqrt(nS)) + 0.02);
+    bool  tightS = (!cIsTrans) && (rough < 0.06);
+    float spSpecDen = tightS
+        ? max(mix(0.25 + 4.0 * rough, 1.8, clamp(sqrt(varS) * 2.0, 0.0, 1.0)), 0.15)
+        : 5.5555556;
+    float sigmaS = cIsTrans
+        ? (max(sqrt(varS) * 2.5, 0.10 * inversesqrt(nS)) + 0.04)
+        : (tightS
+            ? (max(sqrt(varS) * 1.5, 0.05 * inversesqrt(nS)) + 0.025)
+            : (max(sqrt(varS) * 2.5, 0.08 * inversesqrt(nS)) + 0.02));
 
     float invDenomZ1 = -1.4426950409 / max(0.045 * z0, 0.005);
     float invDenomZ2 = -1.4426950409 / max(0.060 * z0, 0.005);
@@ -131,14 +137,16 @@ void main() {
     float invSigmaS  = -1.4426950409 / sigmaS;
     float sps1       = exp2(-1.4426950409 / spSpecDen);
     float sps2       = sps1 * sps1;
+    float sps4       = sps2 * sps2;
 
-    // Single-pass 9-tap (3x3) bilateral filter from LDS + rare firefly-immune fallback
-    const int   dxs[9] = int[9](0, -1, 1, 0, 0, -1, 1, -1, 1);
-    const int   dys[9] = int[9](0, 0, 0, -1, 1, -1, -1, 1, 1);
-    const float gks[9] = float[9](
+    // Single-pass 13-tap (3x3 + cardinal radius-2) bilateral filter from LDS + rare firefly-immune fallback
+    const int   dxs[13] = int[13](0, -1, 1, 0, 0, -1, 1, -1, 1, -2, 2, 0, 0);
+    const int   dys[13] = int[13](0, 0, 0, -1, 1, -1, -1, 1, 1, 0, 0, -2, 2);
+    const float gks[13] = float[13](
         1.0,
         0.8352702114, 0.8352702114, 0.8352702114, 0.8352702114,
-        0.6976763261, 0.6976763261, 0.6976763261, 0.6976763261
+        0.6976763261, 0.6976763261, 0.6976763261, 0.6976763261,
+        0.4867522560, 0.4867522560, 0.4867522560, 0.4867522560
     );
 
     float nbGeoW    = 0.0;
@@ -149,15 +157,21 @@ void main() {
     vec3  bilatSNum = cAccS;
     float bilatSW   = 1.0;
 
-    [[dont_unroll]] for (int k = 1; k < 9; ++k) {
-        int ap = (ly + 1 + dys[k]) * 18 + (lx + 1 + dxs[k]);
-        vec4  tg4  = vec4(s_geom[ap]);
-        float tz   = abs(tg4.a);
-        float invDZ = (k <= 4) ? invDenomZ1 : invDenomZ2;
-        float wz   = exp2(abs(tz - z0) * invDZ);
-        float wn   = fastPow32(max(dot(tg4.rgb, n0), 0.0));
-        float wcls = ((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0;
-        float wgeo = wz * wn * wcls;
+    [[dont_unroll]] for (int k = 1; k < 13; ++k) {
+        int ap = (ly + 2 + dys[k]) * 20 + (lx + 2 + dxs[k]);
+        bool tapIsTrans = (s_accS[ap].a < 0.0);
+        float wgeo = 0.0;
+        if (cIsTrans) {
+            wgeo = tapIsTrans ? 1.0 : 0.0;
+        } else if (!tapIsTrans) {
+            vec4  tg4   = vec4(s_geom[ap]);
+            float tz    = abs(tg4.a);
+            float invDZ = (k <= 4) ? invDenomZ1 : invDenomZ2;
+            float wz    = exp2(abs(tz - z0) * invDZ);
+            float wn    = fastPow32(max(dot(tg4.rgb, n0), 0.0));
+            float wcls  = ((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0;
+            wgeo        = wz * wn * wcls;
+        }
         if (wgeo <= 1e-7) {
             continue;
         }
@@ -172,7 +186,7 @@ void main() {
         bilatDNum += wd * vec3(s_accD[ap].rgb);
         bilatDW   += wd;
 
-        float sps = tightS ? ((k <= 4) ? sps1 : sps2) : gk;
+        float sps = tightS ? ((k <= 4) ? sps1 : ((k <= 8) ? sps2 : sps4)) : gk;
         float ws  = sps * wgeo * exp2(abs(tl.y - lS0) * invSigmaS);
         bilatSNum += ws * vec3(s_accS[ap].rgb);
         bilatSW   += ws;
@@ -181,17 +195,23 @@ void main() {
     float nbLumD = nbLumDNum / max(nbGeoW, 1e-6);
     float nbLumS = nbLumSNum / max(nbGeoW, 1e-6);
     bool  ffD    = (nbGeoW > 1.5) && (lD0 > nbLumD + 0.65);
-    bool  ffS    = (nbGeoW > 1.5) && (!tightS) && (lS0 > nbLumS + 0.65);
+    bool  ffS    = (nbGeoW > 1.5) && (lS0 > nbLumS + (tightS ? 0.90 : 0.65));
 
     if (ffD) {
         float lD0Ref = nbLumD + 0.35;
-        bilatDW   = 0.25;
-        bilatDNum = 0.25 * cAccD;
-        [[dont_unroll]] for (int k = 1; k < 9; ++k) {
-            int ap = (ly + 1 + dys[k]) * 18 + (lx + 1 + dxs[k]);
-            vec4  tg4   = vec4(s_geom[ap]);
-            float invDZ = (k <= 4) ? invDenomZ1 : invDenomZ2;
-            float wgeo  = exp2(abs(abs(tg4.a) - z0) * invDZ) * fastPow32(max(dot(tg4.rgb, n0), 0.0)) * (((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0);
+        bilatDW   = 0.05;
+        bilatDNum = 0.05 * cAccD;
+        [[dont_unroll]] for (int k = 1; k < 13; ++k) {
+            int ap = (ly + 2 + dys[k]) * 20 + (lx + 2 + dxs[k]);
+            bool tapIsTrans = (s_accS[ap].a < 0.0);
+            float wgeo = 0.0;
+            if (cIsTrans) {
+                wgeo = tapIsTrans ? 1.0 : 0.0;
+            } else if (!tapIsTrans) {
+                vec4  tg4   = vec4(s_geom[ap]);
+                float invDZ = (k <= 4) ? invDenomZ1 : invDenomZ2;
+                wgeo = exp2(abs(abs(tg4.a) - z0) * invDZ) * fastPow32(max(dot(tg4.rgb, n0), 0.0)) * (((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0);
+            }
             if (wgeo > 1e-7) {
                 float wd = gks[k] * wgeo * exp2(abs(float(s_luma[ap].x) - lD0Ref) * invSigmaD);
                 bilatDNum += wd * vec3(s_accD[ap].rgb);
@@ -201,15 +221,22 @@ void main() {
     }
     if (ffS) {
         float lS0Ref = nbLumS + 0.35;
-        bilatSW   = 0.25;
-        bilatSNum = 0.25 * cAccS;
-        [[dont_unroll]] for (int k = 1; k < 9; ++k) {
-            int ap = (ly + 1 + dys[k]) * 18 + (lx + 1 + dxs[k]);
-            vec4  tg4   = vec4(s_geom[ap]);
-            float invDZ = (k <= 4) ? invDenomZ1 : invDenomZ2;
-            float wgeo  = exp2(abs(abs(tg4.a) - z0) * invDZ) * fastPow32(max(dot(tg4.rgb, n0), 0.0)) * (((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0);
+        bilatSW   = 0.05;
+        bilatSNum = 0.05 * cAccS;
+        [[dont_unroll]] for (int k = 1; k < 13; ++k) {
+            int ap = (ly + 2 + dys[k]) * 20 + (lx + 2 + dxs[k]);
+            bool tapIsTrans = (s_accS[ap].a < 0.0);
+            float wgeo = 0.0;
+            if (cIsTrans) {
+                wgeo = tapIsTrans ? 1.0 : 0.0;
+            } else if (!tapIsTrans) {
+                vec4  tg4   = vec4(s_geom[ap]);
+                float invDZ = (k <= 4) ? invDenomZ1 : invDenomZ2;
+                wgeo = exp2(abs(abs(tg4.a) - z0) * invDZ) * fastPow32(max(dot(tg4.rgb, n0), 0.0)) * (((tg4.a >= 0.0 ? 1.0 : -1.0) == sign0) ? 1.0 : 0.0);
+            }
             if (wgeo > 1e-7) {
-                float ws = gks[k] * wgeo * exp2(abs(float(s_luma[ap].y) - lS0Ref) * invSigmaS);
+                float sps = tightS ? ((k <= 4) ? sps1 : ((k <= 8) ? sps2 : sps4)) : gks[k];
+                float ws = sps * wgeo * exp2(abs(float(s_luma[ap].y) - lS0Ref) * invSigmaS);
                 bilatSNum += ws * vec3(s_accS[ap].rgb);
                 bilatSW   += ws;
             }
@@ -238,10 +265,11 @@ void main() {
         float wg = exp2(abs(z2 - z0) * invDenomZ_L2) * fastPow8(max(dot(n2, n0), 0.0)) + 1e-4;
         float wt = bw2[k] * wg;
         uvec4 sv = g_s1Coarse.act4[uint(tc.y * W2 + tc.x)];
-        vec4 v0  = unpackAct4(sv.x);
-        vec4 v1  = unpackAct4(sv.y);
-        iCoarseD += wt * v0.xyz;
-        iCoarseS += wt * vec3(v0.w, v1.xy);
+        vec2 sp0 = unpackHalf2x16(sv.x);
+        vec2 sp1 = unpackHalf2x16(sv.y);
+        vec2 sp2 = unpackHalf2x16(sv.z);
+        iCoarseD += wt * vec3(sp0, sp1.x);
+        iCoarseS += wt * vec3(sp1.y, sp2);
         w2Sum    += wt;
     }
     iCoarseD /= max(w2Sum, 1e-8);
@@ -283,6 +311,10 @@ void main() {
     vec3 deltaS = vec3(h0.w, h1.xy);
     float wNeuralD = upwaysSigmoid(h1.z);
     float wNeuralS = upwaysSigmoid(h1.w);
+    float convD = clamp((1.0 - smoothstep(6.0, 32.0, nD)) + smoothstep(0.035, 0.16, seD), 0.0, 1.0);
+    float convS = clamp((1.0 - smoothstep(6.0, 32.0, nS)) + smoothstep(0.035, 0.16, seS), 0.0, 1.0);
+    wNeuralD *= convD;
+    wNeuralS *= convS;
     float confL0   = upwaysSigmoid(h3.w);
 
     // L-Modulated Chroma Guard + Neural/Bilateral Blend

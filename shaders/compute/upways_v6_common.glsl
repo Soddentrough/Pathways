@@ -480,16 +480,18 @@ void demodulateAndFoldV6(
     out vec3 aSpecEff,
     out vec3 skipEff,
     out bool isSky,
-    out bool isDiel
+    out bool isDiel,
+    out bool isTrans
 ) {
     vec3 irrD = (irr.x != 0u) ? sanitizeRgb(unpackRGB9E5(irr.x)) : vec3(0.0);
     vec3 irrS = (irr.y != 0u) ? sanitizeRgb(unpackRGB9E5(irr.y)) : vec3(0.0);
     rawDiff = (irr.x != 0u) ? clampFp16Rgb(demodulateMlSafe(irrD, aDiff)) : vec3(0.0);
     rawSpec = (irr.y != 0u) ? clampFp16Rgb(demodulateMlSafe(irrS, aSpec)) : vec3(0.0);
-    isSky   = isSkyOrEmissiveOnly(linDepth, matClass, aDiff, aSpec);
-    isDiel  = (!isSky) && (transBit || zeroDiffAlb || (specInvZ < -1e-5) || ((matClass > 0.55) && (matClass < 0.79)));
+    isSky   = (!transBit) && isSkyOrEmissiveOnly(linDepth, matClass, aDiff, aSpec);
+    isTrans = (!isSky) && (transBit || (specInvZ < -1e-5) || ((matClass > 0.55) && (matClass < 0.79)));
+    isDiel  = isTrans || ((!isSky) && zeroDiffAlb);
 
-    vec3 rawSky = (linDepth >= 9999.0)
+    vec3 rawSky = (linDepth >= 9999.0 && !isTrans)
         ? sanitizeRgb(skipRad)
         : ((isSky && transBit)
             ? clampFp16Rgb(irrD + irrS + sanitizeRgb(skipRad))
@@ -513,6 +515,31 @@ void demodulateAndFoldV6(
         aSpecEff = aSpec;
         skipEff  = sanitizeRgb(skipRad);
     }
+}
+
+void demodulateAndFoldV6(
+    uvec2 irr,
+    vec3 aDiff,
+    vec3 aSpec,
+    vec3 skipRad,
+    float linDepth,
+    float matClass,
+    bool transBit,
+    bool zeroDiffAlb,
+    float specInvZ,
+    out vec3 rawDiff,
+    out vec3 rawSpec,
+    out vec3 aDiffEff,
+    out vec3 aSpecEff,
+    out vec3 skipEff,
+    out bool isSky,
+    out bool isDiel
+) {
+    bool unusedTrans;
+    demodulateAndFoldV6(
+        irr, aDiff, aSpec, skipRad, linDepth, matClass, transBit, zeroDiffAlb, specInvZ,
+        rawDiff, rawSpec, aDiffEff, aSpecEff, skipEff, isSky, isDiel, unusedTrans
+    );
 }
 
 vec2 octEncodeV6(vec3 n) {

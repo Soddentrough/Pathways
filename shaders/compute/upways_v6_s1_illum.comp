@@ -16,7 +16,7 @@ layout(set = 0, binding = 1) readonly  buffer WeightFp32Buf { vec4 w32v[]; } g_w
 layout(set = 0, binding = 2) readonly  buffer InAct0Buf     { uvec4 act4[]; } g_in0;
 layout(set = 0, binding = 3) readonly  buffer InAct1Buf     { uvec4 act4[]; } g_in1;
 layout(set = 0, binding = 4) writeonly buffer OutAct0Buf    { uvec4 act4[]; } g_out0;
-layout(set = 0, binding = 5) writeonly buffer OutAct1Buf    { uvec4 act4[]; } g_out1;
+layout(set = 0, binding = 5)           buffer OutAct1Buf    { uvec4 act4[]; } g_out1;
 layout(set = 0, binding = 6) readonly  buffer InAct2Buf     { uvec4 act4[]; } g_in2;
 
 shared uint s_buf[2048]; // 8,192 B (128 * 16 u32 = 64 ch)
@@ -312,15 +312,16 @@ void main() {
             uint outP = uint(ty * W + tx);
             uvec4 v = uvec4(packAct4(o0), packAct4(o1), packAct4(o2), packAct4(o3));
             g_out0.act4[outP] = v;
-            uvec4 iv = g_in2.act4[outP * 2u + 0u];
-            vec4 in0 = unpackAct4(iv.x);
-            vec4 in1 = unpackAct4(iv.y);
-            vec3 iCoarseD = in0.xyz + o0.xyz;
-            vec3 iCoarseS = vec3(in0.w, in1.xy) + vec3(o0.w, o1.xy);
+            uvec4 iv = g_out1.act4[outP];
+            vec2 p0 = unpackHalf2x16(iv.x);
+            vec2 p1 = unpackHalf2x16(iv.y);
+            vec2 p2 = unpackHalf2x16(iv.z);
+            vec3 iCoarseD = vec3(p0, p1.x) + o0.xyz;
+            vec3 iCoarseS = vec3(p1.y, p2) + vec3(o0.w, o1.xy);
             g_out1.act4[outP] = uvec4(
-                packAct4(vec4(iCoarseD, iCoarseS.x)),
-                packAct4(vec4(iCoarseS.yz, 0.0, 0.0)),
-                0u,
+                packHalf2x16(iCoarseD.xy),
+                packHalf2x16(vec2(iCoarseD.z, iCoarseS.x)),
+                packHalf2x16(iCoarseS.yz),
                 0u
             );
         }
