@@ -1375,15 +1375,43 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
         float area;
         bool paired = false;
     };
+    auto sampleTextureRgb = [](const TextureData& tex, float u, float v) -> glm::vec3 {
+        if (tex.width == 0u || tex.height == 0u || tex.pixels.size() < static_cast<size_t>(tex.width) * tex.height * 4u) {
+            return glm::vec3(0.0f);
+        }
+        float fu = u - std::floor(u);
+        float fv = v - std::floor(v);
+        uint32_t px = std::min(static_cast<uint32_t>(fu * static_cast<float>(tex.width)), tex.width - 1u);
+        uint32_t py = std::min(static_cast<uint32_t>(fv * static_cast<float>(tex.height)), tex.height - 1u);
+        const size_t off = (static_cast<size_t>(py) * tex.width + px) * 4u;
+        auto toLinear = [isSrgb = tex.isSrgb](uint8_t byteVal) -> float {
+            float c = static_cast<float>(byteVal) * (1.0f / 255.0f);
+            if (!isSrgb) return c;
+            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        };
+        return glm::vec3(toLinear(tex.pixels[off + 0]), toLinear(tex.pixels[off + 1]), toLinear(tex.pixels[off + 2]));
+    };
+
     std::vector<EmissiveTriInfo> candTris;
     std::vector<uint8_t> isExplicitEmissiveMat(data.materials.size(), 0);
     bool anyExplicitEmissiveMat = false;
     for (size_t mIdx = 0; mIdx < data.materials.size(); ++mIdx) {
         const auto& mat = data.materials[mIdx];
         float emPower = glm::length(glm::vec3(mat.emissive));
-        bool isExplicitLight = gltfScene.lights.empty() ?
-                               ((mat.type == MATERIAL_EMISSIVE) || (emPower >= 2.0f && mat.albedoTex == 0 && mat.mrTex == 0)) :
-                               (emPower >= 20.0f && mat.albedoTex == 0 && mat.mrTex == 0);
+        bool hasEmissiveTex = (mat.emissiveTex > 0u && mat.emissiveTex <= data.textures.size() &&
+                               !data.textures[mat.emissiveTex - 1u].pixels.empty());
+        bool isExplicitLight = false;
+        if (hasEmissiveTex) {
+            // Only extract textured emitters with genuine HDR emissive strength (>= 5.0),
+            // leaving SDR [1,1,1] emissive decals/LEDs/signs untouched.
+            isExplicitLight = (emPower >= 5.0f);
+        } else if (gltfScene.lights.empty()) {
+            isExplicitLight = (mat.type == MATERIAL_EMISSIVE) ||
+                              (emPower >= 2.0f && mat.albedoTex == 0 && mat.mrTex == 0) ||
+                              (emPower >= 5.0f);
+        } else {
+            isExplicitLight = (emPower >= 5.0f);
+        }
         if (isExplicitLight) {
             isExplicitEmissiveMat[mIdx] = 1;
             anyExplicitEmissiveMat = true;
@@ -1395,6 +1423,24 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
             if (tri.materialId < data.materials.size() && isExplicitEmissiveMat[tri.materialId]) {
                 const auto& mat = data.materials[tri.materialId];
                 glm::vec3 em = glm::vec3(mat.emissive);
+                if (mat.emissiveTex > 0u && mat.emissiveTex <= data.textures.size() &&
+                    !data.textures[mat.emissiveTex - 1u].pixels.empty()) {
+                    const auto& emTex = data.textures[mat.emissiveTex - 1u];
+                    glm::vec2 uv0(tri.v0.position.w, tri.v0.normal.w);
+                    glm::vec2 uv1(tri.v1.position.w, tri.v1.normal.w);
+                    glm::vec2 uv2(tri.v2.position.w, tri.v2.normal.w);
+                    glm::vec2 uvC = (uv0 + uv1 + uv2) * (1.0f / 3.0f);
+                    glm::vec3 texRgb = 0.25f * (
+                        sampleTextureRgb(emTex, uvC.x, uvC.y) +
+                        sampleTextureRgb(emTex, 0.5f * (uv0.x + uvC.x), 0.5f * (uv0.y + uvC.y)) +
+                        sampleTextureRgb(emTex, 0.5f * (uv1.x + uvC.x), 0.5f * (uv1.y + uvC.y)) +
+                        sampleTextureRgb(emTex, 0.5f * (uv2.x + uvC.x), 0.5f * (uv2.y + uvC.y))
+                    );
+                    em *= texRgb;
+                    if (std::max({em.r, em.g, em.b}) < 1.0f) {
+                        continue;
+                    }
+                }
                 glm::vec3 p0 = glm::vec3(tri.v0.position);
                 glm::vec3 p1 = glm::vec3(tri.v1.position);
                 glm::vec3 p2 = glm::vec3(tri.v2.position);
@@ -1432,6 +1478,7 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
             if (candTris[j].paired) continue;
             const auto& t2 = candTris[j];
             if (t1.materialId != t2.materialId) continue;
+            if (glm::length(t1.em - t2.em) > 0.05f * std::max(glm::length(t1.em), 1.0f)) continue;
             if (glm::dot(t1.geoNormal, t2.geoNormal) < 0.999f) continue;
 
             std::array<glm::vec3, 3> v2 = { t2.v0, t2.v1, t2.v2 };
