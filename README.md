@@ -1,11 +1,11 @@
 # Pathways
 
-Pathways (v1.24.0) is a real-time path tracing engine built on **Vulkan 1.4**. The architecture features **GPU-Autonomous Device Generated Commands** (`VK_EXT_device_generated_commands`) for Ray Compaction and Material Sorting, **Wavefront Path Tracing**, high-throughput **Zero-Copy Host Memory (`VK_EXT_external_memory_host`) Multi-GPU scaling**, and **OpenUSD Stage Ingestion**.
+Pathways (v1.24.0) is a real-time path tracing engine built on **Vulkan 1.4**. The architecture features **Wavefront Path Tracing** with GPU-autonomous indirect dispatch (`vkCmdDispatchIndirect` plus opt-in `VK_EXT_device_generated_commands`), **Open-World Virtualized Geometry & Cooked Binary Streaming**, **Multi-GPU scaling**, **Upways v6.3 GenSS-RT & ReBLUR v2 denoising**, and **OpenUSD Stage Ingestion**.
 
-> **Design Philosophy**: Focusing on GPU-autonomous Device Generated Commands, decoupled wavefront microkernels, compacted & binned work queues, and standard Vulkan 1.4 core, KHR, and EXT specifications without vendor-proprietary extensions.
+> **Design Philosophy**: Focusing on decoupled Wave32 wavefront microkernels, compacted & binned work queues, GPU-autonomous scheduling, and standard Vulkan 1.4 core, KHR, and EXT specifications without vendor-proprietary extensions.
 
 - **API Baseline**: Vulkan 1.4 (1.4.341+)
-- **Primary Hardware Targets**: AMD RDNA4 (`gfx1201`) and RDNA3 architectures (and compatible Vulkan 1.4 hardware; requires `VK_EXT_device_generated_commands` — the engine fatals at startup without it, so "any Vulkan 1.4 driver" means any that exposes DGC + ray query)
+- **Primary Hardware Targets**: AMD RDNA4 (`gfx1201`) and RDNA3 architectures (and compatible Vulkan 1.4 hardware; currently requires `VK_EXT_device_generated_commands` at startup)
 - **Platforms**: Linux (Fedora 40+, Ubuntu 24.04+, Arch) & Windows 11 (MSVC x64 / Clang 20)
 
 ---
@@ -60,7 +60,7 @@ Pathways delivers high-throughput real-time path tracing across diverse geometri
 | **BSDF Material Models** | Pure Dielectric Fresnel ($n = 1.75$), Volumetric Absorption ($\beta_{\text{abs}}$), Snell's Law Refraction, Chromatic Dispersion ($2.04$) |
 | **RDNA 4 Single-GPU (4K Native)** | **5.72 ms (174.8 FPS)** • **5.04 GigaRays/s** |
 | **RDNA 4 Dual-GPU (4K Checkerboard)** | **3.83 ms (261.1 FPS)** • **8.66 GigaRays/s** (**1.72x Scaling**) |
-| **Wavefront Specialization** | Specialized dielectric microkernel runs at **< 40 VGPRs** with **100% Wave32 hardware occupancy** |
+| **Wavefront Specialization** | Specialized dielectric microkernel runs at **93 VGPRs** (`84–86` secondary) with **100% Wave32 hardware occupancy** |
 
 ---
 
@@ -97,41 +97,34 @@ Pathways delivers high-throughput real-time path tracing across diverse geometri
 
 > For complete mathematical formulations, pipeline stages, buffer layouts, and microkernel specifications, see [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-### 1. Wavefront Path Tracing & Autonomous DGC
+### 1. Wavefront Path Tracing & GPU-Autonomous Dispatch
 - **Wavefront Architecture**: Decomposes ray tracing into decoupled compute stages (Ray Classification, Ray Intersection, Material Shading, Shadow Queries, Accumulation Resolve), reducing execution divergence across heterogeneous materials.
-- **GPU-Autonomous Material Sorting & Microkernels**: Dynamically partitions rays by BSDF archetype (diffuse, dielectric, conductor, complex) and dispatches the specialized microkernels entirely on-GPU — eliminating CPU readbacks and driver preprocessing latency (+22.3% higher throughput vs. host-staged dispatch). Two GPU-autonomous dispatch paths ship: a **multi-dispatch indirect** path (`vkCmdDispatchIndirect` consuming GPU-classified argument streams with hardware 0-workgroup skipping), which is the default production path, and **DGC Execution Sets** (`VkIndirectExecutionSetEXT` via `vkCmdExecuteGeneratedCommandsEXT`), available opt-in via `--dgc-execset` (or `PATHWAYS_DGC_EXECSET=1`).
-- **64-Byte Cache-Line-Packed Shading Geometry (`TriangleShadeGPU`)**: Shading triangle attributes are organized into exactly 64-byte records (oct-encoded normal/tangent, packed UVs, `tanSigns`, `materialId`, reserved), packing **2 triangles per 128-byte RDNA 4 vector cache line** ($L0/L1$) to eliminate split-cacheline fetch penalties. Vertex positions are segregated into a dedicated 16-byte aligned position buffer (`glm::vec4` stride) used exclusively for hardware BLAS builds, saving 48 bytes per triangle in the shading pipeline.
-- **64-Byte Compact Shading Material Buffer (`ShadeMaterialGPU`) & Scalar Archetype Buffer**: High-frequency shading microkernels sample a 64-byte compact material buffer (binding 35, packing 2 materials per 128-byte cache line) reducing memory bandwidth by over 69% vs legacy structs. Classification and shadow passes query an ultra-compact 4-byte scalar `materialArchetypes` buffer (binding 34) to determine BSDF archetypes without touching full material records or texture descriptors.
-- **Secondary Bounce Tangent & Normal Bypass**: Ray intersection (`wavefront_intersect.comp`) and secondary diffuse shading (`#if !IS_SECONDARY_BOUNCE`) bypass tangent attribute loads, TBN frame reconstruction, and normal map sampling for secondary bounces, preserving ALU throughput and vector register capacity for indirect diffuse GI transport.
-- **3D Spatial-Morton + Material Dual-Binning (Default)**: Clusters rays by 16-bit composite keys combining material archetype with quantized 3D Morton spatial cells, achieving instruction coherence while preserving L0/L1 texture and geometry cache locality.
-- **Producer-Side Binning & Directional DGC Queuing**: Partitions secondary rays directly at emission time across 8 directional octant bins using Wave32 ballot leader-election loops, eliminating post-hoc sort passes and scattered gather memory fetches during downstream BVH traversal.
-- **Secondary Ray Clamping & Streamlining**: Scene-scale invariant distance clamping and radiance luminance clamping (`--indirect-clamp`, default 35.0) to eliminate specular/caustic fireflies and boost secondary bounce throughput.
-- **2D Aspect-Ratio Macro-Tile Partitioning ($O(1)$ Memory Scaling)**: Rather than allocating monolithic full-screen ray queues (which demand 2,721 MB of VRAM at 4K), Pathways partitions the viewport into a 2D tile grid ($2 \times 1, 2 \times 2, 4 \times 2, 3 \times 3$) sized to an on-chip budget (207,360 pixels on APU/UMA; 1.5M / 2M / 8.29M on discrete, tiered by total VRAM at $\le$8 GB / $<$16 GB / $\ge$16 GB). This drops queue VRAM footprint to **699 MB (-74.3%)** while preserving 2D spatial texture and BVH cache locality. Multi-bounce diffuse GI scenes dynamically cap auto-batches to $\le 4$ (discrete) / $\le 8$ (UMA) to maintain 100% SIMD Compute Unit occupancy across secondary bounces.
-- **Buffer Device Address (BDA) Ray Queuing**: Lock-free, atomic queue allocation using 64-bit device addresses for high-throughput ray staging.
-- **Hardware Ray Tracing**: Full support for dedicated hardware BVH traversal via `VK_KHR_ray_tracing_pipeline` (RTP) and inline `VK_KHR_ray_query`.
+- **Material Sorting & 100%-Occupancy Microkernels**: Dynamically partitions rays across 4 material archetypes (`standard`/diffuse+conductor, `complex`, `dielectric`, `emissive`) and dispatches specialized Wave32 microkernels (`<= 95` VGPRs, `100%` occupancy, `0 B` scratch spills) entirely on-GPU. Two GPU-autonomous dispatch paths ship: a **multi-dispatch indirect** path (`vkCmdDispatchIndirect` consuming GPU-classified argument streams with hardware 0-workgroup skipping), which is the default production path, and **DGC Execution Sets** (`VkIndirectExecutionSetEXT` via `vkCmdExecuteGeneratedCommandsEXT`), available opt-in via `--dgc-execset` (or `PATHWAYS_DGC_EXECSET=1`).
+- **64-Byte Cache-Line-Packed Shading Geometry (`TriangleShadeGPU`)**: Shading triangle attributes are organized into exactly 64-byte records (oct-encoded normal/tangent, packed UVs, `tanSigns` with half-float ray-cone LOD `C_Delta`, `materialId`, emissive light mapping ID, and signed curvature `kappaObj`), packing **2 triangles per 128-byte vector cache line** ($L0/L1$). Vertex positions are segregated into a dedicated 16-byte aligned position buffer used for hardware BLAS builds (`VK_KHR_ray_tracing_position_fetch`).
+- **64-Byte Compact Shading Material Buffer (`ShadeMaterialGPU`) & Scalar Archetype Buffer**: High-frequency shading microkernels sample a 64-byte compact material buffer (binding 35, packing 2 materials per 128-byte cache line) reducing memory bandwidth by 69.2% vs. full 208-byte `MaterialGPU`. Classification and shadow passes query a 4-byte scalar `materialArchetypes` buffer (binding 34) without touching full material records.
+- **Secondary Bounce Tangent & Normal Bypass**: Ray intersection (`wavefront_intersect.comp`) and secondary diffuse shading (`#if !IS_SECONDARY_BOUNCE`) bypass tangent attribute loads, TBN frame reconstruction, and normal map sampling for secondary bounces.
+- **Material & 3D Spatial-Morton Sorting + 12-Bit Coherence Sort**: `--wavefront-sort auto` selects pure `archetype` sorting (or 16-bit `archetype + 3D Morton` `dual` binning when `--restir` is active). For secondary bounces, an adaptive 4-stage 12-bit counting/histogram coherence sort (`wavefront_coherence_sort.comp`) orders Shadow ray queues by quantized 3D position + octahedral direction.
+- **Secondary Coherency**: Uses Xiang et al. (2023) tangent-space direct-coherent sampling (`--sec-sort coherent-k8`, default), minimizing secondary ray cache thrashing across all bounces.
+- **Secondary Ray Clamping & Streamlining**: Scene-scale invariant distance clamping and radiance luminance clamping (`--indirect-clamp`, default `35.0`) eliminate specular/caustic fireflies.
+- **2D Aspect-Ratio Macro-Tile Partitioning**: Partitions the viewport into a 2D tile grid ($2 \times 1, 2 \times 2, 4 \times 2, 3 \times 3$) sized to hardware VRAM budgets (`207,360` px on iGPU/APU; `1.5M / 2.0M / 8.29M` px on discrete GPUs tiered at $\le 8\text{ GiB}$ / $< 15\text{ GiB}$ / $\ge 15\text{ GiB}$), capping auto-batches at $\le 4$ (discrete) / $\le 8$ (APU) for multi-bounce CU occupancy.
+- **Inline Hardware Ray Queries**: All ray traversal and occlusion tests execute directly inside compute shaders via `VK_KHR_ray_query`.
 
 ### 2. Real-Time Multi-GPU Scaling
-- **Push-DMA P2P (Default)**: The primary GPU owns the merge buffer in its own VRAM; the secondary GPU pushes completed tiles in via posted CP DMA writes at PCIe bus line rate (~25 GB/s, <0.5 ms). The primary merges from local VRAM at full memory bandwidth — no non-posted PCIe reads on the critical path, consistent frame pacing.
-- **Zero-Copy Host Memory Streaming (`VK_EXT_external_memory_host`)**: Fallback/UMA mode — secondary GPU streams tiled render buffers into pinned host memory via CP DMA posted writes; primary GPU merges and resolves tiles in ~0.12 ms without PCIe bus contention.
-- **Configurable Inter-GPU Transfer Modes (`--mgpu-transfer`)**:
-  - `p2p` (Default): Push-DMA over Linux DMA-BUF (`VK_EXT_external_memory_dma_buf`, `VK_KHR_external_memory_fd`). The **primary** GPU allocates the merge buffer in its own VRAM and exports it; the **secondary** imports it and pushes completed tiles in via posted CP DMA writes at bus line rate — the primary then merges from **local** VRAM at full memory bandwidth (no non-posted PCIe reads on the critical path). Auto-falls back to `host` when DMA-BUF is unavailable or the BAR aperture is small ($\le$256 MB).
-  - `host`: Pinned zero-copy host memory (`VK_EXT_external_memory_host`). The secondary DMA-writes tiles into pinned system RAM (posted); the primary reads them back over PCIe. Optimal on UMA (Strix Halo) and the safe fallback on discrete PCIe.
-  - `staging`/`cpu`: Removed — CPU staging was eliminated under the Vulkan 1.4 baseline (passing it is a hard error).
-- **Fine-Grained 2D Checkerboard Tiling**: Dynamically distributes screen space across $64\times 64$ alternating tiles (2,040 tiles at 4K) for balanced spatial and shading workload division across dual GPUs.
-- **Sample Parallelism**: Temporal sample division mode for multi-SPP scenarios.
-- **Cross-Platform Fallback**: Automatic detection and transparent fallback to double-buffered shared host memory for platforms without DMA-BUF (such as Windows).
+- **Zero-Copy Host Memory Streaming (`VK_EXT_external_memory_host`, Default on Linux)**: Secondary GPU streams tiled render buffers or Band-Parallel `RGB9E5` rows into 2 MiB hugepage-aligned (`MADV_HUGEPAGE`) pinned host memory via posted CP DMA writes; primary GPU merges via a decoupled async compute queue in ~0.12 ms without non-posted PCIe BAR stalls.
+- **Push-DMA P2P (`--mgpu-transfer p2p`)**: The primary GPU allocates the merge buffer in its own VRAM and exports it via DMA-BUF (`VK_EXT_external_memory_dma_buf`); the secondary GPU imports it and pushes completed tiles/bands in via posted CP DMA writes at PCIe bus line rate (<0.5 ms), so the primary merges from local VRAM at full memory bandwidth. Auto-falls back to `host` when DMA-BUF is unavailable or BAR $\le 256\text{ MB}$.
+- **Fine-Grained 2D Checkerboard Tiling & Horizontal Band-Parallel**: Distributes screen space across $64\times 64$ alternating tiles (`tile` mode) or sample division (`sample` mode). When **Upways v6.3** or **ReBLUR v2** is active with `--mgpu`, switches automatically to **Horizontal Band-Parallel** with shared halo overlap (`--upways-band-halo`), dynamic EMA `topFraction` load balancing, and fused `RGB9E5` pack/stitch.
 
-### 3. Lighting, Physical Materials & Scene Formats
-- **OpenUSD & glTF 2.0 Ingestion**: Full support for OpenUSD stages (`.usd`, `.usdc`, `.usda`) with high-density point instancing (`UsdGeomPointInstancer`) and prototype BLAS deduplication, as well as glTF 2.0 PBR models with Khronos physical extensions:
-  - `KHR_materials_transmission` (specular & diffuse transmission with Snell's law refraction)
-  - `KHR_materials_clearcoat` (secondary reflective coats with independent roughness)
-  - `KHR_materials_ior` (Fresnel index of refraction)
-  - `KHR_materials_volume` (volumetric Beer-Lambert absorption, attenuation color, and distance)
-  - Alpha MASK and BLEND transparency modes
-- **Real-Time Forward Ray-Traced Caustics (`--caustics`)**: Forward photon injection using Vulkan 1.4 hardware `rayQueryEXT` for crisp real-time refractive caustics.
-- **Hierarchical 3D Light Tree (`--light-tree`)**: Spatial octree importance sampling for scenes with dozens or hundreds of analytical and emissive light sources.
-- **Online Running-Mean Accumulation**: Progressive online sample normalization (`accum_running_avg.comp`, `x̄_N = mix(x̄_{N-1}, x_N, 1/N)`) in `RGBA16F` (interactive default), full `RGBA32F` (`--accum-format rgba32f` / `--reference` for deep static convergence without FP16 saturation), or bandwidth-compact `R11G11B10_UFLOAT` (`--accum-format r11g11b10` with bitwise stochastic rounding).
-- **HDR Display Output & ACES Tonemapping**: Auto-negotiates scRGB Linear and HDR10 PQ (ST 2084) via `VK_EXT_hdr_metadata`, paired with compute-based filmic ACES tonemapping for standard SDR displays.
+### 3. Open-World Virtualized Geometry, Lighting & Scene Formats
+- **Open-World Virtualized Streaming (`--open-world`, `--usd-world`, `--cook-world`)**: Streams continuous procedural worlds or OpenUSD `/World/Sector_<x>_<z>` payloads (`UsdPayloadSectorSource`) and compressed `world.pwmanifest` + `.pwchunk` cooked archives (`CookedBinarySectorSource`). Features double-precision floating-origin rebasing, Garland–Heckbert QEM Cluster-DAGs, nested `LOD 1..8` quadtree horizon cascades, Dual-TLAS Detail (`binding 6`) vs. apothem-inscribed Proxy (`binding 56`) BVH split, `GpuBlasSlabPool` sub-allocation, Track 6 indirect TLAS compaction (`vkCmdBuildAccelerationStructuresIndirectKHR`), batched GPU deforming BLAS (`--world-deform-meshes`), and non-destructive texture mip-demotion + zero-hole LRU VRAM budget enforcement.
+- **OpenUSD & glTF 2.0 Ingestion**: Full support for OpenUSD stages (`.usd`, `.usdc`, `.usda`) with `UsdGeomPointInstancer` prototype BLAS deduplication, optional static-subset Macro-BLAS clustering (`--macro-blas`), and glTF 2.0 PBR models (`KHR_materials_transmission`, `KHR_materials_clearcoat`, `KHR_materials_ior`, `KHR_materials_volume`, `KHR_materials_diffuse_transmission`, `KHR_materials_iridescence`, `KHR_materials_sheen`, alpha MASK/BLEND).
+- **Animated Video Billboards**: Optional FFmpeg-decoded video textures (`VideoDecoder`) staged over async transfer-queue timeline semaphores (`VideoBillboardManager`) and mirrored across dual GPUs.
+- **4-Ary Light Tree, Spatial Light Grid & Caustics**: 4-ary BFS Light Tree with $K \le 8$ Vose alias leaves (`--no-light-tree` disables), camera-centered `32×16×32` Spatial Light Grid (`SpatialLightGridPipeline`, binding 57) for $O(1)$ open-world local lighting, and forward ray-traced caustics (`--caustics`).
+- **Reconstruction, Denoising & Super-Resolution**:
+  - **ReBLUR v2 (`--denoiser reblur`)**: 3-dispatch compact analytical spatiotemporal denoiser (`41 B/px` ML G-buffer).
+  - **Upways v6.3 GenSS-RT (`--denoiser upways` / `--upscaler upways`)**: `738,340`-param Wave32 Cooperative Matrix WMMA + Sana linear-attention flow reconstructor (`FP8 E4M3fn` / `INT8 QAT`, 5-tap bicubic HR warp).
+  - **AMD FidelityFX SDK 2.4.0 (`--upscaler fsr3|fsr4`)**: Native FSR 3.1.6 on Windows & Linux Vulkan; native FSR 4.1.2 ML on Windows Vulkan (stub slot on Linux Vulkan).
+  - **ReSTIR PT (`--restir`) & NRC (`--nrc`)**: Unified `128 B/px` spatiotemporal path-space reservoir resampling and experimental 8-level spatial hash grid + Bellman self-training 3-layer Wave32 WMMA Neural Radiance Cache.
+- **Online Running-Mean Accumulation & HDR Display Output**: Progressive accumulation (`RGBA16F`, `RGBA32F` via `--accum-format fp32`, or `R11G11B10_UFLOAT` via `--accum-format rg11`), `VK_EXT_hdr_metadata` scRGB/HDR10 PQ output, and ACES filmic tonemapping.
 
 ### 4. Dynamic Quality Regulation & Telemetry
 - **Dynamic Quality Governor**: Closed-loop frame-time budget regulation targeting user-defined FPS (e.g., 60, 90, 120 FPS via `--target-fps` or `--target-frame-time`), dynamically scaling SPP and bounce depth to guarantee smooth interactive framerates.
@@ -146,19 +139,22 @@ Load any OpenUSD stage (`.usd`, `.usdc`, `.usda`), glTF 2.0 model (`.glb`, `.glt
 
 | Control | Action |
 | :--- | :--- |
-| **TAB** / **Start (Options)** / **Touchpad** | Toggle between UI Control Panel and FPS Camera Navigation |
+| **TAB** / **Start (Options)** / **Left Click (viewport)** | Enter/toggle between UI Control Panel and FPS Camera Navigation |
 | **Mouse Move** / **Right Stick** | Look / rotate freelook camera (in FPS mode) |
 | **W / A / S / D** / **Left Stick** | Fly forward / left / backward / right |
-| **E / Q** or **Space / C** / **Cross / Circle (A / B)** / **RB / LB (R1 / L1 / Paddles)** | Fly up / fly down |
+| **E / Q** or **Space / C** / **Cross (A) / RB (R1) / LB (L1) / Paddles** | Fly up (`E`/`Space`/`Cross`/`RB`/`Right Paddles`) / fly down (`Q`/`C`/`LB`/`Left Paddles`) |
 | **Shift** (hold) / **Right Trigger (RT / R2)** | Sprint speed multiplier (3.0x) |
 | **Alt** (hold) / **Left Trigger (LT / L2)** | Precision crawl speed multiplier (0.25x) |
-| **Ctrl** (hold) / **L3 / Square ◻** + Look | Orbit camera around targeted surface point |
+| **Ctrl** (hold) / **L3 (toggle) / Square ◻ (hold)** + Look | Orbit camera around targeted surface point |
 | **Mouse Wheel** / **D-Pad Up / Down** | Adjust fly camera movement speed |
 | **F** / **Right Stick Click (R3)** | Focus and center camera on target object |
 | **Triangle △ / Y** | Level camera pitch to horizon |
+| **Circle ◯ / B** (Camera Mode) | Exit FPS camera navigation back to UI mode |
+| **D-Pad Left / Right** or **N / P** | Load previous / next scene |
 | **D-Pad / Left Stick** (UI Mode) | Navigate Dear ImGui menu controls and sliders |
 | **Cross ✕ / A** (UI Mode) | Activate UI widget / Enter 3D scene navigation if clicked on viewport |
-| **F1** | Toggle GUI overlay visibility (Dear ImGui HUD & Control Panel) |
+| **F1** / **G** / **Touchpad** / **Back (Select)** | Toggle GUI overlay visibility (Dear ImGui HUD & Control Panel) |
+| **F12** / **PrintScreen** | Capture PNG screenshot |
 | **F11** | Toggle Fullscreen |
 | **ESC** | Return to UI mode from FPS camera navigation (or exit if in UI) |
 | **Alt+F4 / ESC** | Exit Pathways |
@@ -171,7 +167,9 @@ Load any OpenUSD stage (`.usd`, `.usdc`, `.usda`), glTF 2.0 model (`.glb`, `.glt
 - **Windowing & Input**: SDL3 (v3.1+)
 - **Compression**: zlib / zlib-ng
 - **Math**: GLM (header-only, bundled in `third_party/glm`)
-- **OpenUSD** (Optional): Pixar OpenUSD (`pxr`) library for `.usd`/`.usdc`/`.usda` stage ingestion
+- **AMD FidelityFX SDK** (`v2.4.0+`, Mandatory): Auto-cloned via `git` during CMake configure (`Python3` required on Linux to compile `libamd_fidelityfx_upscaler_vk.so`)
+- **OpenUSD** (Optional): Pixar OpenUSD (`pxr`) library for `.usd`/`.usdc`/`.usda` stage ingestion and OpenUSD sector streaming
+- **FFmpeg** (Optional): `libavformat`, `libavcodec`, `libswscale`, `libavutil` for animated video billboard textures
 - **GPU**: AMD Radeon RDNA4 / RDNA3 (or any Vulkan 1.4 compliant GPU supporting ray query and DGC extensions)
 
 ### Hardware & Extension Support Note
@@ -180,14 +178,14 @@ Pathways is designed for modern desktop workstations and gaming PCs with hardwar
 
 | Extension / Feature | Spec Date | Desktop Coverage (Win + Linux) | Mobile Coverage (Android) | Global Coverage (All Devices) | Role & Status in Pathways |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`VK_EXT_device_generated_commands`** | Dec 14, 2023 | **~48.8%** | **~0.1%** | **~17.0%** | **Wavefront Acceleration**: Enables GPU-autonomous indirect command generation and execution for material microkernel dispatches via `VK_EXT_device_generated_commands`, reducing host CPU dispatch overhead. Standard on modern desktop drivers (AMD RDNA3/RDNA4 on Mesa RADV, NVIDIA Ada/Blackwell). |
-| **`VK_KHR_acceleration_structure`** | Nov 20, 2020 | **~52.7%** | **~26.6%** | **~34.7%** | **BVH Management**: Required for building and querying hardware Top-Level (TLAS) and Bottom-Level (BLAS) ray tracing acceleration structures. |
-| **`VK_KHR_ray_tracing_pipeline`** | Nov 20, 2020 | **~51.2%** | **~7.6%** | **~22.2%** | **Hardware RTP**: Powers the dedicated hardware ray tracing pipeline (`--pipeline rtp` megakernel mode). |
-| **`VK_EXT_external_memory_host`** | Jan 17, 2018 | **~84.5%** | **~6.5%** | **~37.4%** | **Multi-GPU Zero-Copy**: Enables secondary GPU to stream rendered HDR tiles directly into pinned host RAM at PCIe line rate (~25 GB/s), eliminating peer PCIe BAR read stalls. |
-| **Vulkan 1.4 Core** | Jan 15, 2025 | **~61.6%** | **~7.9%** | **~29.2%** | **Engine Baseline**: Core driver version requirement (72.7% on Linux Mesa, 52.8% on Windows). |
+| **`VK_EXT_device_generated_commands`** | Dec 14, 2023 | **~49.3%** | **~0.1%** | **~16.8%** | **Opt-In DGC Execution Sets**: Used by `--dgc-execset` (default production path uses core `vkCmdDispatchIndirect`; currently required at startup). |
+| **`VK_KHR_acceleration_structure`** | Nov 20, 2020 | **~52.9%** | **~26.6%** | **~34.1%** | **BVH Management**: Required for building and querying hardware Top-Level (TLAS) and Bottom-Level (BLAS) ray tracing acceleration structures. |
+| **`VK_KHR_ray_query`** | Nov 20, 2020 | **~53%** | **~27%** | **~35%** | **Hardware Ray Query**: Powers all wavefront primary, secondary, shadow, and caustic ray traversal (`rayQueryEXT`). |
+| **`VK_EXT_external_memory_host`** | Jan 17, 2018 | **~84.9%** | **~6.5%** | **~36.1%** | **Multi-GPU Zero-Copy**: Enables secondary GPU to stream rendered HDR tiles/bands directly into pinned host RAM at PCIe line rate, eliminating peer PCIe BAR read stalls. |
+| **Vulkan 1.4 Core** | Jan 15, 2025 | **~61.6%** | **~7.9%** | **~29.2%** | **Engine Baseline**: Core driver version requirement. |
 
 > [!NOTE]
-> **Desktop vs. Global Metrics** (Vulkan Hardware Database snapshot **2026-10-08**, live-refreshable via `python3 scripts/audit_vulkan_api.py`): Over 57% of all recorded devices are low-power Android mobile phones and embedded SoCs (1,353 out of 2,340 devices), which pulls down global percentages for high-end rendering features. Among desktop PCs (987 reported Windows and Linux devices), hardware ray tracing and DGC achieve ~49–53% coverage across all recorded hardware generations, and approach ~100% on contemporary discrete gaming GPUs (AMD RDNA2+, NVIDIA RTX 20+). For a complete breakdown and call-site citations across the entire engine, see [VULKAN_API_AUDIT.md](docs/VULKAN_API_AUDIT.md) or run `python3 scripts/audit_vulkan_api.py --compare-platforms`.
+> **Desktop vs. Global Metrics**: For a live-refreshed breakdown and call-site citations across the entire engine, see [VULKAN_API_AUDIT.md](docs/VULKAN_API_AUDIT.md) or run `python3 scripts/audit_vulkan_api.py --compare-platforms`.
 
 ---
 
@@ -267,8 +265,8 @@ For complete Windows toolchain configuration and presets, see [BUILD_WINDOWS.md]
 | Flag | Argument | Description | Default |
 | :--- | :--- | :--- | :--- |
 | `--scene` | `<path>` | Path to glTF 2.0 (`.glb`/`.gltf`) or OpenUSD (`.usd`/`.usdc`/`.usda`) stage | Procedural Cornell Box |
-| `--pipeline` | `wavefront` \| `rtp` | Path tracing architecture: Wavefront Ray Queues & DGC or KHR RTP | `wavefront` |
-| `--res`, `-r` | `1080` \| `1440` \| `4k` \| `5k` \| `8k` \| `dualup` \| `square` \| `WxH` | Viewport resolution preset or custom dimensions | Display native (3840×2160 headless) |
+| `--pipeline` | `wavefront` | Path tracing architecture (`wavefront` only; `rtp` retired) | `wavefront` |
+| `--res`, `-r` | `720p` \| `1080` \| `1440` \| `4k` \| `5k` \| `8k` \| `dualup` \| `square` \| `WxH` | Viewport resolution preset or custom dimensions | Display native (3840×2160 headless) |
 | `--width`, `--height` | `<int>` | Explicit viewport dimensions in pixels | Native display |
 | `--fullscreen` | *(flag)* | Launch in fullscreen mode | Fullscreen (default) |
 | `--windowed` | *(flag)* | Launch in windowed mode (`--no-fullscreen`) | Fullscreen |
@@ -277,31 +275,30 @@ For complete Windows toolchain configuration and presets, see [BUILD_WINDOWS.md]
 | `--max-bounces` | `<int>` | Maximum path depth / ray bounces (or `--bounces`) | `4` |
 | `--no-accumulation` | *(flag)* | Disable progressive static accumulation (evaluate real-time noise; `--realtime`) | Accumulation on |
 | `--indirect-clamp` | `<float>` | Secondary bounce radiance luminance clamp to eliminate fireflies (0 = disabled) | `35.0` |
-| `--wavefront-sort` | `auto` \| `dual` \| `archetype` \| `none` | Material sorting mode: scene & hardware adaptive (`auto`, default), 3D Spatial-Morton dual-binning (`dual`), archetype (`archetype`), or unsorted (`none`) | `auto` |
-| `--sec-sort` | `direct` \| `directional` \| `coherent-k8` \| `none` | Secondary ray coherency mode: Direct Coherent Ray Generation via tangent-space reuse (`direct`/`coherent`, Xiang et al. 2023, K=4, default), on-chip 8-bin directional DGC octant binning (`directional`/`octant`), K=8 coherent, or unsorted (`none`) | `direct` |
+| `--wavefront-sort` | `auto` \| `dual` \| `archetype` \| `none` | Material sorting mode: `auto` (`archetype`, or `dual` with `--restir`), 3D Spatial-Morton `dual`, `archetype`, or `none` | `auto` |
+| `--sec-sort` | `coherent-k8` \| `direct` \| `directional` \| `none` | Secondary ray coherency mode: Xiang et al. 2023 K=8 (`coherent-k8`, default), K=4 (`direct`/`coherent`), 8-bin directional octant (`directional`), or unsorted (`none`) | `coherent-k8` |
 | `--macro-tiles`, `--batches` | `<int>` | 2D macro-tile batch count for wavefront queue partitioning (0 = auto based on budget) | `0` (Auto) |
 | `--dgc-execset` | *(flag)* | Force-enable DGC Execution Sets (`VkIndirectExecutionSetEXT`) for material microkernels. Multi-dispatch indirect is the default; opt-in via `--dgc-execset` | Disabled (multi-dispatch default) |
 
 | `--caustics` | *(flag)* | Enable real-time forward ray-traced caustics via hardware `rayQueryEXT` | Disabled |
-| `--no-light-tree` | *(flag)* | Disable Hierarchical 3D Light Tree importance sampling (fallback to flat Vose alias table) | Light Tree enabled |
-| `--nrc` | *(flag)* | Enable Neural **Direct-Light** Caching with Wave32 WMMA — a neural cache of unshadowed direct-light radiance only (indirect GI is not cached; see `docs/NRC.md` for the full-radiance roadmap) | Disabled |
+| `--no-light-tree` | *(flag)* | Disable Hierarchical 4-ary BFS Light Tree importance sampling (fallback to flat Vose alias table) | Light Tree enabled |
+| `--nrc` | *(flag)* | Enable Neural Radiance Caching with Wave32 WMMA 8-level spatial hash grid + shadowed Bellman self-training 3-layer MLP (`docs/NRC.md`) | Disabled |
 | `--nrc-bounce` | `<int>` | Path bounce depth at which NRC terminates tracing | `2` |
-| `--nrc-train-ratio` | `<float>` | Fraction of paths that continue to ground truth for NRC training | `0.03` |
+| `--nrc-train-ratio` | `<float>` | Fraction of paths continuing for NRC self-training | `0.04` |
 | `--caustic-photons` | `<int>` | Photon count for the forward caustics pass | `1048576` |
-| `--restir` | *(flag)* | Enable ReSTIR PT: unified spatiotemporal path-space reservoir resampling in wavefront shading | Disabled |
+| `--restir` | *(flag)* | Enable ReSTIR PT: unified `128 B/px` spatiotemporal path-space reservoir resampling | Disabled |
 | `--restir-m-cap` | `<int>` | ReSTIR PT temporal reuse M-cap (spatial taps additionally capped at 8 in-shader) | `60` |
 | `--debug-view` | `<name>` | Overwrite the frame with per-pixel reservoir state (bypasses accumulation & tonemap; requires `--restir`): `restir-m` / `restir-w` / `restir-light` / `restir-indirect-m` / `restir-indirect-w` / `restir-coverage` / `none` | `none` |
-| `--denoiser` | `none` \| `svgf` \| `upways` \| `rayregen` | Real-time spatiotemporal denoiser: Pure MC (`none`), E-SVGF (`svgf` / `--svgf`), Upways WMMA Neural U-Net (`upways`, in development), or FFX Ray Regeneration provider slot (`rayregen`) | `none` |
+| `--denoiser` | `none` \| `reblur` \| `upways` \| `rayregen` | Real-time spatiotemporal denoiser: Pure MC (`none`), ReBLUR v2 3-dispatch (`reblur`), Upways v6.3 GenSS-RT (`upways`), or FFX Ray Regeneration stub slot (`rayregen`) | `none` |
 | `--upscaler` | `none` \| `fsr` \| `fsr3` \| `fsr4` \| `upways` | Super-resolution mode (or `--scaler <fsr3\|fsr4\|upways> <native\|quality\|balanced\|performance\|ultraperf>`) | `none` |
-| `--render-scale` | `<float>` | Internal render resolution scale factor in `[0.25, 1.0]` when upscaling is active | `1.0` (`0.67` when upscaler enabled) |
-| `--upways-heuristic` | *(flag)* | Debug toggle: bypass Upways trained neural weights with analytical bilateral fallback | Disabled (trained neural active) |
-| `--upways-version` | `auto` \| `4` \| `v4` \| `5` \| `v5` | Upways runtime version: `auto` (V4 unless 5.0 weights supplied), `4`/`v4` (Upways 4.0), or `5`/`v5` (Upways 5.0 Pure-ML) | `auto` |
-| `--upways-precision` | `auto` \| `fp8` \| `int8` \| `fp16` | Upways WMMA compute precision tier (`auto` prefers FP8 → INT8 → FP16; Upways 5.0 supports FP8 and INT8 only) | `auto` |
+| `--render-scale` | `<float>` | Internal render resolution scale factor in `[0.25, 1.0]` when upscaling is active | `1.0` (`0.67` FSR / `0.50` Upways) |
+| `--upways-heuristic` | *(flag)* | Debug toggle: bypass Upways trained neural weights with analytical fallback | Disabled |
+| `--upways-precision` | `auto` \| `fp8` \| `int8` \| `fp16` | Upways v6.3 WMMA compute precision tier (`auto` prefers FP8 → INT8; `fp16` falls back to `auto`) | `auto` |
 | `--upways-band-halo` | `<int>` | LR halo overlap rows per side in mGPU Upways Band-Parallel (`8..64`, rounded to a multiple of `4`) | `24` |
 | `--upways-band-balance` / `--no-upways-band-balance` | *(flag)* | Enable or disable dynamic top/bottom band load balancing for mGPU Upways Band-Parallel | Enabled |
 | `--mgpu` | *(flag)* | Enable Multi-GPU load balancing | Disabled |
 | `--mgpu-mode` | `tile` \| `sample` \| `auto` | Multi-GPU strategy: Checkerboard 2D tile (`tile`), sample parallelism (`sample`), or adaptive (`auto`) | `tile` |
-| `--mgpu-transfer` | `host` \| `p2p` | Inter-GPU transfer mechanism: push-DMA P2P into primary VRAM (`p2p`, default, auto-fallback to `host` on small BAR / no DMA-BUF) or zero-copy host pinned memory (`host`). `staging`/`cpu` were removed and now hard-error. | `p2p` |
+| `--mgpu-transfer` | `host` \| `p2p` | Inter-GPU transfer mechanism: zero-copy pinned host memory (`host`, default on Linux) or push-DMA P2P into primary VRAM (`p2p`, auto-fallback to `host` on small BAR / no DMA-BUF). `staging`/`cpu` throw an error. | `host` (Linux) / `p2p` (other) |
 | `--tile-size` | `16` \| `32` \| `64` \| `128` | Checkerboard tile dimensions in pixels | `64` |
 | `--no-double-buffer` | *(flag)* | Disable double-buffering for inter-GPU shared host memory | Double-buffered |
 | `--visualize-split` | *(flag)* | Show colored overlay indicating GPU workload assignment | Off |
@@ -309,10 +306,15 @@ For complete Windows toolchain configuration and presets, see [BUILD_WINDOWS.md]
 | `--target-frame-time` | `<float>` | Target frame time budget in ms (e.g. 8.3 ms for 120 FPS) | `8.3` |
 | `--adaptive-spp` | *(flag)* | Enable dynamic 3-axis quality governor to track target FPS | Disabled |
 | `--min-spp` / `--max-spp` | `<int>` | SPP floor / ceiling for the quality governor and accumulation | `1` / `16` |
-| `--accum-format` | `fp16` \| `fp32` \| `rg11` | Progressive accumulation buffer format (`fp16` default for bandwidth; `fp32` for high-SPP precision) | `fp16` |
-| `--tail-megakernel` | *(flag)* | Hybrid wavefront→megakernel transition for late bounces (experimental) | Disabled |
-| `--macro-blas` | *(flag)* | Merge static instance clusters into spatial Macro-BLASes (cuts 35–50% ray-box tests) | Disabled |
-| `--delta-unroll` | `<int>` | Delta-chain unroll depth for smooth dielectrics (0 = pure wavefront) | `0` |
+| `--accum-format` | `fp16` \| `fp32` \| `rg11` | Progressive accumulation buffer format (`fp16` default; `fp32`/`rgba32` for high-SPP precision; `rg11` for `R11G11B10_UFLOAT`) | `fp16` |
+| `--macro-blas` | *(flag)* | Merge static instance subsets into spatial Macro-BLASes | Disabled |
+| `--delta-unroll` | `<int>` | Delta-chain unroll depth for smooth dielectrics (`0` or `--no-delta-unroll` disables) | `6` |
+| `--open-world` | *(flag)* | Launch interactive procedural open-world virtualized sector streaming | Disabled |
+| `--usd-world` / `--cook-world` / `--cooked-world` | `<path>` | OpenUSD `/World/Sector_*` streaming stage / cook world archive / stream cooked `.pwmanifest`+`.pwchunk` directory | None |
+| `--world-vram-budget-mb` / `--world-time` / `--world-lights` | `<int>` / `day\|dusk\|night` / `<int>` | Open-world VRAM budget (triggers mip-demotion + zero-hole LRU eviction), procedural time-of-day sky, and lights per sector | `0` / `day` / `-1` (auto) |
+| `--world-proxy-bvh` / `--world-cell-bvh` | *(flag)* | Enable Dual-TLAS proxy BVH and partitioned sub-cell forest BLASes (disable with `--no-world-*`) | Enabled |
+| `--world-deform-meshes` / `--world-dynamic-swarm` / `--world-stress` | `<int>` / `<int>` / `<mode>` | Batched GPU deforming BLAS meshes, animated swarm count, and BVH stress generator | `0` / `0` / None |
+| `--bvh-blas-policy` / `--bvh-tlas-policy` | `fast-trace\|fast-build` / `auto\|fast-trace\|fast-build` | BLAS/TLAS build optimization preference (auto switches TLAS at `--bvh-tlas-fast-build-threshold`, default `65536`) | `fast-trace` / `auto` |
 | `--camera-path` | `<path.json>` | Cinematic camera trajectory (waypoints, Catmull-Rom, Bézier) | None |
 | `--no-hdr` | *(flag)* | Disable HDR display auto-negotiation (force SDR sRGB) | HDR on |
 | `--headless` | *(flag)* | Run offscreen without opening a window | Disabled |
@@ -345,7 +347,10 @@ Pathways is profiled and benchmarked on modern AMD RDNA 4 architecture (`gfx1201
 
 ---
 
-### 4K Architecture Comparison (Megakernel RTP vs. Wavefront DGC)
+### 4K Historical Architecture Comparison (Retired Megakernel RTP vs. Wavefront DGC)
+
+> [!NOTE]
+> **Historical Reference (Sept–Oct 2026)**: The table below captures an earlier comparison against the now-retired `VK_KHR_ray_tracing_pipeline` (RTP) megakernel before `16 B` `RayHit` compaction and the Dec 2026 `<= 95` VGPR / `100%` occupancy optimizations. For current RDNA 4 (`HEAD`) comparisons between Pure Indirect Wavefront, the retired Hybrid Tail-MK, and DGC Execution Sets, see [docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md](docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md).
 
 Measured at native **3840×2160 (4K UHD)**, 1 SPP, 4 Bounces, FP16 HDR Accumulation on AMD RDNA 4 (`gfx1201`) under Mesa RADV ACO:
 
@@ -379,7 +384,7 @@ Pathways runs natively on the open-source **Mesa RADV** Vulkan driver. For perfo
 Set via `export RADV_PERFTEST=opt1,opt2` or prefixing your launch command:
 
 ```bash
-RADV_PERFTEST=cswave32,nogttspill ./build/bin/pathways --res 4k
+RADV_PERFTEST=cswave32,nogttspill ./build/linux-release/bin/pathways --res 4k
 ```
 
 | Flag | Category | Description | Recommendation for Pathways |
@@ -402,20 +407,20 @@ Modern AMD GPU drivers utilize dynamic power management (DPM), which downclocks 
 
 ```bash
 # Force maximum performance clocks for repeatable benchmarking
-RADV_PROFILE_PSTATE=peak ./build/bin/pathways --headless --benchmark --frames 200
+RADV_PROFILE_PSTATE=peak ./build/linux-release/bin/pathways --headless --benchmark --frames 200
 
 # Or standard profile
-RADV_PROFILE_PSTATE=standard ./build/bin/pathways --headless --benchmark
+RADV_PROFILE_PSTATE=standard ./build/linux-release/bin/pathways --headless --benchmark
 ```
 
 ### Useful Debug Flags (`RADV_DEBUG`)
 
 ```bash
 # Print detailed compiler statistics (VGPRs, SGPRs, LDS usage, and code size per microkernel)
-RADV_DEBUG=shaderstats ./build/bin/pathways --pipeline wavefront
+RADV_DEBUG=shaderstats ./build/linux-release/bin/pathways --pipeline wavefront
 
 # Force synchronous shader compilation (prevents background hitching)
-RADV_DEBUG=syncshaders ./build/bin/pathways
+RADV_DEBUG=syncshaders ./build/linux-release/bin/pathways
 ```
 
 ---

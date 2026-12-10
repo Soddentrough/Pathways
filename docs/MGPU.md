@@ -144,9 +144,9 @@ TOPOLOGY B: Direct Device-Local P2P BAR (Optimal Linux)
    - Device 0 binds the shared buffer directly as an SSBO in `accum_merge.comp`.
    - *Limitation*: Device 0 reads across PCIe from system RAM uncached during compute execution.
 2. **Direct P2P BAR via Linux DMA-BUF (`InterGpuTransferMode::P2P_Direct_BAR`)**:
-   - Memory is allocated on Device 1 in `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` with `VkExportMemoryAllocateInfo` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`).
-   - Exported as a Linux file descriptor (`vkGetMemoryFdKHR`) and imported into Device 0.
-   - Secondary GPU DMA engines write directly into Device 0's device-local VRAM over PCIe, completely eliminating the system RAM bounce.
+   - Memory is allocated on **Device 0 (Primary)** in `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` with `VkExportMemoryAllocateInfo` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`), exported as a Linux file descriptor (`vkGetMemoryFdKHR`), and imported into **Device 1 (Secondary)** (`MultiGpuManager.cpp`).
+   - Secondary GPU DMA engines push completed tiles directly into Device 0's device-local VRAM over PCIe via posted writes, eliminating host RAM bounces and non-posted PCIe reads on the primary merge pass.
+   - **Linux Default Note**: When `--mgpu-transfer` is omitted on Linux, [`MultiGpuManager`](../src/mgpu/MultiGpuManager.cpp) defaults to **`ZeroCopy_HostMemory` (`host`)** backed by 2 MiB hugepage-aligned (`MADV_HUGEPAGE`) pinned host memory to avoid `amdgpu`/`radv` DMA-BUF implicit `dma_resv` (`AMDGPU_SYNC_NE_OWNER`) cross-device serialization. Pass `--mgpu-transfer p2p` explicitly to force Push-DMA P2P on Linux.
 
 ---
 
@@ -220,7 +220,7 @@ Cache Hit Rate H(ρ)
 
 #### 2. Checkerboard Inter-Device Boundary Length
 At 4K ($3840 \times 2160$), a $64 \times 64$ checkerboard produces **1,980 tiles** with **507,000 pixels of inter-device boundary**. In contrast, a contiguous 2-region split generates only **2,160 pixels of boundary**—a **$235\times$ reduction**.
-- Spatial filtering algorithms in Pathways—such as ReSTIR PT spatial resampling ([`restir_pt_spatial.comp`](file:///home/naoki/Development/Pathways/shaders/compute/restir_pt_spatial.comp)) and Upways neural reconstruction ([`upways_reconstruct.comp`](file:///home/naoki/Development/Pathways/shaders/compute/upways_reconstruct.comp))—cannot access neighbor samples across tile boundaries without expensive cross-PCIe halo exchanges.
+- Spatial filtering algorithms in Pathways—such as ReSTIR PT spatial resampling ([`restir_di_reuse.comp`](file:///home/naoki/Development/Pathways/shaders/compute/restir_di_reuse.comp) / [`restir_gi_reuse.comp`](file:///home/naoki/Development/Pathways/shaders/compute/restir_gi_reuse.comp)) and Upways v6.3 neural reconstruction ([`upways_v6_l0_resolve.comp`](file:///home/naoki/Development/Pathways/shaders/compute/upways_v6_l0_resolve.comp))—cannot access neighbor samples across tile boundaries without expensive cross-PCIe halo exchanges. (For Upways v6.3 and ReBLUR v2, Pathways resolves this via **Horizontal Band-Parallel** execution; see §4.4.)
 - Clamping kernels to tile boundaries eliminates cross-pixel variance reduction, directly inflating the number of secondary and shadow rays required for clean convergence.
 
 #### 3. Per-Bounce Serialization & Pipeline Bubbles
@@ -238,9 +238,11 @@ The default zero-copy host path forces Device 1 to write across PCIe into host m
 
 ---
 
-## 4. Next-Generation Architecture Specification
+## 4. Next-Generation Architecture Specification & Implementation Status
 
-To exceed **$1.85\times$ scaling on 4K interior GI** and **$1.80\times$ at 1080p**, the multi-GPU pipeline is redesigned around six architectural pillars.
+To exceed **$1.85\times$ scaling on 4K interior GI** and **$1.80\times$ at 1080p**, six architectural upgrades were proposed below. Current implementation status in the engine:
+- **Implemented**: **Decoupled Async Merge Queue** (§4.5 via `MultiGpuCoordinator::executeAsyncMerge`), **Horizontal Band-Parallel with Dynamic EMA `topFraction` Load Balancing & Fused `RGB9E5` Pack/Stitch** (for **Upways v6.3** and **ReBLUR v2**), **Opt-In P2P Direct BAR** (`--mgpu-transfer p2p`), **Narrowed `synchronization2` Barriers**, and a **Single-Pass 4-Stage 12-bit Histogram Coherence Sort** (`wavefront_coherence_sort.comp`, replacing §4.3's 2-pass radix proposal).
+- **Unimplemented Roadmap Proposals**: `CostBalancedContiguous` tiling + `16×16` ray-step cost prefix sum (§4.1–§4.2), `Auto` resolution/GI mode switching (`Auto` currently selects `SampleParallel` when `SPP > 1` and `CheckerboardTile` otherwise), and Async Deferred Batched Shadows (§4.4).
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -273,7 +275,7 @@ To exceed **$1.85\times$ scaling on 4K interior GI** and **$1.80\times$ at 1080p
 
 ---
 
-### 4.1 Workload-Adaptive Decomposition Policy
+### 4.1 Workload-Adaptive Decomposition Policy *(Roadmap Proposal — Currently `Auto` selects `SampleParallel` if `SPP > 1`, else `CheckerboardTile`)*
 
 The static 50/50 checkerboard split is replaced with an automatic, regime-aware classifier evaluated at the beginning of each frame:
 
@@ -298,7 +300,7 @@ if (activeMode == MultiGpuMode::Auto) {
 
 ---
 
-### 4.2 Dynamic Cost-Balanced Contiguous Partitioning
+### 4.2 Dynamic Cost-Balanced Contiguous Partitioning *(Roadmap Proposal; Dynamic EMA `topFraction` Horizontal Band-Parallel is Implemented for Upways v6.3 & ReBLUR v2)*
 
 For multi-bounce GI scenes, the viewport is partitioned into **two contiguous horizontal or vertical screen slabs with a dynamic dividing seam**:
 
@@ -335,7 +337,7 @@ Screen Space Partitioning Comparison:
 
 ---
 
-### 4.3 Traversal Coherence Restoration via Secondary Ray Sorting
+### 4.3 Traversal Coherence Restoration via Secondary Ray Sorting *(Implemented as Single-Pass 12-Bit Histogram Sort in `wavefront_coherence_sort.comp`)*
 
 Because spatial splitting halves ray density $\rho$, wave coherence must be **manufactured computationally** before dispatching traversal:
 
@@ -358,7 +360,7 @@ flowchart LR
 
 ---
 
-### 4.4 Per-Bounce Serialization & Shadow Batching
+### 4.4 Per-Bounce Serialization & Shadow Batching *(Deferred Batched Shadows Unimplemented; `synchronization2` Barriers & Bounce-0 Inline Shadows Implemented)*
 
 To eliminate the ~1.7 ms invariant dispatch and barrier overhead:
 
@@ -390,7 +392,7 @@ Queue Family 1 (Async Compute Queue 1):
 
 ---
 
-### 4.5 P2P BAR Direct Memory Streaming & Asynchronous Merge
+### 4.5 P2P BAR Direct Memory Streaming, Horizontal Band-Parallel & Asynchronous Merge *(Implemented)*
 
 The inter-GPU transfer pipeline is restructured to bypass host system memory and decouple presentation from ray tracing:
 

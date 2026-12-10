@@ -8,25 +8,37 @@ Welcome to the official technical documentation directory for the **Pathways** r
 
 ```
 docs/
-├── README.md                           # Documentation Hub & Navigation Portal (this file)
-├── ARCHITECTURE.md                     # Core Engine Architecture & Technical Specification
-├── BUILD_LINUX.md                      # Linux Build, Toolchain & Execution Guide
-├── BUILD_WINDOWS.md                    # Windows 11 Build, MSYS2 & Packaging Guide
-├── PROFILING.md                        # Performance Profiling & Hardware Telemetry Guide
-├── VULKAN_API_AUDIT.md                 # Complete Vulkan 1.4 API Call Audit & Platform Coverage
-├── reports/                            # Empirical Benchmarking & Deep Technical Audits
-│   ├── codebase_review_2026_10_14.md   # Full Project Review (Oct 14 2026): current source of truth — ReSTIR PT, ReLAX/A-SVGF, dispersion, multi-GPU, NRC, RTP audits
-│   ├── restir_review_2026_10_10.md     # ReSTIR DI/GI Deep Review & Unbiasedness Audit (Oct 10 2026)
-│   ├── codebase_review_2026_10_07.md   # Full Project Review (Oct 7 2026, superseded): DGC exec-set inversion, FSR 3.1 feasibility, gate fixes
-│   ├── codebase_review_2026_10_05.md   # Full Project Review (Oct 5 2026, superseded): SOTA verification, quick wins & roadmap
-│   ├── codebase_sota_review.md         # SOTA Architectural & Performance Review (Sept 27 2026, superseded)
-│   ├── wavefront_batching_head_to_head.md # 2D Macro-Tile Partitioning & Queue Scaling Report
+├── README.md                                  # Documentation Hub & Navigation Portal (this file)
+├── ARCHITECTURE.md                            # Core Engine Architecture & Technical Specification
+├── UPWAYS_INTEGRATION.md                      # Upways v6.3 GenSS-RT Integration & Band-Parallel Spec
+├── NRC.md                                     # Neural Radiance Caching (8-Level Hash Grid + WMMA MLP)
+├── MGPU.md                                    # Multi-GPU Scaling Architecture & Transfer Topologies
+├── RESTIR_PT_DESIGN.md                        # ReSTIR PT Path-Space Reservoir Resampling Spec
+├── PARTITIONED_DUAL_BVH_AND_PROXY_SPLIT.md    # Open-World Dual-TLAS Proxy & Partitioned Cell BVH Spec
+├── BUILD_LINUX.md                             # Linux Build, Toolchain & Execution Guide
+├── BUILD_WINDOWS.md                           # Windows 11 Build, MSYS2 & Packaging Guide
+├── PROFILING.md                               # Performance Profiling & Hardware Telemetry Guide
+├── VULKAN_API_AUDIT.md                        # Complete Vulkan 1.4 API Call Audit & Platform Coverage
+├── nrc_architectural_evaluation.md            # Historical NRC Forensic Audit (Sept 27 2026, superseded by NRC.md)
+├── design/
+│   └── adaptive_svgf_denoiser_proposal.md     # Historical E-SVGF Proposal (Oct 2026, superseded by ReBLUR v2)
+├── reports/                                   # Empirical Benchmarking & Deep Technical Audits
+│   ├── wavefront_tail_vs_dgc_review_2026_12_10.md # Hybrid Tail-MK vs Pure Indirect Wavefront vs DGC ExecSet Review (Dec 10 2026)
+│   ├── motion_noise_systematic_review_2026_11_28.md # Motion-Noise Systematic Review & Autopsy (Nov 28 2026)
+│   ├── scene_performance_analysis_2026_11_25.md     # 20-Scene 4K/1080p GPU Performance & ISA Analysis (Nov 25 2026)
+│   ├── codebase_review_2026_10_14.md          # Full Project Review (Oct 14 2026)
+│   ├── restir_pt_review_2026_10_11.md         # ReSTIR PT Implementation & Math Review (Oct 11 2026)
+│   ├── restir_review_2026_10_10.md            # ReSTIR DI/GI Deep Review & Unbiasedness Audit (Oct 10 2026)
+│   ├── codebase_review_2026_10_07.md          # Full Project Review (Oct 7 2026, superseded)
+│   ├── codebase_review_2026_10_05.md          # Full Project Review (Oct 5 2026, superseded)
+│   ├── codebase_sota_review.md                # SOTA Architectural & Performance Review (Sept 27 2026, superseded)
+│   ├── wavefront_batching_head_to_head.md     # 2D Macro-Tile Partitioning & Queue Scaling Report
 │   ├── strix_halo_gfx1151_profiling_report.md # AMD Strix Halo / RDNA 3.5 Hardware Profiling
-│   ├── uma_optimization_isolation_study.md # UMA Memory Bandwidth & Payload Isolation Study
-│   ├── material_shader_review.md       # Comprehensive Material Shader & BSDF Mathematical Review
-│   └── camera_aspect_fov_fix.md        # Hor+ Camera Aspect Ratio & Projection Matrix Derivation
-├── images/                             # Real-time 4K reference renders & architectural diagrams
-└── [idea_* / scratch_*]                # Internal research scratchpads & feature proposals (gitignored)
+│   ├── uma_optimization_isolation_study.md    # UMA Memory Bandwidth & Payload Isolation Study
+│   ├── material_shader_review.md              # Comprehensive Material Shader & BSDF Mathematical Review
+│   └── camera_aspect_fov_fix.md               # Hor+ Camera Aspect Ratio & Projection Matrix Derivation
+├── images/                                    # Real-time 4K reference renders & architectural diagrams
+└── [idea_* / scratch_*]                       # Internal research scratchpads & feature proposals (gitignored)
 ```
 
 ---
@@ -34,14 +46,24 @@ docs/
 ## 1. Architecture & Engineering Specifications
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)**:
-  Comprehensive technical specification detailing Pathways' wavefront path tracing architecture, GPU-autonomous Device-Generated Commands (DGC), 64-byte cache-line-packed geometry buffers (`TriangleShadeGPU`, 2 triangles per 128-byte RDNA vector cache line), 64-byte compact shading materials (`ShadeMaterialGPU`), 3D Morton + Material dual-binning, zero-copy multi-GPU scaling (`VK_EXT_external_memory_host`), unified ReSTIR PT spatiotemporal reservoir resampling, in-house ReLAX / A-SVGF denoising, and OpenUSD stage ingestion. (Experimental reconstruction/upscaler paths exist in code but are intentionally undocumented — see ARCHITECTURE §5.)
+  Comprehensive technical specification detailing Pathways' Wave32 wavefront path tracing architecture (`vkCmdDispatchIndirect` + opt-in `VK_EXT_device_generated_commands`), 64-byte cache-line-packed geometry (`TriangleShadeGPU`) and material (`ShadeMaterialGPU`) buffers, 12-bit adaptive coherence sort, zero-copy & P2P multi-GPU scaling, Open-World virtualized streaming, `128 B/px` ReSTIR PT, ReBLUR v2 3-dispatch denoising, Upways v6.3 GenSS-RT, and OpenUSD stage ingestion.
+- **[UPWAYS_INTEGRATION.md](UPWAYS_INTEGRATION.md)**:
+  Specification for **Upways v6.3 (`GenSS-RT-v6.3`)** (`738,340` params, `862,992` B FP8/INT8 weights, 8 compute shaders / 18 pipelines, Sana linear-attention flow, 5-tap bicubic HR warp, `41 B/px` ML G-buffer, and mGPU Band-Parallel execution).
+- **[NRC.md](NRC.md)**:
+  Specification for Pathways' experimental online **Neural Radiance Cache** (`NativeWave32`: 8-level multi-resolution spatial hash grid + shadowed Bellman self-training 3-layer Wave32 WMMA MLP, plus `FfxRadianceCache` stub slot).
+- **[MGPU.md](MGPU.md)**:
+  Multi-GPU scaling architecture across unlinked PCIe GPUs (Zero-Copy Host default on Linux, Push-DMA P2P via Linux DMA-BUF, decoupled async merge, Band-Parallel Upways v6.3 / ReBLUR v2, and roadmap status).
+- **[RESTIR_PT_DESIGN.md](RESTIR_PT_DESIGN.md)**:
+  Unified `128 B/px` ReSTIR PT design, inline DI + standalone DI/GI reuse passes, reconnection Jacobians, and long-term Approach A/B architecture.
+- **[PARTITIONED_DUAL_BVH_AND_PROXY_SPLIT.md](PARTITIONED_DUAL_BVH_AND_PROXY_SPLIT.md)**:
+  Open-world Dual-TLAS Detail vs. Proxy split (`binding 56`), `LOD 0` sub-cell forest BLASes, `LOD 1` baked child HLODs, Track 5 cooked binary streaming, `GpuBlasSlabPool`, and Track 6 indirect TLAS compaction.
 
 ---
 
 ## 2. Platform Build, Toolchain & Profiling Guides
 
 - **[PROFILING.md](PROFILING.md)**:
-  Authoritative hardware telemetry and performance profiling guide for AMD RDNA architectures (Dual Radeon AI PRO R9700 / `gfx1201`). Details the three-tier profiling strategy, bottleneck identification using `/opt/rocm/core-10.0/bin/amd-smi` (engine activity, memory controller saturation, ReBAR/GTT spilling, DPM clocks, power/thermals, PCIe bus health), driver diagnostics (`RADV_PERFEST`, `RADV_DEBUG`), Radeon Developer Tool Suite integration (RGP, RRA, RGA), and the diagnostic decision matrix.
+  Authoritative hardware telemetry and performance profiling guide for AMD RDNA architectures (Dual Radeon AI PRO R9700 / `gfx1201`). Details the four-tier profiling strategy, bottleneck identification using `/opt/rocm/core-10.1/bin/amd-smi` (engine activity, memory controller saturation, ReBAR/GTT spilling, DPM clocks, power/thermals, PCIe bus health), driver diagnostics (`RADV_PERFTEST`, `RADV_DEBUG`), Radeon Developer Tool Suite integration (RGP, RRA, RGA), and the diagnostic decision matrix.
 - **[BUILD_LINUX.md](BUILD_LINUX.md)**:
   Detailed build and runtime instructions for Linux workstations (Fedora, Ubuntu/Debian, Arch Linux). Covers C++23 compilers (GCC 14+, Clang 20+), Ninja, CMake Presets (`linux-release`, `linux-debug`, `linux-test`), Mesa RADV / AMD ROCm 10 driver configuration, multi-GPU streaming, and automated test execution.
 - **[BUILD_WINDOWS.md](BUILD_WINDOWS.md)**:
@@ -60,8 +82,16 @@ docs/
 
 The [`reports/`](reports/) directory contains formal research reports, architectural audits, and hardware profiling studies:
 
+- **[reports/wavefront_tail_vs_dgc_review_2026_12_10.md](reports/wavefront_tail_vs_dgc_review_2026_12_10.md)**:
+  Architectural & live RDNA 4 empirical review (December 10, 2026) comparing Pure Indirect Wavefront, the retired Hybrid Tail-Megakernel, and `VkIndirectExecutionSetEXT` DGC across 9 scenes at 4K and 1080p, plus feature-parity and maintenance-tax analysis.
+- **[reports/motion_noise_systematic_review_2026_11_28.md](reports/motion_noise_systematic_review_2026_11_28.md)**:
+  Forensic audit of continuous camera motion noise, denoising gaps, and signal conditioning (November 28, 2026).
+- **[reports/scene_performance_analysis_2026_11_25.md](reports/scene_performance_analysis_2026_11_25.md)**:
+  20-scene 4K/1080p empirical GPU ablation corpus and offline RDNA 3/4 ISA disassembly audit (November 25, 2026).
 - **[reports/codebase_review_2026_10_14.md](reports/codebase_review_2026_10_14.md)**:
-  Full project review (October 14, 2026) — **current source of truth**. Audits all 46 commits since October 7, covering unified ReSTIR PT, the in-house ReLAX / A-SVGF denoiser, chromatic dispersion sampling, Multi-GPU secondary device parity, early bounce cutoff batch scaling, NRC cooperative matrix & backprop fixes, and hardware RTP pipeline synchronization.
+  Full project review (October 14, 2026; historical snapshot covering ReSTIR PT, dispersion, mGPU parity, and NRC).
+- **[reports/restir_pt_review_2026_10_11.md](reports/restir_pt_review_2026_10_11.md)**:
+  ReSTIR PT mathematical & implementation review (October 11, 2026).
 - **[reports/restir_review_2026_10_10.md](reports/restir_review_2026_10_10.md)**:
   Deep mathematical and implementation review of the ReSTIR DI and GI reservoir pipelines (October 10, 2026), documenting unbiasedness invariants, pairwise MIS, and reconnection Jacobians.
 - **[reports/codebase_review_2026_10_07.md](reports/codebase_review_2026_10_07.md)**:

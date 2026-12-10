@@ -77,7 +77,6 @@ public:
         bool enableDgcPreprocess,
         bool hasSubgroupSizeControl,
         uint32_t initialBatchPixels,
-        const std::vector<char>& tailMegakernelCode,
         const std::vector<char>& shadeDielectricSecCode = {}
     );
 
@@ -93,16 +92,13 @@ public:
         const std::vector<char>& restirDiReuseCode = {},
         const std::vector<char>& shadeDielectricSecRestirCode = {},
         const std::vector<char>& classifyAlphaCode = {},
-        const std::vector<char>& shadowAlphaCode = {},
-        const std::vector<char>& tailMegakernelAlphaCode = {}
+        const std::vector<char>& shadowAlphaCode = {}
     );
 
     void initWavefrontAlphaPipeline(
         const std::vector<char>& intersectAlphaCode,
         const std::vector<char>& classifyAlphaCode = {},
-        const std::vector<char>& shadowAlphaCode = {},
-        const std::vector<char>& tailMegakernelAlphaCode = {});
-    void initWavefrontTailMegakernelPipeline(const std::vector<char>& tailMegakernelCode);
+        const std::vector<char>& shadowAlphaCode = {});
     void initWavefrontRestirVariants(
         const std::vector<char>& shadeDiffuseRestirCode,
         const std::vector<char>& shadeDiffuseSecRestirCode,

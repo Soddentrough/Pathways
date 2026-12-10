@@ -3,7 +3,7 @@
 **Status:**
 - **Phase 1 (Completed 2026-10-10):** Inline ReSTIR PT Direct stage, shared `restir_common.glsl`, temporal + spatial-tap reuse for analytical lights (`docs/reports/restir_review_2026_10_10.md`).
 - **Phase 2a (Completed 2026-10-11):** Path-space secondary-vertex ReSTIR PT Indirect stage at bounce 1, `X1Context` buffer (`24 B/pixel`), continuous random 2D spatial rotation, target ratio and weight clamping (`commit d5e4fab`).
-- **Phase 2b (Completed 2026-11-11):** Unified `152 B/pixel` ReSTIR PT architecture (`2 × 32 B` Direct reservoirs with 16-bit area-light UVs + `2 × 32 B` Indirect `Hit`-atom reservoirs with split 16-bit octahedral world-space `x1Normal` + `24 B` `X1Context`, unified under `ubo.flags` bit 9). Indirect path resampling (`restir_gi_reuse.glsl`) runs across all active primary/secondary queues over the partitioned full-sphere domain ($S^2 = \Omega_{\text{GI}} \sqcup (S^2 \setminus \Omega_{\text{GI}})$) with signed front-face reconnection Jacobians, exact `StdBsdf` evaluation (zero squared-albedo bug), and decoupled neighbor visibility replay via the stream-compacted `PackedShadowRay` queue. Bounce-0 spatial reuse relies on the single post-selection `LATE_WRS_MIS` inline visibility check rather than 4 per-tap inline ray queries, and unused scaffolding structs/buffers (`ShadeRequest`/`ShadeResult`/`ReservoirPT`/`PathSample`) were removed.
+- **Phase 2b (Completed 2026-11-11):** Unified **`128 B/pixel`** ReSTIR PT architecture (`2 × 24 B` Direct `DiReservoirGPU` reservoirs with 16-bit area-light UVs + `2 × 32 B` Indirect `GiReservoirGPU` reservoirs storing world-space `posX/Y/Z` + split 16-bit octahedral `n2` + `16 B` `X1ContextGPU`, unified under `ubo.flags` bit 9). Indirect path resampling (`restir_gi_reuse.glsl` / `restir_gi_reuse.comp`) runs across active primary/secondary queues over the partitioned full-sphere domain ($S^2 = \Omega_{\text{GI}} \sqcup (S^2 \setminus \Omega_{\text{GI}})$) with signed front-face reconnection Jacobians, exact `StdBsdf` evaluation (zero squared-albedo bug), and decoupled neighbor visibility replay via the stream-compacted `PackedShadowRay` queue (`32 B`). Bounce-0 DI reuse runs either inline (`restir_di_inline.glsl` when `inline_primary_shadows` is enabled, 1–2 spatial taps) or via standalone `restir_di_reuse.comp` (2 spatial taps), relying on the single post-selection `LATE_WRS_MIS` visibility check; unused Phase 3 scaffolding (`ShadeRequest`/`ShadeResult`/`ReservoirPT`/`PathSample`) was removed. *(Note: `HitGPU` is declared in `ReSTIRTypes.hpp`, while `GiReservoirGPU` still stores fp32 world-space positions until Phase 2b.2 lands.)*
 - **Phase 3 (Long-Term Architectural Target):** Fully Inverted / Deferred Gather Path-Database Architecture (pure geometry/visibility resampling with end-of-frame deferred material closure evaluation).
 
 ---
@@ -165,7 +165,7 @@ $$G(a, b) = \frac{\max(n_a \cdot \omega, 0) \cdot \max(n_b \cdot (-\omega), 0)}{
 - **Optical Infinity Handling:** For environment maps or distant emitters ($r \ge 5000$), $G$ transitions continuously to directional cosine projection $\max(n_a \cdot \omega, 0)$.
 
 #### Conservative Reflectance Upper Bound $\rho_{\text{max}}$
-Precomputed at scene load and packed into 8-bit unorm in bits [15:8] of `ShadeMaterialGPU::tex_flags.w`:
+Precomputed at scene load and packed into 8-bit unorm in bits `[31:24]` of `ShadeMaterialGPU::tex_flags.z`:
 $$\rho_{\text{max}} = \text{clamp}\Big(\max\big(\max(R, G, B), \text{diffuseTransmission}\big), 0.01, 1.0\Big)$$
 
 - **Strict Admissibility:** Because $\rho_{\text{max}} \ge \rho_{\text{true}}$ everywhere across the hemisphere, $\hat{p}(X) > 0$ whenever true radiance transport is non-zero.
@@ -307,11 +307,11 @@ Based on rigorous statistical and SIMD architectural review, the following four 
 - **Problem:** Dynamic TLAS instances or point-instanced geometry evaluated in object coordinates drift and corrupt temporal reconnection vectors $\mathbf{x}_{i}\mathbf{x}_{k}$ and shift Jacobians.
 - **Invariant:** Path vertices in 16-byte `Hit` atoms are reconstructed at time slice $t$ using the current frame's TLAS instance matrix:
   $$\mathbf{x}_{\text{world}} = M_t \mathbf{x}_{\text{local}}, \quad \mathbf{n}_{\text{world}} = \text{normalize}\left((M_t^{-1})^T \mathbf{n}_{\text{local}}\right)$$
-  `InstanceGPU` includes both `mat4 transform` and `mat4 invTransform` (144 bytes, std430 aligned). Screen-space reprojection is used strictly to locate the temporal neighbor pixel, while world-space reconstruction validates and shifts the subpath.
+  `InstanceGPU` includes both `mat4 transform` and `mat4 invTransform` (actually storing previous-frame $M_{t-1}$ for motion vectors; **`160 bytes`**, std430 aligned with `triangleBufferAddress` and `meshId`). Screen-space reprojection is used strictly to locate the temporal neighbor pixel, while world-space reconstruction validates and shifts the subpath.
 
-### 7.3 Specular Mirror Partitioning (Roughness Gating $\tau = 0.10$)
-- **Problem:** Delta and near-delta specular surfaces (roughness $< 0.10$) represent measure-zero or near-singular manifolds in path space. Perturbing reflection rays during spatial/temporal shift mapping yields vanishingly small overlap, zero/infinite MIS weights, and severe firefly artifacts.
-- **Invariant:** Surfaces with `roughness < 0.10` are strictly partitioned out of ReSTIR DI and GI resampling. They run un-resampled 1-SPP path tracing without reservoir sharing and write `invalidDiReservoir()` / `invalidX1Context()` to prevent neighbor corruption.
+### 7.3 Specular Mirror Partitioning (Roughness Gating $\tau = 0.20$)
+- **Problem:** Delta and near-delta specular surfaces (roughness $< 0.20$) represent measure-zero or near-singular manifolds in path space. Perturbing reflection rays during spatial/temporal shift mapping yields vanishingly small overlap, zero/infinite MIS weights, and severe firefly artifacts.
+- **Invariant:** Surfaces with `roughness < 0.20` are partitioned out of ReSTIR DI/GI resampling (additionally, DI spatial reuse excludes `metallic > 0.5 && roughness < 0.25`, and GI reuse requires `metallic < 0.50`). They run un-resampled 1-SPP path tracing without reservoir sharing and write invalid reservoirs / `X1Context` entries to prevent neighbor corruption.
 
 ### 7.4 Approach A Primacy over Approach B Geometric Proxies
 - **Problem:** While Approach B (deferred gather) eliminates mid-frame material ping-pong, evaluating ReSTIR PT solely against a conservative geometric proxy uncouples the sampling distribution from the true integrand, creating irreducible bias and severe $M$-dilution on multi-lobe materials.

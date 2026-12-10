@@ -1,8 +1,6 @@
 #include "rt/UpwaysPipeline.hpp"
-#include "rt/UpwaysV5Engine.hpp"
+#include "rt/UpwaysV6Engine.hpp"
 #include "rt/PostProcessPipeline.hpp"
-#include "rt/upways_v5t_weights.hpp"
-#include "rt/upways_v5t_default_int8_weights.hpp"
 #include "rt/upways_v6_weights.hpp"
 #include "core/Config.hpp"
 #include "vulkan/Buffer.hpp"
@@ -603,28 +601,27 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "==========================================================" << std::endl;
-    std::cout << "  Pathways: Upways 5.0 Turbo Pipeline Unit & GPU Test   " << std::endl;
+    std::cout << "  Pathways: Upways v6.3 GenSS-RT Pipeline Unit & GPU Test " << std::endl;
     std::cout << "==========================================================" << std::endl;
 
     // 1. Push Constant Layout & Flags (128 B ABI with camera-rotation/depth-delta motion fields)
-    std::cout << "[TEST 1] UpwaysV5PushConstants ABI (128 B) & Flags..." << std::endl;
-    check_true(sizeof(UpwaysV5PushConstants) == 128, "UpwaysV5PushConstants must be 128 bytes");
-    check_true(offsetof(UpwaysV5PushConstants, lrWidth) == 0, "lrWidth offset == 0");
-    check_true(offsetof(UpwaysV5PushConstants, lrHeight) == 4, "lrHeight offset == 4");
-    check_true(offsetof(UpwaysV5PushConstants, hrWidth) == 8, "hrWidth offset == 8");
-    check_true(offsetof(UpwaysV5PushConstants, hrHeight) == 12, "hrHeight offset == 12");
-    check_true(offsetof(UpwaysV5PushConstants, jitterX) == 16, "jitterX offset == 16");
-    check_true(offsetof(UpwaysV5PushConstants, jitterY) == 20, "jitterY offset == 20");
-    check_true(offsetof(UpwaysV5PushConstants, frameIndex) == 24, "frameIndex offset == 24");
-    check_true(offsetof(UpwaysV5PushConstants, flags) == 28, "flags offset == 28");
-    check_true(offsetof(UpwaysV5PushConstants, prevToCurrViewQuat) == 80, "V5 prevToCurrViewQuat offset == 80");
-    check_true(offsetof(UpwaysV5PushConstants, currToPrevTransView) == 96, "V5 currToPrevTransView offset == 96");
-    check_true(offsetof(UpwaysV5PushConstants, camMotionParams) == 112, "V5 camMotionParams offset == 112");
-    check_true(UPWAYS_FLAG_RESET_HISTORY == 1u, "UPWAYS_FLAG_RESET_HISTORY == 1");
-    check_true(UPWAYS_FLAG_ENABLE_SUPERRES == 2u, "UPWAYS_FLAG_ENABLE_SUPERRES == 2");
-    check_true(UPWAYS_FLAG_ZERO_RESIDUAL_MODE == 4u, "UPWAYS_FLAG_ZERO_RESIDUAL_MODE == 4");
-    check_true(UPWAYS_FLAG_FUSED_BAND_PACK == 8u, "UPWAYS_FLAG_FUSED_BAND_PACK == 8");
-    check_true(UPWAYS_FLAG_RUN_STABILIZE == 16u, "UPWAYS_FLAG_RUN_STABILIZE == 16");
+    std::cout << "[TEST 1] UpwaysV6PushConstants ABI (128 B) & Flags..." << std::endl;
+    check_true(sizeof(UpwaysV6PushConstants) == 128, "UpwaysV6PushConstants must be 128 bytes");
+    check_true(offsetof(UpwaysV6PushConstants, lrWidth) == 0, "lrWidth offset == 0");
+    check_true(offsetof(UpwaysV6PushConstants, lrHeight) == 4, "lrHeight offset == 4");
+    check_true(offsetof(UpwaysV6PushConstants, hrWidth) == 8, "hrWidth offset == 8");
+    check_true(offsetof(UpwaysV6PushConstants, hrHeight) == 12, "hrHeight offset == 12");
+    check_true(offsetof(UpwaysV6PushConstants, jitterX) == 16, "jitterX offset == 16");
+    check_true(offsetof(UpwaysV6PushConstants, jitterY) == 20, "jitterY offset == 20");
+    check_true(offsetof(UpwaysV6PushConstants, frameIndex) == 24, "frameIndex offset == 24");
+    check_true(offsetof(UpwaysV6PushConstants, flags) == 28, "flags offset == 28");
+    check_true(offsetof(UpwaysV6PushConstants, prevToCurrViewQuat) == 80, "V6 prevToCurrViewQuat offset == 80");
+    check_true(offsetof(UpwaysV6PushConstants, currToPrevTransView) == 96, "V6 currToPrevTransView offset == 96");
+    check_true(offsetof(UpwaysV6PushConstants, camMotionParams) == 112, "V6 camMotionParams offset == 112");
+    check_true(UPWAYS_V6_FLAG_RESET_HISTORY == 1u, "UPWAYS_V6_FLAG_RESET_HISTORY == 1");
+    check_true(UPWAYS_V6_FLAG_ENABLE_SUPERRES == 2u, "UPWAYS_V6_FLAG_ENABLE_SUPERRES == 2");
+    check_true(UPWAYS_V6_FLAG_TWO_STEP_MID == 4u, "UPWAYS_V6_FLAG_TWO_STEP_MID == 4");
+    check_true(UPWAYS_V6_FLAG_FUSED_BAND_PACK == 8u, "UPWAYS_V6_FLAG_FUSED_BAND_PACK == 8");
     check_true(UPWAYS_DEFAULT_BAND_HALO_LR == 24u, "UPWAYS_DEFAULT_BAND_HALO_LR == 24");
 
     // 2. RGB9E5 Roundtrip & BandSplit Invariants
@@ -665,25 +662,30 @@ int main(int argc, char** argv) {
                    "topFraction clamps safely to [0.25, 0.75]");
     }
 
-    // 3. Upways 5.0 Turbo Variant H Weight Contract, Pyramid Dimensions & Stage Counts
-    std::cout << "[TEST 3] Upways 5.0 Turbo Variant H Weight Contract (66,912 B / 52,264 params)..." << std::endl;
-    check_true(upways_v5t::INT8_WEIGHT_BYTES == 48384u, "upways_v5t::INT8_WEIGHT_BYTES == 48384");
-    check_true(upways_v5t::FP32_WEIGHT_BYTES == 18528u, "upways_v5t::FP32_WEIGHT_BYTES == 18528");
-    check_true(upways_v5t::TOTAL_WEIGHT_BYTES == 66912u, "upways_v5t::TOTAL_WEIGHT_BYTES == 66912");
-    check_true(upways_v5t::ACTIVE_PARAMETER_COUNT == 52264u, "upways_v5t::ACTIVE_PARAMETER_COUNT == 52264");
-    check_true(sizeof(upways_v5t::DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912u, "sizeof(DEFAULT_UPWAYS_V5T_INT8_WEIGHTS) == 66912");
+    // 3. Upways v6.3 GenSS-RT Weight Contract, Pyramid Dimensions & Stage Counts
+    std::cout << "[TEST 3] Upways v6.3 GenSS-RT Weight Contract (862,992 B / 738,340 params)..." << std::endl;
+    check_true(upways_v6::Q8_WEIGHT_BYTES == 644608u, "upways_v6::Q8_WEIGHT_BYTES == 644608");
+    check_true(upways_v6::FP32_WEIGHT_BYTES == 61840u, "upways_v6::FP32_WEIGHT_BYTES == 61840");
+    check_true(upways_v6::ADALN_FP16_BYTES == 156544u, "upways_v6::ADALN_FP16_BYTES == 156544");
+    check_true(upways_v6::TOTAL_WEIGHT_BYTES == 862992u, "upways_v6::TOTAL_WEIGHT_BYTES == 862992");
+    check_true(upways_v6::ACTIVE_PARAMETER_COUNT == 738340u, "upways_v6::ACTIVE_PARAMETER_COUNT == 738340");
     {
-        const UpwaysV5Dims v5d = computeUpwaysV5Dims(960u, 540u);
-        check_true(v5d.w1 == 480u && v5d.h1 == 270u && v5d.w2 == 240u && v5d.h2 == 135u && v5d.w3 == 120u && v5d.h3 == 68u,
-                   "960x540 V5 pyramid dims match 480x270 / 240x135 / 120x68");
+        const UpwaysV6Dims v6_1080 = computeUpwaysV6Dims(1920u, 1080u);
+        check_true(v6_1080.l2Downshift == 0u && v6_1080.w1 == 960u && v6_1080.h1 == 540u &&
+                   v6_1080.w2 == 480u && v6_1080.h2 == 270u && v6_1080.w3 == 240u && v6_1080.h3 == 135u,
+                   "1920x1080 V6 pyramid dims have l2Downshift == 0");
+        const UpwaysV6Dims v6_4k = computeUpwaysV6Dims(3840u, 2160u);
+        check_true(v6_4k.l2Downshift == 1u && v6_4k.w1 == 1920u && v6_4k.h1 == 1080u &&
+                   v6_4k.w2 == 480u && v6_4k.h2 == 270u && v6_4k.w3 == 240u && v6_4k.h3 == 135u,
+                   "3840x2160 V6 pyramid dims trigger l2Downshift == 1");
     }
 
-    static_assert(UpwaysV5Engine::MAX_QUERY_SLOTS == 2, "MAX_QUERY_SLOTS == 2");
-    static_assert(UpwaysV5Engine::QUERIES_PER_SLOT == 5, "QUERIES_PER_SLOT == 5");
-    static_assert(UpwaysV5Engine::NUM_PREP_STAGES == 2, "NUM_PREP_STAGES == 2");
-    static_assert(UpwaysV5Engine::NUM_UNET_STAGES == 8, "NUM_UNET_STAGES == 8");
-    static_assert(UpwaysV5Engine::NUM_AFFINITY_MODES == 5, "NUM_AFFINITY_MODES == 5");
-    static_assert(UpwaysV5Engine::NUM_UPSCALER_STAGES == 2, "NUM_UPSCALER_STAGES == 2");
+    static_assert(UpwaysV6Engine::MAX_QUERY_SLOTS == 2, "MAX_QUERY_SLOTS == 2");
+    static_assert(UpwaysV6Engine::QUERIES_PER_SLOT == 5, "QUERIES_PER_SLOT == 5");
+    static_assert(UpwaysV6Engine::NUM_S1_STAGES == 3, "NUM_S1_STAGES == 3");
+    static_assert(UpwaysV6Engine::NUM_S2_ENC_STAGES == 2, "NUM_S2_ENC_STAGES == 2");
+    static_assert(UpwaysV6Engine::NUM_S3_FLOW_STAGES == 6, "NUM_S3_FLOW_STAGES == 6");
+    static_assert(UpwaysV6Engine::NUM_S2_DEC_STAGES == 2, "NUM_S2_DEC_STAGES == 2");
 
     {
         namespace fs = std::filesystem;
@@ -699,9 +701,12 @@ int main(int argc, char** argv) {
             }
             return {};
         };
-        const fs::path v5tInt8Path = findDataFile("upways_v5t_weights_int8.bin");
-        check_true(!v5tInt8Path.empty() && fs::file_size(v5tInt8Path) == upways_v5t::TOTAL_WEIGHT_BYTES,
-                   "upways_v5t_weights_int8.bin exists with exact 66,912 B");
+        const fs::path v6Fp8Path = findDataFile("upways_v6_weights_fp8.bin");
+        check_true(!v6Fp8Path.empty() && fs::file_size(v6Fp8Path) == upways_v6::TOTAL_WEIGHT_BYTES,
+                   "upways_v6_weights_fp8.bin exists with exact 862,992 B");
+        const fs::path v6Int8Path = findDataFile("upways_v6_weights_int8.bin");
+        check_true(!v6Int8Path.empty() && fs::file_size(v6Int8Path) == upways_v6::TOTAL_WEIGHT_BYTES,
+                   "upways_v6_weights_int8.bin exists with exact 862,992 B");
     }
 
     // 6. Config CLI Parsing
@@ -775,40 +780,51 @@ int main(int argc, char** argv) {
         check_true(versionEqRejected, "--upways-version=... is rejected after V4 removal");
     }
 
-    // 7. SPIR-V Shader Validation (V5 Turbo Variant H INT8 + Band-Parallel / Fused Tonemap Variants)
-    std::cout << "[TEST 7] SPIR-V Header Verification (8 V5T & Shared Shaders)..." << std::endl;
+    // 7. SPIR-V Shader Validation (Upways v6.3 FP8 + INT8 + Band-Parallel / Fused Tonemap Variants)
+    std::cout << "[TEST 7] SPIR-V Header Verification (19 Upways v6.3 & Shared Shaders)..." << std::endl;
     {
-        const char* v5Shaders[] = {
-            "upways_v5t_prep.int8.comp.spv",
-            "upways_v5t_unet_wmma.int8.comp.spv",
-            "upways_v5t_affinity.int8.comp.spv",
-            "upways_v5t_upscaler_wmma.int8.comp.spv",
-            "upways_v5t_resolve.int8.comp.spv",
+        const char* v6Shaders[] = {
+            "upways_v6_prep.fp8.comp.spv",
+            "upways_v6_s1_illum.fp8.comp.spv",
+            "upways_v6_s2_encoders.fp8.comp.spv",
+            "upways_v6_s3_sana_flow.fp8.comp.spv",
+            "upways_v6_s2_drad_dec.fp8.comp.spv",
+            "upways_v6_s2_drad_head.fp8.comp.spv",
+            "upways_v6_l0_resolve.fp8.comp.spv",
+            "upways_v6_s4_hr_resolve.fp8.comp.spv",
+            "upways_v6_prep.int8.comp.spv",
+            "upways_v6_s1_illum.int8.comp.spv",
+            "upways_v6_s2_encoders.int8.comp.spv",
+            "upways_v6_s3_sana_flow.int8.comp.spv",
+            "upways_v6_s2_drad_dec.int8.comp.spv",
+            "upways_v6_s2_drad_head.int8.comp.spv",
+            "upways_v6_l0_resolve.int8.comp.spv",
+            "upways_v6_s4_hr_resolve.int8.comp.spv",
             "upways_band_pack.comp.spv",
             "upways_band_stitch.comp.spv",
             "tonemap_aces.comp.spv",
         };
-        for (const char* sname : v5Shaders) {
+        for (const char* sname : v6Shaders) {
             const auto spv = loadSpv(sname);
             if (!validateSpirv(spv)) {
-                std::cerr << "[FAIL] Invalid/missing V5T SPIR-V: " << sname << std::endl;
+                std::cerr << "[FAIL] Invalid/missing v6.3 SPIR-V: " << sname << std::endl;
                 ++g_failures;
             }
         }
     }
 
-    // 8. Live Headless GPU Execution (Upways 5.0 Turbo Variant H Phase G INT8 QAT)
+    // 8. Live Headless GPU Execution (Upways v6.3 GenSS-RT)
     {
         const uint32_t hwGpuCount = countHardwareVulkan14Gpus();
 
         if (hwGpuCount > 0) {
-            std::cout << "[TEST 8] Live GPU Upways 5.0 Turbo Variant H (Phase G)..." << std::endl;
+            std::cout << "[TEST 8] Live GPU Upways v6.3 GenSS-RT..." << std::endl;
             Config cfg;
             cfg.headless = true;
             cfg.validation_layers = true;
             cfg.gpu_index = (hwGpuCount >= 2) ? 1u : 0u;
 
-            VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Upways 5.0 GPU Test");
+            VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Upways v6.3 GPU Test");
             VkDevice device = vkCtx.getDevice();
             VmaAllocator allocator = vkCtx.getAllocator();
             VkQueue queue = vkCtx.getGraphicsQueue();
@@ -1429,8 +1445,8 @@ int main(int argc, char** argv) {
             }
 
             vkDestroyCommandPool(device, cmdPool, nullptr);
-            check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors during Upways 5.0 GPU tests");
-            std::cout << "  -> Live GPU Upways 5.0 verified, 0 validation errors." << std::endl;
+            check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors during Upways v6.3 GPU tests");
+            std::cout << "  -> Live GPU Upways v6.3 verified, 0 validation errors." << std::endl;
         } else {
             std::cout << "[TEST 8] Skipped (no Vulkan 1.4 hardware GPU available)." << std::endl;
         }
@@ -1440,6 +1456,6 @@ int main(int argc, char** argv) {
         std::cerr << "\n[RESULT] " << g_failures << " check(s) FAILED" << std::endl;
         return 1;
     }
-    std::cout << "\n[RESULT] All Upways 5.0 pipeline checks PASSED" << std::endl;
+    std::cout << "\n[RESULT] All Upways v6.3 pipeline checks PASSED" << std::endl;
     return 0;
 }

@@ -170,7 +170,7 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
         if (sup.fp8) return UpwaysComputePrecision::Fp8;
         if (sup.int8) return UpwaysComputePrecision::Int8;
         throw std::runtime_error(
-            "UpwaysPipeline v6.1: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix FP8/INT8 WMMA support."
+            "UpwaysPipeline v6.3: GPU lacks Wave32 16x16x16 VK_KHR_cooperative_matrix FP8/INT8 WMMA support."
         );
     };
 
@@ -193,7 +193,7 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
             {
                 const UpwaysComputePrecision fallback = pickAuto();
                 if (shouldWarnFallback(fallback)) {
-                    Logger::warn("UpwaysPipeline v6.1: Requested precision 'fp8' is unsupported on this GPU; falling back to '{}'.",
+                    Logger::warn("UpwaysPipeline v6.3: Requested precision 'fp8' is unsupported on this GPU; falling back to '{}'.",
                                  upwaysPrecisionDisplayName(fallback));
                 }
                 return fallback;
@@ -203,7 +203,7 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
             {
                 const UpwaysComputePrecision fallback = pickAuto();
                 if (shouldWarnFallback(fallback)) {
-                    Logger::warn("UpwaysPipeline v6.1: Requested precision 'int8' is unsupported on this GPU; falling back to '{}'.",
+                    Logger::warn("UpwaysPipeline v6.3: Requested precision 'int8' is unsupported on this GPU; falling back to '{}'.",
                                  upwaysPrecisionDisplayName(fallback));
                 }
                 return fallback;
@@ -211,7 +211,7 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
         case UpwaysPrecision::Fp16: {
             const UpwaysComputePrecision fallback = pickAuto();
             if (shouldWarnFallback(fallback)) {
-                Logger::warn("UpwaysPipeline v6.1: Requested precision 'fp16' is not supported by v6.1 shaders; falling back to '{}'.",
+                Logger::warn("UpwaysPipeline v6.3: Requested precision 'fp16' is not supported by v6.3 shaders; falling back to '{}'.",
                              upwaysPrecisionDisplayName(fallback));
             }
             return fallback;

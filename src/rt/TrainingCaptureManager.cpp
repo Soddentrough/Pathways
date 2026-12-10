@@ -220,8 +220,6 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             wfSceneData.enableDistanceClamping = m_engine->m_config.distance_clamping;
             wfSceneData.maxSecondaryRayDistance = m_engine->m_config.max_secondary_distance;
             wfSceneData.indirectClamp = m_engine->m_config.indirect_clamp;
-            wfSceneData.enableTailMegakernel = m_engine->m_config.enable_tail_megakernel;
-            wfSceneData.tailMegakernelBounce = m_engine->m_config.tail_megakernel_bounce;
             wfSceneData.inlineShadows = m_engine->m_config.inline_primary_shadows;
             wfSceneData.deltaUnroll = m_engine->m_config.delta_unroll;
             wfSceneData.restirMCap = m_engine->m_config.restir_m_cap;
@@ -498,8 +496,6 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         wfSceneData.enableDistanceClamping = m_engine->m_config.distance_clamping;
         wfSceneData.maxSecondaryRayDistance = m_engine->m_config.max_secondary_distance;
         wfSceneData.indirectClamp = m_engine->m_config.indirect_clamp;
-        wfSceneData.enableTailMegakernel = m_engine->m_config.enable_tail_megakernel;
-        wfSceneData.tailMegakernelBounce = m_engine->m_config.tail_megakernel_bounce;
         wfSceneData.inlineShadows = m_engine->m_config.inline_primary_shadows;
         wfSceneData.deltaUnroll = m_engine->m_config.delta_unroll;
         wfSceneData.restirMCap = m_engine->m_config.restir_m_cap;

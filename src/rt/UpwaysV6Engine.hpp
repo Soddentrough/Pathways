@@ -17,6 +17,38 @@ namespace pathways {
 class Buffer;
 class Image;
 
+inline constexpr uint32_t UPWAYS_V6_FLAG_RESET_HISTORY   = 1u;
+inline constexpr uint32_t UPWAYS_V6_FLAG_ENABLE_SUPERRES = 2u;
+inline constexpr uint32_t UPWAYS_V6_FLAG_TWO_STEP_MID    = 4u;
+inline constexpr uint32_t UPWAYS_V6_FLAG_FUSED_BAND_PACK = 8u;
+
+struct alignas(16) UpwaysV6PushConstants {
+    uint32_t  lrWidth = 0u;
+    uint32_t  lrHeight = 0u;
+    uint32_t  hrWidth = 0u;
+    uint32_t  hrHeight = 0u;
+    float     jitterX = 0.0f;
+    float     jitterY = 0.0f;
+    uint32_t  frameIndex = 0u;
+    uint32_t  flags = 0u;
+    uint32_t  inW = 0u;
+    uint32_t  inH = 0u;
+    uint32_t  outW = 0u;
+    uint32_t  outH = 0u;
+    uint32_t  off0 = 0u;
+    uint32_t  off1 = 0u;
+    uint32_t  bandLrY0 = 0u;
+    uint32_t  bandHrY0 = 0u;
+    uint32_t  fullLrHeight = 0u;
+    uint32_t  fullHrHeight = 0u;
+    uint32_t  keepHrYStart = 0u;
+    uint32_t  keepHrYEnd = 0u;
+    glm::vec4 prevToCurrViewQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+    glm::vec4 currToPrevTransView{ 0.0f, 0.0f, 0.0f, 0.5f };
+    glm::vec4 camMotionParams{ 1.0f, 0.0f, 0.0f, 0.0f };
+};
+static_assert(sizeof(UpwaysV6PushConstants) == 128, "UpwaysV6PushConstants must be 128 bytes");
+
 struct UpwaysV6Dims {
     uint32_t w0 = 1u, h0 = 1u;
     uint32_t w1 = 1u, h1 = 1u;
@@ -219,7 +251,7 @@ private:
     std::array<uint32_t, 2> m_slotWidth = { 0u, 0u };
     std::array<uint32_t, 2> m_slotHeight = { 0u, 0u };
 
-    // Weights (1,141,776 B total across 9 device SSBOs + CPU AdaLnTable)
+    // Weights (862,992 B total across 9 device SSBOs + CPU AdaLnTable)
     std::unique_ptr<Buffer> m_w8S1;
     std::unique_ptr<Buffer> m_w8S2Enc;
     std::unique_ptr<Buffer> m_w8S2Dec;

@@ -1464,9 +1464,8 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
 #endif // GL_EXT_shader_explicit_arithmetic_types_float16
 
 // Shared atomic workgroup retirement for material shade microkernels:
-// prepares Shadow dispatch (slot +6), dynamic GPU-driven Tail-MK (slot +5) vs
-// Wavefront Intersect (slot +7 / octants +8..15), and zeroes next-bounce slots
-// when stopping or routing into the Tail Megakernel.
+// prepares Shadow dispatch (slot +6), Wavefront Intersect (slot +7 / octants +8..15),
+// and zeroes next-bounce slots when stopping (no remaining rays or early bounce cutoff).
 #define WF_RETIRE_SHADE_WORKGROUP() \
     do { \
         memoryBarrierBuffer(); \
@@ -1490,19 +1489,12 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
                 uint nextCount_ = queueCounters.nextActiveCount; \
                 bool skipNextBounce_ = (b_ > 0u && pc.enableNrc == 0u && pc.minRayThreshold > 0u && nextCount_ <= pc.minRayThreshold); \
                 bool canContinue_ = (b_ + 1u < pc.maxBounces) && !skipNextBounce_ && (nextCount_ > 0u); \
-                bool routeToTail_ = canContinue_ && (pc.tailMaxRays > 0u) && (nextCount_ <= pc.tailMaxRays); \
-                uint tailGroups_ = routeToTail_ ? ((nextCount_ + 31u) / 32u) : 0u; \
-                uint intersectGroups_ = (canContinue_ && !routeToTail_) ? ((nextCount_ + 31u) / 32u) : 0u; \
-                \
-                indirect.commands[b_ * 16u + 5u].x = tailGroups_; \
-                indirect.commands[b_ * 16u + 5u].y = 1u; \
-                indirect.commands[b_ * 16u + 5u].z = 1u; \
-                indirect.commands[b_ * 16u + 5u].pad = routeToTail_ ? nextCount_ : 0u; \
+                uint intersectGroups_ = canContinue_ ? ((nextCount_ + 31u) / 32u) : 0u; \
                 \
                 indirect.commands[b_ * 16u + 7u].x = intersectGroups_; \
                 indirect.commands[b_ * 16u + 7u].y = 1u; \
                 indirect.commands[b_ * 16u + 7u].z = 1u; \
-                indirect.commands[b_ * 16u + 7u].pad = (canContinue_ && !routeToTail_) ? nextCount_ : 0u; \
+                indirect.commands[b_ * 16u + 7u].pad = canContinue_ ? nextCount_ : 0u; \
                 \
                 dgcStream.commands[b_ * 16u + 7u].pipelineIndex = 1u; \
                 dgcStream.commands[b_ * 16u + 7u].x = intersectGroups_; \
@@ -1512,18 +1504,17 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
                 uint totalIntersectWgs_ = 0u; \
                 uint totalOctantRays_ = 0u; \
                 if (pc.secondarySortMode == 1u) { \
-                    bool runOctantIntersect_ = canContinue_ && !routeToTail_; \
                     for (uint k_ = 0u; k_ < 8u; ++k_) { \
                         uint octCnt_ = queueCounters.octantCounts[k_]; \
-                        queueCounters.currentOctantCounts[k_] = runOctantIntersect_ ? octCnt_ : 0u; \
-                        uint octGroups_ = runOctantIntersect_ ? ((octCnt_ + 31u) / 32u) : 0u; \
+                        queueCounters.currentOctantCounts[k_] = canContinue_ ? octCnt_ : 0u; \
+                        uint octGroups_ = canContinue_ ? ((octCnt_ + 31u) / 32u) : 0u; \
                         totalIntersectWgs_ += octGroups_; \
                         totalOctantRays_ += octCnt_; \
                         \
                         indirect.commands[b_ * 16u + 8u + k_].x = octGroups_; \
                         indirect.commands[b_ * 16u + 8u + k_].y = 1u; \
                         indirect.commands[b_ * 16u + 8u + k_].z = 1u; \
-                        indirect.commands[b_ * 16u + 8u + k_].pad = runOctantIntersect_ ? octCnt_ : 0u; \
+                        indirect.commands[b_ * 16u + 8u + k_].pad = canContinue_ ? octCnt_ : 0u; \
                         \
                         dgcStream.commands[b_ * 16u + 8u + k_].pipelineIndex = 1u; \
                         dgcStream.commands[b_ * 16u + 8u + k_].x = octGroups_; \
@@ -1537,16 +1528,16 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
                     totalOctantRays_ = nextCount_; \
                 } \
                 queueCounters.totalIntersectWorkgroups = totalIntersectWgs_; \
-                queueCounters.secondaryRayCount = (canContinue_ && !routeToTail_) ? totalOctantRays_ : 0u; \
+                queueCounters.secondaryRayCount = canContinue_ ? totalOctantRays_ : 0u; \
                 \
                 if (pc.secondarySortMode == 2u) { \
                     indirect.commands[b_ * 16u + 8u].x = intersectGroups_; \
                     indirect.commands[b_ * 16u + 8u].y = 1u; \
                     indirect.commands[b_ * 16u + 8u].z = 1u; \
-                    indirect.commands[b_ * 16u + 8u].pad = (canContinue_ && !routeToTail_) ? nextCount_ : 0u; \
+                    indirect.commands[b_ * 16u + 8u].pad = canContinue_ ? nextCount_ : 0u; \
                 } \
                 \
-                if ((!canContinue_ || routeToTail_) && b_ + 1u < pc.maxBounces) { \
+                if (!canContinue_ && b_ + 1u < pc.maxBounces) { \
                     uint nextB_ = b_ + 1u; \
                     for (uint c_ = 0u; c_ < 16u; ++c_) { \
                         indirect.commands[nextB_ * 16u + c_].x = 0u; \

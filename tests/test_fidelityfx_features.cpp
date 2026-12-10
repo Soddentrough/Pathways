@@ -779,8 +779,8 @@ int main(int argc, char** argv) {
     if (supportsUpways) {
         check_true(upwaysSrRun.reportedUpscaler == "Upways", "Upways SR run must report upscaler_mode == 'Upways'");
         check_true(upwaysDenRun.reportedDenoiser == "Upways", "Upways Denoiser run must report denoiser_mode == 'Upways'");
-        check_true(upwaysDenRun.reportedUpwaysVersion == "5.0",
-                   "Upways Auto (--denoiser upways) must resolve to V5 ('5.0'), got '" + upwaysDenRun.reportedUpwaysVersion + "'");
+        check_true(upwaysDenRun.reportedUpwaysVersion == "6.3",
+                   "Upways Auto (--denoiser upways) must resolve to v6.3 ('6.3'), got '" + upwaysDenRun.reportedUpwaysVersion + "'");
         if (hasUpscalerProvider) {
             check_true(fsr3UpwaysDenRun.reportedUpscaler == "FSR 3.1" && fsr3UpwaysDenRun.reportedDenoiser == "Upways",
                        "FSR 3.1 + Upways Denoiser must report upscaler_mode == 'FSR 3.1' and denoiser_mode == 'Upways'");
@@ -829,7 +829,7 @@ int main(int argc, char** argv) {
     if (supportsUpways) {
         check_true(upwaysDenRun.visual.gradientEnergyRatio >= 0.70,
                    "Surface-guided native denoiser (Upways) must keep >= 70% of reference gradient energy on edge pixels (blur guard)");
-        // Upways 5.0 Turbo Variant H (0.67x internal resolution) eliminates edge ringing/noise
+        // Upways v6.3 GenSS-RT (0.67x internal resolution) eliminates edge ringing/noise
         // that previously inflated 0.67x Sobel gradientEnergyRatio (beats FSR 3.1 0.495 & FSR3+ReBLUR 0.504
         // at ~29.5 dB PSNR); use >= 0.50 for 0.67x SR while keeping native 1.0x Upways at >= 0.70.
         check_true(upwaysSrRun.visual.gradientEnergyRatio >= 0.50,
@@ -968,8 +968,8 @@ int main(int argc, char** argv) {
             check_true(motionUpwaysSr.visual.laplacianNoiseVar < motionRaw1Spp.visual.laplacianNoiseVar * 0.45 &&
                        motionUpwaysSr.visual.psnrVsRefDb > motionRaw1Spp.visual.psnrVsRefDb + 2.5,
                        "Motion Upways SR must significantly reduce 1-SPP noise and boost PSNR under continuous camera motion");
-            check_true(motionUpwaysDen.reportedDenoiser == "Upways" && motionUpwaysDen.reportedUpwaysVersion == "5.0",
-                       "Motion Upways Denoiser (1.0x) must run Upways V5 ('5.0'), got denoiser='" +
+            check_true(motionUpwaysDen.reportedDenoiser == "Upways" && motionUpwaysDen.reportedUpwaysVersion == "6.3",
+                       "Motion Upways Denoiser (1.0x) must run Upways v6.3 ('6.3'), got denoiser='" +
                        motionUpwaysDen.reportedDenoiser + "', version='" + motionUpwaysDen.reportedUpwaysVersion + "'");
             check_true(motionUpwaysDen.visual.laplacianNoiseVar < motionRaw1Spp.visual.laplacianNoiseVar * 0.25 &&
                        motionUpwaysDen.visual.psnrVsRefDb > motionRaw1Spp.visual.psnrVsRefDb + 4.0,

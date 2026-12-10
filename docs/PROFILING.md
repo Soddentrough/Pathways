@@ -42,10 +42,10 @@ Run repeatable headless benchmarks with warmup frame exclusion and structured JS
 
 ```bash
 # 100 benchmark frames with 20 warmup frames discarded, dumping full telemetry JSON:
-./build/bin/pathways --headless --frames 120 --warmup-frames 20 --dump-stats /tmp/benchmark_stats.json
+./build/linux-release/bin/pathways --headless --frames 120 --warmup-frames 20 --dump-stats /tmp/benchmark_stats.json
 
 # Stream per-second console throughput and stage breakdowns:
-./build/bin/pathways --log-interval 1.0
+./build/linux-release/bin/pathways --log-interval 1.0
 ```
 
 ### 2.2 Interpreting In-Engine Pipeline Breakdown
@@ -56,33 +56,33 @@ The engine queries individual hardware execution timestamps for each stage of wa
 | :--- | :--- | :--- |
 | **`classifyMs`** | Primary ray generation and material queue classification | Saturated by high resolution or slow camera generation. Check primary threadgroup tile sizing. |
 | **Bounce `intersectMs`** | Hardware ray query traversal against TLAS/BLAS | Scene BVH traversal bound. Inefficient bounding boxes, overlapping geometry instances, or poor SAH. Test `--macro-blas` or audit via RRA. |
-| **Bounce `shadeMs`** | Wavefront material evaluation (Diffuse, Conductor, Dielectric, Complex) | Compute / register pressure bound in material evaluation. Test `--streamline-secondary` or check VGPR spill in ACO stats. |
+| **Bounce `shadeMs`** | Wavefront material evaluation (Standard/Diffuse, Complex, Dielectric, Emissive) | Compute / register pressure bound in material evaluation. Verify streamlined secondary shading (default ON; disable with `--no-streamlined-secondary` only for reference parity) or inspect ACO VGPR stats. |
 | **Bounce `shadowMs`** | Next Event Estimation (NEE) shadow ray traversal | Occlusion testing bound. Ensure `--inline-shadows` is active for primary rays, or enable `--transparent-shadows`. |
-| **`gapBefore*Ms` / Barriers** | Pipeline barriers (`VkDependencyInfo`) between passes | Queue bubbles and GPU synchronization stalls. High gap times on late bounces indicate wavefront under-occupancy; enable `--tail-megakernel` or `--early-bounce-cutoff`. |
+| **`gapBefore*Ms` / Barriers** | Pipeline barriers (`VkDependencyInfo`) between passes | Queue bubbles and GPU synchronization stalls. High gap times on late bounces indicate wavefront under-occupancy; enable `--early-bounce-cutoff` or reduce `--max-bounces`. |
 | **Ray Survival Curve** | `activeCount` across bounces (e.g. B0 $\rightarrow$ B1 $\rightarrow$ B2...) | Ray termination rate. If >95% of rays terminate by bounce 2, tracing deep bounces in separate dispatches is inefficient; lower `--max-bounces` or enable `--early-bounce-cutoff`. |
-| **`resolveMs` / Tonemap** | Temporal accumulation, tone mapping, or denoising | Framebuffer bandwidth saturation. Test `--accum-format=r11g11b10f` (32 bpp) instead of `rgba16f` (64 bpp). |
+| **`resolveMs` / Tonemap** | Temporal accumulation, tone mapping, or denoising | Framebuffer bandwidth saturation. Test `--accum-format r11g11b10` (32 bpp) instead of `fp16` (64 bpp). |
 
 ---
 
 ## 3. Hardware Bottleneck Identification with AMD-SMI (Tier 1)
 
-While microarchitectural tools provide instruction traces, `/opt/rocm/core-10.0/bin/amd-smi` provides real-time operational telemetry directly from the kernel driver (`amdgpu`) and hardware System Management Unit (SMU).
+While microarchitectural tools provide instruction traces, `/opt/rocm/core-10.1/bin/amd-smi` provides real-time operational telemetry directly from the kernel driver (`amdgpu`) and hardware System Management Unit (SMU).
 
 ### Quick Telemetry Commands
 
 ```bash
 # Live dashboard of clocks, power, thermals, engine %, memory %:
-/opt/rocm/core-10.0/bin/amd-smi monitor -u -m -p -t -v -w 1
+/opt/rocm/core-10.1/bin/amd-smi monitor -u -m -p -t -v -w 1
 
 # Comprehensive hardware snapshot (JSON or tabular):
-/opt/rocm/core-10.0/bin/amd-smi metric -g all
-/opt/rocm/core-10.0/bin/amd-smi metric --json
+/opt/rocm/core-10.1/bin/amd-smi metric -g all
+/opt/rocm/core-10.1/bin/amd-smi metric --json
 
 # Process-level resource and engine breakdown:
-/opt/rocm/core-10.0/bin/amd-smi process -G -e
+/opt/rocm/core-10.1/bin/amd-smi process -G -e
 
 # Multi-GPU PCIe & P2P topology:
-/opt/rocm/core-10.0/bin/amd-smi topology -a -t -d -b
+/opt/rocm/core-10.1/bin/amd-smi topology -a -t -d -b
 ```
 
 ---
@@ -91,16 +91,16 @@ While microarchitectural tools provide instruction traces, `/opt/rocm/core-10.0/
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi metric -u
+/opt/rocm/core-10.1/bin/amd-smi metric -u
 # or
-/opt/rocm/core-10.0/bin/amd-smi monitor -u -m -w 1
+/opt/rocm/core-10.1/bin/amd-smi monitor -u -m -w 1
 ```
 
 | Metric | Telemetry Pattern | Root Cause / Diagnosis | Actionable Next Step |
 | :--- | :--- | :--- | :--- |
 | **`GFX_ACTIVITY`** | Low (<85–90%) during uncapped frames | **CPU Bottleneck or Host Stall**: GPU is starved waiting for draw/dispatch submission, host sync (`vkWaitForFences`), descriptor updates, or swapchain presentation (`vkQueuePresentKHR`). | Profile host CPU loop with Linux `perf`; verify command buffer recording; verify multi-frame buffering in-flight. |
 | **`GFX_ACTIVITY`** | Sustained ~100% | **GPU-Bound**: Workload fully saturates GPU execution resources. | Inspect `UMC_ACTIVITY` and RGP wave occupancy to isolate ALU vs. memory constraints. |
-| **`UMC_ACTIVITY`** | High (>75–85%) with moderate GFX% | **External VRAM Bandwidth Bound**: Unified Memory Controller bus is saturated by off-chip GDDR6 traffic (textures, ray payload queues, uncompressed framebuffers). | Compact payload structures (SoA queues), use `--accum-format=r11g11b10f`, or improve spatial cache locality. |
+| **`UMC_ACTIVITY`** | High (>75–85%) with moderate GFX% | **External VRAM Bandwidth Bound**: Unified Memory Controller bus is saturated by off-chip GDDR6 traffic (textures, ray payload queues, uncompressed framebuffers). | Compact payload structures (SoA queues), use `--accum-format r11g11b10`, or improve spatial cache locality. |
 | **`UMC_ACTIVITY`** | Low (<30%) with ~100% GFX% | **Compute / ALU Bound**: Core shader execution units are saturated with math instructions, ray traversal loops, or transcendental operations. | Inspect ACO shader stats; optimize VALU instructions; check for loop unrolling and dual-issue VOPD opportunities. |
 | **`VCN_ACTIVITY` / `DMA`** | Stalled or alternating | **Queue Serialization**: Async compute or DMA transfer queues are blocking behind graphics barriers rather than running concurrently. | Review `VkDependencyInfo` / pipeline barriers; decouple async transfer queues from the primary render queue. |
 
@@ -110,7 +110,7 @@ Inspect using:
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi metric -m
+/opt/rocm/core-10.1/bin/amd-smi metric -m
 ```
 
 * **`USED_VISIBLE_VRAM` vs. `TOTAL_VISIBLE_VRAM` (Host-Visible BAR)**:
@@ -127,7 +127,7 @@ Inspect using:
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi metric -c
+/opt/rocm/core-10.1/bin/amd-smi metric -c
 ```
 
 * **`GFX_0 CLK` vs. `MAX_CLK`**:
@@ -137,9 +137,9 @@ Inspect using:
 * **Fixing Clock Fluctuation for Benchmarking**:
   ```bash
   # Pin GPU DPM performance level to peak clocks during benchmarks:
-  /opt/rocm/core-10.0/bin/amd-smi set -l high -g all
+  /opt/rocm/core-10.1/bin/amd-smi set -l high -g all
   # Return to auto governor post-benchmark:
-  /opt/rocm/core-10.0/bin/amd-smi set -l auto -g all
+  /opt/rocm/core-10.1/bin/amd-smi set -l auto -g all
   ```
 
 ---
@@ -148,7 +148,7 @@ Inspect using:
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi metric -p -t -v
+/opt/rocm/core-10.1/bin/amd-smi metric -p -t -v
 ```
 
 * **`HOTSPOT` vs. `EDGE` Temperature**:
@@ -168,7 +168,7 @@ Inspect using:
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi metric -P
+/opt/rocm/core-10.1/bin/amd-smi metric -P
 ```
 
 * **`SPEED` and `WIDTH`**:
@@ -184,7 +184,7 @@ Inspect using:
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi topology -a -t -d -b
+/opt/rocm/core-10.1/bin/amd-smi topology -a -t -d -b
 ```
 
 * **Direct DMA (`-d`) & Accessibility (`-a`)**:
@@ -199,7 +199,7 @@ Inspect using:
 
 Inspect using:
 ```bash
-/opt/rocm/core-10.0/bin/amd-smi process -G -e
+/opt/rocm/core-10.1/bin/amd-smi process -G -e
 ```
 
 * Identifies all processes allocating VRAM or executing on graphics/compute engines.
@@ -215,7 +215,6 @@ Mesa RADV provides driver-level environment variables to diagnose compilation, m
 
 | Variable | Target & Purpose | Bottleneck Diagnosed |
 | :--- | :--- | :--- |
-| **`RADV_PERFTEST=1`** | Prints driver-level performance warnings to `stderr`. | Flags uncompressed DCC fallback, non-optimal image layouts, sub-optimal blits, and excessive descriptor updates. |
 | **`RADV_PERFTEST=rtcps`** | Toggles Continuation-Passing Style (CPS) lowering for ray tracing. | Compares monolithic function inlining against CPS shader scheduling on complex ray-tracing pipelines. |
 | **`RADV_PERFTEST=cswave32`** | Forces Wave32 execution for compute shaders. | Compares Wave32 vs. Wave64 register pressure and SIMD utilization. |
 | **`RADV_PERFTEST=nogttspill`** | Restricts allocations strictly to VRAM. | Isolates whether performance drops are caused by transparent GTT system memory spilling. |
@@ -224,13 +223,13 @@ Mesa RADV provides driver-level environment variables to diagnose compilation, m
 
 ```bash
 # Dump ACO compiler statistics for all compiled pipelines:
-RADV_DEBUG=shaderstats,nocache ./build/bin/pathways --headless --frames 10
+RADV_DEBUG=shaderstats,nocache ./build/linux-release/bin/pathways --headless --frames 10
 ```
 
 Key compiler metrics to examine:
 * **`VGPRs` & `SGPRs`**:
-  * Target: $\le 64$ VGPRs for Wave32 to maintain 16+ waves per SIMD on RDNA 4.
-  * If VGPRs exceed 104–128, wave occupancy drops to 8 or fewer subgroups per SIMD.
+  * Target: $\le 96$ VGPRs for Wave32 to maintain 16/16 waves per SIMD (`100%` occupancy) on RDNA 3/4.
+  * If VGPRs exceed 104–128, wave occupancy drops to 10 or fewer subgroups per SIMD.
 * **`Scratch Size (Spill)`**:
   * **Target: 0 Bytes**.
   * Any non-zero scratch allocation means VGPR pressure forced register contents to spill into VRAM scratch memory, introducing massive memory latency into ALU loops.
@@ -243,7 +242,7 @@ When `GFX_ACTIVITY` is low or frame pacing exhibits irregular jitter, isolate CP
 
 ```bash
 # Profile CPU call graph with 99Hz sampling:
-perf record -F 99 -g -- ./build/bin/pathways --headless --frames 300
+perf record -F 99 -g -- ./build/linux-release/bin/pathways --headless --frames 300
 
 # View interactive terminal flamegraph/calltree:
 perf report -g 'graph,0.5,caller'
@@ -269,7 +268,7 @@ MESA_VK_TRACE_FRAME=50 \
 RADV_THREAD_TRACE_BUFFER_SIZE=134217728 \
 RADV_THREAD_TRACE_INSTRUCTION_TIMING=1 \
 RADV_THREAD_TRACE_CACHE_COUNTERS=1 \
-./build/bin/pathways --headless --frames 60
+./build/linux-release/bin/pathways --headless --frames 60
 ```
 Open the generated `/tmp/pathways_*.rgp` trace in `/opt/RadeonDeveloperToolSuite-2026-05-28-1806/RadeonGPUProfiler`:
 * **Wavefront Occupancy Tab**: Identify compute unit idling, pipeline barrier stalls, and queue bubbles.
@@ -282,7 +281,7 @@ Capture acceleration structure and ray query traces:
 ```bash
 MESA_VK_TRACE=rra \
 MESA_VK_TRACE_FRAME=50 \
-./build/bin/pathways --headless --frames 60
+./build/linux-release/bin/pathways --headless --frames 60
 ```
 Open `/tmp/pathways_*.rra` in `/opt/RadeonDeveloperToolSuite-2026-05-28-1806/RadeonRaytracingAnalyzer`:
 * Inspect BLAS/TLAS box node counts, primitive surface area heuristics (SAH), and memory footprints.
@@ -296,7 +295,7 @@ Perform static offline ISA disassembly and VGPR auditing:
 /opt/RadeonDeveloperToolSuite-2026-05-28-1806/rga \
   -s vk-spv-offline \
   --asic gfx1201 \
-  --compute shaders/rt/wavefront_shade.comp.spv \
+  --compute build/linux-release/bin/shaders/wavefront_shade.comp.spv \
   -a output/rga_analysis.txt
 ```
 
@@ -309,12 +308,12 @@ Use this matrix to rapidly isolate the root cause when performance targets are m
 | Observation / Symptom | Primary Telemetry Indicator | Secondary Diagnostic Tool | Root Cause | Pathways Remediation Flag / Strategy |
 | :--- | :--- | :--- | :--- | :--- |
 | Low framerate, GPU clocks drop, power low (<100W) | `GFX_ACTIVITY` < 80% in `amd-smi` | `perf record` / OS trace | **CPU-Bound or Sync Stall**: Host draw submission or fence wait blocking GPU. | Check descriptor updates; ensure double/triple buffering; streamline host render loop. |
-| GPU at 100% GFX, but frame time higher than expected | `UMC_ACTIVITY` > 80% in `amd-smi` | RGP Memory Stalls counter | **Memory Bandwidth Bottleneck**: Excessive GDDR6 traffic. | Test `--accum-format=r11g11b10f`; enable `--streamline-secondary`; verify DCC image compression. |
+| GPU at 100% GFX, but frame time higher than expected | `UMC_ACTIVITY` > 80% in `amd-smi` | RGP Memory Stalls counter | **Memory Bandwidth Bottleneck**: Excessive GDDR6 traffic. | Test `--accum-format r11g11b10`; keep streamlined secondary shading enabled (default); verify DCC image compression. |
 | GPU at 100% GFX, UMC% low (<30%), low framerate | `UMC_ACTIVITY` < 30%, `GFX%` 100% | `RADV_DEBUG=shaderstats` | **Compute / ALU Bottleneck**: Math or register pressure stall. | Reduce VGPR usage; eliminate scratch memory spilling; leverage Wave32 SIMD compaction. |
-| High execution time in `gapBefore*Ms` or barrier bubbles in RGP | High barrier time in `--dump-stats` | RGP Wavefront Occupancy | **Wavefront Under-Occupancy / Barrier Overhead**: Late bounces have few active rays but incur full barrier dispatches. | Enable `--tail-megakernel --tail-bounce 2` or `--early-bounce-cutoff 0.005`. |
+| High execution time in `gapBefore*Ms` or barrier bubbles in RGP | High barrier time in `--dump-stats` | RGP Wavefront Occupancy | **Wavefront Under-Occupancy / Barrier Overhead**: Late bounces have few active rays but incur full barrier dispatches. | Ensure `--early-bounce-cutoff` (e.g. `0.005`) is enabled or adjust `--max-bounces`. |
 | Excessive ray traversal time in `intersectMs` | `intersectMs` dominates frame | RRA Traversal Cost Map | **BVH Traversal Inefficiency**: Over-complex TLAS or fragmented BLAS instances. | Test `--macro-blas` to merge static prop clusters into spatial macro-BLASes. |
 | Sudden frame hitching during buffer/texture updates | `USED_VISIBLE_VRAM` at 256 MB cap | `amd-smi metric -m` | **ReBAR Disabled**: Staging buffers spilling out of 256MB aperture. | Enable Resizable BAR in UEFI firmware; throttle concurrent host-visible staging allocations. |
-| Massive frame drop (>50%) on high-resolution scenes | `USED_GTT` non-zero & increasing | `amd-smi metric -m` | **VRAM Oversubscription**: Textures or BVHs spilled to host RAM. | Use `--render-scale 0.5 --upscaler fsr` or `--upscaler upways`; implement texture streaming. |
+| Massive frame drop (>50%) on high-resolution scenes | `USED_GTT` non-zero & increasing | `amd-smi metric -m` | **VRAM Oversubscription**: Textures or BVHs spilled to host RAM. | Use `--render-scale 0.5 --upscaler fsr` or `--upscaler upways`; use `--world-vram-budget-mb` mip-demotion / LRU streaming. |
 | Inconsistent frame times during sustained benchmark runs | `HOTSPOT` > 100°C or `PPT_ACCUMULATED` incrementing | `amd-smi metric -p -t -v` | **Thermal or Power Throttling**: Clock clamped by SMU. | Pin DPM clock state via `amd-smi set -l high`; verify chassis cooling and fan profiles. |
 | Micro-stutters during host-device asset streaming | `REPLAY_COUNT` incrementing in `amd-smi -P` | `dmesg \| grep amdgpu` | **PCIe Link Signal Degradation**: Bus packet retransmissions. | Inspect PCIe riser cable, motherboard PCIe slot configuration, or bifurcation settings. |
-| Poor Dual-GPU scaling (<1.5x on 2 GPUs) | Clock asymmetry (GPU 0 at 3300MHz, GPU 1 at 1600MHz) | `amd-smi topology -d` | **Inter-Frame Idle Bubble**: Secondary GPU idling during present/pacing. | Test `--mgpu-mode checkerboard` with tuned `--tile-size 64` or `--mgpu-mode sample`; verify P2P direct BAR. |
+| Poor Dual-GPU scaling (<1.5x on 2 GPUs) | Clock asymmetry (GPU 0 at 3300MHz, GPU 1 at 1600MHz) | `amd-smi topology -d` | **Inter-Frame Idle Bubble**: Secondary GPU idling during present/pacing. | Test `--mgpu-mode tile` with tuned `--tile-size 64` or `--mgpu-mode sample`; test `--mgpu-transfer p2p` vs `host`. |

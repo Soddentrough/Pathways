@@ -38,7 +38,7 @@ struct UpscalerDispatchDesc {
     float prevJitterX = 0.0f;                     // Previous frame Halton jitter X in render pixels [-0.5, 0.5]
     float prevJitterY = 0.0f;                     // Previous frame Halton jitter Y in render pixels [-0.5, 0.5]
     float preExposure = 1.0f;                     // Camera scene exposure hint for FidelityFX SDK tonemapping
-    bool inputIsDenoised = false;                 // True when colorIn comes from E-SVGF / RayRegen / Upways denoiser
+    bool inputIsDenoised = false;                 // True when colorIn comes from ReBLUR v2 / RayRegen / Upways denoiser
 };
 
 class IUpscaler {

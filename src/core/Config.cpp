@@ -322,22 +322,22 @@ void Config::printUsage(const char* progName) {
               << "  --seed <0-4095>         RNG stream offset for statistically independent runs (default: 0)\n"
               << "  --render-scale <float>  Continuous internal render scale factor (e.g. 0.6667 for 1.5x, 0.5 for 2.0x)\n"
               << "  --no-light-tree         Disable Hierarchical Light Tree importance sampling (fallback to flat Vose alias table)\n"
-              << "  --nrc                   Enable Neural Direct-Light Caching (experimental) with Wave32 WMMA.\n"
-              << "                            Caches UNSHADOWED DIRECT-LIGHT radiance only (indirect GI is not\n"
-              << "                            cached; full-radiance roadmap: docs/NRC.md) [default: disabled]\n"
+              << "  --nrc                   Enable Neural Radiance Caching (experimental) with Wave32 WMMA.\n"
+              << "                            Uses an 8-level multi-resolution hash grid + 3-layer MLP with shadowed\n"
+              << "                            Bellman self-training (docs/NRC.md) [default: disabled]\n"
               << "  --nrc-bounce <int>      Path bounce depth where NRC terminates tracing (default: 2)\n"
-              << "  --nrc-train-ratio <float> Ratio of paths continuing to ground truth for training (default: 0.03)\n"
+              << "  --nrc-train-ratio <float> Ratio of paths continuing to ground truth for training (default: 0.04)\n"
               << "  --caustics              Enable real-time forward ray-traced caustics [default: disabled]\n"
               << "  --caustic-photons <int> Number of caustic photons traced per frame (default: 1048576)\n"
               << "  --restir                Enable ReSTIR PT: unified spatiotemporal path-space reservoir resampling [default: disabled]\n"
               << "  --restir-m-cap <int>    ReSTIR PT temporal reuse M-cap (default: 60)\n"
               << "  --debug-view <name>     Reservoir debug overlay (requires --restir): restir-m | restir-w |\n"
               << "                          restir-light | restir-indirect-m | restir-indirect-w | restir-coverage | none\n"
-              << "  --denoiser <mode>       Real-time denoiser: 'reblur' (Analytical 6-pass NRD ReBLUR), 'upways' (Wave32 WMMA), 'rayregen' (FFX 1.2.1), or 'none' [default: none]\n"
+              << "  --denoiser <mode>       Real-time denoiser: 'reblur' (Analytical 3-dispatch ReBLUR v2), 'upways' (Wave32 WMMA), 'rayregen' (FFX 1.2.1), or 'none' [default: none]\n"
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
-              << "  --upways-precision <m>  Upways 5.0 Turbo WMMA compute precision: 'auto' [default] / 'int8' (INT8 QAT; 'fp8'/'fp16' fall back to int8)\n"
+              << "  --upways-precision <m>  Upways v6.3 GenSS-RT WMMA precision: 'auto' [default: FP8->INT8], 'fp8', 'int8' ('fp16' falls back to auto)\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
               << "  --no-upways-band-balance Disable dynamic band load balancing (fixed 50/50 split)\n\n"
@@ -370,9 +370,6 @@ void Config::printUsage(const char* progName) {
               << "  --no-distance-clamping  Disable scene-scale intelligent secondary ray distance clamping\n"
               << "  --sec-max-dist <float>  Override maximum secondary ray distance in world units (default: 0 = auto)\n"
               << "  --indirect-clamp <float> Maximum indirect / secondary bounce radiance luminance (default: 35.0, 0 = disabled)\n"
-              << "  --tail-megakernel       Enable Hybrid Wavefront-to-Megakernel transition for late bounces (eliminates per-bounce barriers/queues) [default: enabled]\n"
-              << "  --tail-bounce <int>     Bounce depth to switch to Tail Megakernel (default: 2, alias: --tail-megakernel-bounce)\n"
-              << "  --no-tail-megakernel    Disable Tail Megakernel (force pure wavefront across all bounces)\n"
               << "  --delta-unroll [N]      Enable inline rayQuery delta-chain unrolling for smooth dielectrics (default: enabled, N=6)\n"
               << "  --no-delta-unroll       Disable inline rayQuery delta-chain unrolling (pure Wavefront bounces)\n"
               << "  --no-dgc-preprocess     Disable explicit DGC preprocessing and unordered flags (fallback to baseline implicit DGC)\n"
@@ -595,14 +592,6 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--warmup-frames" && i + 1 < argc) {
             cfg.warmup_frames = static_cast<uint32_t>(std::stoul(argv[++i]));
-            continue;
-        }
-        if (arg == "--render-scale" && i + 1 < argc) {
-            cfg.render_scale = std::stof(argv[++i]);
-            continue;
-        }
-        if (arg.starts_with("--render-scale=")) {
-            cfg.render_scale = std::stof(arg.substr(arg.find('=') + 1));
             continue;
         }
         if (arg == "--exposure" && i + 1 < argc) {
@@ -1348,24 +1337,6 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.indirect_clamp = std::max(0.0f, std::stof(arg.substr(arg.find('=') + 1)));
             continue;
         }
-        if (arg == "--tail-megakernel" || arg == "--enable-tail-megakernel" || arg == "--hybrid-tail") {
-            cfg.enable_tail_megakernel = true;
-            continue;
-        }
-        if (arg == "--no-tail-megakernel" || arg == "--disable-tail-megakernel") {
-            cfg.enable_tail_megakernel = false;
-            continue;
-        }
-        if ((arg == "--tail-bounce" || arg == "--tail-megakernel-bounce") && i + 1 < argc) {
-            cfg.tail_megakernel_bounce = std::stoul(argv[++i]);
-            cfg.enable_tail_megakernel = true;
-            continue;
-        }
-        if (arg.starts_with("--tail-bounce=") || arg.starts_with("--tail-megakernel-bounce=")) {
-            cfg.tail_megakernel_bounce = std::stoul(arg.substr(arg.find('=') + 1));
-            cfg.enable_tail_megakernel = true;
-            continue;
-        }
         if ((arg == "--delta-unroll" || arg == "-du") && i + 1 < argc && argv[i + 1][0] != '-') {
             cfg.delta_unroll = std::stoul(argv[++i]);
             cfg.enable_delta_unroll = (cfg.delta_unroll > 0);
@@ -2068,7 +2039,11 @@ Config Config::parse(int argc, char* argv[]) {
             arg == "--relax" || arg == "--asvgf" || arg == "--gateway" || arg == "--gateway-sr" ||
             arg == "--fsr1" || arg == "--fsr2" || arg == "--fsr5" || arg == "--taa" ||
             arg == "--restir-di" || arg == "--restir-gi" ||
-            arg == "--upways-version" || arg.starts_with("--upways-version=")) {
+            arg == "--upways-version" || arg.starts_with("--upways-version=") ||
+            arg == "--tail-megakernel" || arg == "--enable-tail-megakernel" || arg == "--hybrid-tail" ||
+            arg == "--no-tail-megakernel" || arg == "--disable-tail-megakernel" ||
+            arg == "--tail-bounce" || arg == "--tail-megakernel-bounce" ||
+            arg.starts_with("--tail-bounce=") || arg.starts_with("--tail-megakernel-bounce=")) {
             throw std::runtime_error("Unsupported or removed CLI flag '" + arg + "'");
         }
 
@@ -2091,7 +2066,6 @@ Config Config::parse(int argc, char* argv[]) {
         cfg.enable_restir = false;
         cfg.streamline_secondary_shading = false;
         cfg.distance_clamping = false;
-        cfg.enable_tail_megakernel = false;
         cfg.enable_nrc = false;
         cfg.enable_caustics = false;
         cfg.enable_delta_unroll = false;

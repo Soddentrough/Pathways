@@ -221,7 +221,7 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         }
 
         Logger::info(
-            "Upways v6.1 GenSS-RT-Fast ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
+            "Upways v6.3 GenSS-RT ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
             upwaysPrecisionDisplayName(prec)
         );
     } catch (const std::exception& e) {

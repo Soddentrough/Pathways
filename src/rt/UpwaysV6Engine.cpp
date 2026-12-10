@@ -34,37 +34,7 @@ namespace pathways {
 
 namespace {
 
-constexpr uint32_t UPWAYS_V6_FLAG_RESET_HISTORY   = 1u;
-constexpr uint32_t UPWAYS_V6_FLAG_ENABLE_SUPERRES = 2u;
-constexpr uint32_t UPWAYS_V6_FLAG_TWO_STEP_MID    = 4u;
-constexpr uint32_t UPWAYS_V6_FLAG_FUSED_BAND_PACK = 8u;
-
-struct alignas(16) V6PushConstants {
-    uint32_t  lrWidth = 0u;
-    uint32_t  lrHeight = 0u;
-    uint32_t  hrWidth = 0u;
-    uint32_t  hrHeight = 0u;
-    float     jitterX = 0.0f;
-    float     jitterY = 0.0f;
-    uint32_t  frameIndex = 0u;
-    uint32_t  flags = 0u;
-    uint32_t  inW = 0u;
-    uint32_t  inH = 0u;
-    uint32_t  outW = 0u;
-    uint32_t  outH = 0u;
-    uint32_t  off0 = 0u;
-    uint32_t  off1 = 0u;
-    uint32_t  bandLrY0 = 0u;
-    uint32_t  bandHrY0 = 0u;
-    uint32_t  fullLrHeight = 0u;
-    uint32_t  fullHrHeight = 0u;
-    uint32_t  keepHrYStart = 0u;
-    uint32_t  keepHrYEnd = 0u;
-    glm::vec4 prevToCurrViewQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
-    glm::vec4 currToPrevTransView{ 0.0f, 0.0f, 0.0f, 0.5f };
-    glm::vec4 camMotionParams{ 1.0f, 0.0f, 0.0f, 0.0f };
-};
-static_assert(sizeof(V6PushConstants) == 128, "V6PushConstants must be 128 bytes");
+using V6PushConstants = UpwaysV6PushConstants;
 
 constexpr uint32_t divCeil(uint32_t a, uint32_t b) noexcept {
     return (a + b - 1u) / b;
@@ -330,7 +300,17 @@ UpwaysV6Engine::UpwaysV6Engine(
     , m_dims(computeUpwaysV6Dims(m_inputWidth, m_inputHeight))
 {
     if (precision == UpwaysComputePrecision::Fp16) {
-        Logger::warn("UpwaysV6Engine: FP16 mode is not compiled in v6.1 shaders; using FP8 E4M3fn.");
+        Logger::warn("UpwaysV6Engine: FP16 mode is not compiled in v6.3 shaders; using FP8 E4M3fn.");
+    }
+    if (m_precision == UpwaysComputePrecision::Fp8 && !UpwaysPipeline::supportsFp8CoopMatrix(m_physDevice)) {
+        throw std::runtime_error(
+            "UpwaysV6Engine: FP8 E4M3fn requested on a GPU without VK_EXT_shader_float8 cooperative matrix support."
+        );
+    }
+    if (m_precision == UpwaysComputePrecision::Int8 && !UpwaysPipeline::supportsInt8CoopMatrix(m_physDevice)) {
+        throw std::runtime_error(
+            "UpwaysV6Engine: INT8 QAT requested on a GPU without INT8 VK_KHR_cooperative_matrix support."
+        );
     }
     if (imageFormat != VK_FORMAT_UNDEFINED && imageFormat != VK_FORMAT_R16G16B16A16_SFLOAT) {
         Logger::info("UpwaysV6Engine: normalizing output format to R16G16B16A16_SFLOAT to match rgba16f shader bindings.");
@@ -350,7 +330,7 @@ UpwaysV6Engine::UpwaysV6Engine(
     m_timestampPeriodNs = (props.limits.timestampPeriod > 0.0f) ? props.limits.timestampPeriod : 1.0f;
 
     Logger::info(
-        "Upways v6.2 GenSS-RT ({}) initializing: LR {}x{} -> HR {}x{} (SuperRes: {}, L1 {}x{}, L2 {}x{}, L3 {}x{}, S3ds={}, L4 {}x{}).",
+        "Upways v6.3 GenSS-RT ({}) initializing: LR {}x{} -> HR {}x{} (SuperRes: {}, L1 {}x{}, L2 {}x{}, L3 {}x{}, S3ds={}, L4 {}x{}).",
         upwaysPrecisionDisplayName(m_precision),
         m_inputWidth, m_inputHeight,
         m_outputWidth, m_outputHeight,
@@ -390,7 +370,7 @@ UpwaysV6Engine::UpwaysV6Engine(
     createPipelines(prepSpv, s1IllumSpv, s2EncSpv, s3SanaFlowSpv, s2DecSpv, s2HeadSpv, l0ResolveSpv, s4HrResolveSpv);
 
     Logger::info(
-        "Upways v6.2 initialized ({} active params, {} B {} weights loaded).",
+        "Upways v6.3 initialized ({} active params, {} B {} weights loaded).",
         upways_v6::ACTIVE_PARAMETER_COUNT,
         upways_v6::TOTAL_WEIGHT_BYTES,
         upwaysPrecisionDisplayName(m_precision)
@@ -1442,7 +1422,7 @@ void UpwaysV6Engine::createPipelines(
         std::chrono::steady_clock::now() - tCompileStart
     ).count();
     Logger::info(
-        "Upways v6.2 compiled 17 compute pipelines ({}) in {:.1f} ms (disk cache: {}).",
+        "Upways v6.3 compiled 18 compute pipelines ({}) in {:.1f} ms (disk cache: {}).",
         upwaysPrecisionDisplayName(m_precision),
         compileMs,
         cachePath.empty() ? "none" : cachePath.filename().string()

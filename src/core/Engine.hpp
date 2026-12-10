@@ -398,7 +398,6 @@ private:
     void ensureDenoiserInitialized();
     void ensureReblurDenoiserInitialized();
     void ensureWavefrontAlphaPipeline();
-    void ensureWavefrontTailMegakernelPipeline();
     void ensureWavefrontRestirPipelines();
 
     // Real-Time Caustics Subsystem

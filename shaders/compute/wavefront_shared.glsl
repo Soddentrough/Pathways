@@ -100,7 +100,6 @@ struct WavefrontShadePC {
     wf_uint restirMCap;
     wf_uint minRayThreshold;
     wf_uint pixelOffsetY;
-    wf_uint tailMaxRays;
     float maxRayDistance;
 };
 
@@ -145,30 +144,6 @@ struct WavefrontIntersectPC {
     wf_uint useCoherenceSort;
 };
 
-struct WavefrontTailPC {
-    wf_uint numTriangles;
-    wf_uint numMaterials;
-    wf_uint numLights;
-    wf_uint width;
-    wf_uint height;
-    wf_uint currentBounce;
-    wf_uint maxBounces;
-    wf_uint maxQueueCapacity;
-    wf_uint sppSampleIndex;
-    wf_uint hasEnvMap;
-    float envMapIntensity;
-    wf_uint secondarySortMode;
-    wf_uint enableNrc;
-    wf_uint nrcBounce;
-    float nrcTrainRatio;
-    wf_uint frameIndex;
-    wf_uint numOpaqueTriangles;
-    wf_uint captureMlData;
-    float indirectClamp;
-    float maxRayDistance;
-    wf_uint useCoherenceSort;
-};
-
 struct WavefrontCoherenceSortPC {
     wf_uint sourceMode;
     wf_uint queueSlot;
@@ -190,10 +165,9 @@ struct WavefrontCoherenceSortPC {
 static_assert(sizeof(QueueCountersBuffer) == 256, "QueueCountersBuffer must be 256 bytes");
 static_assert(offsetof(QueueCountersBuffer, activeMaterialSequenceCount) == 172, "activeMaterialSequenceCount offset must be 172");
 static_assert(sizeof(WavefrontClassifyPC) == 80, "WavefrontClassifyPC must be 80 bytes");
-static_assert(sizeof(WavefrontShadePC) == 100, "WavefrontShadePC must be 100 bytes");
+static_assert(sizeof(WavefrontShadePC) == 96, "WavefrontShadePC must be 96 bytes");
 static_assert(sizeof(WavefrontShadowPC) == 44, "WavefrontShadowPC must be 44 bytes");
 static_assert(sizeof(WavefrontIntersectPC) == 96, "WavefrontIntersectPC must be 96 bytes");
-static_assert(sizeof(WavefrontTailPC) == 84, "WavefrontTailPC must be 84 bytes");
 static_assert(sizeof(WavefrontCoherenceSortPC) == 56, "WavefrontCoherenceSortPC must be 56 bytes");
 } // namespace pathways
 #else

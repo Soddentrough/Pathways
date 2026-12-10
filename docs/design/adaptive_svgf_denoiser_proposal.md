@@ -1,6 +1,9 @@
 # Adaptive Edge-Aware SVGF (E-SVGF) Denoiser: Production Architectural Specification & Transition Roadmap
 
-**Document Status**: Authoritative Architectural Proposal  
+> [!NOTE]
+> **Superseded Architectural Proposal (October 2026)**: E-SVGF was retired and removed from the codebase; analytical real-time denoising is now provided by the 3-dispatch **ReBLUR v2** pipeline (`--denoiser reblur`) and neural reconstruction by **Upways v6.3 GenSS-RT** (`--denoiser upways`). See [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md#5-denoising-super-resolution--fidelityfx-sdk-integration) and [`docs/UPWAYS_INTEGRATION.md`](../UPWAYS_INTEGRATION.md).
+
+**Document Status**: Historical Architectural Proposal (Superseded)  
 **Version**: 2.0.0  
 **Target Engine**: Vulkan 1.4 Real-Time Path Tracing Engine  
 **Date**: October 2026  

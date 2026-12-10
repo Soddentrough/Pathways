@@ -50,8 +50,6 @@ struct WavefrontSceneData {
     uint32_t macroTileSize = 0;           // Legacy macro-tile cache panning (deprecated in favor of coarse batches)
     uint32_t batchCount = 0;              // Coarse batch count (0 = auto-detect, 1 = monolithic, 2, 4, 8...)
     uint32_t batchPixels = 0;             // Coarse batch ray budget in pixels (0 = auto-detect)
-    bool enableTailMegakernel = false;    // Hybrid Wavefront-to-Megakernel transition for late bounces
-    uint32_t tailMegakernelBounce = 2;    // Cutoff bounce to switch to Tail Megakernel (default: 2)
     uint32_t deltaUnroll = 0;             // Max delta-chain unroll depth for smooth dielectrics (default: 0 = Pure Wavefront)
     uint32_t restirMCap = 30;             // ReSTIR PT temporal reuse M-cap (spatial taps additionally capped at 8 in-shader)
     bool earlyBounceCutoff = true;        // Terminate ray passes when remaining active rays fall below threshold
@@ -80,7 +78,6 @@ public:
                       bool enableDgcPreprocess = true,
                       bool supportsSubgroupSizeControl = true,
                       uint32_t maxBatchPixels = 0,
-                      const std::vector<char>& tailMegakernelCode = {},
                       VkPipelineCache pipelineCache = VK_NULL_HANDLE,
                       const std::vector<char>& shadeDielectricSecCode = {});
     ~WavefrontPipeline();
@@ -158,15 +155,12 @@ public:
         const std::vector<char>& restirDiReuseCode = {},
         const std::vector<char>& shadeDielectricSecRestirCode = {},
         const std::vector<char>& classifyAlphaCode = {},
-        const std::vector<char>& shadowAlphaCode = {},
-        const std::vector<char>& tailMegakernelAlphaCode = {});
+        const std::vector<char>& shadowAlphaCode = {});
 
     void initAlphaIntersectPipeline(
         const std::vector<char>& intersectAlphaCode,
         const std::vector<char>& classifyAlphaCode = {},
-        const std::vector<char>& shadowAlphaCode = {},
-        const std::vector<char>& tailMegakernelAlphaCode = {});
-    void initTailMegakernelPipeline(const std::vector<char>& tailMegakernelCode);
+        const std::vector<char>& shadowAlphaCode = {});
     void initCoherenceSortPipelines(
         const std::vector<char>& prepCode,
         const std::vector<char>& histCode,
@@ -200,10 +194,8 @@ public:
     bool hasAlphaTraversalPipelines() const noexcept {
         return m_intersectAlphaPipeline != VK_NULL_HANDLE &&
                m_classifyAlphaPipeline != VK_NULL_HANDLE &&
-               m_shadowAlphaPipeline != VK_NULL_HANDLE &&
-               (!hasTailMegakernelPipeline() || m_tailMegakernelAlphaPipeline != VK_NULL_HANDLE);
+               m_shadowAlphaPipeline != VK_NULL_HANDLE;
     }
-    bool hasTailMegakernelPipeline() const noexcept { return m_tailMegakernelPipeline != VK_NULL_HANDLE; }
     bool hasCoherenceSortPipelines() const noexcept {
         return m_cohSortPrepPipeline != VK_NULL_HANDLE &&
                m_cohSortHistPipeline != VK_NULL_HANDLE &&
@@ -251,8 +243,6 @@ public:
         double diReuseShadowMs = 0.0;
         double giReuseMs = 0.0;
         double giReuseShadowMs = 0.0;
-        double tailMegakernelMs = 0.0;
-        uint32_t tailMegakernelBounce = 0;
         std::vector<BounceProfilingData> bounces;
         double queueMemoryFootprintMb = 0.0;
         double estimatedVramTrafficMb = 0.0;
@@ -291,7 +281,6 @@ private:
                          const std::vector<char>& shadeEmissiveCode,
                          const std::vector<char>& shadeDiffuseSecCode = {},
                          const std::vector<char>& shadeComplexSecCode = {},
-                         const std::vector<char>& tailMegakernelCode = {},
                          const std::vector<char>& shadeDielectricSecCode = {});
     void rebuildMaterialExecutionSets();
     uint32_t getActiveCoherenceSortMask() const;
@@ -364,8 +353,6 @@ private:
     VkPipeline m_shadeDiffuseSecPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeComplexSecPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricSecPipeline = VK_NULL_HANDLE;
-    VkPipeline m_tailMegakernelPipeline = VK_NULL_HANDLE;
-    VkPipeline m_tailMegakernelAlphaPipeline = VK_NULL_HANDLE;
     VkPipeline m_intersectAlphaPipeline = VK_NULL_HANDLE;
     VkPipeline m_classifyAlphaPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadowAlphaPipeline = VK_NULL_HANDLE;
@@ -403,8 +390,6 @@ private:
         uint64_t shadowEnd = 0;
         uint64_t intersectStart = 0;
         uint64_t intersectEnd = 0;
-        uint64_t tailStart = 0;
-        uint64_t tailEnd = 0;
         uint64_t diReuseStart = 0;
         uint64_t diReuseEnd = 0;
         uint64_t diReuseShadowStart = 0;
@@ -443,7 +428,6 @@ private:
     std::array<SlotTimestampRecord, 2> m_timestampRecords;
     std::array<bool, 2> m_hasRecordedSlot = { false, false };
     std::array<uint32_t, 2> m_slotBounces = { 0, 0 };
-    std::array<uint32_t, 2> m_slotTailMegakernelBounce = { 0, 0 };
     std::array<uint32_t, 2> m_slotBatches = { 1, 1 };
 
     std::unique_ptr<DGCManager> m_dgcManager;
@@ -458,7 +442,7 @@ private:
     bool m_secondaryIndexQueueEnabled = false;
     uint32_t m_warmupSppOverride = 0;
     bool m_coherenceEnvOverride = false;
-    uint32_t m_coherenceSortMask = 6u; // Shadow (2) + Tail-MK (4): avoids scrambling B0 Intersect's materialIndices locality
+    uint32_t m_coherenceSortMask = 2u; // Shadow (2): avoids scrambling B0 Intersect's materialIndices locality
     uint32_t m_coherenceKeyMode = 0u;
     uint32_t m_coherenceMinRays = 65536u;
 
@@ -475,7 +459,6 @@ private:
         double emaMs = 0.0;
     };
     AdaptiveCoherenceStage m_adaptShadow;
-    AdaptiveCoherenceStage m_adaptTail;
     uint64_t m_recordFrameSeq = 0;
     std::array<uint64_t, 2> m_slotFrameSeq = { 0, 0 };
     std::array<uint32_t, 2> m_slotCoherenceSortMask = { 0, 0 };

@@ -176,8 +176,7 @@ int main() {
         b.fsr_version = FsrVersion::Fsr4;
         b.render_scale = 0.5f;
         b.tile_size = 32;
-        b.tail_bounce = 3;
-        check_true(a == b, "Inactive fsr_version/render_scale/tile_size/tail_bounce ignored in ConfigKey::operator==");
+        check_true(a == b, "Inactive fsr_version/render_scale/tile_size ignored in ConfigKey::operator==");
 
         // Active differences distinguished
         b.upscaler = UpscalerMode::FSR;
@@ -194,15 +193,12 @@ int main() {
         lblKey.fsr_version = FsrVersion::Fsr4;
         lblKey.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
         lblKey.enable_nrc = true;
-        lblKey.enable_tail_megakernel = true;
-        lblKey.tail_bounce = 2;
         lblKey.accum_format = AccumFormat::R11G11B10_UFLOAT;
         std::string lbl = lblKey.getLabel();
         check_true(lbl.find("[Upways]") != std::string::npos &&
                    lbl.find("[FSR 4.1 ML]") != std::string::npos &&
                    lbl.find("[Post-Merge SR]") != std::string::npos &&
                    lbl.find("[NRC]") != std::string::npos &&
-                   lbl.find("[Tail-MK b>=2]") != std::string::npos &&
                    lbl.find("Checkerboard 64x64") != std::string::npos &&
                    lbl.find("R11G11B10F") != std::string::npos,
                    "ConfigKey::getLabel includes all active mode tags");
@@ -535,7 +531,7 @@ int main() {
         // --reference mode disables all biased shortcuts and selects RGBA32_SFLOAT
         Config ref = parseArgs({ "pathways", "--reference" });
         check_true(ref.reference_mode && ref.indirect_clamp == 0.0f &&
-                   !ref.enable_restir && !ref.enable_tail_megakernel &&
+                   !ref.enable_restir &&
                    !ref.enable_nrc && !ref.enable_caustics &&
                    !ref.enable_delta_unroll && !ref.streamline_secondary_shading &&
                    !ref.distance_clamping && ref.accum_format == AccumFormat::RGBA32_SFLOAT,
@@ -582,6 +578,9 @@ int main() {
         expectThrows({ "pathways", "--restir-di" }, "--restir-di rejected");
         expectThrows({ "pathways", "--restir-gi" }, "--restir-gi rejected");
         expectThrows({ "pathways", "--gateway" }, "--gateway rejected");
+        expectThrows({ "pathways", "--tail-megakernel" }, "--tail-megakernel rejected");
+        expectThrows({ "pathways", "--no-tail-megakernel" }, "--no-tail-megakernel rejected");
+        expectThrows({ "pathways", "--tail-bounce=2" }, "--tail-bounce=2 rejected");
 
         // Malformed camera args warn safely without crashing
         Config badCam = parseArgs({ "pathways", "--camera", "bad", "--camera-fov", "notanumber" });

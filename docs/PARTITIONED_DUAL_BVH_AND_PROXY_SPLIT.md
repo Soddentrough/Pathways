@@ -23,9 +23,9 @@ Inspired by **Jolt Physics' lock-free dual-tree spatial partitioning**, the worl
 
 ### Tree 1 — Partitioned Static Spatial Cell Tree
 - **Disjoint Quadtree Cells**: `LOD 0` sectors (`160 m x 160 m`) and `LOD 1..6` cascaded horizon tiles form a strict partition of horizontal space (`25.6 km` extent).
-- **Grounded Sub-Cell Forest BLASes (`LOD 0..1`, `0–0.96 km`)**: Rather than instancing sheared multi-tree patch BLASes whose world-space AABBs swell into neighboring cells on steep slopes — or merging an entire tile into one monolithic BVH — background workers partition each `LOD 0` (`160 m`) and `LOD 1` (`320 m`) tile into `3x3` spatial sub-cells (`53.3 m` at `LOD 0`, `<= 24` trees/sub-cell; `106.7 m` at `LOD 1`, `<= 72` trees/sub-cell):
-  - Trees inside each sub-cell are baked upright along `+Y` (`zero shear`) directly at exact `sampleHeight(worldSeed, wx, wz)` positions in local sub-cell coordinates centered around `(cxWorld, midY, czWorld)`.
-  - Each non-empty sub-cell produces **1 compact `PREFER_FAST_TRACE` Detail Cell Forest BLAS** with a tight local bounding sphere and **GPU frustum-cone culling (`clusterLodMeta.enabled = 2u`, `180 m` full-360° shadow margin)** plus exact `MergedTreeSubclusterBounds` for frustum telemetry.
+- **Grounded Sub-Cell Forest BLASes (`LOD 0`, `0–0.48 km`) & Per-Child Baked HLODs (`LOD 1`, `0.32–0.96 km`)**: Rather than instancing sheared multi-tree patch BLASes whose world-space AABBs swell into neighboring cells on steep slopes — or merging an entire tile into one monolithic BVH:
+  - Background workers partition each `LOD 0` (`160 m`) tile into `3×3` spatial sub-cells (`53.3 m`, `<= 24` trees/sub-cell), baking trees upright along `+Y` (`zero shear`) at exact `sampleHeight(worldSeed, wx, wz)` positions into **1 compact `PREFER_FAST_TRACE` Detail Cell Forest BLAS** per non-empty sub-cell with GPU frustum-cone culling (`clusterLodMeta.enabled = 2u`, `320 m` full-360° shadow margin) and exact `MergedTreeSubclusterBounds` for frustum telemetry.
+  - Each `LOD 1` (`320 m`) tile generates per-child baked forest HLODs (`appendBakedLod1ForestHlodForChildSector`, keeping every 2nd deterministic `LOD 0` tree with 3-sided cones, `selfError = 380 m` shadow margin) for zero-pop HLOD continuity across `LOD 0 <-> LOD 1` transitions.
 - **Lock-Free Front / Back Swap**: Worker threads generate meshes and textures off-thread; Vulkan Transfer + Async Compute queues upload and compact BLASes in the background while the active Front tree renders unblocked. Only once every mesh (`Detail` & `Proxy`) in a `SectorEntry` reaches `ResidencyState::Resident` does `WorldStreamer` promote it atomically from `SectorStage::Streaming` to `SectorStage::Resident` and update TLAS visibility masks.
 
 ### Tree 2 — Dynamic & Virtual-Cut Tree
@@ -54,7 +54,7 @@ To guarantee **zero false self-occlusion**, every proxy primitive is strictly in
 - **Towers & Monuments (`LOD 0..2`)**:
   - Tower shafts: `[-1.55, 1.55] x [0.0, 14.5] m` (3D diagonal half-extent `2.19 m < 2.4 m` minimum fluted shaft inradius across all QEM DAG levels).
   - Monument spheres: `[-2.0, 2.0]^3 m` centered at the sphere center (3D corner radius `3.46 m < 3.8 m` coarsest QEM root inradius).
-- **Conifer Helper Invariant**: Because near-field `LOD 0` direct shadows (`< 96 m`) trace `[EPSILON, 64 m]` on `topLevelAS`, `generateSector` emits `emitProxyCones = false` by default (`ProxyOnly` holds exact terrain + apothem-inscribed structures), avoiding extra proxy BVH leaves in `Tail-MK`. If tree proxies are ever enabled per sub-cell, apothem-inscribed `0.42 * R` / `0.20..0.76 * H` 3-sided cones stay strictly inside the 4-gon apothem above the trunk.
+- **Conifer Helper Invariant**: Because near-field `LOD 0` direct shadows (`< 96 m`) trace `[EPSILON, 64 m]` on `topLevelAS`, `generateSector` emits `emitProxyCones = false` by default (`ProxyOnly` holds exact terrain + apothem-inscribed structures), avoiding extra proxy BVH leaves in secondary/tail bounces. If tree proxies are ever enabled per sub-cell, apothem-inscribed `0.42 * R` / `0.20..0.76 * H` 3-sided cones stay strictly inside the 4-gon apothem above the trunk.
 - **Unified Shader Bindings**: Because every `ProxyOnly` instance is created via `DynamicSceneRegistry::createInstanceWorld(...)`, it receives a standard slot in `instances[]` (Binding 30), `shadeMaterials[]` (Binding 35), and `sceneTextures[]` (Set 1, Binding 0). Both TLASes fetch triangles and materials identically without separate shader tables.
 
 ### Hybrid Wavefront Ray Routing (`UBO_FLAG_PROXY_BVH = 1u << 19u`)
@@ -65,7 +65,7 @@ To guarantee **zero false self-occlusion**, every proxy primitive is strictly in
    - Far primary hits (`>= 96 m`): single opaque query against **`proxyTopLevelAS`**.
 3. **Bounce 1+ Secondary Intersect (`wavefront_intersect.comp` / `shading_core.glsl`)**: Trace **`proxyTopLevelAS`** (`traceClosestSceneHitMasked`).
 4. **Bounce 1+ Shadow (`wavefront_shadow.comp`)**: Trace **`proxyTopLevelAS`**.
-5. **Bounce 2..4 Tail Megakernel (`wavefront_tail_megakernel.comp`)**: Trace both scene intersections (`g_rq`) and inline tail shadows against **`proxyTopLevelAS`**.
+5. **Bounce 2+ Late Wavefront Bounces (`wavefront_intersect.comp` / `wavefront_shadow.comp`)**: Continue tracing **`proxyTopLevelAS`** across all subsequent bounces (previously handled optionally by the now-retired `wavefront_tail_megakernel.comp`).
 
 ---
 
@@ -135,3 +135,15 @@ Measured on **AMD Radeon RX 7900 XTX** (Vulkan 1.4.359, `--headless --open-world
   - Proxy ON: `58.255 ms` avg (`17.2 FPS`, min `53.990 ms`, `2.45 GRays/s`) vs. Proxy OFF (`--no-world-proxy-bvh`): `75.689 ms` avg (`13.2 FPS`, `+29.9%` speedup).
   - Visual inspection (`ablation_4k_spp4_proxy_on.png` vs `proxy_off.png`) confirms zero dark valley self-occlusion, zero `64 m` / `96 m` shadow seams, and matching foreground lighting (`PSNR = 19.301 dB`, `MAE = 14.4645 / 255`, `mean_proxy_on = 142.625` vs `mean_proxy_off = 128.832` due to unoccluded sky clearance on distant ridges beyond `1 km` where Proxy TLAS uses canopy-tinted terrain).
 - **CTest (`ClusterDagVirtualized`, Tests 1–4)**: **PASS** (`Validation Errors: 0`), verifying Dual-TLAS `BvhDomain` isolation (`proxyTlasInstances < detailTlasInstances`), partitioned sub-cell BLAS generation, horizon cascades, and zero leaked instances on shutdown.
+
+---
+
+## 6. Subsequent Open-World Milestones (Tracks 5 & 6 and Dynamic Worlds)
+
+Building on the Dual-TLAS + Partitioned Cell BVH foundation above, the following open-world systems are also implemented in the current engine:
+- **Track 5 Cooked Binary World Streaming & Zero-Hole VRAM Budget**: [`CookedBinarySectorSource`](../src/streaming/CookedBinarySectorSource.hpp) (`--cook-world <dir>` / `--cooked-world <dir>`) cooks/streams `world.pwmanifest` metadata + zlib-compressed `.pwchunk` payloads with 64-bit FNV-1a verification; [`DynamicSceneRegistry::enforceVramBudget()`](../src/scene/DynamicSceneRegistry.cpp) performs non-destructive texture mip-demotion (`demoteTextureToLowRes()`) before [`WorldStreamer`](../src/streaming/WorldStreamer.cpp) sibling-group zero-hole LRU eviction (90% / 92% / 85% watermarks, `kMaxEvictGroupsPerFrame = 6`).
+- **GPU BLAS Slab Pool (`GpuBlasSlabPool`)**: Coalescing 32 MB VMA slab sub-allocator (`256 B` alignment) for compacted BLASes ([`GpuBlasSlabPool.hpp`](../src/rt/GpuBlasSlabPool.hpp)).
+- **Track 6 Indirect TLAS Compaction**: [`GpuTlasUpdatePipeline`](../src/rt/GpuTlasUpdatePipeline.cpp) (`update_tlas_instances.comp` mode `3u`) compacts active TLAS instances via Wave32 subgroup ballots and dispatches `vkCmdBuildAccelerationStructuresIndirectKHR` when `accelerationStructureIndirectBuild` is supported.
+- **Batched GPU Deforming BLAS (`GpuDeformBlasPipeline`)**: Compute vertex deformation + octahedral normal recomputation + single batched `recordUpdateBLASBatch` across up to 512 dynamic BLASes (`--world-deform-meshes`, `--world-deform-rebuild-cadence`).
+- **Spatial Light Grid (`SpatialLightGridPipeline`) & Time-of-Day**: Camera-centered `32×16×32` (`16,384` cells, Set 0 Binding 57) $O(1)$ open-world light grid paired with `--world-time day|dusk|night` (2K dusk / 4K night procedural HDRIs), `--world-lights`, and `--world-dynamic-swarm`.
+- **OpenUSD Payload Streaming & BVH Stress Sources**: [`UsdPayloadSectorSource`](../src/streaming/UsdPayloadSectorSource.hpp) (`--usd-world <path.usda>`) and [`BvhStressSectorSource`](../src/streaming/BvhStressSectorSource.hpp) (`--world-stress`, `--bvh-*`).

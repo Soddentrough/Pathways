@@ -27,8 +27,6 @@ struct ConfigKey {
     AccumFormat accum_format = AccumFormat::RGBA16_SFLOAT;
     uint32_t tile_size = 64;
     bool enable_nrc = false;
-    bool enable_tail_megakernel = false;
-    uint32_t tail_bounce = 2;
 
     bool operator==(const ConfigKey& o) const {
         if (scene_name != o.scene_name) return false;
@@ -40,8 +38,6 @@ struct ConfigKey {
         if (upscaler != UpscalerMode::None && std::abs(render_scale - o.render_scale) > 0.001f) return false;
         if (mgpu_mode != MultiGpuMode::Off && upscaler != UpscalerMode::None && mgpu_upscale_mode != o.mgpu_upscale_mode) return false;
         if (enable_nrc != o.enable_nrc) return false;
-        if (enable_tail_megakernel != o.enable_tail_megakernel) return false;
-        if (enable_tail_megakernel && tail_bounce != o.tail_bounce) return false;
         if (width != o.width || height != o.height) return false;
         if (spp != o.spp || max_bounces != o.max_bounces) return false;
         if (accum_format != o.accum_format) return false;
@@ -50,9 +46,7 @@ struct ConfigKey {
     }
 
     std::string getLabel() const {
-        std::string tailStr = enable_tail_megakernel
-            ? std::format(" [Tail-MK b>={}]", tail_bounce) : "";
-        std::string pipeStr = "Wavefront" + tailStr;
+        std::string pipeStr = "Wavefront";
         std::string modeStr;
         switch (mgpu_mode) {
             case MultiGpuMode::Off:
@@ -100,8 +94,6 @@ struct ConfigKey {
 struct WavefrontStageSample {
     double classifyMs = 0.0;
     uint64_t primaryRays = 0;
-    double tailMegakernelMs = 0.0;
-    uint32_t tailMegakernelBounce = 0;
     struct Bounce {
         double shadeMs = 0.0;
         double shadowMs = 0.0;
@@ -175,8 +167,6 @@ struct ConfigStatsTally {
     uint32_t wavefrontSampleCount = 0;
     double sumClassifyMs = 0.0;
     uint64_t sumPrimaryRays = 0;
-    double sumTailMegakernelMs = 0.0;
-    uint32_t tailMegakernelBounce = 0;
 
     struct BounceTally {
         double sumShadeMs = 0.0;
@@ -224,15 +214,11 @@ struct ConfigStatsTally {
         }
         frameTimesMs.push_back(frameTimeMs);
 
-        if (wfSample && (!wfSample->bounces.empty() || wfSample->tailMegakernelMs > 0.0)) {
+        if (wfSample && !wfSample->bounces.empty()) {
             hasWavefrontStages = true;
             wavefrontSampleCount++;
             sumClassifyMs += wfSample->classifyMs;
             sumPrimaryRays += wfSample->primaryRays;
-            sumTailMegakernelMs += wfSample->tailMegakernelMs;
-            if (wfSample->tailMegakernelBounce > 0) {
-                tailMegakernelBounce = wfSample->tailMegakernelBounce;
-            }
 
             if (bounceTallies.size() < wfSample->bounces.size()) {
                 bounceTallies.resize(wfSample->bounces.size());
@@ -295,10 +281,6 @@ struct ConfigStatsTally {
 
     double getAvgClassifyMs() const {
         return wavefrontSampleCount > 0 ? (sumClassifyMs / wavefrontSampleCount) : 0.0;
-    }
-
-    double getAvgTailMegakernelMs() const {
-        return wavefrontSampleCount > 0 ? (sumTailMegakernelMs / wavefrontSampleCount) : 0.0;
     }
 
     uint64_t getAvgPrimaryRays() const {

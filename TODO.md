@@ -2,7 +2,7 @@
 
 ## Vulkan Specification Alignment & Next-Gen Pipeline Modernization (Spec 1.4.341 → 1.4.363+)
 
-Following the review of the Vulkan 1.4 specification updates (through 1.4.363), the following architectural upgrades and optimizations remain open. The host SDK is now 1.4.357.0, so extensions ratified through 1.4.357 are available; items introduced in 1.4.361+ still require a further SDK upgrade.
+Following the review of the Vulkan 1.4 specification updates (through 1.4.363), the following architectural upgrades and optimizations remain open. The host Vulkan headers are now **`1.4.363`** (`/usr/include/vulkan/vulkan_core.h` `VK_HEADER_VERSION 363`), so all `VK_KHR_*` extensions listed in items #1–#4 are present in host headers.
 
 ---
 
@@ -19,15 +19,8 @@ Following the review of the Vulkan 1.4 specification updates (through 1.4.363), 
 
 ---
 
-### 2. Modular Material Pipeline Libraries (`VK_KHR_pipeline_library_group_handles`)
-- [ ] **Status:** Proposed / Pending SDK Upgrade (Introduced in Vulkan 1.4.362)
-- [ ] **Target Component:** `src/rt/RTPipeline.cpp`, `src/rt/WavefrontPipeline.cpp`
-- [ ] **Objective:** Support dynamic composition of material evaluation microkernels using pipeline libraries without invalidating Shader Binding Table (SBT) entries.
-- [ ] **Tasks:**
-  - [ ] Enable `VK_KHR_pipeline_library_group_handles` on device creation.
-  - [ ] Separate individual material BSDF lobes (`shade_diffuse`, `shade_dielectric`, `shade_conductor`, `shade_complex`) into modular pipeline libraries.
-  - [ ] Query bitwise-identical group handles directly from pipeline libraries for dynamic SBT assembly.
-  - [ ] Evaluate hot-reloading performance for material shaders during interactive sessions.
+### 2. ~~Modular Material Pipeline Libraries (`VK_KHR_pipeline_library_group_handles`)~~ *(Retired — RTP Pipeline Removed)*
+- [x] **Status:** Retired / Not Applicable (`VK_KHR_ray_tracing_pipeline` / `RTPipeline.cpp` and `shade_conductor` were removed; the engine runs pure compute wavefront + `VK_KHR_ray_query`, so ray tracing Shader Binding Table group handles no longer apply).
 
 ---
 
@@ -44,7 +37,7 @@ Following the review of the Vulkan 1.4 specification updates (through 1.4.363), 
 ---
 
 ### 4. Command Buffer Lifecycle Optimization (Vulkan 1.4.361 / Issue 2782)
-- [ ] **Status:** Proposed / Pending SDK Upgrade
+- [ ] **Status:** Proposed / Headers Available (`1.4.363`)
 - [ ] **Target Component:** `src/vulkan/VulkanContext.cpp`, `src/mgpu/MultiGpuManager.cpp`
 - [ ] **Objective:** Streamline command buffer re-recording without explicit `vkResetCommandBuffer` calls.
 - [ ] **Tasks:**
@@ -148,13 +141,25 @@ Following the review of the Vulkan 1.4 specification updates (through 1.4.363), 
   - AMD GPUOpen: https://gpuopen.com/learn/amd-rt-mlas-vulkan/
 - [ ] **Architectural Assessment (December 2026):**
   - Provisional AMD-only Vulkan extension (`AMDX`, rev 1) adding up to 2 Mid-Level Acceleration Structure (MDLAS) tiers (`TLAS -> MDLAS -> MDLAS -> BLAS`) to cut AS VRAM and rebuild time in heavily instanced/animated worlds.
-  - **Platform blockers:** Currently ships only in AMD's Windows preview driver (`Adrenalin 26.20.25.01`) for RDNA 4; not exposed in Mesa RADV (`26.2.7`) or Vulkan SDK `1.4.350` headers, and unsupported on RDNA 3 (`gfx1100` / `gfx1151`).
+  - **Platform blockers:** Currently ships only in AMD's Windows preview driver (`Adrenalin 26.20.25.01`) for RDNA 4; not exposed in Mesa RADV (`26.2.7`) or Vulkan `1.4.363` core/beta headers (`VK_AMDX_dense_geometry_format` is in `vulkan_beta.h`, while `VK_AMDX_multi_level_acceleration_structure` is absent), and unsupported on RDNA 3 (`gfx1100` / `gfx1151`).
   - **Current workload fit:** Pathways' current 20-scene corpus is bottlenecked on shading (`40%–77%`) and ray traversal/queue bandwidth (`14.5%–40%`), not AS build time or AS memory. Static instanced scenes (`PointInstancedMedCity`, `cyber-city`) are better served by Macro-BLAS flattening (MDLAS adds traversal overhead).
   - **Shader & data-model impact:** `InstanceCustomIndexKHR` returns only the leaf instance inside an MDLAS, breaking Pathways' flat `instances[hitInstIdx]` indexing for world-space `M_{t-1}` motion vectors (`invTransform`), `materialOffset`, and `EmissiveGeometryLights` (`flags`). Requires hierarchical per-level lookups (`OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX`), dedicated `VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX` pipeline permutations so 2-level scenes pay zero overhead, and scene-graph hierarchy preservation in `UsdLoader`/`GltfLoader`.
 - [ ] **Near-Term Cross-Vendor Tasks:**
   - [x] Enable static-subset Macro-BLAS clustering for mixed static+dynamic scenes (`SceneGeometryPipeline::clusterInstancesToMacroBlas`). *Tested 2026-12-03 on R9700 / RADV (`test_macro_blas` + headless `mineshaft`): 526 → 193 TLAS instances (-63.3% at `max_prop_tris=800`) and 526 → 99 (-81.2% at `1000`) with all 83 dynamic instances preserved (PSNR 52.65 dB, 0 validation errors), but coarse 2D spatial BLAS baking regressed `mineshaft` frame time by +36%–39% (1080p `5.91 -> 8.11 ms`, 4K `22.28 -> 30.99 ms`) due to giant overlapping BLAS AABBs and lost shared-BLAS cache locality. Keep `--macro-blas` opt-in (`false` default).*
-  - [ ] Switch `mineshaft` TLAS updates from forced full rebuild (`MODE_BUILD_KHR`) to refit + periodic rebuild.
+  - [x] Switch `mineshaft` TLAS updates from forced full rebuild (`MODE_BUILD_KHR`) to refit + periodic rebuild (`AccelerationStructurePipeline.cpp:149`, `Engine.cpp:704`, `GpuTlasUpdatePipeline.hpp:207` with `m_fullRebuildCadence = 60`).
 - [ ] **Re-evaluation Triggers:**
   - [ ] Mesa RADV exposes `VK_AMDX_multi_level_acceleration_structure` or Khronos ratifies a cross-vendor `VK_KHR` successor.
   - [ ] Pathways adds a 10k+ hierarchical/animated dynamic workload (e.g., animated USD foliage/city or large Box3D physics world) where TLAS rebuild or AS VRAM becomes a measured bottleneck.
+
+---
+
+## Wavefront Execution & Cross-Vendor Alignment Roadmap
+
+### 9. Make `VK_EXT_device_generated_commands` Optional & Retire Hybrid Tail-Megakernel
+- [ ] **Status:** Partially Complete — Hybrid Tail-Megakernel retired (Pure Indirect Wavefront only); `VK_EXT_device_generated_commands` gating pending (See [`docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md`](docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md))
+- [ ] **Target Component:** `src/vulkan/VulkanContext.cpp`, `src/rt/DGCManager.*`, `src/rt/WavefrontPipeline.cpp`
+- [ ] **Tasks:**
+  - [ ] Gate `VK_EXT_device_generated_commands` behind `--dgc-execset` instead of fataling at startup when the default production path uses `vkCmdDispatchIndirect`.
+  - [ ] Strip unused per-frame `m_dgcStream` fills/writes and dead single-dispatch `DGCManager` methods.
+  - [x] Retire `wavefront_tail_megakernel.comp` + dynamic `WF_RETIRE_SHADE_WORKGROUP` crossover (`--tail-megakernel` / `--no-tail-megakernel` / `--tail-bounce`), following Dec 2026 RDNA 4 parity/regression measurements showing Pure Indirect Wavefront matches or beats Hybrid Tail-MK across production and open-world scenes.
 

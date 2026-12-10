@@ -32,7 +32,7 @@ inline constexpr float    UPWAYS_DEFAULT_BAND_TOP_FRACTION = 0.50f;
 
 /**
  * Optional camera-motion payload for rotation-compensated prev-view normals
- * and affine prev-depth prediction in Upways 5.0 prep passes.
+ * and affine prev-depth prediction in Upways v6.3 prep passes.
  * Default-constructed state has identity rotation and camMotionValid = 0.0f
  * so synthetic/offline callers and unit tests stay 100% bit-exact.
  */
@@ -167,7 +167,7 @@ inline constexpr const char* upwaysPrecisionDisplayName(UpwaysComputePrecision p
 }
 
 /**
- * Upways v6.2 ("GenSS-RT-v6.2", 1,002,148 params, 1,141,776 B FP8/INT8)
+ * Upways v6.3 ("GenSS-RT-v6.3", 738,340 params, 862,992 B FP8/INT8)
  * Pure Wave32 Cooperative Matrix WMMA + Sana Linear-Attention Flow Denoiser & SR Pipeline.
  */
 class UpwaysPipeline {

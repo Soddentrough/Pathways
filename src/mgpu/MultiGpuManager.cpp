@@ -1861,10 +1861,6 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
             auto wfShadeDiffuseSecCode = loadShaderSPIRV("wavefront_shade_diffuse_sec.comp.spv");
             auto wfShadeComplexSecCode = loadShaderSPIRV("wavefront_shade_complex_sec.comp.spv");
             auto wfShadeDielectricSecCode = loadShaderSPIRV("wavefront_shade_dielectric_sec.comp.spv");
-            std::vector<char> wfTailMegakernelCode;
-            if (config.enable_tail_megakernel) {
-                wfTailMegakernelCode = loadShaderSPIRV("wavefront_tail_megakernel.comp.spv");
-            }
 
             bool enableSecExecSet = secNode->context->supportsDgcExecutionSet() && Config::dgcExecSetRequested();
 
@@ -1879,7 +1875,6 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
                 config.dgc_preprocess && secNode->context->supportsDgcPreprocess(),
                 secNode->context->hasSubgroupSizeControl(),
                 0,
-                wfTailMegakernelCode,
                 secNode->context->getPipelineCache(),
                 wfShadeDielectricSecCode
             );
@@ -1898,15 +1893,13 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
                     loadShaderSPIRV("restir_di_reuse.comp.spv"),
                     loadShaderSPIRV("wavefront_shade_dielectric_sec_restir.comp.spv"),
                     loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-                    loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-                    config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+                    loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
                 );
             } else if (secNeedAlpha) {
                 secNode->wavefrontPipeline->initAlphaIntersectPipeline(
                     loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
                     loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-                    loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-                    config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+                    loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
                 );
             } else if (secNeedRestir) {
                 secNode->wavefrontPipeline->initRestirVariants(
@@ -2718,8 +2711,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             node->wavefrontPipeline->initAlphaIntersectPipeline(
                 loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
                 loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-                loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-                m_config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+                loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
             );
             node->context->savePipelineCache();
         }
@@ -2921,8 +2913,6 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
         wfSceneData.enableDistanceClamping = m_config.distance_clamping;
         wfSceneData.maxSecondaryRayDistance = m_config.max_secondary_distance;
         wfSceneData.indirectClamp = m_config.indirect_clamp;
-        wfSceneData.enableTailMegakernel = m_config.enable_tail_megakernel;
-        wfSceneData.tailMegakernelBounce = m_config.tail_megakernel_bounce;
         wfSceneData.deltaUnroll = m_config.delta_unroll;
         wfSceneData.inlineShadows = m_config.inline_primary_shadows;
         wfSceneData.earlyBounceCutoff = m_config.early_bounce_cutoff;
@@ -4179,13 +4169,6 @@ void MultiGpuManager::setConfig(const Config& config) {
             vkDeviceWaitIdle(secNode->context->getDevice());
             initSharedHostBuffer(reqSharedSize);
         }
-        if (m_config.enable_tail_megakernel && m_config.mgpu_mode != MultiGpuMode::Off &&
-            secNode->wavefrontPipeline && !secNode->wavefrontPipeline->hasTailMegakernelPipeline()) {
-            waitWorkerIdle();
-            vkDeviceWaitIdle(secNode->context->getDevice());
-            secNode->wavefrontPipeline->initTailMegakernelPipeline(loadShaderSPIRV("wavefront_tail_megakernel.comp.spv"));
-            secNode->context->savePipelineCache();
-        }
         if (m_config.enable_restir && m_config.mgpu_mode != MultiGpuMode::Off) {
             if (secNode->wavefrontPipeline && !secNode->wavefrontPipeline->hasRestirPipelines()) {
                 waitWorkerIdle();
@@ -4477,8 +4460,7 @@ bool MultiGpuManager::loadScene(const SceneData& scene, const std::string& scene
             secNode->wavefrontPipeline->initAlphaIntersectPipeline(
                 loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
                 loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-                loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-                m_config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+                loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
             );
             secNode->context->savePipelineCache();
         }

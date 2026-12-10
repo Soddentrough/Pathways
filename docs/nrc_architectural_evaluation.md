@@ -1,4 +1,8 @@
 # Neural Radiance Caching (NRC) Architectural & Empirical Evaluation
+
+> [!NOTE]
+> **Historical Document (September 27, 2026)**: This audit evaluated an earlier `v1.18–v1.21` NRC prototype prior to the 8-level spatial hash grid, shadowed Bellman self-training, indirect inference dispatch, and double-buffered snapshot updates. For the current NRC implementation, see [`docs/NRC.md`](NRC.md).
+
 ## Comprehensive Technical Audit, Mathematical Rigor Analysis, Hardware Profiling on AMD RDNA 4, and Future Architectural Roadmap for Pathways
 
 **Document Status**: Publication-Grade Architectural Evaluation  

@@ -166,10 +166,7 @@ public:
                              (m_vk12Features.storageBuffer8BitAccess == VK_TRUE) &&
                              (m_vk12Features.shaderFloat16 == VK_TRUE) &&
                              m_hasInt8CoopMatrix;
-        const bool hasFp16 = (m_vk12Features.shaderFloat16 == VK_TRUE) &&
-                             (m_vk11Features.storageBuffer16BitAccess == VK_TRUE) &&
-                             m_hasFp16CoopMatrix;
-        return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && (hasFp8 || hasInt8 || hasFp16);
+        return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && (hasFp8 || hasInt8);
     }
     bool supportsFsr4() const {
         const bool hasFp8Ml = m_hasShaderFloat8 && m_hasShaderFloat8CoopMatrix && m_hasFp8CoopMatrix;

@@ -46,7 +46,6 @@ void RayTracingOrchestrator::initWavefrontPipeline(
     bool enableDgcPreprocess,
     bool hasSubgroupSizeControl,
     uint32_t initialBatchPixels,
-    const std::vector<char>& tailMegakernelCode,
     const std::vector<char>& shadeDielectricSecCode
 ) {
     m_wavefrontPipeline = std::make_unique<WavefrontPipeline>(
@@ -60,7 +59,6 @@ void RayTracingOrchestrator::initWavefrontPipeline(
         enableDgcPreprocess,
         hasSubgroupSizeControl,
         initialBatchPixels,
-        tailMegakernelCode,
         m_pipelineCache,
         shadeDielectricSecCode
     );
@@ -79,8 +77,7 @@ void RayTracingOrchestrator::initWavefrontSpecializedVariants(
     const std::vector<char>& restirDiReuseCode,
     const std::vector<char>& shadeDielectricSecRestirCode,
     const std::vector<char>& classifyAlphaCode,
-    const std::vector<char>& shadowAlphaCode,
-    const std::vector<char>& tailMegakernelAlphaCode
+    const std::vector<char>& shadowAlphaCode
 ) {
     if (m_wavefrontPipeline) {
         m_wavefrontPipeline->initSpecializedVariants(
@@ -95,8 +92,7 @@ void RayTracingOrchestrator::initWavefrontSpecializedVariants(
             restirDiReuseCode,
             shadeDielectricSecRestirCode,
             classifyAlphaCode,
-            shadowAlphaCode,
-            tailMegakernelAlphaCode
+            shadowAlphaCode
         );
     }
 }
@@ -104,16 +100,9 @@ void RayTracingOrchestrator::initWavefrontSpecializedVariants(
 void RayTracingOrchestrator::initWavefrontAlphaPipeline(
     const std::vector<char>& intersectAlphaCode,
     const std::vector<char>& classifyAlphaCode,
-    const std::vector<char>& shadowAlphaCode,
-    const std::vector<char>& tailMegakernelAlphaCode) {
+    const std::vector<char>& shadowAlphaCode) {
     if (m_wavefrontPipeline) {
-        m_wavefrontPipeline->initAlphaIntersectPipeline(intersectAlphaCode, classifyAlphaCode, shadowAlphaCode, tailMegakernelAlphaCode);
-    }
-}
-
-void RayTracingOrchestrator::initWavefrontTailMegakernelPipeline(const std::vector<char>& tailMegakernelCode) {
-    if (m_wavefrontPipeline) {
-        m_wavefrontPipeline->initTailMegakernelPipeline(tailMegakernelCode);
+        m_wavefrontPipeline->initAlphaIntersectPipeline(intersectAlphaCode, classifyAlphaCode, shadowAlphaCode);
     }
 }
 
@@ -549,8 +538,6 @@ void RayTracingOrchestrator::recordRayTracing(
         wfSceneData.enableDistanceClamping = config.distance_clamping;
         wfSceneData.maxSecondaryRayDistance = config.max_secondary_distance;
         wfSceneData.indirectClamp = config.indirect_clamp;
-        wfSceneData.enableTailMegakernel = config.enable_tail_megakernel;
-        wfSceneData.tailMegakernelBounce = config.tail_megakernel_bounce;
         wfSceneData.deltaUnroll = config.delta_unroll;
         wfSceneData.inlineShadows = config.inline_primary_shadows;
         wfSceneData.restirMCap = config.restir_m_cap;

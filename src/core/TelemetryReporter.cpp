@@ -126,8 +126,6 @@ void TelemetryReporter::dumpOutputFiles() {
             WavefrontStageSample wfSample;
             if (m_engine->m_lastWavefrontProfile.valid && m_engine->m_config.pipeline_type == PipelineType::Wavefront) {
                 wfSample.classifyMs = m_engine->m_lastWavefrontProfile.classifyMs;
-                wfSample.tailMegakernelMs = m_engine->m_lastWavefrontProfile.tailMegakernelMs;
-                wfSample.tailMegakernelBounce = m_engine->m_lastWavefrontProfile.tailMegakernelBounce;
                 uint32_t traceW = (m_engine->m_config.render_scale < 1.0f && m_engine->m_config.upscaler_mode != UpscalerMode::None) ?
                     static_cast<uint32_t>(m_engine->m_config.width * m_engine->m_config.render_scale) : m_engine->m_config.width;
                 uint32_t traceH = (m_engine->m_config.render_scale < 1.0f && m_engine->m_config.upscaler_mode != UpscalerMode::None) ?
@@ -137,7 +135,7 @@ void TelemetryReporter::dumpOutputFiles() {
                     wfSample.bounces.push_back({bp.shadeMs, bp.shadowMs, bp.intersectMs, bp.gapBeforeShadeMs, bp.gapBeforeShadowMs, bp.gapBeforeIntersectMs, bp.activeCount, bp.nextCount, bp.shadowCount});
                 }
             }
-            recordFrameTally(totalGpuMs, gpuRtMs, secGpuMs, gpuTonemapMs, (wfSample.bounces.empty() && wfSample.tailMegakernelMs <= 0.0) ? nullptr : &wfSample);
+            recordFrameTally(totalGpuMs, gpuRtMs, secGpuMs, gpuTonemapMs, wfSample.bounces.empty() ? nullptr : &wfSample);
         }
     }
 
@@ -504,8 +502,6 @@ FrameStats TelemetryReporter::getStats() const {
             stats.wavefront_stats.total_ms = m_engine->m_lastWavefrontProfile.totalMs;
             stats.wavefront_stats.classify_ms = m_engine->m_lastWavefrontProfile.classifyMs;
             stats.wavefront_stats.resolve_ms = m_engine->m_lastWavefrontProfile.resolveMs;
-            stats.wavefront_stats.tail_megakernel_ms = m_engine->m_lastWavefrontProfile.tailMegakernelMs;
-            stats.wavefront_stats.tail_megakernel_bounce = m_engine->m_lastWavefrontProfile.tailMegakernelBounce;
             stats.wavefront_stats.queue_memory_footprint_mb = m_engine->m_lastWavefrontProfile.queueMemoryFootprintMb;
             stats.wavefront_stats.estimated_vram_traffic_mb = m_engine->m_lastWavefrontProfile.estimatedVramTrafficMb;
             for (const auto& bp : m_engine->m_lastWavefrontProfile.bounces) {
@@ -794,7 +790,7 @@ FrameStats TelemetryReporter::getStats() const {
     if (stats.supports_upways_wmma &&
         (m_engine->m_config.denoiser_mode == DenoiserMode::Upways ||
          m_engine->m_config.upscaler_mode == UpscalerMode::Upways)) {
-        stats.upways_version_str = "5.0";
+        stats.upways_version_str = "6.3";
         if (const UpwaysPipeline* upw = m_engine->getUpwaysPipeline(); upw && upw->isInitialized()) {
             stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
         } else {
@@ -1075,8 +1071,6 @@ FrameStats TelemetryReporter::getStats() const {
             s.pipeline_stages.is_wavefront = true;
             s.pipeline_stages.classify_ms = tally.getAvgClassifyMs();
             s.pipeline_stages.primary_rays = tally.getAvgPrimaryRays();
-            s.pipeline_stages.tail_megakernel_ms = tally.getAvgTailMegakernelMs();
-            s.pipeline_stages.tail_megakernel_bounce = tally.tailMegakernelBounce;
             s.pipeline_stages.tonemap_ms = tally.getAvgTonemapMs();
             auto bounces = tally.getAvgBounces();
             for (const auto& b : bounces) {
@@ -1273,8 +1267,6 @@ void TelemetryReporter::recordFrameTally(double frameTimeMs, double primRtMs, do
     }
     key.mgpu_upscale_mode = m_engine->m_config.mgpu_upscale_mode;
     key.render_scale = m_engine->m_config.render_scale;
-    key.enable_tail_megakernel = m_engine->m_config.enable_tail_megakernel;
-    key.tail_bounce = m_engine->m_config.tail_megakernel_bounce;
 
     double denoiserUpscaleMs = m_engine->m_lastUpwaysMs;
     double denoisePasses[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
@@ -1478,10 +1470,6 @@ void TelemetryReporter::printExecutionSummary() const {
                                  bounceTotalMs, b.nextCount, rayPercent);
                 }
             }
-            if (tally.getAvgTailMegakernelMs() > 0.0) {
-                Logger::info("      - Tail Megakernel (Bounce {}..{}): {:.3f} ms",
-                             tally.tailMegakernelBounce, tally.key.max_bounces, tally.getAvgTailMegakernelMs());
-            }
         }
 
         const bool tallyIsUpways = (tally.key.denoiser == DenoiserMode::Upways || tally.key.upscaler == UpscalerMode::Upways);
@@ -1494,7 +1482,7 @@ void TelemetryReporter::printExecutionSummary() const {
             const double p3 = tally.getAvgDenoisePassMs(2);
             const double hc = tally.getAvgDenoisePassMs(3);
             const double passSum = p1 + p2 + p3 + hc;
-            Logger::info("      - Upways v6.2 GenSS-RT Neural Reconstructor: {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
+            Logger::info("      - Upways v6.3 GenSS-RT Neural Reconstructor: {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
                          avgDenoiseSrMs, passSum);
             Logger::info("          * Prep  (L0 Bilateral Temporal EMA & L1/L2 Pack): {:.3f} ms", p1);
             Logger::info("          * S1/2/3 (Illum Pyramid + Encoders + Sana-Flow):  {:.3f} ms", p2);
@@ -1525,13 +1513,14 @@ void TelemetryReporter::printExecutionSummary() const {
             const double passSum = p0 + p1 + p2 + p3 + p4;
             const bool coupledWithFsr = (tally.key.upscaler == UpscalerMode::FSR && passSum > 0.0005);
             const double reblurTotalMs = coupledWithFsr ? passSum : avgDenoiseSrMs;
-            Logger::info("      - Analytical ReBLUR 6-Pass Denoiser:           {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
+            Logger::info("      - Analytical ReBLUR v2 3-Dispatch Denoiser:  {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
                          reblurTotalMs, passSum);
-            Logger::info("          * Pass 0 (PreBlur, Demod & HitT Recon):    {:.3f} ms", p0);
             Logger::info("          * Pass 1 (Temporal + Curvature Spec VMV):  {:.3f} ms", p1);
             Logger::info("          * Pass 2 (Disocclusion History Fix):       {:.3f} ms", p2);
-            Logger::info("          * Pass 3-4 (4-Step HitT-Guided A-Trous s=1..8): {:.3f} ms", p3);
-            Logger::info("          * Pass 5 (Remodulate & Stabilize):         {:.3f} ms", p4);
+            Logger::info("          * Pass 3 (A-Trous + Edge-Stopped Resolve): {:.3f} ms", p3);
+            if (p0 > 0.0005 || p4 > 0.0005) {
+                Logger::info("          * Legacy Slots (Pass 0 / Pass 4):        {:.3f} / {:.3f} ms", p0, p4);
+            }
             if (coupledWithFsr) {
                 const double fsrMs = std::max(0.0, avgDenoiseSrMs - passSum);
                 Logger::info("      - AMD {} Super-Resolution Upscaler:       {:.3f} ms",

@@ -48,7 +48,7 @@ enum class DenoiserMode {
     None = 0,               // Raw stochastic path traced output (unfiltered progressive)
     Upways = 1,             // Upways Neural Reconstruction & Super-Resolution (Wave32 WMMA)
     FfxRayRegeneration = 2, // AMD FidelityFX Ray Regeneration 1.2.1 (4-Signal)
-    Reblur = 3              // Analytical NRD ReBLUR-grade Spatiotemporal Denoiser (6-Pass, All Vulkan GPUs)
+    Reblur = 3              // Analytical NRD ReBLUR v2 Spatiotemporal Denoiser (3-Dispatch, All Vulkan GPUs)
 };
 
 enum class FsrVersion : uint32_t {
@@ -75,7 +75,7 @@ enum class UpwaysPrecision : uint8_t {
     Auto = 0, // Highest-speed supported tier: FP8 -> INT8 QAT -> FP16
     Fp8  = 1, // RDNA 4 FP8 E4M3fn WMMA
     Int8 = 2, // RDNA 3/3.5/4 INT8 QAT WMMA
-    Fp16 = 3  // IEEE FP16 WMMA fallback (Upways 5.0 expands FP8 weights to FP16 on host)
+    Fp16 = 3  // Legacy IEEE FP16 WMMA enum (unsupported in Upways v6.3; falls back to Auto FP8 -> INT8)
 };
 
 // Post-mortem visualization overlays written directly over the output image
@@ -120,8 +120,6 @@ struct Config {
     bool distance_clamping = true;            // Scene-scale invariant secondary ray distance clamping [Default: true]
     float max_secondary_distance = 0.0f;      // Override maximum secondary ray distance in world units (0 = automatic scene diameter * 1.25)
     float indirect_clamp = 35.0f;             // Maximum indirect / secondary bounce radiance luminance (0.0 = unlimited / unclamped, default: 35.0)
-    bool enable_tail_megakernel = true;       // Hybrid Wavefront-to-Megakernel transition for late bounces [Default: true, disable via --no-tail-megakernel]
-    uint32_t tail_megakernel_bounce = 2;      // Bounce at which to switch from Wavefront to Tail Megakernel (default: 2)
     uint32_t delta_unroll = 6;                // Max delta-chain unroll depth for smooth dielectrics [Default: 6, 0 = Pure Wavefront]
     uint32_t width = 3840;
     uint32_t height = 2160;
@@ -213,12 +211,12 @@ struct Config {
     // IMPORTANT: Default is Pure Monte Carlo (DenoiserMode::None).
     // Keeping Pure Monte Carlo as default ensures unbiased, perfectly isotropic 1-SPP noise
     // with zero motion trails during interactive navigation, and seamless progressive convergence (up to 2048 spp)
-    // when stationary. Real-time reconstruction is provided via Upways, E-SVGF, or FSR 3.1.
+    // when stationary. Real-time reconstruction is provided via Upways v6.3, ReBLUR v2, or FSR 3.1/4.1.
     DenoiserMode denoiser_mode = DenoiserMode::None;     // Default: Pure Monte Carlo
     bool upways_superres = false;         // Upways Continuous Super-Resolution (e.g. 1080p -> 4K)
     bool upways_heuristic_fallback = false; // Debug bypass: force analytical temporal/spatial heuristic instead of WMMA U-Net + KPN
     std::string upways_weights_path = ""; // Custom path to upways_weights.bin
-    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (INT8->FP8->FP16), Fp8, Int8, Fp16
+    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8), Fp8, Int8 (Fp16 falls back to Auto)
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]
     UpscalerMode upscaler_mode = UpscalerMode::None; // Super-resolution upscaler [Default: None, opt-in via --upscaler]
@@ -229,7 +227,7 @@ struct Config {
     bool progressive_accumulation = true; // Accumulate samples over static frames (uncheck to evaluate real-time noise)
     uint32_t max_accum_frames = 2048;     // Max accumulation frames before freezing stationary render (0 = Unlimited, default: 2048)
 
-    // Neural Radiance Caching (NRC) with Wave32 WMMA & AMD FSR Radiance Cache 0.9.0 (gfx1201 / Vulkan 1.4)
+    // Neural Radiance Caching (NRC) with Wave32 WMMA 8-level hash grid + Bellman self-training & AMD FSR Radiance Cache 0.9.0 stub
     bool enable_nrc = false;              // Neural Radiance Cache indirect query termination [Default: disabled]
     NrcBackend nrc_backend = NrcBackend::Auto; // Target NRC backend (Auto, NativeWave32, FfxRadianceCache)
     uint32_t nrc_bounce = 2;              // Path bounce depth where NRC terminates tracing and queries cache (default: 2)

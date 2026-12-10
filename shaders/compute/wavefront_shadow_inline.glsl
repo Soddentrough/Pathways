@@ -10,14 +10,6 @@
 #define SIMPLE_OPAQUE_INLINE_SHADOW 0
 #endif
 
-#ifdef USE_GLOBAL_RAY_QUERY
-#define LOCAL_RQ_DECL /* reuse g_rq */
-#define RQ_OBJ g_rq
-#else
-#define LOCAL_RQ_DECL rayQueryEXT rq;
-#define RQ_OBJ rq
-#endif
-
 bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaque, uint numOpaqueTriangles) {
     bool transparentShadows = (ubo.flags & (1u << 26)) != 0u;
     uint shadowLodHash = floatBitsToUint(origin.x) ^ (floatBitsToUint(origin.z) * 1664525u) ^ (ubo.frameIndex * 2654435761u);
@@ -36,43 +28,37 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
 #endif
     uint rayMask = computeStochasticLodRayMask(baseMask, ubo.flags, shadowLodHash);
 
-    LOCAL_RQ_DECL
+    rayQueryEXT rq;
     if (simpleOpaque) {
         uint rqFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
         bool occluded = false;
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
         if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
-#if defined(IS_TAIL_MEGAKERNEL) && IS_TAIL_MEGAKERNEL
-            rayQueryInitializeEXT(RQ_OBJ, proxyTopLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-            rayQueryProceedEXT(RQ_OBJ);
-            occluded = (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
-#else
             vec3 camDelta = origin - ubo.position.xyz;
             if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
-                rayQueryInitializeEXT(RQ_OBJ, proxyTopLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-                rayQueryProceedEXT(RQ_OBJ);
-                occluded = (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+                rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
+                rayQueryProceedEXT(rq);
+                occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
             } else {
                 float nearMax = min(segMax, 64.0);
-                rayQueryInitializeEXT(RQ_OBJ, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, nearMax);
-                rayQueryProceedEXT(RQ_OBJ);
-                occluded = (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+                rayQueryInitializeEXT(rq, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, nearMax);
+                rayQueryProceedEXT(rq);
+                occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
                 if (!occluded && segMax > 64.0) {
-                    rayQueryInitializeEXT(RQ_OBJ, proxyTopLevelAS, rqFlags, rayMask, origin, 62.0, dir, segMax);
-                    rayQueryProceedEXT(RQ_OBJ);
-                    occluded = (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+                    rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, rayMask, origin, 62.0, dir, segMax);
+                    rayQueryProceedEXT(rq);
+                    occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
                 }
             }
-#endif
         } else {
-            rayQueryInitializeEXT(RQ_OBJ, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-            rayQueryProceedEXT(RQ_OBJ);
-            occluded = (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+            rayQueryInitializeEXT(rq, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
+            rayQueryProceedEXT(rq);
+            occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
         }
 #else
-        rayQueryInitializeEXT(RQ_OBJ, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-        rayQueryProceedEXT(RQ_OBJ);
-        occluded = (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+        rayQueryInitializeEXT(rq, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
+        rayQueryProceedEXT(rq);
+        occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
 #endif
         return occluded;
     }
@@ -82,12 +68,12 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
 #else
     uint rqFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT
                  | (transparentShadows ? gl_RayFlagsNoOpaqueEXT : 0u);
-    rayQueryInitializeEXT(RQ_OBJ, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-    while (rayQueryProceedEXT(RQ_OBJ)) {
-        if (rayQueryGetIntersectionTypeEXT(RQ_OBJ, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-            uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(RQ_OBJ, false);
-            uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(RQ_OBJ, false);
-            uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(RQ_OBJ, false);
+    rayQueryInitializeEXT(rq, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+            uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
             InstanceGPU inst = instances[instIdx];
             uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
             Triangle candTri = fetchInstanceTriangle(inst, triIdx);
@@ -106,7 +92,7 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
             }
             uint alphaMode = smGetAlphaMode(sm);
             if (alphaMode != 0u) {
-                vec2 bary = rayQueryGetIntersectionBarycentricsEXT(RQ_OBJ, false);
+                vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                 float cw = 1.0 - bary.x - bary.y;
                 vec2 cuv = cw * vec2(candTri.uv0x, candTri.uv0y)
                          + bary.x * vec2(candTri.uv1x, candTri.uv1y)
@@ -121,10 +107,10 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
                     continue;
                 }
             }
-            rayQueryConfirmIntersectionEXT(RQ_OBJ);
-            rayQueryTerminateEXT(RQ_OBJ);
+            rayQueryConfirmIntersectionEXT(rq);
+            rayQueryTerminateEXT(rq);
         }
     }
-    return (rayQueryGetIntersectionTypeEXT(RQ_OBJ, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+    return (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
 #endif
 }

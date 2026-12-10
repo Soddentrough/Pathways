@@ -152,7 +152,6 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/wavefront_shade_complex.comp
     ${SHADER_DIR}/compute/wavefront_shade_emissive.comp
     ${SHADER_DIR}/compute/wavefront_shadow.comp
-    ${SHADER_DIR}/compute/wavefront_tail_megakernel.comp
     ${SHADER_DIR}/compute/update_tlas_instances.comp
     ${SHADER_DIR}/compute/build_light_grid.comp
     ${SHADER_DIR}/compute/nrc_encode_infer.comp
@@ -166,7 +165,6 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/ffx_rr_compose.comp
     ${SHADER_DIR}/compute/reblur_temporal.comp
     ${SHADER_DIR}/compute/reblur_history_fix.comp
-    ${SHADER_DIR}/compute/reblur_atrous.comp
     ${SHADER_DIR}/compute/reblur_atrous_resolve.comp
     ${SHADER_DIR}/compute/caustic_photon_trace.comp
     ${SHADER_DIR}/compute/caustic_splat.comp
@@ -273,7 +271,6 @@ add_specialized_wf_shader(wavefront_coherence_sort_prep.comp wavefront_coherence
 add_specialized_wf_shader(wavefront_coherence_sort_hist.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=1 -DCOHERENCE_SORT_BITS=12)
 add_specialized_wf_shader(wavefront_coherence_sort_prefix.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=2 -DCOHERENCE_SORT_BITS=12)
 add_specialized_wf_shader(wavefront_coherence_sort_scatter.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=3 -DCOHERENCE_SORT_BITS=12)
-add_specialized_wf_shader(wavefront_tail_megakernel_alpha.comp wavefront_tail_megakernel.comp -DENABLE_ALPHA_MASK=1 -DSIMPLE_OPAQUE_SHADOW=0)
 add_specialized_wf_shader(wavefront_shade_dielectric_sec.comp wavefront_shade_dielectric.comp -DIS_SECONDARY_BOUNCE=1)
 
 # NRC specialized material shading variants (isolates NRC VGPR/descriptor pressure from Pure MC paths)
@@ -295,14 +292,7 @@ add_specialized_wf_shader(wavefront_shade_emissive_restir.comp wavefront_shade_e
 add_specialized_wf_shader(deform_mesh_vertices.comp deform_mesh.comp -DDEFORM_PASS=0)
 add_specialized_wf_shader(deform_mesh_normals.comp deform_mesh.comp -DDEFORM_PASS=1)
 
-# Upways 5.0 Turbo Variant H INT8 QAT shaders
-add_specialized_wf_shader(upways_v5t_prep.int8.comp upways_v5t_prep.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v5t_unet_wmma.int8.comp upways_v5t_unet_wmma.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v5t_affinity.int8.comp upways_v5t_affinity.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v5t_upscaler_wmma.int8.comp upways_v5t_upscaler_wmma.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v5t_resolve.int8.comp upways_v5t_resolve.comp -DUPWAYS_PRECISION_MODE=1)
-
-# Upways v6.2 ("GenSS-RT-v6.2") FP8 & INT8 QAT shaders
+# Upways v6.3 ("GenSS-RT-v6.3") FP8 & INT8 QAT shaders
 add_specialized_wf_shader(upways_v6_prep.fp8.comp upways_v6_prep.comp -DUPWAYS_PRECISION_MODE=0)
 add_specialized_wf_shader(upways_v6_s1_illum.fp8.comp upways_v6_s1_illum.comp -DUPWAYS_PRECISION_MODE=0)
 add_specialized_wf_shader(upways_v6_s2_encoders.fp8.comp upways_v6_s2_encoders.comp -DUPWAYS_PRECISION_MODE=0)
@@ -646,37 +636,8 @@ if(WIN32)
     endif()
 endif()
 
-# Package and embed Upways neural reconstruction weights
-set(UPWAYS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../Upways" CACHE PATH "Path to Upways ML repository")
-option(PATHWAYS_AUTO_PACKAGE_UPWAYS "Auto-package updated weights from Upways during build" ON)
-
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PackageUpwaysWeights.cmake")
-
-add_custom_target(package_upways_weights
-    COMMAND ${CMAKE_COMMAND}
-        -DPATHWAYS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-        -DUPWAYS_DIR="${UPWAYS_DIR}"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PackageUpwaysWeights.cmake"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/data/models"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/data/models/upways_v5t_weights_int8.bin"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/data/models"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5t_weights_int8.bin"
-    BYPRODUCTS
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/upways_v5t_default_int8_weights.hpp"
-        "${CMAKE_BINARY_DIR}/data/models/upways_v5t_weights_int8.bin"
-        "${CMAKE_BINARY_DIR}/bin/data/models/upways_v5t_weights_int8.bin"
-    COMMENT "Checking and packaging updated Upways 5.0 Turbo neural weights"
-)
-
-add_dependencies(pathways_core package_upways_weights)
-
-# Deploy default neural reconstruction weights (5.0 Turbo & v6.1 GenSS-RT-Fast) to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_v5t_weights_int8.bin upways_v6_weights_fp8.bin upways_v6_weights_int8.bin)
+# Deploy Upways v6.3 GenSS-RT neural reconstruction weights to build tree
+foreach(UPWAYS_WEIGHT_FILE upways_v6_weights_fp8.bin upways_v6_weights_int8.bin)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
@@ -966,9 +927,6 @@ if(WIN32)
         install(FILES ${ROOT_HDR_MP4_SCENES} DESTINATION scenes)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin" DESTINATION data/models)
-    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin" DESTINATION data/models)
     endif()
@@ -1037,9 +995,6 @@ else()
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/1024x1024/apps)
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/pixmaps)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v5t_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
-    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
@@ -1100,7 +1055,7 @@ else()
         set(CPACK_RPM_PACKAGE_RELEASE "1.fc45")
     endif()
     set(CPACK_RPM_FILE_NAME "RPM-DEFAULT")
-    set(CPACK_RPM_PACKAGE_DESCRIPTION "Pathways is a high-performance, real-time Vulkan 1.4 path tracer optimized for modern AMD RDNA architectures (e.g. Dual Radeon AI PRO R9700). Features include pure Wave32 wavefront dispatch via Device Generated Commands (DGC), hardware ray tracing, unified Wavefront ReSTIR PT, Upways 3.0 FP8 WMMA neural reconstruction, multi-GPU scaling (checkerboard tiling and sample parallelism), and canonical Tier 1 PBR research assets.")
+    set(CPACK_RPM_PACKAGE_DESCRIPTION "Pathways is a high-performance, real-time Vulkan 1.4 path tracer optimized for modern AMD RDNA architectures (e.g. Dual Radeon AI PRO R9700). Features include pure Wave32 wavefront indirect dispatch, hardware ray tracing, unified Wavefront ReSTIR PT, Upways v6.3 GenSS-RT FP8/INT8 WMMA neural reconstruction, ReBLUR v2 denoising, open-world virtualized streaming, multi-GPU scaling, and canonical Tier 1 PBR research assets.")
 
     # Default generators
     set(CPACK_GENERATOR "RPM;TGZ")

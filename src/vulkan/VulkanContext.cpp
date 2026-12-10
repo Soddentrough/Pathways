@@ -35,18 +35,13 @@ VKAPI_ATTR VkBool32 VKAPI_CALL VulkanContext::debugCallback(
         // RWTexture2D<float3> UAVs (rw_reprojected_color, rw_history_color, rw_mlsr_output_color)
         // via DXC (-spirv -fspv-use-unknown-image-format) into 3-component OpImageWrite instructions
         // bound to VK_FORMAT_R16G16B16A16_SFLOAT (since Vulkan has no 3-component R16G16B16_SFLOAT UAV format).
-        // Also log Upways FP8 shader module capability queries on hardware without explicit VK_EXT_shader_float8 as warnings.
         const bool isFfxSdkDxcFloat3Uav =
             (std::strstr(msg, "VUID-vkCmdDispatch-OpImageWrite-08795") != nullptr &&
              (std::strstr(msg, "\"rw_reprojected_color\"") != nullptr ||
               std::strstr(msg, "\"rw_history_color\"") != nullptr ||
-              std::strstr(msg, "\"rw_mlsr_output_color\"") != nullptr)) ||
-            (std::strstr(msg, "vkCreateShaderModule()") != nullptr &&
-             (std::strstr(msg, "Float8EXT") != nullptr ||
-              std::strstr(msg, "SPV_EXT_float8") != nullptr ||
-              std::strstr(msg, "shaderFloat8") != nullptr));
+              std::strstr(msg, "\"rw_mlsr_output_color\"") != nullptr));
         if (isFfxSdkDxcFloat3Uav) {
-            Logger::warn("[Vulkan Validation (Vendor SDK / Shader Feature)] {}", msg);
+            Logger::warn("[Vulkan Validation (Vendor FFX SDK)] {}", msg);
         } else {
             Logger::error("[Vulkan Validation] {}", msg);
             s_validationErrors++;
@@ -1535,7 +1530,7 @@ void VulkanContext::createLogicalDevice(const Config& config) {
     deviceFeatures2.features.shaderImageGatherExtended = m_coreFeatures.shaderImageGatherExtended;
     deviceFeatures2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     deviceFeatures2.features.shaderStorageImageReadWithoutFormat = VK_TRUE;
-    // E-SVGF denoiser writes dual-channel edge density to VK_FORMAT_R8G8_UNORM storage images
+    // ReBLUR v2 denoiser writes compact guide targets (e.g. VK_FORMAT_R8_UNORM / packed formats)
     deviceFeatures2.features.shaderStorageImageExtendedFormats = VK_TRUE;
     deviceFeatures2.pNext = &features11;
 

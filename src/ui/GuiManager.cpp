@@ -838,18 +838,16 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const auto& dp = stats.denoiser_profiler_stats;
                     const double totMs = dp.total_pass_ms > 0.0001 ? dp.total_pass_ms : stats.upways_time_ms;
                     if (dp.mode == "upways") {
-                        ImGui::Text("  Upways v6.2 GenSS-RT:  %.3f ms", totMs);
+                        ImGui::Text("  Upways v6.3 GenSS-RT:  %.3f ms", totMs);
                         ImGui::TextDisabled("    - Prep (L0 EMA):     %.3f ms", dp.temporal_ms);
                         ImGui::TextDisabled("    - S1/S2Enc/S3Flow:   %.3f ms", dp.neural_guide_ms);
                         ImGui::TextDisabled("    - Dec+L0 Resolve:    %.3f ms", dp.upscale_resolve_ms);
                         ImGui::TextDisabled("    - Stage 4 HR SR:     %.3f ms", dp.history_copy_ms);
                     } else if (dp.mode == "reblur") {
-                        ImGui::Text("  ReBLUR Analytical:     %.3f ms", totMs);
-                        ImGui::TextDisabled("    - PreBlur + HitT:    %.3f ms", dp.neural_guide_ms);
+                        ImGui::Text("  ReBLUR v2 (3-Pass):    %.3f ms", totMs);
                         ImGui::TextDisabled("    - Temporal + VMV:    %.3f ms", dp.temporal_ms);
                         ImGui::TextDisabled("    - History Fix:       %.3f ms", dp.atrous_step2_ms);
-                        ImGui::TextDisabled("    - 5x A-Trous:        %.3f ms", dp.atrous_step6_ms);
-                        ImGui::TextDisabled("    - Stabilize:         %.3f ms", dp.upscale_resolve_ms);
+                        ImGui::TextDisabled("    - A-Trous + Resolve: %.3f ms", dp.atrous_step6_ms);
                     } else {
                         ImGui::Text("  Denoiser / Upscaler:   %.3f ms", totMs);
                     }
@@ -929,14 +927,14 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "Lighting:     Fallback Synthetic Sun (0 lights in asset)");
             }
             const char* verStr = (stats.upways_version_str.empty() || stats.upways_version_str == "none")
-                ? "4.0"
+                ? "6.3"
                 : stats.upways_version_str.c_str();
             if (config.denoiser_mode == DenoiserMode::Upways) {
                 ImGui::Text("Denoising:    Upways %s WMMA (%s)", verStr, stats.upways_precision_str.c_str());
             } else if (config.denoiser_mode == DenoiserMode::FfxRayRegeneration) {
                 ImGui::Text("Denoising:    AMD FSR Ray Regeneration (4-Signal)");
             } else if (config.denoiser_mode == DenoiserMode::Reblur) {
-                ImGui::Text("Denoising:    Analytical ReBLUR (6-Pass, All GPUs)");
+                ImGui::Text("Denoising:    Analytical ReBLUR v2 (3-Dispatch, All GPUs)");
             } else {
                 ImGui::Text("Denoising:    Off (Pure Monte Carlo)");
             }
@@ -1015,11 +1013,6 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         ImGui::TextDisabled("  Bounce %u: Shade: %.2f ms | %s | %s | %s rays left (%.1f%%)",
                                             b.bounce, b.shade_ms, shadowStr.c_str(), intersectStr.c_str(),
                                             formatRayCount(b.rays_left).c_str(), pct);
-                    }
-                    if (c.pipeline_stages.tail_megakernel_ms > 0.0005) {
-                        ImGui::TextDisabled("  Tail Megakernel (Bounces %u..N): %.2f ms",
-                                            c.pipeline_stages.tail_megakernel_bounce,
-                                            c.pipeline_stages.tail_megakernel_ms);
                     }
                     ImGui::Unindent(15.0f * s);
                 }
@@ -1310,7 +1303,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 });
             ImGui::SameLine();
             drawQuickUpscalerBtn("Upways SR", config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways_wmma, false,
-                "Upways 4.0 WMMA Spatiotemporal Backbone + Continuous Subpixel Resolve (FP8 E4M3 / INT8 QAT / FP16 via VK_KHR_cooperative_matrix).", [&]() {
+                "Upways v6.3 GenSS-RT WMMA Spatiotemporal Backbone + 5-Tap Bicubic HR Resolve (FP8 E4M3fn / INT8 QAT via VK_KHR_cooperative_matrix).", [&]() {
                     m_fsr4StubSelected = false;
                     config.upscaler_mode = UpscalerMode::Upways;
                     config.denoiser_mode = DenoiserMode::Upways;
@@ -1349,7 +1342,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 const char* activeUpscalerDesc =
                     (hwMl && isFsr4Selected) ? "AMD FSR 4.1.2 ML" :
                     isFsr3Selected ? "AMD FSR 3.1.6" :
-                    (config.upscaler_mode == UpscalerMode::Upways) ? "Upways 4.0 WMMA Neural SR" : "Disabled";
+                    (config.upscaler_mode == UpscalerMode::Upways) ? "Upways v6.3 WMMA Neural SR" : "Disabled";
                 ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
                                    "Active: %s  |  %ux%u -> %ux%u (%.0f%% Scale)",
                                    activeUpscalerDesc, rW, rH, config.width, config.height, config.render_scale * 100.0f);
@@ -1416,10 +1409,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 "Unbiased pure Monte Carlo path tracing with progressive temporal accumulation.");
             ImGui::SameLine();
             drawQuickDenoiserBtn(DenoiserMode::Reblur, "ReBLUR", true,
-                "Analytical NRD ReBLUR-grade 6-pass spatiotemporal denoiser (works on all Vulkan 1.4 GPUs; supports Native 1.0x and FSR coupling).");
+                "Analytical NRD ReBLUR v2 3-dispatch spatiotemporal denoiser (works on all Vulkan 1.4 GPUs; supports Native 1.0x and FSR coupling).");
             ImGui::SameLine();
             drawQuickDenoiserBtn(DenoiserMode::Upways, "Upways", stats.supports_upways_wmma,
-                "Upways 4.0 / 5.0 Pure-ML WMMA Spatiotemporal Backbone (FP8 E4M3 / INT8 QAT): runs standalone at render-res alongside FSR / Native 1.0x, or coupled with Upways Continuous Subpixel SR.");
+                "Upways v6.3 GenSS-RT WMMA Spatiotemporal Backbone (FP8 E4M3fn / INT8 QAT): runs standalone at render-res alongside FSR / Native 1.0x, or coupled with Upways Continuous Subpixel SR.");
             ImGui::SameLine();
             drawQuickDenoiserBtn(DenoiserMode::FfxRayRegeneration, "Ray Regen", stats.supports_fsr_rr,
                 stats.supports_fsr_rr ? "AMD FSR Ray Regeneration 1.2.1 (Vulkan SDK Denoiser Provider)."
@@ -1429,7 +1422,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 uint32_t rW = config.getRenderWidth();
                 uint32_t rH = config.getRenderHeight();
                 const char* activeVer = (stats.upways_version_str.empty() || stats.upways_version_str == "none")
-                    ? "4.0"
+                    ? "6.3"
                     : stats.upways_version_str.c_str();
                 if (config.upscaler_mode == UpscalerMode::Upways) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
@@ -1445,11 +1438,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                                        activeVer, stats.upways_precision_str.c_str(), rW, rH);
                 } else if (config.denoiser_mode == DenoiserMode::Reblur && config.upscaler_mode == UpscalerMode::FSR) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active Denoiser: Analytical ReBLUR 6-Pass (%ux%u, Jitter-Preserving -> %s)",
+                                       "Active Denoiser: Analytical ReBLUR v2 (%ux%u, Jitter-Preserving -> %s)",
                                        rW, rH, isFsr4Selected ? "FSR 4.1.2 ML" : "FSR 3.1.6");
                 } else if (config.denoiser_mode == DenoiserMode::Reblur) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active Denoiser: Analytical ReBLUR 6-Pass (Native %ux%u)",
+                                       "Active Denoiser: Analytical ReBLUR v2 (Native %ux%u)",
                                        rW, rH);
                 }
             }
@@ -2052,7 +2045,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 if (actions) actions->resetAccumulation = true;
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Accelerates direct lighting using an online-trained Wave32 cooperative matrix Multi-Res Hash MLP.");
+                ImGui::SetTooltip("Caches indirect GI radiance using an online-trained Wave32 cooperative matrix Multi-Res Hash MLP with Bellman self-training.");
             }
             if (config.enable_nrc) {
                 ImGui::Indent();
@@ -2177,7 +2170,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 "Off (Pure Monte Carlo)",
                 "Upways Neural Reconstructor (Wave32 WMMA)",
                 "AMD FSR Ray Regeneration (1.2.1 4-Signal)",
-                "Analytical ReBLUR (6-Pass Spatiotemporal)"
+                "Analytical ReBLUR v2 (3-Dispatch Spatiotemporal)"
             };
             int denoiserIdx = static_cast<int>(config.denoiser_mode);
             if (denoiserIdx < 0 || denoiserIdx >= IM_ARRAYSIZE(denoiserModeLabels)) {
@@ -2204,7 +2197,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                             ImGui::SetTooltip("%s", needsFfxRr
                                 ? "Unavailable on Vulkan: FidelityFX SDK 2.4.0 does not ship amd_fidelityfx_denoiser_vk (stub active)."
-                                : "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 WMMA support (FP8, INT8, or FP16).");
+                                : "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 WMMA support (FP8 E4M3fn or INT8).");
                         }
                     }
                 }
@@ -2213,9 +2206,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Real-time spatiotemporal reconstruction filter:\n"
                                   "- Off: Unbiased pure Monte Carlo with progressive accumulation.\n"
-                                  "- Upways: Decoupled WMMA multi-scale backbone (FP8 E4M3 / INT8 QAT / FP16) + continuous subpixel resolve.\n"
+                                  "- Upways: v6.3 GenSS-RT WMMA multi-scale backbone + Sana-Flow (FP8 E4M3fn / INT8 QAT).\n"
                                   "- AMD FSR Ray Regeneration (1.2.1): 4-Signal AMD FidelityFX Denoiser provider.\n"
-                                  "- Analytical ReBLUR: 6-pass NRD ReBLUR-grade analytical spatiotemporal denoiser (all Vulkan 1.4 GPUs).");
+                                  "- Analytical ReBLUR v2: 3-dispatch compact analytical spatiotemporal denoiser (all Vulkan 1.4 GPUs).");
             }
             if (config.denoiser_mode == DenoiserMode::FfxRayRegeneration) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 0.95f, 0.55f, 1.0f));
@@ -2223,7 +2216,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::PopStyleColor();
             } else if (config.denoiser_mode == DenoiserMode::Reblur) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 0.95f, 0.55f, 1.0f));
-                ImGui::TextWrapped("Active Denoiser: Analytical ReBLUR (6-Pass Spatiotemporal, All Vulkan GPUs)");
+                ImGui::TextWrapped("Active Denoiser: Analytical ReBLUR v2 (3-Dispatch Spatiotemporal, All Vulkan GPUs)");
                 ImGui::PopStyleColor();
             }
 
@@ -2258,9 +2251,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 { UpscalerChoiceId::Fsr3, "AMD FSR 3.1 (SDK Super-Resolution)",
                   isFsr3ComboSelected, stats.supports_fsr3,
                   "Unavailable: Requires AMD FidelityFX Upscaler Vulkan provider (amd_fidelityfx_upscaler_vk)." },
-                { UpscalerChoiceId::UpwaysSr, "Upways 5.0 Turbo SR (WMMA Neural Super-Resolution)",
+                { UpscalerChoiceId::UpwaysSr, "Upways v6.3 SR (WMMA Neural Super-Resolution)",
                   config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways_wmma,
-                  "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 INT8 WMMA support." }
+                  "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 FP8 or INT8 WMMA support." }
             };
             const char* curUpscalerLabel = upscalerItems[0].label;
             for (const auto& item : upscalerItems) {
@@ -2432,15 +2425,17 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     bool supported;
                     const char* tooltip;
                 };
+                const bool fp8Supported = stats.has_shader_float8 && stats.has_fp8_coop_matrix;
+                const bool autoSupported = fp8Supported || stats.has_int8_coop_matrix;
                 const PrecisionOption options[] = {
-                    { UpwaysPrecision::Auto, "Auto (INT8 QAT)", stats.has_int8_coop_matrix,
-                      "Automatically selects INT8 QAT cooperative matrix WMMA for Upways 5.0 Turbo Variant H." },
-                    { UpwaysPrecision::Fp8, "FP8 E4M3fn (Unsupported in V5 Turbo)", false,
-                      "Unavailable in Upways 5.0 Turbo Variant H (INT8 QAT only)." },
+                    { UpwaysPrecision::Auto, "Auto (FP8 -> INT8)", autoSupported,
+                      "Automatically selects FP8 E4M3fn on RDNA 4, falling back to INT8 QAT on RDNA 3/3.5 for Upways v6.3 GenSS-RT." },
+                    { UpwaysPrecision::Fp8, "FP8 E4M3fn", fp8Supported,
+                      "Native FP8 E4M3fn cooperative matrix WMMA (primary RDNA 4 tier for Upways v6.3 GenSS-RT)." },
                     { UpwaysPrecision::Int8, "INT8 QAT", stats.has_int8_coop_matrix,
-                      "Dedicated QAT-trained INT8 cooperative matrix WMMA (primary RDNA 3/3.5 & RDNA 4 tier)." },
-                    { UpwaysPrecision::Fp16, "FP16 (Unsupported in V5 Turbo)", false,
-                      "Unavailable in Upways 5.0 Turbo Variant H (INT8 QAT only)." },
+                      "Dedicated QAT-trained INT8 cooperative matrix WMMA (RDNA 3/3.5 & RDNA 4 fallback tier)." },
+                    { UpwaysPrecision::Fp16, "FP16 (Unsupported in v6.3)", false,
+                      "Unavailable in Upways v6.3 GenSS-RT (FP8 E4M3fn and INT8 QAT only; falls back to Auto)." },
                 };
                 const char* previewLabel = options[0].label;
                 for (const auto& opt : options) {
@@ -2472,7 +2467,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     ImGui::EndCombo();
                 }
                 ImGui::TextDisabled("Active model: Upways %s [%s]",
-                                    (stats.upways_version_str.empty() || stats.upways_version_str == "none") ? "5.0" : stats.upways_version_str.c_str(),
+                                    (stats.upways_version_str.empty() || stats.upways_version_str == "none") ? "6.3" : stats.upways_version_str.c_str(),
                                     stats.upways_precision_str.c_str());
             }
 

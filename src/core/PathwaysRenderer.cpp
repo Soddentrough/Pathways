@@ -127,7 +127,6 @@ PathwaysRenderer::PathwaysRenderer(const RendererCreateInfo& info)
         true,
         m_context->hasSubgroupSizeControl(),
         0u,
-        std::vector<char>{},
         m_context->getPipelineCache()
     );
     m_scene->attachWavefrontPipeline(m_wavefront.get());

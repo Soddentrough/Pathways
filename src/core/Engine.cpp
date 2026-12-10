@@ -1177,23 +1177,11 @@ void Engine::ensureWavefrontAlphaPipeline() {
         m_rtOrchestrator->initWavefrontAlphaPipeline(
             loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
             loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-            loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-            m_config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+            loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
         );
         m_context->savePipelineCache();
     } catch (const std::exception& e) {
         Logger::warn("Wavefront alpha traversal pipeline initialization failed: {}", e.what());
-    }
-}
-
-void Engine::ensureWavefrontTailMegakernelPipeline() {
-    if (!m_rtOrchestrator || !m_wavefrontPipeline || m_wavefrontPipeline->hasTailMegakernelPipeline()) return;
-    try {
-        vkDeviceWaitIdle(m_context->getDevice());
-        m_rtOrchestrator->initWavefrontTailMegakernelPipeline(loadShaderSPIRV("wavefront_tail_megakernel.comp.spv"));
-        m_context->savePipelineCache();
-    } catch (const std::exception& e) {
-        Logger::warn("Wavefront tail megakernel pipeline initialization failed: {}", e.what());
     }
 }
 
@@ -1246,10 +1234,6 @@ void Engine::initPipelines() {
     auto wfShadeDiffuseSecCode = loadShaderSPIRV("wavefront_shade_diffuse_sec.comp.spv");
     auto wfShadeComplexSecCode = loadShaderSPIRV("wavefront_shade_complex_sec.comp.spv");
     auto wfShadeDielectricSecCode = loadShaderSPIRV("wavefront_shade_dielectric_sec.comp.spv");
-    std::vector<char> wfTailMegakernelCode;
-    if (m_config.enable_tail_megakernel) {
-        wfTailMegakernelCode = loadShaderSPIRV("wavefront_tail_megakernel.comp.spv");
-    }
 
     uint32_t initRenderW = m_config.getRenderWidth();
     uint32_t initRenderH = m_config.getRenderHeight();
@@ -1277,7 +1261,6 @@ void Engine::initPipelines() {
         m_dgcPreprocessEnabled,
         m_context->hasSubgroupSizeControl(),
         initBatchPixels,
-        wfTailMegakernelCode,
         wfShadeDielectricSecCode
     );
     const bool needAlphaTraversal = m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics);
@@ -1294,15 +1277,13 @@ void Engine::initPipelines() {
             loadShaderSPIRV("restir_di_reuse.comp.spv"),
             loadShaderSPIRV("wavefront_shade_dielectric_sec_restir.comp.spv"),
             loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-            loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-            m_config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+            loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
         );
     } else if (needAlphaTraversal) {
         m_rtOrchestrator->initWavefrontAlphaPipeline(
             loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
             loadShaderSPIRV("wavefront_classify_alpha.comp.spv"),
-            loadShaderSPIRV("wavefront_shadow_alpha.comp.spv"),
-            m_config.enable_tail_megakernel ? loadShaderSPIRV("wavefront_tail_megakernel_alpha.comp.spv") : std::vector<char>{}
+            loadShaderSPIRV("wavefront_shadow_alpha.comp.spv")
         );
     } else if (isRestirActive()) {
         m_rtOrchestrator->initWavefrontRestirVariants(
@@ -2841,10 +2822,9 @@ void Engine::renderFrame() {
                 if (m_totalFramesRendered >= MAX_FRAMES_IN_FLIGHT) {
                     m_lastWavefrontProfile = m_wavefrontPipeline->getProfilingData(m_currentFrame, m_timestampPeriod, m_config.max_bounces);
                     if (m_lastWavefrontProfile.valid && !m_lastWavefrontProfile.bounces.empty()) {
-                        if (m_lastWavefrontProfile.tailMegakernelBounce > 0u || m_config.enable_nrc) {
-                            // Tail megakernel executes bounces >= tailMegakernelBounce internally (leaving
-                            // wavefront indirect counts zero), and NRC terminates diffuse rays early while
-                            // specular/dielectric chains still require full depth; preserve max_bounces.
+                        if (m_config.enable_nrc) {
+                            // NRC terminates diffuse rays early while specular/dielectric chains
+                            // still require full depth; preserve max_bounces.
                             m_dynamicWavefrontBounces = m_config.max_bounces;
                         } else {
                             uint32_t activeBouncesCount = static_cast<uint32_t>(m_lastWavefrontProfile.bounces.size());
@@ -2870,8 +2850,6 @@ void Engine::renderFrame() {
                     WavefrontStageSample wfSample;
                     if (m_lastWavefrontProfile.valid && m_config.pipeline_type == PipelineType::Wavefront) {
                         wfSample.classifyMs = m_lastWavefrontProfile.classifyMs;
-                        wfSample.tailMegakernelMs = m_lastWavefrontProfile.tailMegakernelMs;
-                        wfSample.tailMegakernelBounce = m_lastWavefrontProfile.tailMegakernelBounce;
                         uint32_t traceW = (m_config.render_scale < 1.0f && m_config.upscaler_mode != UpscalerMode::None) ?
                             static_cast<uint32_t>(m_config.width * m_config.render_scale) : m_config.width;
                         uint32_t traceH = (m_config.render_scale < 1.0f && m_config.upscaler_mode != UpscalerMode::None) ?
@@ -2881,7 +2859,7 @@ void Engine::renderFrame() {
                             wfSample.bounces.push_back({bp.shadeMs, bp.shadowMs, bp.intersectMs, bp.gapBeforeShadeMs, bp.gapBeforeShadowMs, bp.gapBeforeIntersectMs, bp.activeCount, bp.nextCount, bp.shadowCount});
                         }
                     }
-                    recordFrameTally(totalGpuMs, gpuRtMs, secGpuMs, gpuTonemapMs, (wfSample.bounces.empty() && wfSample.tailMegakernelMs <= 0.0) ? nullptr : &wfSample);
+                    recordFrameTally(totalGpuMs, gpuRtMs, secGpuMs, gpuTonemapMs, wfSample.bounces.empty() ? nullptr : &wfSample);
                     if (isOpenWorldActive() && totalGpuMs > 25.0) {
                         static uint32_t s_spikeLogs = 0u;
                         if (s_spikeLogs < 8u) {
@@ -3615,9 +3593,6 @@ void Engine::renderFrame() {
 
     if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics)) {
         ensureWavefrontAlphaPipeline();
-    }
-    if (m_config.enable_tail_megakernel) {
-        ensureWavefrontTailMegakernelPipeline();
     }
     if (isRestirActive()) {
         ensureWavefrontRestirPipelines();
@@ -4861,9 +4836,7 @@ std::string Engine::exportTelemetry(const std::string& customPath) {
     return "";
 }
 
-// Builds the std140 CameraMatricesUBO payload for the E-SVGF fused temporal pass.
-//   currViewToPrevView     = S * (V_prev * V_curr^-1) * S   (Vulkan +Z/+Y-down view-space -> prev view-space affine)
-// Builds camera matrices and deltas for the 3-stage FFX Ray Regeneration denoiser pipeline.
+// Builds camera matrices and deltas for the 3-stage FFX Ray Regeneration / ReBLUR v2 denoiser pipeline.
 DenoiserPipeline::CameraMatrices Engine::buildDenoiserCameraMatrices(uint32_t width, uint32_t height) const {
     DenoiserPipeline::CameraMatrices cm{};
     if (!m_camera) return cm;

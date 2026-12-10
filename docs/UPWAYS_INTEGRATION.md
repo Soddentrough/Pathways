@@ -1,41 +1,46 @@
-# Pathways: Upways 4.0 & 5.0 Neural Reconstructor Integration
+# Pathways: Upways v6.3 GenSS-RT Neural Reconstructor Integration
 
-This document summarizes the architecture, runtime selection, shader passes, compact ML G-buffer contract, and multi-GPU Band-Parallel execution for **Upways 4.0** ([`UpwaysPipeline`](file:///home/naoki/Development/Pathways/src/rt/UpwaysPipeline.cpp)) and **Upways 5.0 Pure-ML** ([`UpwaysV5Engine`](file:///home/naoki/Development/Pathways/src/rt/UpwaysV5Engine.cpp)), activated via `--denoiser upways` (`--upways`), `--upscaler upways`, or `--scaler upways <preset>`.
+This document summarizes the architecture, runtime precision selection, shader passes, compact ML G-buffer contract, and multi-GPU Band-Parallel execution for **Upways v6.3 (`GenSS-RT-v6.3`)** ([`UpwaysPipeline`](../src/rt/UpwaysPipeline.cpp) / [`UpwaysV6Engine`](../src/rt/UpwaysV6Engine.cpp)), activated via `--denoiser upways` (`--upways`), `--upscaler upways`, or `--scaler upways <preset>`.
 
 ---
 
-## 1. Runtime Version & Precision Selection
+## 1. Runtime Architecture & Precision Selection
 
-- **Version selection (`--upways-version auto|4|v4|5|v5`, default `auto`)**:
-  - Handled by [`UpwaysPipeline::resolveVersion`](file:///home/naoki/Development/Pathways/src/rt/UpwaysPipeline.cpp#L302-L328).
-  - `auto` prefers **Upways 5.0 Pure-ML** whenever `upways_v5_weights*.bin` is available on disk (or when a custom `--upways-weights` file with exact size `190,208` bytes is supplied), and falls back to **Upways 4.0** otherwise.
-  - `5` / `v5` explicitly selects **Upways 5.0 Pure-ML** using disk weights ([`upways_v5_weights.bin`](file:///home/naoki/Development/Pathways/data/models/upways_v5_weights.bin) / [`upways_v5_weights_int8.bin`](file:///home/naoki/Development/Pathways/data/models/upways_v5_weights_int8.bin)).
+- **Active Runtime (`UpwaysV6Engine`)**:
+  - Upways 4.0 and 5.0 have been retired; [`UpwaysPipeline`](../src/rt/UpwaysPipeline.cpp) exclusively wraps [`UpwaysV6Engine`](../src/rt/UpwaysV6Engine.hpp) (`738,340` active parameters, `862,992` B weight blob).
+  - Passing `--upways-version` is rejected with a configuration error ([`Config.cpp`](../src/core/Config.cpp)).
 - **Precision selection (`--upways-precision auto|fp8|int8|fp16`, default `auto`)**:
-  - Handled by [`UpwaysPipeline::selectPrecision`](file:///home/naoki/Development/Pathways/src/rt/UpwaysPipeline.cpp#L330-L408).
+  - Handled by [`UpwaysPipeline::selectPrecision`](../src/rt/UpwaysPipeline.cpp#L163-L223).
   - Queries hardware Wave32 16×16×16 `VK_KHR_cooperative_matrix` WMMA support:
-    - **Upways 5.0 (`auto`)** prefers **`INT8` → `FP8`** (V5 supports `INT8` QAT and `FP8` E4M3fn only; requesting `fp16` on V5 logs a warning and falls back via `auto`).
-    - **Upways 4.0 (`auto`)** prefers **`FP8` → `INT8` → `FP16`** WMMA fallback.
+    - **`auto` (Default)**: Prefers **`FP8 E4M3fn`** (`VK_EXT_shader_float8` + `shaderFloat8CooperativeMatrix`) on RDNA 4, falling back to **`INT8 QAT`** on RDNA 3 / 3.5 or drivers without FP8 WMMA. Throws if neither is supported.
+    - **`fp8` / `int8`**: Explicitly selects `FP8 E4M3fn` or `INT8 QAT` (falls back via `auto` with a warning if unsupported on the device).
+    - **`fp16`**: Not compiled in Upways v6.3 shaders; logs a warning and falls back to `auto` (`FP8 -> INT8`).
+- **Weights & Layout ([`upways_v6_weights.hpp`](../src/rt/upways_v6_weights.hpp))**:
+  - Disk blobs: [`data/models/upways_v6_weights_fp8.bin`](../data/models/upways_v6_weights_fp8.bin) and [`data/models/upways_v6_weights_int8.bin`](../data/models/upways_v6_weights_int8.bin), each **`862,992` B** (`644,608` B Q8 + `61,840` B FP32 + `156,544` B FP16 AdaLN), uploaded across 9 device SSBOs plus the CPU `AdaLnTable`. Custom blobs can be supplied via `--upways-weights <path>`.
 
 ---
 
-## 2. Upways 4.0 vs Upways 5.0 Pure-ML
+## 2. Shader Passes & 18 Compute Pipelines
 
-| Feature | Upways 4.0 (`UpwaysPipeline`) | Upways 5.0 Pure-ML (`UpwaysV5Engine`) |
-|---|---|---|
-| **Parameters** | `17,392` (`upways::ACTIVE_PARAMETER_COUNT`) | `158,400` (`upways_v5::ACTIVE_PARAMETER_COUNT`) |
-| **Weight Blob** | `24,064` B (`15,616` B FP8/INT8 + `8,448` B FP32) | `190,208` B (`150,016` B FP8/INT8 + `40,192` B FP32) |
-| **Weight Headers / Metadata** | [`upways_weights.hpp`](file:///home/naoki/Development/Pathways/src/rt/upways_weights.hpp) | [`upways_v5_weights.hpp`](file:///home/naoki/Development/Pathways/src/rt/upways_v5_weights.hpp) |
-| **WMMA Precision Tiers** | FP8 E4M3fn, INT8 QAT, FP16 fallback | INT8 QAT (auto default), FP8 E4M3fn |
-| **Compute Passes** | **4 passes**: `upways_denoise_prep.comp`, `upways_denoiser_wmma.comp`, `upways_upscaler_wmma.comp`, `upways_upscale_resolve.comp` | **5 passes**: `upways_v5_prep.comp`, `upways_v5_unet_wmma.comp`, `upways_v5_affinity.comp`, `upways_v5_upscaler_wmma.comp`, `upways_v5_resolve.comp` |
-| **Push Constants** | `128`-byte [`UpwaysPushConstants`](file:///home/naoki/Development/Pathways/src/rt/UpwaysPipeline.hpp#L79-L103) | `128`-byte [`UpwaysV5PushConstants`](file:///home/naoki/Development/Pathways/src/rt/UpwaysV5Engine.hpp#L26-L50) |
-| **1× & Super-Resolution** | Continuous DRS (`--render-scale`) via upscaler + resolve passes | Unjittered 1× zero-smear denoiser (direct remodulated output from `upways_v5_affinity.comp`, no post-remodulation TAA stabilize smear) or jittered DRS (`--scaler upways <preset>`) |
+Upways v6.3 executes a Wave32 Cooperative Matrix WMMA + 2-block Sana linear-attention flow spatiotemporal backbone across **8 compute shaders** (compiled into FP8 `-DUPWAYS_PRECISION_MODE=0` and INT8 `-DUPWAYS_PRECISION_MODE=1` SPIR-V variants, totaling **18 compute pipelines** in [`UpwaysV6Engine::createPipelines`](../src/rt/UpwaysV6Engine.cpp)):
+
+1. **`upways_v6_prep.comp`** (2 pipelines: `l2Downshift = 0` or `1`, active when `lrW > 2880 || lrH > 1620`): L0 bilateral temporal EMA, G-buffer unpacking into `m_geomL0` (`VK_FORMAT_R32_UINT`), and L1/L2 pyramid packing.
+2. **`upways_v6_s1_illum.comp`** (3 stages): Multi-scale illumination pyramid construction.
+3. **`upways_v6_s2_encoders.comp`** (2 stages): Multi-scale feature encoders.
+4. **`upways_v6_s3_sana_flow.comp`** (6 stages): 2-block Sana linear-attention flow over dynamic L4 tokens (`s3Downshift`).
+5. **`upways_v6_s2_drad_dec.comp`** (2 stages): Decoupled radiance decoder.
+6. **`upways_v6_s2_drad_head.comp`** (1 stage): Decoder head projection.
+7. **`upways_v6_l0_resolve.comp`** (1 stage): L0 edge-stopped resolve and remodulation (supports fused `RGB9E5` Band-Parallel packing).
+8. **`upways_v6_s4_hr_resolve.comp`** (1 stage, dispatched when `enableSuperRes` is active): 5-tap bicubic continuous HR warp + Oklab color clamp (supports fused `RGB9E5` Band-Parallel packing).
+
+Shared ABI: `128`-byte [`UpwaysV6PushConstants`](../src/rt/UpwaysV6Engine.hpp) with camera rotation/translation/jitter fields (`prevToCurrViewQuat`, `currToPrevTransView`, `camMotionParams`) for motion-compensated temporal reprojection.
 
 ---
 
-## 3. Compact Live ML G-Buffer (41 B/px)
+## 3. Compact Live ML G-Buffer (`41 B/px`)
 
-When `ML_CAPTURE_COMPACT_LIVE_BIT` is enabled for live Upways reconstruction, primary and secondary wavefront kernels (plus `nrc_encode_infer.comp`) emit a 6-image compact G-buffer (`41 B/px` total at render resolution):
-1. `uMlIrradiance` (`RG32UI`, 8 B/px): packed `RGB9E5` indirect diffuse + indirect specular irradiance ([`rgb9e5.glsl`](file:///home/naoki/Development/Pathways/shaders/compute/rgb9e5.glsl))
+When `ML_CAPTURE_COMPACT_LIVE_BIT` is enabled for live Upways (or ReBLUR v2) reconstruction, primary and secondary wavefront kernels (plus `nrc_encode_infer.comp`) emit a 6-image compact G-buffer (`41 B/px` total at render resolution, Set 0 bindings `47–52`):
+1. `uMlIrradiance` (`RG32UI`, 8 B/px): packed `RGB9E5` indirect diffuse + indirect specular irradiance ([`rgb9e5.glsl`](../shaders/compute/rgb9e5.glsl))
 2. `uMlPrimaryGuide` (`RGBA32UI`, 16 B/px): packed primary albedo/spec-albedo, roughness, normal, depth, reactive mask
 3. `uMlSurfaceMv` (`R32UI`, 4 B/px): packed 2D surface motion vectors
 4. `uMlDiffHitDist` (`R8_UNORM`, 1 B/px): first-bounce diffuse hit distance
@@ -46,11 +51,11 @@ When `ML_CAPTURE_COMPACT_LIVE_BIT` is enabled for live Upways reconstruction, pr
 
 ## 4. Multi-GPU Upways Band-Parallel Execution
 
-When both `--mgpu` and Upways (`4.0` or `5.0`) are active, [`MultiGpuCoordinator`](file:///home/naoki/Development/Pathways/src/mgpu/MultiGpuCoordinator.cpp) and [`MultiGpuManager`](file:///home/naoki/Development/Pathways/src/mgpu/MultiGpuManager.cpp) partition the frame into top (GPU 0) and bottom (GPU 1) horizontal bands with shared-border halo overlap instead of 2D checkerboard tiling, preserving full-neighborhood spatiotemporal filtering without cross-GPU tile seams:
+When both `--mgpu` and Upways (`--denoiser upways` or `--upscaler upways`) are active, [`MultiGpuCoordinator`](../src/mgpu/MultiGpuCoordinator.cpp) and [`MultiGpuManager`](../src/mgpu/MultiGpuManager.cpp) partition the frame into top (GPU 0) and bottom (GPU 1) horizontal bands with shared-border halo overlap instead of 2D checkerboard tiling, preserving full-neighborhood spatiotemporal filtering without cross-GPU tile seams:
 
-- **`--upways-band-halo <8..64>`** (default `24`, rounded to a multiple of `4`): render-resolution LR halo rows computed past the split boundary on each GPU so convolution, affinity, and temporal gather filters match single-GPU boundaries across the horizontal split.
-- **`--upways-band-balance` / `--no-upways-band-balance`** (default enabled): dynamically adjusts `topFraction` via [`computeUpwaysBandSplit`](file:///home/naoki/Development/Pathways/src/rt/UpwaysPipeline.hpp#L132) to balance frame times between GPU 0 and GPU 1.
-- **Fused Pack & Stitch**: GPU 1 packs only its kept HR rows into `RGB9E5` via [`upways_band_pack.comp`](file:///home/naoki/Development/Pathways/shaders/compute/upways_band_pack.comp) (or directly from the final Upways pass when `UPWAYS_FLAG_FUSED_BAND_PACK` / `UPWAYS_V5_FLAG_FUSED_BAND_PACK` is set), transfers them over P2P DMA-BUF or zero-copy pinned host memory, and GPU 0 stitches them into the final output via [`upways_band_stitch.comp`](file:///home/naoki/Development/Pathways/shaders/compute/upways_band_stitch.comp) (or fused inside `tonemap_aces.comp`).
+- **`--upways-band-halo <8..64>`** (default `24`, rounded to a multiple of `4`): render-resolution LR halo rows computed past the split boundary on each GPU so convolution and temporal gather filters match single-GPU boundaries across the horizontal split.
+- **`--upways-band-balance` / `--no-upways-band-balance`** (default enabled): dynamically adjusts `topFraction` via [`computeUpwaysBandSplit`](../src/rt/UpwaysPipeline.hpp#L98) and [`MultiGpuCoordinator::updateUpwaysBandBalance`](../src/mgpu/MultiGpuCoordinator.cpp) to balance frame times between GPU 0 and GPU 1.
+- **Fused Pack & Stitch**: GPU 1 packs only its kept HR rows into `RGB9E5` directly inside `upways_v6_l0_resolve.comp` / `upways_v6_s4_hr_resolve.comp` when `UPWAYS_V6_FLAG_FUSED_BAND_PACK` is set (or via [`upways_band_pack.comp`](../shaders/compute/upways_band_pack.comp)), transfers them over zero-copy pinned host memory (Linux default) or P2P DMA-BUF (`--mgpu-transfer p2p`), and GPU 0 stitches them into the final output inside `tonemap_aces.comp` (or [`upways_band_stitch.comp`](../shaders/compute/upways_band_stitch.comp)).
 
 ---
 
@@ -61,6 +66,6 @@ ctest --test-dir build/linux-release -R "UpwaysPipeline|MgpuFramePacing" --outpu
 ```
 
 Verifies:
-- `128`-byte push constant ABI (`UpwaysPushConstants` / `UpwaysV5PushConstants`), pyramid alignment, log1p/expm1 & `RGB9E5` roundtrips, and [`computeUpwaysBandSplit`](file:///home/naoki/Development/Pathways/src/rt/UpwaysPipeline.hpp#L132) invariants.
-- Embedded weight header byte-for-byte parity with [`data/models/upways_weights*.bin`](file:///home/naoki/Development/Pathways/data/models) and [`data/models/upways_v5_weights*.bin`](file:///home/naoki/Development/Pathways/data/models).
-- Upways 4.0 and 5.0 SPIR-V shader validation, `resolveVersion` / `selectPrecision` behavior, live RDNA 4 GPU execution (`0` Vulkan validation errors), and mGPU frame pacing / Band-Parallel stitching.
+- `128`-byte push constant ABI (`UpwaysV6PushConstants`), `computeUpwaysV6Dims` pyramid alignment (`l2Downshift` at `>2880×1620`), `RGB9E5` roundtrips, and [`computeUpwaysBandSplit`](../src/rt/UpwaysPipeline.hpp#L98) invariants.
+- Weight blob size parity (`862,992` B) for [`data/models/upways_v6_weights_fp8.bin`](../data/models/upways_v6_weights_fp8.bin) and [`data/models/upways_v6_weights_int8.bin`](../data/models/upways_v6_weights_int8.bin).
+- All 16 Upways v6.3 SPIR-V shader modules (FP8 + INT8) plus Band-Parallel and tonemap shaders, `selectPrecision` behavior, live RDNA 4 GPU execution (`0` Vulkan validation errors), and mGPU Band-Parallel frame pacing/stitching.

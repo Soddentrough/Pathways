@@ -346,7 +346,7 @@ void main() {
                     }
                 }
                 // Material-sort Shade consumes currentMaterialCounts[], not activeRayCount;
-                // clearing activeRayCount prevents trailing Tail-MK coherence sort prep from running.
+                // reset activeRayCount cleanly once continuation work is classified.
                 queueCounters.activeRayCount = 0u;
             }
 
