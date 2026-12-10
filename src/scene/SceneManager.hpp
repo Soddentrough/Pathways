@@ -9,6 +9,7 @@
 #include "vulkan/Buffer.hpp"
 #include "vulkan/Texture.hpp"
 #include "scene/Camera.hpp"
+#include "scene/LightMapping.hpp"
 
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
@@ -25,6 +26,21 @@ namespace pathways {
 class SceneGeometryPipeline;
 class TransferManager;
 class SamplerCache;
+
+struct PreparedScenePayload {
+    SceneData scene;
+    std::vector<glm::vec4> positions;
+    std::vector<TriangleShadeGPU> shadeTriangles;
+    std::vector<uint32_t> materialArchetypes;
+    std::vector<ShadeMaterialGPU> shadeMaterials;
+    LightMappingStats lightMappingStats{};
+    uint32_t numOpaqueTriangles = 0;
+    bool hasNonOpaque = false;
+    bool hasAlphaMask = false;
+    bool hasAlphaShadow = false;
+    bool cpuPrepared = false;
+    PreparedEnvCpuData preparedEnv{};
+};
 
 class SceneManager {
 public:
@@ -63,16 +79,20 @@ public:
         return std::chrono::duration<float>(now - m_sceneLoadingStartTime).count();
     }
     bool pollAsyncLoading(SceneData& outScene, std::string& outPath);
+    bool pollAsyncLoadingPrepared(PreparedScenePayload& outPayload, std::string& outPath);
 
     // Ingest & Apply Scene
     bool ingestSceneData(SceneData newScene, const std::string& filepath, const Config& config,
-                         SceneGeometryPipeline* geomPipeline);
+                         SceneGeometryPipeline* geomPipeline,
+                         PreparedScenePayload* prebuilt = nullptr);
 
-    void uploadGpuBuffers(SceneGeometryPipeline* geomPipeline);
+    void uploadGpuBuffers(SceneGeometryPipeline* geomPipeline,
+                          PreparedScenePayload* prebuilt = nullptr);
     void updateDynamicLights(SceneData& sceneData, bool immediateHostCopy = false);
     void recordDynamicLightUpload(VkCommandBuffer cmd, uint32_t frameSlot);
     void releasePositionBuffer() noexcept { m_positionBuffer.reset(); }
-    void loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri = false, const Config* config = nullptr);
+    void loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri = false,
+                      const Config* config = nullptr, PreparedScenePayload* prebuilt = nullptr);
     void updateEnvDomeHeader(const Config& config);
     bool reloadEnvironmentMap(const Config& config);
     void updateCamera(Camera* camera, const Config& config);
@@ -147,7 +167,7 @@ private:
     int m_currentSceneIndex = -1;
 
     // Asynchronous loading state
-    std::future<SceneData> m_sceneLoadingFuture;
+    std::future<PreparedScenePayload> m_sceneLoadingFuture;
     std::atomic<bool> m_isSceneLoading{false};
     std::string m_loadingScenePath;
     std::string m_loadingSceneName;

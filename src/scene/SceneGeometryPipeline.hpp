@@ -26,14 +26,14 @@ public:
 
     /// Clusters static prototype instances in scene into spatial Macro-BLASes to reduce TLAS instance count,
     /// keeping dynamic/animated instances unmerged with remapped indices.
-    void clusterInstancesToMacroBlas(SceneData& scene, const Config& config);
+    static void clusterInstancesToMacroBlas(SceneData& scene, const Config& config);
 
     /// Partitions scene triangles into opaque and non-opaque ranges for two-level ray traversal / any-hit bypassing.
-    void partitionSceneGeometry(SceneData& sceneData, uint32_t& outNumOpaqueTriangles);
+    static void partitionSceneGeometry(SceneData& sceneData, uint32_t& outNumOpaqueTriangles);
 
     /// Checks if any material in the scene possesses non-opaque properties (transmission, dielectrics, alpha mask / alpha shadow).
-    void updateSceneTransparency(const std::vector<MaterialGPU>& materials, bool& outHasNonOpaque, bool& outHasAlphaMask);
-    void updateSceneTransparency(const std::vector<MaterialGPU>& materials, bool& outHasNonOpaque, bool& outHasAlphaMask, bool& outHasAlphaShadow);
+    static void updateSceneTransparency(const std::vector<MaterialGPU>& materials, bool& outHasNonOpaque, bool& outHasAlphaMask);
+    static void updateSceneTransparency(const std::vector<MaterialGPU>& materials, bool& outHasNonOpaque, bool& outHasAlphaMask, bool& outHasAlphaShadow);
 
     /// Uploads arbitrary host data into a device-local Vulkan buffer in bounded 64 MB chunks using a staging buffer.
     void uploadToDeviceBuffer(Buffer& dstBuffer, const void* srcData, VkDeviceSize dataSize);

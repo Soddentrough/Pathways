@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <filesystem>
@@ -341,56 +342,39 @@ std::unique_ptr<Texture> Texture::createFromPixels(
     return std::make_unique<Texture>(device, allocator, std::move(image), sampler);
 }
 
-std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
-    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-    uint32_t width, uint32_t height, const float* rgbaPixels, bool alreadySanitized
-) {
-    if (!rgbaPixels || width == 0 || height == 0) {
-        throw std::runtime_error("Texture::createFloatEnvFromPixels: invalid pixel parameters!");
-    }
+namespace {
 
+void generateEnvMipsFromBase(
+    uint32_t width,
+    uint32_t height,
+    const float* basePixels,
+    std::vector<PreparedEnvMip>& outMips,
+    VkDeviceSize& outTotalStagingBytes
+) {
     const uint32_t rawMips = (width > 1 || height > 1)
         ? (static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1u)
         : 1u;
     const uint32_t mipLevels = std::min(rawMips, 12u);
 
-    // Build seamless equirectangular mip chain on CPU (wrap U, clamp V) so
-    // R32G32B32A32_SFLOAT avoids linear-blit format limitations and seam artifacts.
-    struct MipLevelData {
-        uint32_t w = 0;
-        uint32_t h = 0;
-        VkDeviceSize byteOffset = 0;
-        const float* readPtr = nullptr;
-        std::vector<float> pixels;
-    };
-    std::vector<MipLevelData> mips(mipLevels);
-    mips[0].w = width;
-    mips[0].h = height;
-    if (alreadySanitized) {
-        mips[0].readPtr = rgbaPixels;
-    } else {
-        const size_t numFloats = static_cast<size_t>(width) * height * 4u;
-        mips[0].pixels.resize(numFloats);
-        std::memcpy(mips[0].pixels.data(), rgbaPixels, numFloats * sizeof(float));
-        sanitizeHdrRgbaPixels(mips[0].pixels.data(), static_cast<size_t>(width) * height);
-        mips[0].readPtr = mips[0].pixels.data();
-    }
+    outMips.resize(mipLevels);
+    outMips[0].width = width;
+    outMips[0].height = height;
+    outMips[0].byteOffset = 0;
 
     const uint32_t maxWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
     VkDeviceSize totalStagingBytes = static_cast<VkDeviceSize>(width) * height * 4 * sizeof(float);
     for (uint32_t m = 1; m < mipLevels; ++m) {
-        const auto& prev = mips[m - 1];
-        auto& curr = mips[m];
-        curr.w = std::max(1u, prev.w / 2u);
-        curr.h = std::max(1u, prev.h / 2u);
+        const auto& prev = outMips[m - 1];
+        auto& curr = outMips[m];
+        curr.width = std::max(1u, prev.width / 2u);
+        curr.height = std::max(1u, prev.height / 2u);
         curr.byteOffset = totalStagingBytes;
-        curr.pixels.resize(static_cast<size_t>(curr.w) * curr.h * 4);
-        curr.readPtr = curr.pixels.data();
+        curr.pixels.resize(static_cast<size_t>(curr.width) * curr.height * 4);
 
-        const float* prevPixels = prev.readPtr;
-        const uint32_t prevW = prev.w;
-        const uint32_t prevH = prev.h;
-        const uint32_t currW = curr.w;
+        const float* prevPixels = (m == 1) ? basePixels : prev.pixels.data();
+        const uint32_t prevW = prev.width;
+        const uint32_t prevH = prev.height;
+        const uint32_t currW = curr.width;
         float* currPixels = curr.pixels.data();
 
         auto downsampleMipRows = [prevPixels, prevW, prevH, currW, currPixels](uint32_t yBegin, uint32_t yEnd) {
@@ -416,18 +400,18 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
             }
         };
 
-        const size_t currPixCount = static_cast<size_t>(curr.w) * curr.h;
-        if (currPixCount < 65536u || curr.h <= 1u || maxWorkers <= 1u) {
-            downsampleMipRows(0, curr.h);
+        const size_t currPixCount = static_cast<size_t>(curr.width) * curr.height;
+        if (currPixCount < 65536u || curr.height <= 1u || maxWorkers <= 1u) {
+            downsampleMipRows(0, curr.height);
         } else {
-            const uint32_t threadCount = std::min(maxWorkers, curr.h);
+            const uint32_t threadCount = std::min(maxWorkers, curr.height);
             std::vector<std::thread> workers;
             workers.reserve(threadCount);
-            const uint32_t rowsPerThread = (curr.h + threadCount - 1u) / threadCount;
+            const uint32_t rowsPerThread = (curr.height + threadCount - 1u) / threadCount;
             for (uint32_t t = 0; t < threadCount; ++t) {
                 const uint32_t yBegin = t * rowsPerThread;
-                if (yBegin >= curr.h) break;
-                const uint32_t yEnd = std::min(curr.h, yBegin + rowsPerThread);
+                if (yBegin >= curr.height) break;
+                const uint32_t yEnd = std::min(curr.height, yBegin + rowsPerThread);
                 workers.emplace_back(downsampleMipRows, yBegin, yEnd);
             }
             for (auto& w : workers) {
@@ -435,9 +419,23 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
             }
         }
 
-        totalStagingBytes += static_cast<VkDeviceSize>(curr.w) * curr.h * 4 * sizeof(float);
+        totalStagingBytes += static_cast<VkDeviceSize>(curr.width) * curr.height * 4 * sizeof(float);
     }
+    outTotalStagingBytes = totalStagingBytes;
+}
 
+std::unique_ptr<Texture> uploadEnvMipsToGpu(
+    VkDevice device,
+    VmaAllocator allocator,
+    VkQueue queue,
+    VkCommandPool pool,
+    uint32_t width,
+    uint32_t height,
+    VkDeviceSize totalStagingBytes,
+    const std::vector<PreparedEnvMip>& mips,
+    const float* level0Override
+) {
+    const uint32_t mipLevels = static_cast<uint32_t>(mips.size());
     auto image = std::make_unique<Image>(
         device, allocator, width, height, VK_FORMAT_R32G32B32A32_SFLOAT,
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -453,8 +451,9 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
     uint8_t* mapped = static_cast<uint8_t*>(staging.map());
     std::vector<VkBufferImageCopy> regions(mipLevels);
     for (uint32_t m = 0; m < mipLevels; ++m) {
-        const VkDeviceSize levelBytes = static_cast<VkDeviceSize>(mips[m].w) * mips[m].h * 4 * sizeof(float);
-        std::memcpy(mapped + mips[m].byteOffset, mips[m].readPtr, static_cast<size_t>(levelBytes));
+        const VkDeviceSize levelBytes = static_cast<VkDeviceSize>(mips[m].width) * mips[m].height * 4 * sizeof(float);
+        const float* srcPtr = (m == 0 && level0Override) ? level0Override : mips[m].pixels.data();
+        std::memcpy(mapped + mips[m].byteOffset, srcPtr, static_cast<size_t>(levelBytes));
         VkBufferImageCopy region{};
         region.bufferOffset = mips[m].byteOffset;
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -462,7 +461,7 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
         region.imageSubresource.baseArrayLayer = 0;
         region.imageSubresource.layerCount = 1;
         region.imageOffset = {0, 0, 0};
-        region.imageExtent = {mips[m].w, mips[m].h, 1};
+        region.imageExtent = {mips[m].width, mips[m].height, 1};
         regions[m] = region;
     }
     staging.unmap();
@@ -537,6 +536,32 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
     return std::make_unique<Texture>(device, allocator, std::move(image), sampler);
 }
 
+} // namespace
+
+std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    uint32_t width, uint32_t height, const float* rgbaPixels, bool alreadySanitized
+) {
+    if (!rgbaPixels || width == 0 || height == 0) {
+        throw std::runtime_error("Texture::createFloatEnvFromPixels: invalid pixel parameters!");
+    }
+
+    std::vector<PreparedEnvMip> mips;
+    std::vector<float> sanitizedCopy;
+    const float* basePtr = rgbaPixels;
+    if (!alreadySanitized) {
+        const size_t numFloats = static_cast<size_t>(width) * height * 4u;
+        sanitizedCopy.resize(numFloats);
+        std::memcpy(sanitizedCopy.data(), rgbaPixels, numFloats * sizeof(float));
+        sanitizeHdrRgbaPixels(sanitizedCopy.data(), static_cast<size_t>(width) * height);
+        basePtr = sanitizedCopy.data();
+    }
+
+    VkDeviceSize totalStagingBytes = 0;
+    generateEnvMipsFromBase(width, height, basePtr, mips, totalStagingBytes);
+    return uploadEnvMipsToGpu(device, allocator, queue, pool, width, height, totalStagingBytes, mips, basePtr);
+}
+
 std::unique_ptr<Texture> Texture::createDummyWhite(
     VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool
 ) {
@@ -562,11 +587,10 @@ std::unique_ptr<Texture> Texture::createBlueNoise64(
                             BLUE_NOISE_BYTES, false);
 }
 
-std::unique_ptr<Texture> Texture::createProceduralHdrSky(
-    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
-) {
-    std::vector<glm::vec4> pixels(width * height);
+namespace {
+
+std::vector<float> buildProceduralDaySkyPixels(uint32_t width, uint32_t height) {
+    std::vector<float> pixels(static_cast<size_t>(width) * height * 4u);
     const float PI = 3.14159265358979323846f;
     glm::vec3 sunDir = glm::normalize(glm::vec3(0.5f, 0.7f, 0.5f));
     glm::vec3 sunColor = glm::vec3(160.0f, 140.0f, 115.0f); // High dynamic range radiance
@@ -591,23 +615,19 @@ std::unique_ptr<Texture> Texture::createProceduralHdrSky(
             float cosSun = glm::dot(dir, sunDir);
 
             if (dir.y > 0.0f) {
-                // Atmospheric Rayleigh scattering gradient
                 float skyFactor = std::pow(dir.y, 0.45f);
                 glm::vec3 zenithColor(0.08f, 0.18f, 0.45f);
                 glm::vec3 horizonColor(0.65f, 0.55f, 0.45f);
                 radiance = glm::mix(horizonColor, zenithColor, skyFactor);
 
-                // Mie forward scattering corona
                 float g = 0.85f;
                 float mie = 0.12f * (1.0f - g * g) / std::pow(1.0f + g * g - 2.0f * g * cosSun, 1.5f);
                 radiance += sunColor * mie * 0.015f;
 
-                // Sun disk (approx 0.53 degrees angular diameter -> cos ~ 0.99989)
                 if (cosSun > 0.99985f) {
                     radiance += sunColor;
                 }
             } else {
-                // Atmospheric aerial perspective haze smoothly blending horizon into earth ground reflection
                 float groundFactor = std::clamp(-dir.y, 0.0f, 1.0f);
                 glm::vec3 deepGround = glm::mix(glm::vec3(0.08f, 0.07f, 0.06f), glm::vec3(0.02f, 0.02f, 0.025f), groundFactor);
                 glm::vec3 horizonHaze(0.65f, 0.55f, 0.45f);
@@ -615,15 +635,27 @@ std::unique_ptr<Texture> Texture::createProceduralHdrSky(
                 radiance = glm::mix(deepGround, horizonHaze, haze);
             }
 
-            pixels[y * width + x] = glm::vec4(radiance, 1.0f);
+            const size_t idx = (static_cast<size_t>(y) * width + x) * 4u;
+            pixels[idx + 0] = radiance.r;
+            pixels[idx + 1] = radiance.g;
+            pixels[idx + 2] = radiance.b;
+            pixels[idx + 3] = 1.0f;
         }
     }
+    return pixels;
+}
 
-    const float* rawPtr = &pixels[0].x;
+} // namespace
+
+std::unique_ptr<Texture> Texture::createProceduralHdrSky(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
+) {
+    std::vector<float> pixels = buildProceduralDaySkyPixels(width, height);
     if (outImportance) {
-        *outImportance = buildEnvImportanceTable(rawPtr, width, height);
+        *outImportance = buildEnvImportanceTable(pixels.data(), width, height);
     }
-    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawPtr);
+    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, pixels.data(), /*alreadySanitized=*/true);
 }
 
 namespace {
@@ -683,11 +715,10 @@ void splatSphericalGaussianStar(
 
 } // namespace
 
-std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
-    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
-) {
-    std::vector<glm::vec4> pixels(width * height);
+namespace {
+
+std::vector<float> buildProceduralNightSkyPixels(uint32_t width, uint32_t height) {
+    std::vector<glm::vec4> pixels(static_cast<size_t>(width) * height);
     const float PI = 3.14159265358979323846f;
     glm::vec3 moonDir = glm::normalize(glm::vec3(-0.45f, 0.65f, -0.60f));
 
@@ -710,13 +741,11 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
             glm::vec3 radiance(0.0f);
 
             if (dir.y > 0.0f) {
-                // 1. Base cosmic midnight sky gradient (zenith is obsidian navy)
                 float skyFactor = std::pow(dir.y, 0.55f);
                 glm::vec3 zenithColor(0.0004f, 0.0008f, 0.0022f);
                 glm::vec3 horizonColor(0.0080f, 0.0050f, 0.0150f);
                 radiance = glm::mix(horizonColor, zenithColor, skyFactor);
 
-                // 2. Subtle horizon atmospheric glow (toned down for natural alpine night skies)
                 float haze = std::exp(-dir.y * 11.0f);
                 float cyanGlow = std::max(0.0f, std::sin(phi * 2.0f + 0.8f));
                 float magentaGlow = std::max(0.0f, std::cos(phi * 3.0f - 1.2f));
@@ -726,7 +755,6 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
                                               glm::vec3(0.022f, 0.014f, 0.003f) * amberGlow) * haze;
                 radiance += cityLight;
 
-                // 3. Cyber Lunar Body (HDR Moon) with limb-darkening and atmospheric Mie halo
                 float cosMoon = glm::dot(dir, moonDir);
                 if (cosMoon > 0.9996f) {
                     float limb = std::pow((cosMoon - 0.9996f) / (1.0f - 0.9996f), 0.35f);
@@ -736,17 +764,14 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
                 float corona = 0.06f * (1.0f - g * g) / std::pow(1.0f + g * g - 2.0f * g * cosMoon, 1.5f);
                 radiance += glm::vec3(0.04f, 0.07f, 0.12f) * corona;
             } else {
-                // Ground reflection / dark asphalt & foundation albedo
                 float groundFactor = std::clamp(-dir.y, 0.0f, 1.0f);
                 radiance = glm::mix(glm::vec3(0.005f, 0.006f, 0.009f), glm::vec3(0.001f, 0.001f, 0.002f), groundFactor);
             }
 
-            pixels[y * width + x] = glm::vec4(radiance, 1.0f);
+            pixels[static_cast<size_t>(y) * width + x] = glm::vec4(radiance, 1.0f);
         }
     }
 
-    // 4. Procedural Starfield: 4,000 stars uniformly sampled on the upper hemisphere
-    // with spherical angular Gaussian splats so stars remain crisp circles at any latitude.
     uint32_t rngState = 0x853c49e6u;
     auto lcg = [&rngState]() -> float {
         rngState = rngState * 1664525u + 1013904223u;
@@ -767,24 +792,35 @@ std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
         const float colorRnd = lcg();
         glm::vec3 starColor;
         if (colorRnd < 0.45f) {
-            starColor = glm::vec3(0.85f, 0.95f, 1.4f); // B-class blue-white
+            starColor = glm::vec3(0.85f, 0.95f, 1.4f);
         } else if (colorRnd < 0.75f) {
-            starColor = glm::vec3(1.0f, 1.0f, 1.0f);   // A/F-class pure white
+            starColor = glm::vec3(1.0f, 1.0f, 1.0f);
         } else if (colorRnd < 0.92f) {
-            starColor = glm::vec3(1.3f, 1.1f, 0.8f);   // G/K-class warm gold
+            starColor = glm::vec3(1.3f, 1.1f, 0.8f);
         } else {
-            starColor = glm::vec3(1.5f, 0.7f, 0.5f);   // M-class crimson giant
+            starColor = glm::vec3(1.5f, 0.7f, 0.5f);
         }
 
         const float sigmaTexels = (brightness > 0.9f) ? 0.52f : 0.38f;
         splatSphericalGaussianStar(pixels, width, height, sDir, starColor * brightness, sigmaTexels);
     }
 
-    const float* rawNightPtr = &pixels[0].x;
+    std::vector<float> out(pixels.size() * 4u);
+    std::memcpy(out.data(), pixels.data(), out.size() * sizeof(float));
+    return out;
+}
+
+} // namespace
+
+std::unique_ptr<Texture> Texture::createProceduralNightHdrSky(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
+) {
+    std::vector<float> pixels = buildProceduralNightSkyPixels(width, height);
     if (outImportance) {
-        *outImportance = buildEnvImportanceTable(rawNightPtr, width, height);
+        *outImportance = buildEnvImportanceTable(pixels.data(), width, height);
     }
-    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawNightPtr);
+    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, pixels.data(), /*alreadySanitized=*/true);
 }
 
 std::unique_ptr<Texture> Texture::createProceduralDuskHdrSky(
@@ -865,11 +901,10 @@ std::unique_ptr<Texture> Texture::createProceduralDuskHdrSky(
     return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawDuskPtr);
 }
 
-std::unique_ptr<Texture> Texture::createProceduralStudioHdrSky(
-    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
-) {
-    std::vector<glm::vec4> pixels(width * height);
+namespace {
+
+std::vector<float> buildProceduralStudioSkyPixels(uint32_t width, uint32_t height) {
+    std::vector<glm::vec4> pixels(static_cast<size_t>(width) * height);
     const float PI = 3.14159265358979323846f;
 
     for (uint32_t y = 0; y < height; ++y) {
@@ -891,25 +926,21 @@ std::unique_ptr<Texture> Texture::createProceduralStudioHdrSky(
             glm::vec3 radiance(0.0f);
 
             if (dir.y > 0.0f) {
-                // Subtle dark studio ambient gradient with deep midnight slate ceiling
                 float skyFactor = std::pow(dir.y, 0.6f);
                 glm::vec3 zenithColor(0.0018f, 0.0022f, 0.0040f);
                 glm::vec3 horizonColor(0.0055f, 0.0065f, 0.0090f);
                 radiance = glm::mix(horizonColor, zenithColor, skyFactor);
             } else {
-                // Dark matte ground / studio floor reflection
                 float groundFactor = std::clamp(-dir.y, 0.0f, 1.0f);
                 glm::vec3 deepGround(0.0008f, 0.0008f, 0.0012f);
                 glm::vec3 horizonHaze(0.0055f, 0.0065f, 0.0090f);
                 radiance = glm::mix(horizonHaze, deepGround, groundFactor);
             }
 
-            pixels[y * width + x] = glm::vec4(radiance, 1.0f);
+            pixels[static_cast<size_t>(y) * width + x] = glm::vec4(radiance, 1.0f);
         }
     }
 
-    // Procedural Starry Void: 1,600 subtle deterministic stars in upper hemisphere
-    // Provides an authentic, deep cosmic starry backdrop outside the mirror gallery void
     uint32_t rngState = 0x9e3779b9u;
     auto lcg = [&rngState]() -> float {
         rngState = rngState * 1664525u + 1013904223u;
@@ -920,20 +951,19 @@ std::unique_ptr<Texture> Texture::createProceduralStudioHdrSky(
         float u = lcg();
         float elev = lcg();
         if (elev < 0.03f) continue;
-        float v = (1.0f - elev) * 0.5f; // Upper hemisphere: v in [0, 0.485]
+        float v = (1.0f - elev) * 0.5f;
 
         float magRnd = lcg();
-        // Subtle star brightness between 0.15 and 0.85 (delicate twinkling without caustic fireflies)
         float brightness = 0.15f + 0.65f * std::pow(magRnd, 3.0f);
 
         float colorRnd = lcg();
         glm::vec3 starColor;
         if (colorRnd < 0.50f) {
-            starColor = glm::vec3(0.85f, 0.95f, 1.30f); // Blue-white
+            starColor = glm::vec3(0.85f, 0.95f, 1.30f);
         } else if (colorRnd < 0.80f) {
-            starColor = glm::vec3(1.0f, 1.0f, 1.0f);   // Pure white
+            starColor = glm::vec3(1.0f, 1.0f, 1.0f);
         } else {
-            starColor = glm::vec3(1.20f, 1.10f, 0.85f); // Warm starlight
+            starColor = glm::vec3(1.20f, 1.10f, 0.85f);
         }
 
         float cx = u * static_cast<float>(width);
@@ -959,25 +989,19 @@ std::unique_ptr<Texture> Texture::createProceduralStudioHdrSky(
                 float dist = std::sqrt(dX * dX + dY * dY);
                 if (dist >= maxR) continue;
 
-                // Hann-windowed Gaussian taper: continuously and smoothly vanishes to 0 at maxR
                 float window = 0.5f * (1.0f + std::cos(PI * dist / maxR));
                 float w = std::exp(-dist * dist / twoSigmaSq) * window;
-                pixels[py * width + px] += glm::vec4(starColor * (brightness * w), 0.0f);
+                pixels[static_cast<size_t>(py) * width + static_cast<size_t>(px)] += glm::vec4(starColor * (brightness * w), 0.0f);
             }
         }
     }
 
-    const float* rawStudioPtr = &pixels[0].x;
-    if (outImportance) {
-        *outImportance = buildEnvImportanceTable(rawStudioPtr, width, height);
-    }
-    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, rawStudioPtr);
+    std::vector<float> out(pixels.size() * 4u);
+    std::memcpy(out.data(), pixels.data(), out.size() * sizeof(float));
+    return out;
 }
 
-std::unique_ptr<Texture> Texture::createProceduralSolidHdrSky(
-    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-    const glm::vec3& color, uint32_t width, uint32_t height, EnvImportanceTable* outImportance
-) {
+std::vector<float> buildProceduralSolidSkyPixels(const glm::vec3& color, uint32_t width, uint32_t height) {
     std::vector<float> pixels(static_cast<size_t>(width) * height * 4, 0.0f);
     const glm::vec3 safeCol(
         (std::isfinite(color.r) && color.r > 0.0f) ? color.r : 0.0f,
@@ -990,17 +1014,46 @@ std::unique_ptr<Texture> Texture::createProceduralSolidHdrSky(
         pixels[i * 4 + 2] = safeCol.b;
         pixels[i * 4 + 3] = 1.0f;
     }
+    return pixels;
+}
+
+} // namespace
+
+std::unique_ptr<Texture> Texture::createProceduralStudioHdrSky(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    uint32_t width, uint32_t height, EnvImportanceTable* outImportance
+) {
+    std::vector<float> pixels = buildProceduralStudioSkyPixels(width, height);
     if (outImportance) {
         *outImportance = buildEnvImportanceTable(pixels.data(), width, height);
     }
-    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, pixels.data());
+    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, pixels.data(), /*alreadySanitized=*/true);
+}
+
+std::unique_ptr<Texture> Texture::createProceduralSolidHdrSky(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    const glm::vec3& color, uint32_t width, uint32_t height, EnvImportanceTable* outImportance
+) {
+    std::vector<float> pixels = buildProceduralSolidSkyPixels(color, width, height);
+    if (outImportance) {
+        *outImportance = buildEnvImportanceTable(pixels.data(), width, height);
+    }
+    return createFloatEnvFromPixels(device, allocator, queue, pool, width, height, pixels.data(), /*alreadySanitized=*/true);
 }
 
 namespace {
 
+void freeWithStdFree(void* p) {
+    std::free(p);
+}
+
+void freeWithStbi(void* p) {
+    stbi_image_free(p);
+}
+
 bool loadHdrFileRgbaFloat(
     const std::string& filepath,
-    std::vector<float>& outRgba,
+    EnvFloatBuffer& outRgba,
     uint32_t& outW,
     uint32_t& outH,
     const glm::vec3& tint = glm::vec3(1.0f)
@@ -1025,11 +1078,8 @@ bool loadHdrFileRgbaFloat(
         }
         outW = static_cast<uint32_t>(w);
         outH = static_cast<uint32_t>(h);
-        const size_t numFloats = static_cast<size_t>(outW) * outH * 4u;
-        outRgba.resize(numFloats);
-        std::memcpy(outRgba.data(), rgba, numFloats * sizeof(float));
-        free(rgba);
-        sanitizeHdrRgbaPixels(outRgba.data(), static_cast<size_t>(outW) * outH, tint);
+        sanitizeHdrRgbaPixels(rgba, static_cast<size_t>(outW) * outH, tint);
+        outRgba = EnvFloatBuffer(rgba, { &freeWithStdFree });
         Logger::info("Loaded EXR environment map: {} ({}x{}, 32-bit Float)", filepath, w, h);
         return true;
     }
@@ -1042,11 +1092,8 @@ bool loadHdrFileRgbaFloat(
     }
     outW = static_cast<uint32_t>(w);
     outH = static_cast<uint32_t>(h);
-    const size_t numFloats = static_cast<size_t>(outW) * outH * 4u;
-    outRgba.resize(numFloats);
-    std::memcpy(outRgba.data(), data, numFloats * sizeof(float));
-    stbi_image_free(data);
-    sanitizeHdrRgbaPixels(outRgba.data(), static_cast<size_t>(outW) * outH, tint);
+    sanitizeHdrRgbaPixels(data, static_cast<size_t>(outW) * outH, tint);
+    outRgba = EnvFloatBuffer(data, { &freeWithStbi });
     Logger::info("Loaded {} environment map: {} ({}x{}, 32-bit Float)", (ext == ".hdr") ? "HDRI" : "LDR->Float", filepath, w, h);
     return true;
 }
@@ -1066,12 +1113,12 @@ std::unique_ptr<Texture> Texture::loadFromFile(
     for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     if (ext == ".hdr" || ext == ".exr") {
-        std::vector<float> rgba;
+        EnvFloatBuffer rgba;
         uint32_t w = 0, h = 0;
         if (!loadHdrFileRgbaFloat(filepath, rgba, w, h)) {
             return nullptr;
         }
-        return createFloatEnvFromPixels(device, allocator, queue, pool, w, h, rgba.data());
+        return createFloatEnvFromPixels(device, allocator, queue, pool, w, h, rgba.get(), /*alreadySanitized=*/true);
     }
 
     int w = 0, h = 0, comp = 0;
@@ -1148,6 +1195,138 @@ std::string Texture::computeEnvironmentCacheKey(
     return "proc:day";
 }
 
+PreparedEnvCpuData Texture::prepareSceneEnvironmentCpu(
+    const std::string& hdriPath,
+    const std::string& scenePath,
+    const std::string& domeLightHdriPath,
+    const glm::vec3& envTint,
+    bool solidColorDome
+) {
+    PreparedEnvCpuData prepared{};
+    prepared.cacheKey = computeEnvironmentCacheKey(hdriPath, scenePath, domeLightHdriPath, envTint, solidColorDome);
+
+    const bool isBuiltinKeyword = (hdriPath == "night" || hdriPath == "night-sky" ||
+                                   hdriPath == "studio" || hdriPath == "dark");
+
+    EnvFloatBuffer externalBase;
+    std::vector<float> procBase;
+    uint32_t w = 0, h = 0;
+    bool loaded = false;
+
+    // 1. Explicit user-provided or scene-associated HDRI path (excluding built-in keywords)
+    if (!hdriPath.empty() && !isBuiltinKeyword) {
+        loaded = loadHdrFileRgbaFloat(hdriPath, externalBase, w, h, envTint);
+        if (loaded) {
+            prepared.usedExplicitOrDome = true;
+        }
+    }
+
+    // 2. USD DomeLight HDRI (when not overridden by explicit HDRI keyword/file)
+    if (!loaded && !isBuiltinKeyword && !domeLightHdriPath.empty()) {
+        loaded = loadHdrFileRgbaFloat(domeLightHdriPath, externalBase, w, h, envTint);
+        if (loaded) {
+            Logger::info("Loaded USD DomeLight HDRI from UsdLuxDomeLight schema: {}", domeLightHdriPath);
+            prepared.usedExplicitOrDome = true;
+        }
+    }
+
+    // 3. Untextured UsdLuxDomeLight constant tint
+    if (!loaded && !isBuiltinKeyword && solidColorDome) {
+        w = 16;
+        h = 8;
+        procBase = buildProceduralSolidSkyPixels(envTint, w, h);
+        loaded = true;
+        prepared.usedExplicitOrDome = true;
+        Logger::info("Initialized USD DomeLight constant color environment ({:.3f}, {:.3f}, {:.3f}).",
+                     envTint.r, envTint.g, envTint.b);
+    }
+
+    // 4. Procedural Sky Dome selection based on scene type
+    if (!loaded) {
+        const bool isCyber = (hdriPath == "night" || hdriPath == "night-sky" ||
+                              scenePath == "cyber-city" || scenePath == "procedural:cyber-city" ||
+                              scenePath == "procedural:cyber_city" || scenePath == "cyber_city" ||
+                              scenePath == "Procedural Cyber City" || scenePath == "Cyber City");
+        const bool isInfinityMirror = (hdriPath == "studio" || hdriPath == "dark" ||
+                                       scenePath == "infinity-mirror" || scenePath == "procedural:infinity-mirror" ||
+                                       scenePath == "procedural:infinity_mirror" || scenePath == "infinity_mirror" ||
+                                       scenePath == "Procedural Infinity Mirror" || scenePath == "Infinity Mirror");
+        if (isCyber) {
+            w = 2048;
+            h = 1024;
+            procBase = buildProceduralNightSkyPixels(w, h);
+            Logger::info("Initialized procedural Cyber Night HDRI sky dome (2048x1024, 32-bit Float).");
+        } else if (isInfinityMirror) {
+            w = 1024;
+            h = 512;
+            procBase = buildProceduralStudioSkyPixels(w, h);
+            Logger::info("Initialized procedural Starry Void HDRI environment (1024x512, 32-bit Float, Subtle Stars).");
+        } else {
+            w = 512;
+            h = 256;
+            procBase = buildProceduralDaySkyPixels(w, h);
+            Logger::info("Initialized procedural Day HDRI sky dome (512x256, 32-bit Float).");
+        }
+    }
+
+    const float* basePtr = externalBase ? externalBase.get()
+                                        : (procBase.empty() ? nullptr : procBase.data());
+    if (w == 0 || h == 0 || !basePtr) {
+        return prepared;
+    }
+
+    prepared.width = w;
+    prepared.height = h;
+    generateEnvMipsFromBase(w, h, basePtr, prepared.mips, prepared.totalStagingBytes);
+
+    const uint32_t targetGridW = std::min(w, 1024u);
+    const uint32_t targetGridH = std::min(h, 512u);
+    const PreparedEnvMip* exactImportanceMip = nullptr;
+    for (size_t m = 1; m < prepared.mips.size(); ++m) {
+        const auto& mip = prepared.mips[m];
+        if (mip.width == targetGridW && mip.height == targetGridH &&
+            (static_cast<uint64_t>(mip.width) << m) == w &&
+            (static_cast<uint64_t>(mip.height) << m) == h &&
+            !mip.pixels.empty()) {
+            exactImportanceMip = &mip;
+            break;
+        }
+    }
+    if (exactImportanceMip) {
+        prepared.importanceTable = buildEnvImportanceTable(
+            exactImportanceMip->pixels.data(), exactImportanceMip->width, exactImportanceMip->height);
+    } else {
+        prepared.importanceTable = buildEnvImportanceTable(basePtr, w, h);
+    }
+
+    if (!prepared.mips.empty()) {
+        if (externalBase) {
+            prepared.externalLevel0 = std::move(externalBase);
+        } else {
+            prepared.mips[0].pixels = std::move(procBase);
+        }
+        prepared.valid = true;
+    }
+    return prepared;
+}
+
+std::unique_ptr<Texture> Texture::uploadPreparedEnvCpu(
+    VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+    const PreparedEnvCpuData& prepared
+) {
+    if (!prepared.valid || prepared.width == 0 || prepared.height == 0 ||
+        prepared.mips.empty() || !prepared.level0Data()) {
+        return nullptr;
+    }
+    return uploadEnvMipsToGpu(
+        device, allocator, queue, pool,
+        prepared.width, prepared.height,
+        prepared.totalStagingBytes,
+        prepared.mips,
+        prepared.externalLevel0.get()
+    );
+}
+
 std::unique_ptr<Texture> Texture::createSceneEnvironmentMap(
     VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
     const std::string& hdriPath, const std::string& scenePath,
@@ -1157,7 +1336,6 @@ std::unique_ptr<Texture> Texture::createSceneEnvironmentMap(
     bool solidColorDome,
     bool* outUsedExplicitOrDome
 ) {
-    std::unique_ptr<Texture> envMap = nullptr;
     if (outImportance) {
         *outImportance = EnvImportanceTable{};
     }
@@ -1165,73 +1343,19 @@ std::unique_ptr<Texture> Texture::createSceneEnvironmentMap(
         *outUsedExplicitOrDome = false;
     }
 
-    const bool isBuiltinKeyword = (hdriPath == "night" || hdriPath == "night-sky" ||
-                                   hdriPath == "studio" || hdriPath == "dark");
-
-    auto loadHdrOrLdrEnv = [&](const std::string& path, const glm::vec3& tint) -> std::unique_ptr<Texture> {
-        std::vector<float> rgba;
-        uint32_t w = 0, h = 0;
-        if (!loadHdrFileRgbaFloat(path, rgba, w, h, tint)) {
-            return nullptr;
-        }
-        if (outImportance) {
-            *outImportance = buildEnvImportanceTable(rgba.data(), w, h);
-        }
-        return createFloatEnvFromPixels(device, allocator, queue, pool, w, h, rgba.data(), /*alreadySanitized=*/true);
-    };
-
-    // 1. Explicit user-provided or scene-associated HDRI path (excluding built-in keywords)
-    if (!hdriPath.empty() && !isBuiltinKeyword) {
-        envMap = loadHdrOrLdrEnv(hdriPath, envTint);
-        if (envMap && outUsedExplicitOrDome) {
-            *outUsedExplicitOrDome = true;
-        }
+    PreparedEnvCpuData prepared = prepareSceneEnvironmentCpu(
+        hdriPath, scenePath, domeLightHdriPath, envTint, solidColorDome);
+    if (!prepared.valid) {
+        return nullptr;
     }
 
-    // 2. USD DomeLight HDRI (when not overridden by explicit HDRI keyword/file)
-    if (!envMap && !isBuiltinKeyword && !domeLightHdriPath.empty()) {
-        envMap = loadHdrOrLdrEnv(domeLightHdriPath, envTint);
-        if (envMap) {
-            Logger::info("Loaded USD DomeLight HDRI from UsdLuxDomeLight schema: {}", domeLightHdriPath);
-            if (outUsedExplicitOrDome) {
-                *outUsedExplicitOrDome = true;
-            }
-        }
+    if (outImportance) {
+        *outImportance = std::move(prepared.importanceTable);
     }
-
-    // 3. Untextured UsdLuxDomeLight constant tint
-    if (!envMap && !isBuiltinKeyword && solidColorDome) {
-        envMap = Texture::createProceduralSolidHdrSky(device, allocator, queue, pool, envTint, 16, 8, outImportance);
-        if (envMap && outUsedExplicitOrDome) {
-            *outUsedExplicitOrDome = true;
-        }
-        Logger::info("Initialized USD DomeLight constant color environment ({:.3f}, {:.3f}, {:.3f}).",
-                     envTint.r, envTint.g, envTint.b);
+    if (outUsedExplicitOrDome) {
+        *outUsedExplicitOrDome = prepared.usedExplicitOrDome;
     }
-
-    // 4. Procedural Sky Dome selection based on scene type
-    if (!envMap) {
-        bool isCyber = (hdriPath == "night" || hdriPath == "night-sky" ||
-                        scenePath == "cyber-city" || scenePath == "procedural:cyber-city" ||
-                        scenePath == "procedural:cyber_city" || scenePath == "cyber_city" ||
-                        scenePath == "Procedural Cyber City" || scenePath == "Cyber City");
-        bool isInfinityMirror = (hdriPath == "studio" || hdriPath == "dark" ||
-                                 scenePath == "infinity-mirror" || scenePath == "procedural:infinity-mirror" ||
-                                 scenePath == "procedural:infinity_mirror" || scenePath == "infinity_mirror" ||
-                                 scenePath == "Procedural Infinity Mirror" || scenePath == "Infinity Mirror");
-        if (isCyber) {
-            envMap = Texture::createProceduralNightHdrSky(device, allocator, queue, pool, 2048, 1024, outImportance);
-            Logger::info("Initialized procedural Cyber Night HDRI sky dome (2048x1024, 32-bit Float).");
-        } else if (isInfinityMirror) {
-            envMap = Texture::createProceduralStudioHdrSky(device, allocator, queue, pool, 1024, 512, outImportance);
-            Logger::info("Initialized procedural Starry Void HDRI environment (1024x512, 32-bit Float, Subtle Stars).");
-        } else {
-            envMap = Texture::createProceduralHdrSky(device, allocator, queue, pool, 512, 256, outImportance);
-            Logger::info("Initialized procedural Day HDRI sky dome (512x256, 32-bit Float).");
-        }
-    }
-
-    return envMap;
+    return uploadPreparedEnvCpu(device, allocator, queue, pool, prepared);
 }
 
 std::unique_ptr<Texture> Texture::createBatched(

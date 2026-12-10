@@ -253,6 +253,69 @@ SceneData SceneManager::loadRawSceneData(const std::string& filepath, const UsdL
     }
 }
 
+namespace {
+
+LightMappingStats packTriangleGpuData(SceneData& scene,
+                                      std::vector<glm::vec4>& outPositions,
+                                      std::vector<TriangleShadeGPU>& outShadeTriangles) {
+    const size_t numTris = scene.triangles.size();
+    outPositions.resize(numTris * 3);
+    outShadeTriangles.resize(numTris);
+
+    std::vector<uint32_t> triLightMap;
+    LightMappingStats lmStats = buildEmissiveLightMapping(scene, triLightMap);
+
+    auto packRange = [&](size_t begin, size_t end) {
+        for (size_t t = begin; t < end; ++t) {
+            auto& tri = scene.triangles[t];
+            tri.padding[0] = triLightMap[t]; // light index + 1, 0 = none, 0xFFFFFFFF = NEE-only
+            outPositions[t * 3 + 0] = glm::vec4(glm::vec3(tri.v0.position), 1.0f);
+            outPositions[t * 3 + 1] = glm::vec4(glm::vec3(tri.v1.position), 1.0f);
+            outPositions[t * 3 + 2] = glm::vec4(glm::vec3(tri.v2.position), 1.0f);
+            outShadeTriangles[t] = createTriangleShadeGPU(tri);
+        }
+    };
+    const uint32_t maxWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    if (numTris < 32768u || maxWorkers <= 1u) {
+        packRange(0, numTris);
+    } else {
+        const uint32_t threadCount = std::min<uint32_t>(maxWorkers, static_cast<uint32_t>((numTris + 16383u) / 16384u));
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+        const size_t chunk = (numTris + threadCount - 1u) / threadCount;
+        for (uint32_t w = 0; w < threadCount; ++w) {
+            const size_t begin = static_cast<size_t>(w) * chunk;
+            if (begin >= numTris) break;
+            const size_t end = std::min(numTris, begin + chunk);
+            workers.emplace_back(packRange, begin, end);
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+    return lmStats;
+}
+
+void prepareMaterialAndLightTables(SceneData& scene,
+                                   std::vector<uint32_t>& outArchetypes,
+                                   std::vector<ShadeMaterialGPU>& outShadeMaterials) {
+    outArchetypes.resize(scene.materials.size());
+    outShadeMaterials.resize(scene.materials.size());
+    for (size_t i = 0; i < scene.materials.size(); ++i) {
+        outArchetypes[i] = computeMaterialArchetype(scene.materials[i]);
+        outShadeMaterials[i] = createShadeMaterial(scene.materials[i]);
+    }
+    if (!scene.lights.empty()) {
+        buildLightAliasTable(scene.lights);
+        buildLightTree(scene.lights, scene.lightTreeNodes);
+        if (!computeLightTreePaths(scene.lightTreeNodes, scene.lights)) {
+            Logger::warn("Light tree deeper than 32 levels: tree pdf evaluation unavailable for some lights");
+        }
+    }
+}
+
+} // namespace
+
 void SceneManager::requestSceneChange(const std::string& filepath, const Config& config) {
     if (m_isSceneLoading.load()) {
         Logger::warn("Scene loading already in progress; ignoring request for '{}'", filepath);
@@ -298,15 +361,58 @@ void SceneManager::requestSceneChange(const std::string& filepath, const Config&
     usdOptions.suppressFallbackSun = !nextHdri.empty();
     usdOptions.stripStudioBackdrop = config.hdri_strip_backdrop;
 
-    m_sceneLoadingFuture = std::async(std::launch::async, [filepath, usdOptions]() -> SceneData {
-        return SceneManager::loadRawSceneData(filepath, usdOptions);
-    });
+    const Config cfgCopy = config;
+    const std::string cachedEnvKey = m_cachedEnvKey;
+    m_sceneLoadingFuture = std::async(std::launch::async,
+        [filepath, nextHdri, usdOptions, cfgCopy, cachedEnvKey]() -> PreparedScenePayload {
+            PreparedScenePayload payload;
+            payload.scene = SceneManager::loadRawSceneData(filepath, usdOptions);
+            if (payload.scene.triangles.empty()) {
+                return payload;
+            }
+
+            if (cfgCopy.enable_macro_blas) {
+                SceneGeometryPipeline::clusterInstancesToMacroBlas(payload.scene, cfgCopy);
+            }
+            SceneGeometryPipeline::updateSceneTransparency(
+                payload.scene.materials, payload.hasNonOpaque, payload.hasAlphaMask, payload.hasAlphaShadow);
+            SceneGeometryPipeline::partitionSceneGeometry(payload.scene, payload.numOpaqueTriangles);
+
+            if (cfgCopy.emissive_geometry_lights) {
+                EmissiveGeometryLightStats egl = appendEmissiveGeometryLights(payload.scene);
+                if (egl.skipReason) {
+                    Logger::info("Emissive geometry lights: not applied ({})", egl.skipReason);
+                } else {
+                    Logger::info("Emissive geometry lights: {} prototype quads -> {} MIS area lights "
+                                 "({} unpaired + {} non-constant-emission triangles left BSDF-only)",
+                                 egl.protoQuads, egl.addedLights, egl.unpairedTriangles, egl.textured);
+                }
+            }
+
+            payload.lightMappingStats = packTriangleGpuData(
+                payload.scene, payload.positions, payload.shadeTriangles);
+            prepareMaterialAndLightTables(
+                payload.scene, payload.materialArchetypes, payload.shadeMaterials);
+
+            const bool useDomeAttrs = (!cfgCopy.custom_hdri && payload.scene.hasDomeLight);
+            const glm::vec3 envTint = useDomeAttrs ? payload.scene.domeLightColor : glm::vec3(1.0f);
+            const bool solidColorDome = useDomeAttrs && payload.scene.domeLightHdriPath.empty();
+            const std::string envKey = Texture::computeEnvironmentCacheKey(
+                nextHdri, filepath, payload.scene.domeLightHdriPath, envTint, solidColorDome);
+            if (envKey.empty() || envKey != cachedEnvKey) {
+                payload.preparedEnv = Texture::prepareSceneEnvironmentCpu(
+                    nextHdri, filepath, payload.scene.domeLightHdriPath, envTint, solidColorDome);
+            }
+
+            payload.cpuPrepared = true;
+            return payload;
+        });
 }
 
-bool SceneManager::pollAsyncLoading(SceneData& outScene, std::string& outPath) {
+bool SceneManager::pollAsyncLoadingPrepared(PreparedScenePayload& outPayload, std::string& outPath) {
     if (m_isSceneLoading.load()) {
         if (m_sceneLoadingFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            outScene = m_sceneLoadingFuture.get();
+            outPayload = m_sceneLoadingFuture.get();
             outPath = m_loadingScenePath;
             m_isSceneLoading.store(false);
             m_loadingScenePath.clear();
@@ -317,8 +423,18 @@ bool SceneManager::pollAsyncLoading(SceneData& outScene, std::string& outPath) {
     return false;
 }
 
+bool SceneManager::pollAsyncLoading(SceneData& outScene, std::string& outPath) {
+    PreparedScenePayload payload;
+    if (pollAsyncLoadingPrepared(payload, outPath)) {
+        outScene = std::move(payload.scene);
+        return true;
+    }
+    return false;
+}
+
 bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepath, const Config& config,
-                                   SceneGeometryPipeline* geomPipeline) {
+                                   SceneGeometryPipeline* geomPipeline,
+                                   PreparedScenePayload* prebuilt) {
     if (newScene.triangles.empty()) {
         Logger::warn("Loaded scene contains no renderable geometry! Falling back to procedural Cornell Box.");
         newScene = ProceduralScene::createCornellBox();
@@ -326,8 +442,9 @@ bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepa
 
     m_sceneData = std::move(newScene);
     m_cachedDivergentAreaRatio = -1.0f;
+    const bool usePrebuilt = (prebuilt != nullptr && prebuilt->cpuPrepared);
 
-    if (config.enable_macro_blas && geomPipeline) {
+    if (!usePrebuilt && config.enable_macro_blas && geomPipeline) {
         geomPipeline->clusterInstancesToMacroBlas(m_sceneData, config);
     }
 
@@ -349,20 +466,27 @@ bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepa
     }
     m_numInstancedTriangles = totalInstTris;
 
-    if (geomPipeline) {
-        geomPipeline->updateSceneTransparency(m_sceneData.materials, m_sceneHasNonOpaque, m_sceneHasAlphaMask, m_sceneHasAlphaShadow);
-        geomPipeline->partitionSceneGeometry(m_sceneData, m_numOpaqueTriangles);
-    }
-    if (config.emissive_geometry_lights) {
-        EmissiveGeometryLightStats egl = appendEmissiveGeometryLights(m_sceneData);
-        if (egl.skipReason) {
-            Logger::info("Emissive geometry lights: not applied ({})", egl.skipReason);
-        } else {
-            Logger::info("Emissive geometry lights: {} prototype quads -> {} MIS area lights "
-                         "({} unpaired + {} non-constant-emission triangles left BSDF-only)",
-                         egl.protoQuads, egl.addedLights, egl.unpairedTriangles, egl.textured);
+    if (usePrebuilt) {
+        m_sceneHasNonOpaque = prebuilt->hasNonOpaque;
+        m_sceneHasAlphaMask = prebuilt->hasAlphaMask;
+        m_sceneHasAlphaShadow = prebuilt->hasAlphaShadow;
+        m_numOpaqueTriangles = prebuilt->numOpaqueTriangles;
+    } else {
+        if (geomPipeline) {
+            geomPipeline->updateSceneTransparency(m_sceneData.materials, m_sceneHasNonOpaque, m_sceneHasAlphaMask, m_sceneHasAlphaShadow);
+            geomPipeline->partitionSceneGeometry(m_sceneData, m_numOpaqueTriangles);
         }
-        m_numLights = static_cast<uint32_t>(m_sceneData.lights.size());
+        if (config.emissive_geometry_lights) {
+            EmissiveGeometryLightStats egl = appendEmissiveGeometryLights(m_sceneData);
+            if (egl.skipReason) {
+                Logger::info("Emissive geometry lights: not applied ({})", egl.skipReason);
+            } else {
+                Logger::info("Emissive geometry lights: {} prototype quads -> {} MIS area lights "
+                             "({} unpaired + {} non-constant-emission triangles left BSDF-only)",
+                             egl.protoQuads, egl.addedLights, egl.unpairedTriangles, egl.textured);
+            }
+            m_numLights = static_cast<uint32_t>(m_sceneData.lights.size());
+        }
     }
 
     if (m_numInstancedTriangles > m_numTriangles) {
@@ -398,47 +522,30 @@ bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepa
     return true;
 }
 
-void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
-    size_t numTris = m_sceneData.triangles.size();
-    std::vector<glm::vec4> positions(numTris * 3);
-    std::vector<TriangleShadeGPU> shadeTriangles(numTris);
+void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline,
+                                    PreparedScenePayload* prebuilt) {
+    const bool usePrebuilt = (prebuilt != nullptr && prebuilt->cpuPrepared);
+    std::vector<glm::vec4> localPositions;
+    std::vector<TriangleShadeGPU> localShadeTriangles;
+    std::vector<uint32_t> localMatArchetypes;
+    std::vector<ShadeMaterialGPU> localShadeMaterials;
 
-    // Emissive triangle <-> light correspondence for unbiased NEE/BSDF MIS.
-    std::vector<uint32_t> triLightMap;
-    LightMappingStats lmStats = buildEmissiveLightMapping(m_sceneData, triLightMap);
+    LightMappingStats lmStats{};
+    if (usePrebuilt) {
+        lmStats = prebuilt->lightMappingStats;
+    } else {
+        lmStats = packTriangleGpuData(m_sceneData, localPositions, localShadeTriangles);
+        prepareMaterialAndLightTables(m_sceneData, localMatArchetypes, localShadeMaterials);
+    }
     Logger::info("Light/MIS mapping: {} emissive triangles ({} matched to MIS lights, {} NEE-only), "
                  "{} MIS area lights, {} NEE-only area lights",
                  lmStats.emissiveTriangles, lmStats.matchedTriangles, lmStats.neeOnlyTriangles,
                  lmStats.misLights, lmStats.neeOnlyAreaLights);
 
-    auto packRange = [&](size_t begin, size_t end) {
-        for (size_t t = begin; t < end; ++t) {
-            auto& tri = m_sceneData.triangles[t];
-            tri.padding[0] = triLightMap[t]; // light index + 1, 0 = none, 0xFFFFFFFF = NEE-only
-            positions[t * 3 + 0] = glm::vec4(glm::vec3(tri.v0.position), 1.0f);
-            positions[t * 3 + 1] = glm::vec4(glm::vec3(tri.v1.position), 1.0f);
-            positions[t * 3 + 2] = glm::vec4(glm::vec3(tri.v2.position), 1.0f);
-            shadeTriangles[t] = createTriangleShadeGPU(tri);
-        }
-    };
-    const uint32_t maxWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
-    if (numTris < 32768u || maxWorkers <= 1u) {
-        packRange(0, numTris);
-    } else {
-        const uint32_t threadCount = std::min<uint32_t>(maxWorkers, static_cast<uint32_t>((numTris + 16383u) / 16384u));
-        std::vector<std::thread> workers;
-        workers.reserve(threadCount);
-        const size_t chunk = (numTris + threadCount - 1u) / threadCount;
-        for (uint32_t w = 0; w < threadCount; ++w) {
-            const size_t begin = static_cast<size_t>(w) * chunk;
-            if (begin >= numTris) break;
-            const size_t end = std::min(numTris, begin + chunk);
-            workers.emplace_back(packRange, begin, end);
-        }
-        for (auto& w : workers) {
-            if (w.joinable()) w.join();
-        }
-    }
+    const auto& positions = usePrebuilt ? prebuilt->positions : localPositions;
+    const auto& shadeTriangles = usePrebuilt ? prebuilt->shadeTriangles : localShadeTriangles;
+    const auto& matArchetypes = usePrebuilt ? prebuilt->materialArchetypes : localMatArchetypes;
+    const auto& shadeMaterials = usePrebuilt ? prebuilt->shadeMaterials : localShadeMaterials;
 
     VkDeviceSize posSize = std::max(sizeof(glm::vec4) * positions.size(), sizeof(glm::vec4) * 3);
     m_positionBuffer = std::make_unique<Buffer>(
@@ -480,10 +587,6 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
         0
     );
 
-    std::vector<uint32_t> matArchetypes(m_sceneData.materials.size());
-    for (size_t i = 0; i < m_sceneData.materials.size(); ++i) {
-        matArchetypes[i] = computeMaterialArchetype(m_sceneData.materials[i]);
-    }
     VkDeviceSize archSize = std::max(sizeof(uint32_t) * matArchetypes.size(), sizeof(uint32_t));
     m_materialArchetypeBuffer = std::make_unique<Buffer>(
         m_allocator, archSize,
@@ -492,10 +595,6 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
         0
     );
 
-    std::vector<ShadeMaterialGPU> shadeMaterials(m_sceneData.materials.size());
-    for (size_t i = 0; i < m_sceneData.materials.size(); ++i) {
-        shadeMaterials[i] = createShadeMaterial(m_sceneData.materials[i]);
-    }
     VkDeviceSize shadeMatSize = std::max(sizeof(ShadeMaterialGPU) * shadeMaterials.size(), sizeof(ShadeMaterialGPU));
     m_shadeMaterialBuffer = std::make_unique<Buffer>(
         m_allocator, shadeMatSize,
@@ -511,13 +610,6 @@ void SceneManager::uploadGpuBuffers(SceneGeometryPipeline* geomPipeline) {
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         0
     );
-    if (!m_sceneData.lights.empty()) {
-        buildLightAliasTable(m_sceneData.lights);
-        buildLightTree(m_sceneData.lights, m_sceneData.lightTreeNodes);
-        if (!computeLightTreePaths(m_sceneData.lightTreeNodes, m_sceneData.lights)) {
-            Logger::warn("Light tree deeper than 32 levels: tree pdf evaluation unavailable for some lights");
-        }
-    }
 
     VkDeviceSize lightTreeSize = std::max(sizeof(LightTreeNodeGPU) * m_sceneData.lightTreeNodes.size(),
                                           sizeof(LightTreeNodeGPU) * std::max<size_t>(1, 2 * m_sceneData.lights.size()));
@@ -889,7 +981,8 @@ void SceneManager::uploadEnvImportanceBuffer(const Config* config) {
                  m_activeEnvIntensity);
 }
 
-void SceneManager::loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri, const Config* config) {
+void SceneManager::loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri,
+                                const Config* config, PreparedScenePayload* prebuilt) {
     if (!m_dummyWhite) {
         m_dummyWhite = Texture::createDummyWhite(m_device, m_allocator, m_queue, m_commandPool);
     }
@@ -922,6 +1015,16 @@ void SceneManager::loadTextures(const std::string& hdriPath, const std::string& 
                      m_envImportanceTable.header.envTotalFlux,
                      m_envImportanceTable.header.envSelectProb,
                      m_activeEnvIntensity);
+    } else if (prebuilt && prebuilt->cpuPrepared && prebuilt->preparedEnv.valid &&
+               !envKey.empty() && prebuilt->preparedEnv.cacheKey == envKey) {
+        m_environmentMap = Texture::uploadPreparedEnvCpu(
+            m_device, m_allocator, m_queue, m_commandPool,
+            prebuilt->preparedEnv
+        );
+        m_envImportanceTable = std::move(prebuilt->preparedEnv.importanceTable);
+        m_envIsExplicitOrDome = prebuilt->preparedEnv.usedExplicitOrDome;
+        uploadEnvImportanceBuffer(config);
+        m_cachedEnvKey = m_environmentMap ? envKey : std::string();
     } else {
         m_environmentMap = Texture::createSceneEnvironmentMap(
             m_device, m_allocator, m_queue, m_commandPool,

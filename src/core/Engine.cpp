@@ -830,7 +830,14 @@ void Engine::cycleScene(int step) {
 }
 
 bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
-    if (newScene.triangles.empty()) {
+    PreparedScenePayload payload;
+    payload.scene = std::move(newScene);
+    payload.cpuPrepared = false;
+    return applyLoadedScene(std::move(payload), filepath);
+}
+
+bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& filepath) {
+    if (prepared.scene.triangles.empty()) {
         Logger::warn("Loaded scene '{}' contains no renderable geometry! Keeping current scene.", filepath);
         return false;
     }
@@ -850,8 +857,9 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
     }
 
     if (m_sceneManager) {
-        m_sceneManager->ingestSceneData(std::move(newScene), filepath, m_config, m_geometryPipeline.get());
-        m_sceneManager->uploadGpuBuffers(m_geometryPipeline.get());
+        m_sceneManager->ingestSceneData(std::move(prepared.scene), filepath, m_config,
+                                        m_geometryPipeline.get(), &prepared);
+        m_sceneManager->uploadGpuBuffers(m_geometryPipeline.get(), &prepared);
     }
 
     syncScenePointers();
@@ -871,7 +879,7 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
 
     // Reload scene textures & environment map
     if (m_sceneManager) {
-        m_sceneManager->loadTextures(m_config.hdri_path, filepath, m_config.custom_hdri, &m_config);
+        m_sceneManager->loadTextures(m_config.hdri_path, filepath, m_config.custom_hdri, &m_config, &prepared);
     }
 
     syncScenePointers();
@@ -2890,10 +2898,10 @@ void Engine::renderFrame() {
 
     // Check if background asynchronous scene loading completed
     if (m_sceneManager) {
-        SceneData loadedData;
+        PreparedScenePayload loadedPayload;
         std::string loadedPath;
-        if (m_sceneManager->pollAsyncLoading(loadedData, loadedPath)) {
-            applyLoadedScene(std::move(loadedData), loadedPath);
+        if (m_sceneManager->pollAsyncLoadingPrepared(loadedPayload, loadedPath)) {
+            applyLoadedScene(std::move(loadedPayload), loadedPath);
         }
     }
 

@@ -14,6 +14,38 @@
 
 namespace pathways {
 
+struct PreparedEnvMip {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkDeviceSize byteOffset = 0;
+    std::vector<float> pixels;
+};
+
+struct EnvFloatBufferDeleter {
+    void (*freeFn)(void*) = nullptr;
+    void operator()(float* p) const noexcept {
+        if (p && freeFn) freeFn(p);
+    }
+};
+using EnvFloatBuffer = std::unique_ptr<float[], EnvFloatBufferDeleter>;
+
+struct PreparedEnvCpuData {
+    std::string cacheKey;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkDeviceSize totalStagingBytes = 0;
+    std::vector<PreparedEnvMip> mips;
+    EnvFloatBuffer externalLevel0;
+    EnvImportanceTable importanceTable{};
+    bool usedExplicitOrDome = false;
+    bool valid = false;
+
+    [[nodiscard]] const float* level0Data() const noexcept {
+        return externalLevel0 ? externalLevel0.get()
+                              : (mips.empty() ? nullptr : mips[0].pixels.data());
+    }
+};
+
 class Texture {
 public:
     Texture(VkDevice device, VmaAllocator allocator, std::unique_ptr<Image> image, VkSampler sampler,
@@ -127,6 +159,19 @@ public:
         const std::string& domeLightHdriPath = "",
         const glm::vec3& envTint = glm::vec3(1.0f),
         bool solidColorDome = false
+    );
+
+    static PreparedEnvCpuData prepareSceneEnvironmentCpu(
+        const std::string& hdriPath,
+        const std::string& scenePath,
+        const std::string& domeLightHdriPath = "",
+        const glm::vec3& envTint = glm::vec3(1.0f),
+        bool solidColorDome = false
+    );
+
+    static std::unique_ptr<Texture> uploadPreparedEnvCpu(
+        VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
+        const PreparedEnvCpuData& prepared
     );
 
     static std::unique_ptr<Texture> createSceneEnvironmentMap(

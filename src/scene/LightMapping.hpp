@@ -142,44 +142,37 @@ inline LightMappingStats buildEmissiveLightMapping(SceneData& scene, std::vector
         planes.push_back(P);
     }
 
-    // Uniform grid over light AABBs for O(1)-ish candidate lookup.
-    glm::vec3 gmin(1e30f), gmax(-1e30f);
-    float meanExtent = 0.0f;
-    for (const auto& P : planes) {
-        gmin = glm::min(gmin, P.bmin);
-        gmax = glm::max(gmax, P.bmax);
-        meanExtent += glm::length(P.bmax - P.bmin);
-    }
-    const float cell = planes.empty() ? 1.0f : std::max(meanExtent / planes.size(), 1e-3f);
-    auto cellKey = [&](const glm::vec3& p) -> uint64_t {
-        glm::ivec3 c = glm::ivec3(glm::floor((p - gmin) / cell));
-        return (uint64_t(uint32_t(c.x) & 0x1FFFFF)) | (uint64_t(uint32_t(c.y) & 0x1FFFFF) << 21) |
-               (uint64_t(uint32_t(c.z) & 0x1FFFFF) << 42);
-    };
-    std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
-    for (uint32_t pi = 0; pi < planes.size(); ++pi) {
-        const auto& P = planes[pi];
-        glm::ivec3 a = glm::ivec3(glm::floor((P.bmin - gmin) / cell));
-        glm::ivec3 b = glm::ivec3(glm::floor((P.bmax - gmin) / cell));
-        for (int z = a.z; z <= b.z; ++z)
-            for (int y = a.y; y <= b.y; ++y)
-                for (int x = a.x; x <= b.x; ++x)
-                    grid[cellKey(gmin + (glm::vec3(x, y, z) + 0.5f) * cell)].push_back(pi);
+    // Precompute material emissivity once to enable O(1) early-outs and per-prototype skipping.
+    const size_t numMats = scene.materials.size();
+    std::vector<uint8_t> isEmissiveMat(numMats, 0);
+    bool anyEmissiveMat = false;
+    for (size_t i = 0; i < numMats; ++i) {
+        if (detail::isEmissive(scene.materials[i])) {
+            isEmissiveMat[i] = 1;
+            anyEmissiveMat = true;
+        }
     }
 
-    // Instances: (triangle range, transform, material offset). Monolithic
-    // scenes behave as one identity instance over all triangles.
-    struct InstView { uint32_t first, count; glm::mat4 xf; uint32_t matOffset; };
-    std::vector<InstView> views;
-    if (!scene.instances.empty() && !scene.blasRanges.empty()) {
-        for (const auto& inst : scene.instances) {
-            if (inst.blasIndex >= scene.blasRanges.size()) continue;
-            const auto& r = scene.blasRanges[inst.blasIndex];
-            uint32_t mo = (inst.customIndex < scene.instanceData.size()) ? scene.instanceData[inst.customIndex].materialOffset : 0u;
-            views.push_back({r.firstTriangle, r.triangleCount, inst.transform, mo});
+    if (!anyEmissiveMat) {
+        stats.neeOnlyAreaLights += static_cast<uint32_t>(planes.size());
+        return stats;
+    }
+
+    const bool hasInstancing = !scene.instances.empty() && !scene.blasRanges.empty();
+    std::vector<uint8_t> blasHasBaseEmissive;
+    if (hasInstancing) {
+        blasHasBaseEmissive.assign(scene.blasRanges.size(), 0);
+        for (size_t b = 0; b < scene.blasRanges.size(); ++b) {
+            const auto& r = scene.blasRanges[b];
+            const uint32_t endTri = std::min<uint32_t>(r.firstTriangle + r.triangleCount, static_cast<uint32_t>(numTris));
+            for (uint32_t t = r.firstTriangle; t < endTri; ++t) {
+                const uint32_t mid = scene.triangles[t].materialId;
+                if (mid < numMats && isEmissiveMat[mid]) {
+                    blasHasBaseEmissive[b] = 1;
+                    break;
+                }
+            }
         }
-    } else {
-        views.push_back({0u, static_cast<uint32_t>(numTris), glm::mat4(1.0f), 0u});
     }
 
     constexpr uint32_t UNSEEN = 0xFFFFFFFEu;
@@ -189,48 +182,122 @@ inline LightMappingStats buildEmissiveLightMapping(SceneData& scene, std::vector
     std::vector<uint8_t> emissionMismatch(scene.lights.size(), 0);
     std::vector<uint8_t> triEmissive(numTris, 0);
 
-    for (const auto& V : views) {
-        for (uint32_t t = V.first; t < V.first + V.count && t < numTris; ++t) {
-            const TriangleGPU& tri = scene.triangles[t];
-            uint32_t mid = tri.materialId + V.matOffset;
-            if (mid >= scene.materials.size() || !detail::isEmissive(scene.materials[mid])) continue;
-            triEmissive[t] = 1;
-            glm::vec3 w0 = glm::vec3(V.xf * glm::vec4(glm::vec3(tri.v0.position), 1.0f));
-            glm::vec3 w1 = glm::vec3(V.xf * glm::vec4(glm::vec3(tri.v1.position), 1.0f));
-            glm::vec3 w2 = glm::vec3(V.xf * glm::vec4(glm::vec3(tri.v2.position), 1.0f));
-            glm::vec3 cr = glm::cross(w1 - w0, w2 - w0);
-            float twiceArea = glm::length(cr);
-            uint32_t match = TRI_LIGHT_NONE;
-            if (twiceArea > 1e-12f && !planes.empty()) {
-                glm::vec3 tn = cr / twiceArea;
-                glm::vec3 cen = (w0 + w1 + w2) / 3.0f;
-                float scale = std::max({glm::length(w1 - w0), glm::length(w2 - w0), 1e-4f});
-                auto it = grid.find(cellKey(cen));
-                if (it != grid.end()) {
-                    for (uint32_t pi : it->second) {
-                        const auto& P = planes[pi];
-                        if (std::abs(glm::dot(tn, P.n)) < 0.999f) continue;
-                        float eps = 1e-3f * std::max(scale, std::sqrt(P.area));
-                        if (detail::insideLightSurface(P, w0, eps, 1e-3f) &&
-                            detail::insideLightSurface(P, w1, eps, 1e-3f) &&
-                            detail::insideLightSurface(P, w2, eps, 1e-3f)) {
-                            match = P.index + 1u;
-                            matchedArea[P.index] += 0.5 * twiceArea;
-                            if (!detail::emissionMatchesLight(scene.materials[mid], scene.lights[P.index])) {
-                                emissionMismatch[P.index] = 1;
-                            }
-                            break;
-                        }
+    if (planes.empty()) {
+        // No explicit area-light planes exist (e.g. emissive-geometry-light scenes or point/spot-only):
+        // mark emissive triangles directly without building a grid or transforming per-instance vertices.
+        if (hasInstancing) {
+            std::vector<uint8_t> blasSeenZeroOffset(scene.blasRanges.size(), 0);
+            for (const auto& inst : scene.instances) {
+                if (inst.blasIndex >= scene.blasRanges.size()) continue;
+                const uint32_t bIdx = inst.blasIndex;
+                const uint32_t mo = (inst.customIndex < scene.instanceData.size()) ? scene.instanceData[inst.customIndex].materialOffset : 0u;
+                if (mo == 0u) {
+                    if (!blasHasBaseEmissive[bIdx] || blasSeenZeroOffset[bIdx]) continue;
+                    blasSeenZeroOffset[bIdx] = 1;
+                }
+                const auto& r = scene.blasRanges[bIdx];
+                const uint32_t endTri = std::min<uint32_t>(r.firstTriangle + r.triangleCount, static_cast<uint32_t>(numTris));
+                for (uint32_t t = r.firstTriangle; t < endTri; ++t) {
+                    const uint32_t mid = scene.triangles[t].materialId + mo;
+                    if (mid < numMats && isEmissiveMat[mid]) {
+                        triEmissive[t] = 1;
                     }
                 }
             }
-            if (perTri[t] == UNSEEN) {
-                perTri[t] = match;
-            } else if (perTri[t] != match) {
-                // Same BLAS triangle maps to different lights in different instances.
-                if (perTri[t] != TRI_LIGHT_NONE && perTri[t] != TRI_LIGHT_NEE_ONLY) lightAmbiguous[perTri[t] - 1u] = 1;
-                if (match != TRI_LIGHT_NONE) lightAmbiguous[match - 1u] = 1;
-                perTri[t] = TRI_LIGHT_NEE_ONLY;
+        } else {
+            for (size_t t = 0; t < numTris; ++t) {
+                const uint32_t mid = scene.triangles[t].materialId;
+                if (mid < numMats && isEmissiveMat[mid]) {
+                    triEmissive[t] = 1;
+                }
+            }
+        }
+    } else {
+        // Uniform grid over light AABBs for O(1)-ish candidate lookup.
+        glm::vec3 gmin(1e30f), gmax(-1e30f);
+        float meanExtent = 0.0f;
+        for (const auto& P : planes) {
+            gmin = glm::min(gmin, P.bmin);
+            gmax = glm::max(gmax, P.bmax);
+            meanExtent += glm::length(P.bmax - P.bmin);
+        }
+        const float cell = std::max(meanExtent / planes.size(), 1e-3f);
+        auto cellKey = [&](const glm::vec3& p) -> uint64_t {
+            glm::ivec3 c = glm::ivec3(glm::floor((p - gmin) / cell));
+            return (uint64_t(uint32_t(c.x) & 0x1FFFFF)) | (uint64_t(uint32_t(c.y) & 0x1FFFFF) << 21) |
+                   (uint64_t(uint32_t(c.z) & 0x1FFFFF) << 42);
+        };
+        std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
+        for (uint32_t pi = 0; pi < planes.size(); ++pi) {
+            const auto& P = planes[pi];
+            glm::ivec3 a = glm::ivec3(glm::floor((P.bmin - gmin) / cell));
+            glm::ivec3 b = glm::ivec3(glm::floor((P.bmax - gmin) / cell));
+            for (int z = a.z; z <= b.z; ++z)
+                for (int y = a.y; y <= b.y; ++y)
+                    for (int x = a.x; x <= b.x; ++x)
+                        grid[cellKey(gmin + (glm::vec3(x, y, z) + 0.5f) * cell)].push_back(pi);
+        }
+
+        // Instances: (triangle range, transform, material offset). Monolithic
+        // scenes behave as one identity instance over all triangles.
+        struct InstView { uint32_t first, count; glm::mat4 xf; uint32_t matOffset; };
+        std::vector<InstView> views;
+        if (hasInstancing) {
+            views.reserve(scene.instances.size());
+            for (const auto& inst : scene.instances) {
+                if (inst.blasIndex >= scene.blasRanges.size()) continue;
+                const uint32_t mo = (inst.customIndex < scene.instanceData.size()) ? scene.instanceData[inst.customIndex].materialOffset : 0u;
+                if (mo == 0u && !blasHasBaseEmissive[inst.blasIndex]) continue;
+                const auto& r = scene.blasRanges[inst.blasIndex];
+                views.push_back({r.firstTriangle, r.triangleCount, inst.transform, mo});
+            }
+        } else {
+            views.push_back({0u, static_cast<uint32_t>(numTris), glm::mat4(1.0f), 0u});
+        }
+
+        for (const auto& V : views) {
+            for (uint32_t t = V.first; t < V.first + V.count && t < numTris; ++t) {
+                const TriangleGPU& tri = scene.triangles[t];
+                uint32_t mid = tri.materialId + V.matOffset;
+                if (mid >= numMats || !isEmissiveMat[mid]) continue;
+                triEmissive[t] = 1;
+                glm::vec3 w0 = glm::vec3(V.xf * glm::vec4(glm::vec3(tri.v0.position), 1.0f));
+                glm::vec3 w1 = glm::vec3(V.xf * glm::vec4(glm::vec3(tri.v1.position), 1.0f));
+                glm::vec3 w2 = glm::vec3(V.xf * glm::vec4(glm::vec3(tri.v2.position), 1.0f));
+                glm::vec3 cr = glm::cross(w1 - w0, w2 - w0);
+                float twiceArea = glm::length(cr);
+                uint32_t match = TRI_LIGHT_NONE;
+                if (twiceArea > 1e-12f) {
+                    glm::vec3 tn = cr / twiceArea;
+                    glm::vec3 cen = (w0 + w1 + w2) / 3.0f;
+                    float scale = std::max({glm::length(w1 - w0), glm::length(w2 - w0), 1e-4f});
+                    auto it = grid.find(cellKey(cen));
+                    if (it != grid.end()) {
+                        for (uint32_t pi : it->second) {
+                            const auto& P = planes[pi];
+                            if (std::abs(glm::dot(tn, P.n)) < 0.999f) continue;
+                            float eps = 1e-3f * std::max(scale, std::sqrt(P.area));
+                            if (detail::insideLightSurface(P, w0, eps, 1e-3f) &&
+                                detail::insideLightSurface(P, w1, eps, 1e-3f) &&
+                                detail::insideLightSurface(P, w2, eps, 1e-3f)) {
+                                match = P.index + 1u;
+                                matchedArea[P.index] += 0.5 * twiceArea;
+                                if (!detail::emissionMatchesLight(scene.materials[mid], scene.lights[P.index])) {
+                                    emissionMismatch[P.index] = 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (perTri[t] == UNSEEN) {
+                    perTri[t] = match;
+                } else if (perTri[t] != match) {
+                    // Same BLAS triangle maps to different lights in different instances.
+                    if (perTri[t] != TRI_LIGHT_NONE && perTri[t] != TRI_LIGHT_NEE_ONLY) lightAmbiguous[perTri[t] - 1u] = 1;
+                    if (match != TRI_LIGHT_NONE) lightAmbiguous[match - 1u] = 1;
+                    perTri[t] = TRI_LIGHT_NEE_ONLY;
+                }
             }
         }
     }

@@ -16,6 +16,16 @@
 #include <sstream>
 #include <vector>
 
+#ifdef _WIN32
+    #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+    #define NOMINMAX
+    #endif
+    #include <windows.h>
+#endif
+
 namespace pathways {
 
 std::string SceneEntry::formatTriangles() const {
@@ -213,10 +223,16 @@ void saveRegistryCache(const std::filesystem::path& cachePath, const RegistryCac
         std::filesystem::remove(tmpPath, ec);
         return;
     }
+#ifdef _WIN32
+    if (MoveFileExW(tmpPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::filesystem::remove(tmpPath, ec);
+    }
+#else
     std::filesystem::rename(tmpPath, cachePath, ec);
     if (ec) {
         std::filesystem::remove(tmpPath, ec);
     }
+#endif
 }
 
 cgltf_result parseGltfMetadataFast(const std::string& filepath, cgltf_data** outData) {
