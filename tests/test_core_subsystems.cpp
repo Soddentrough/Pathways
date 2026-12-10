@@ -444,15 +444,29 @@ int main() {
         check_true(SceneRegistry::formatSceneName("BuickRiviera") == "Buick Riviera", "BuickRiviera special case");
         check_true(SceneRegistry::formatSceneName("classic-car") == "Buick Riviera", "classic-car special case");
 
-        // Non-existent dir still includes the 5 built-in procedural scenes
+        // Non-existent dir still includes the 8 built-in scenes under unified "Scenes" group
         auto procOnly = SceneRegistry::scan("__nonexistent_scenes_dir__");
-        check_true(procOnly.size() == 5u &&
+        bool allInScenesGroup = !procOnly.empty();
+        for (const auto& entry : procOnly) {
+            if (entry.group != "Scenes") allInScenesGroup = false;
+        }
+        check_true(procOnly.size() == 8u &&
+                   allInScenesGroup &&
                    procOnly[0].filepath == "cornell-box" &&
                    procOnly[1].filepath == "many-lights" &&
                    procOnly[2].filepath == "cyber-city" &&
                    procOnly[3].filepath == "infinity-mirror" &&
-                   procOnly[4].filepath == "mineshaft",
-                   "Non-existent scenesDir returns 5 built-in procedural scenes");
+                   procOnly[4].filepath == "mineshaft" &&
+                   procOnly[5].filepath == "open-world" &&
+                   procOnly[5].kind == SceneSourceKind::ProceduralWorld &&
+                   procOnly[5].formatTriangles() == "Streamed" &&
+                   procOnly[6].filepath == "bvh-stress-churn" &&
+                   procOnly[6].kind == SceneSourceKind::BvhStressChurn &&
+                   procOnly[6].formatTriangles() == "Streamed" &&
+                   procOnly[7].filepath == "bvh-stress-sah" &&
+                   procOnly[7].kind == SceneSourceKind::BvhStressSah &&
+                   procOnly[7].formatTriangles() == "Streamed",
+                   "Non-existent scenesDir returns 8 built-in scenes under 'Scenes'");
 
         // Scan temp dir with valid, stub (<100B), Scanlands, and missing-buffer glTF files
         const std::filesystem::path tmpScenes = std::filesystem::temp_directory_path() / "pathways_test_scene_registry";
@@ -490,10 +504,29 @@ int main() {
             f << R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":"does_not_exist.bin"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]})";
         }
 
+        {
+            std::filesystem::create_directories(tmpScenes / "NightWorld");
+            std::ofstream f(tmpScenes / "NightWorld" / "world.pwmanifest", std::ios::binary);
+            f << "PWMF";
+        }
+
         auto scanned = SceneRegistry::scan(tmpScenes.string());
-        check_true(scanned.size() == 6u, "Only ValidAsset.gltf added alongside 5 procedural scenes");
-        check_true(scanned[5].label == "Valid Asset" && scanned[5].triangleCount == 1u && scanned[5].materialCount == 1u,
-                   "ValidAsset metadata populated accurately");
+        check_true(scanned.size() == 10u, "ValidAsset.gltf and NightWorld cooked dir added alongside 8 built-in scenes");
+        bool foundValidAsset = false;
+        bool foundNightWorld = false;
+        for (const auto& entry : scanned) {
+            check_true(entry.group == "Scenes", "Scanned entry placed in unified 'Scenes' group");
+            if (entry.label == "Valid Asset") {
+                foundValidAsset = (entry.kind == SceneSourceKind::StaticAsset &&
+                                   entry.triangleCount == 1u &&
+                                   entry.materialCount == 1u);
+            } else if (entry.filepath.find("NightWorld") != std::string::npos) {
+                foundNightWorld = (entry.kind == SceneSourceKind::CookedWorld &&
+                                   entry.formatTriangles() == "Streamed");
+            }
+        }
+        check_true(foundValidAsset, "ValidAsset metadata populated accurately");
+        check_true(foundNightWorld, "NightWorld cooked world directory discovered as CookedWorld");
     }
     std::cout << "[PASS] SceneRegistry tests passed." << std::endl;
 
@@ -581,6 +614,16 @@ int main() {
         expectThrows({ "pathways", "--tail-megakernel" }, "--tail-megakernel rejected");
         expectThrows({ "pathways", "--no-tail-megakernel" }, "--no-tail-megakernel rejected");
         expectThrows({ "pathways", "--tail-bounce=2" }, "--tail-bounce=2 rejected");
+        expectThrows({ "pathways", "--open-world" }, "--open-world rejected");
+        expectThrows({ "pathways", "--usd-world", "foo.usda" }, "--usd-world rejected");
+        expectThrows({ "pathways", "--cooked-world", "foo" }, "--cooked-world rejected");
+        expectThrows({ "pathways", "--world-stress", "sah-torture" }, "--world-stress rejected");
+        expectThrows({ "pathways", "--bvh-stress-world", "sah-torture" }, "--bvh-stress-world rejected");
+
+        Config owScene = parseArgs({ "pathways", "--scene", "open-world" });
+        check_true(owScene.scene_path == "open-world", "--scene open-world parsed cleanly");
+        Config sahScene = parseArgs({ "pathways", "--scene", "bvh-stress-sah" });
+        check_true(sahScene.scene_path == "bvh-stress-sah", "--scene bvh-stress-sah parsed cleanly");
 
         // Malformed camera args warn safely without crashing
         Config badCam = parseArgs({ "pathways", "--camera", "bad", "--camera-fov", "notanumber" });

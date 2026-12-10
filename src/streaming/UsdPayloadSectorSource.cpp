@@ -207,6 +207,28 @@ size_t UsdPayloadSectorSource::indexedSectorCount() const noexcept {
     return m_impl ? m_impl->sectorPaths.size() : 0u;
 }
 
+bool UsdPayloadSectorSource::isUsdPayloadWorldStage(const std::string& stagePath) {
+    if (stagePath.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(stagePath, ec) || !std::filesystem::is_regular_file(stagePath, ec)) {
+        return false;
+    }
+    ensureUsdPluginsRegistered();
+    pxr::UsdStageRefPtr stage = pxr::UsdStage::Open(stagePath, pxr::UsdStage::LoadNone);
+    if (!stage) {
+        return false;
+    }
+    SectorCoord coord{};
+    for (const pxr::UsdPrim& prim : stage->Traverse(pxr::UsdPrimAllPrimsPredicate)) {
+        if (parseSectorPrimName(prim.GetName().GetString(), coord)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 SectorPayload UsdPayloadSectorSource::generateSector(SectorCoord coord) const {
     SectorPayload out{};
     out.coord = coord;
@@ -388,6 +410,32 @@ UsdPayloadSectorSource::~UsdPayloadSectorSource() = default;
 
 bool UsdPayloadSectorSource::isOpen() const noexcept { return false; }
 size_t UsdPayloadSectorSource::indexedSectorCount() const noexcept { return 0u; }
+bool UsdPayloadSectorSource::isUsdPayloadWorldStage(const std::string& stagePath) {
+    (void)stagePath;
+    return false;
+}
+
+bool UsdPayloadSectorSource::isUsdPayloadWorldStage(const std::string& stagePath) {
+    if (stagePath.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(stagePath, ec) || !std::filesystem::is_regular_file(stagePath, ec)) {
+        return false;
+    }
+    ensureUsdPluginsRegistered();
+    pxr::UsdStageRefPtr stage = pxr::UsdStage::Open(stagePath, pxr::UsdStage::LoadNone);
+    if (!stage) {
+        return false;
+    }
+    SectorCoord coord{};
+    for (const pxr::UsdPrim& prim : stage->Traverse(pxr::UsdPrimAllPrimsPredicate)) {
+        if (parseSectorPrimName(prim.GetName().GetString(), coord)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 SectorPayload UsdPayloadSectorSource::generateSector(SectorCoord coord) const {
     SectorPayload out{};

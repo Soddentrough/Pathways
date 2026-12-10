@@ -33,6 +33,7 @@ public:
 
     [[nodiscard]] bool isOpen() const noexcept;
     [[nodiscard]] size_t indexedSectorCount() const noexcept;
+    static bool isUsdPayloadWorldStage(const std::string& stagePath);
 
 private:
     struct Impl;

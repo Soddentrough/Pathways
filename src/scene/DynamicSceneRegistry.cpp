@@ -206,6 +206,9 @@ DynamicSceneRegistry::~DynamicSceneRegistry() {
     m_materialArchetypeBuffer.reset();
     m_shadeMaterialBuffer.reset();
     m_materialBuffer.reset();
+    m_staticShadeTriangleBuffer.reset();
+    for (auto& buf : m_dynamicLightStaging) buf.reset();
+    for (auto& buf : m_dynamicLightTreeStaging) buf.reset();
 
     auto releaseAllTableSlots = [](auto& table) {
         for (auto& slot : table.slots()) {
@@ -235,6 +238,686 @@ void DynamicSceneRegistry::attachTlasUpdatePipeline(GpuTlasUpdatePipeline* tlasP
 
 void DynamicSceneRegistry::attachProxyTlasUpdatePipeline(GpuTlasUpdatePipeline* proxyTlasPipe) noexcept {
     m_proxyTlasUpdate = proxyTlasPipe;
+}
+
+void DynamicSceneRegistry::uploadBufferChunked(
+    Buffer& dst,
+    const void* data,
+    VkDeviceSize size,
+    VkPipelineStageFlags2 dstStage,
+    VkAccessFlags2 dstAccess)
+{
+    if (!data || size == 0 || !m_services.transfer || size > dst.getSize()) {
+        return;
+    }
+    const VkDeviceSize maxBatchBytes = std::max<VkDeviceSize>(
+        m_services.transfer->getRingSize() / 2ull, 16ull * 1024ull * 1024ull);
+    const uint8_t* srcBytes = static_cast<const uint8_t*>(data);
+    VkDeviceSize offset = 0;
+    uint64_t prevTicket = 0;
+    uint64_t lastTicket = 0;
+
+    while (offset < size) {
+        const VkDeviceSize chunkSize = std::min(size - offset, maxBatchBytes);
+        m_services.transfer->beginBatch();
+        m_services.transfer->uploadBuffer(dst, srcBytes + offset, chunkSize, offset, dstStage, dstAccess);
+        const uint64_t curTicket = m_services.transfer->submitBatch();
+        lastTicket = curTicket;
+        if (prevTicket != 0) {
+            m_services.transfer->wait(prevTicket);
+        }
+        prevTicket = curTicket;
+        offset += chunkSize;
+    }
+    if (lastTicket != 0) {
+        m_services.transfer->wait(lastTicket);
+    }
+}
+
+void DynamicSceneRegistry::ingestStaticScene(const StaticSceneIngestInput& input) {
+    if (!input.sceneData) {
+        throw std::invalid_argument("DynamicSceneRegistry::ingestStaticScene requires non-null sceneData");
+    }
+    const SceneData& sceneData = *input.sceneData;
+    const uint32_t numTriangles = input.numTriangles;
+    const uint32_t numOpaqueTriangles = input.numOpaqueTriangles;
+
+    // 1. Upload vertex positions (transient for BLAS build) & compact shading triangles (persistent BDA)
+    const glm::vec4 dummyVerts[3] = {
+        glm::vec4(0.0f, 0.0f, 0.0f, 1.0f),
+        glm::vec4(0.0f, 0.0f, 0.0f, 1.0f),
+        glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)
+    };
+    const bool hasPositions = (input.positions != nullptr && !input.positions->empty());
+    const VkDeviceSize posSize = hasPositions
+        ? (sizeof(glm::vec4) * input.positions->size())
+        : sizeof(dummyVerts);
+    auto positionBuffer = std::make_unique<Buffer>(
+        m_services.allocator, posSize,
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(
+        *positionBuffer,
+        hasPositions ? static_cast<const void*>(input.positions->data()) : static_cast<const void*>(dummyVerts),
+        posSize,
+        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+    );
+
+    const bool hasShadeTris = (input.shadeTriangles != nullptr && !input.shadeTriangles->empty());
+    const VkDeviceSize triSize = std::max<VkDeviceSize>(
+        hasShadeTris ? (sizeof(TriangleShadeGPU) * input.shadeTriangles->size()) : 0ull,
+        sizeof(TriangleShadeGPU)
+    );
+    m_staticShadeTriangleBuffer = std::make_unique<Buffer>(
+        m_services.allocator, triSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    if (hasShadeTris) {
+        uploadBufferChunked(
+            *m_staticShadeTriangleBuffer,
+            input.shadeTriangles->data(),
+            sizeof(TriangleShadeGPU) * input.shadeTriangles->size(),
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+        );
+    } else {
+        const TriangleShadeGPU dummyTri{};
+        uploadBufferChunked(
+            *m_staticShadeTriangleBuffer,
+            &dummyTri, sizeof(dummyTri),
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+        );
+    }
+    const VkDeviceAddress staticTriAddr = m_staticShadeTriangleBuffer->getDeviceAddress(m_services.device);
+    const VkDeviceAddress vertexBaseAddr = positionBuffer->getDeviceAddress(m_services.device);
+
+    // 2. Upload scene material textures in exact sequential 0..T-1 slot order
+    if (m_services.transfer && m_services.samplers && !sceneData.textures.empty()) {
+        const VkDeviceSize maxBatchBytes = std::max<VkDeviceSize>(
+            m_services.transfer->getRingSize() / 2ull, 16ull * 1024ull * 1024ull);
+        VkDeviceSize batchBytes = 0;
+        bool batchOpen = false;
+        uint64_t prevTicket = 0;
+        uint64_t lastTicket = 0;
+
+        auto flushAndWaitPrev = [&]() {
+            if (!batchOpen) return;
+            const uint64_t curTicket = m_services.transfer->submitBatch();
+            lastTicket = curTicket;
+            if (prevTicket != 0) {
+                m_services.transfer->wait(prevTicket);
+            }
+            prevTicket = curTicket;
+            batchOpen = false;
+            batchBytes = 0;
+        };
+
+        m_bindlessTexInfos.reserve(sceneData.textures.size());
+        static constexpr uint8_t kFallbackWhite[4] = { 255, 255, 255, 255 };
+        for (const auto& texData : sceneData.textures) {
+            VkDeviceSize texBytes = sizeof(kFallbackWhite);
+            if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+                texBytes = static_cast<VkDeviceSize>(texData.hdrPixels.size()) * sizeof(uint16_t);
+            } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+                texBytes = static_cast<VkDeviceSize>(texData.pixels.size());
+            }
+
+            if (batchOpen && batchBytes > 0 && (batchBytes + texBytes > maxBatchBytes)) {
+                flushAndWaitPrev();
+            }
+            if (!batchOpen) {
+                m_services.transfer->beginBatch();
+                batchOpen = true;
+            }
+
+            std::unique_ptr<Texture> tex;
+            if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+                const bool genMips = (texData.width >= 64 && texData.height >= 64);
+                tex = Texture::createBatched(
+                    m_services.device, m_services.allocator, *m_services.transfer, *m_services.samplers,
+                    texData.width, texData.height,
+                    VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
+                    texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
+                );
+            } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+                const VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                const bool genMips = (texData.width >= 64 && texData.height >= 64);
+                tex = Texture::createBatched(
+                    m_services.device, m_services.allocator, *m_services.transfer, *m_services.samplers,
+                    texData.width, texData.height,
+                    fmt, texData.pixels.data(),
+                    texData.pixels.size(), false, genMips
+                );
+            } else {
+                tex = Texture::createBatched(
+                    m_services.device, m_services.allocator, *m_services.transfer, *m_services.samplers,
+                    1, 1, VK_FORMAT_R8G8B8A8_UNORM, kFallbackWhite, sizeof(kFallbackWhite), false, false
+                );
+            }
+
+            DynamicTextureRecord trec{};
+            trec.descriptorInfo = tex->getDescriptorInfo();
+            trec.texture = std::move(tex);
+            trec.residency = ResidencyState::Resident;
+            trec.evictable = false;
+            trec.pinned = true;
+            trec.lastUsedFrame = m_lastTickFrame;
+            setTextureVramBytes(trec, computeTextureVramBytes(m_services.allocator, trec));
+            const TextureHandle th = m_textures.emplace(std::move(trec));
+            if (m_bindlessTexInfos.size() <= th.index) {
+                m_bindlessTexInfos.resize(static_cast<size_t>(th.index) + 1u, m_dummyWhiteTexture->getDescriptorInfo());
+            }
+            m_bindlessTexInfos[th.index] = m_textures.get(th)->descriptorInfo;
+
+            batchBytes += texBytes;
+            if (texBytes > maxBatchBytes) {
+                flushAndWaitPrev();
+            }
+        }
+        flushAndWaitPrev();
+        if (lastTicket != 0) {
+            m_services.transfer->wait(lastTicket);
+        }
+    }
+    Logger::info("Scene textures loaded: {} texture(s).", m_bindlessTexInfos.size());
+
+    // 3. Populate Material tables in exact 0..M-1 slot order
+    const bool reuseShadeMats = (input.shadeMaterials != nullptr && input.shadeMaterials->size() == sceneData.materials.size());
+    const bool reuseArchs = (input.materialArchetypes != nullptr && input.materialArchetypes->size() == sceneData.materials.size());
+    m_gpuMaterials.resize(sceneData.materials.size());
+    m_gpuShadeMaterials.resize(sceneData.materials.size());
+    m_gpuMaterialArchetypes.resize(sceneData.materials.size());
+    for (size_t i = 0; i < sceneData.materials.size(); ++i) {
+        DynamicMaterialRecord mrec{};
+        mrec.cpuMaterial = sceneData.materials[i];
+        mrec.shadeMaterial = reuseShadeMats ? (*input.shadeMaterials)[i] : createShadeMaterial(mrec.cpuMaterial);
+        mrec.archetype = reuseArchs ? (*input.materialArchetypes)[i] : computeMaterialArchetype(mrec.cpuMaterial);
+        attachMaterialTextures(mrec);
+        const MaterialHandle mh = m_materials.emplace(std::move(mrec));
+        m_gpuMaterials[mh.index] = sceneData.materials[i];
+        m_gpuShadeMaterials[mh.index] = m_materials.get(mh)->shadeMaterial;
+        m_gpuMaterialArchetypes[mh.index] = m_materials.get(mh)->archetype;
+    }
+
+    const VkDeviceSize matSize = std::max<VkDeviceSize>(sizeof(MaterialGPU) * m_gpuMaterials.size(), sizeof(MaterialGPU));
+    m_materialBuffer = std::make_unique<Buffer>(
+        m_services.allocator, matSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(*m_materialBuffer, m_gpuMaterials.data(),
+                        sizeof(MaterialGPU) * m_gpuMaterials.size(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    const VkDeviceSize archSize = std::max<VkDeviceSize>(sizeof(uint32_t) * m_gpuMaterialArchetypes.size(), sizeof(uint32_t));
+    m_materialArchetypeBuffer = std::make_unique<Buffer>(
+        m_services.allocator, archSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(*m_materialArchetypeBuffer, m_gpuMaterialArchetypes.data(),
+                        sizeof(uint32_t) * m_gpuMaterialArchetypes.size(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    const VkDeviceSize shadeMatSize = std::max<VkDeviceSize>(sizeof(ShadeMaterialGPU) * m_gpuShadeMaterials.size(), sizeof(ShadeMaterialGPU));
+    m_shadeMaterialBuffer = std::make_unique<Buffer>(
+        m_services.allocator, shadeMatSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(*m_shadeMaterialBuffer, m_gpuShadeMaterials.data(),
+                        sizeof(ShadeMaterialGPU) * m_gpuShadeMaterials.size(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    // 4. Populate Light & Light Tree tables
+    m_spatialLightGridMode = false;
+    m_packedLights = sceneData.lights;
+    m_packedLightOwners.clear();
+    m_packedLightOwners.reserve(m_packedLights.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(m_packedLights.size()); ++i) {
+        DynamicLightRecord lrec{};
+        lrec.light = m_packedLights[i];
+        lrec.packedGpuIndex = i;
+        m_packedLightOwners.push_back(m_lights.emplace(std::move(lrec)));
+    }
+    m_packedLightTree = sceneData.lightTreeNodes;
+    if (!m_packedLights.empty() && m_packedLightTree.empty()) {
+        buildLightAliasTable(m_packedLights);
+        buildLightTree(m_packedLights, m_packedLightTree);
+        computeLightTreePaths(m_packedLightTree, m_packedLights);
+    }
+
+    const VkDeviceSize lightSize = std::max<VkDeviceSize>(sizeof(LightGPU) * m_packedLights.size(), sizeof(LightGPU));
+    m_lightBuffer = std::make_unique<Buffer>(
+        m_services.allocator, lightSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(*m_lightBuffer, m_packedLights.data(),
+                        sizeof(LightGPU) * m_packedLights.size(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    const VkDeviceSize lightTreeSize = std::max<VkDeviceSize>(
+        sizeof(LightTreeNodeGPU) * m_packedLightTree.size(),
+        sizeof(LightTreeNodeGPU) * std::max<size_t>(1u, 2u * m_packedLights.size())
+    );
+    m_lightTreeBuffer = std::make_unique<Buffer>(
+        m_services.allocator, lightTreeSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(*m_lightTreeBuffer, m_packedLightTree.data(),
+                        sizeof(LightTreeNodeGPU) * m_packedLightTree.size(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    // 5. Build BLASes (Multi-BLAS or Monolithic 1-3 buckets) & TLAS
+    m_services.asManager->setBlasBuildPreference(input.blasPref);
+    m_services.asManager->setTlasBuildPreference(input.tlasPref);
+    m_services.asManager->resetStats();
+
+    constexpr VkDeviceSize kTriVertexBytes = 3 * sizeof(glm::vec4);
+    auto subrangeHasAlphaCutout = [&sceneData](uint32_t firstTri, uint32_t count, uint32_t matOffset) -> bool {
+        const uint32_t endTri = std::min<uint32_t>(firstTri + count, static_cast<uint32_t>(sceneData.triangles.size()));
+        for (uint32_t t = firstTri; t < endTri; ++t) {
+            const uint32_t matId = sceneData.triangles[t].materialId + matOffset;
+            if (matId < sceneData.materials.size() &&
+                sceneData.materials[matId].alphaMode != ALPHA_MODE_OPAQUE) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    struct MonoBucket {
+        uint32_t firstTri = 0;
+        uint32_t triCount = 0;
+        uint32_t numOpaqueField = 0;
+        bool isGeomOpaque = true;
+        uint8_t mask = 0x01;
+    };
+    const bool isMultiBlas = (!sceneData.blasRanges.empty() && !sceneData.instanceData.empty());
+    std::vector<MonoBucket> monoBuckets;
+    if (!isMultiBlas) {
+        const uint32_t numNonOpaque = (numTriangles > numOpaqueTriangles) ? (numTriangles - numOpaqueTriangles) : 0u;
+        uint32_t numSolidNonOpaque = 0u;
+        if (numNonOpaque > 0u) {
+            if (sceneData.numSolidNonOpaqueTriangles > 0u) {
+                numSolidNonOpaque = std::min(sceneData.numSolidNonOpaqueTriangles, numNonOpaque);
+            } else if (!sceneData.triangles.empty()) {
+                const uint32_t endTri = std::min<uint32_t>(numTriangles, static_cast<uint32_t>(sceneData.triangles.size()));
+                for (uint32_t t = numOpaqueTriangles; t < endTri; ++t) {
+                    const uint32_t matId = sceneData.triangles[t].materialId;
+                    if (matId < sceneData.materials.size() &&
+                        sceneData.materials[matId].alphaMode != ALPHA_MODE_OPAQUE) {
+                        break;
+                    }
+                    ++numSolidNonOpaque;
+                }
+            }
+        }
+        const uint32_t numAlphaNonOpaque = numNonOpaque - numSolidNonOpaque;
+        if (numTriangles > 0u && numOpaqueTriangles > 0u) {
+            monoBuckets.push_back({ 0u, numOpaqueTriangles, numOpaqueTriangles, true, 0x01 });
+        }
+        if (numSolidNonOpaque > 0u) {
+            monoBuckets.push_back({ numOpaqueTriangles, numSolidNonOpaque, 0u, true, 0x02 });
+        }
+        if (numAlphaNonOpaque > 0u) {
+            monoBuckets.push_back({ numOpaqueTriangles + numSolidNonOpaque, numAlphaNonOpaque, 0u, false, 0x02 });
+        }
+        if (monoBuckets.empty()) {
+            monoBuckets.push_back({ 0u, 0u, 0u, true, 0x02 });
+        }
+    }
+
+    std::vector<MeshHandle> meshHandles;
+    if (isMultiBlas) {
+        std::vector<bool> blasHasAlphaCutout(sceneData.blasRanges.size(), false);
+        for (size_t b = 0; b < sceneData.blasRanges.size(); ++b) {
+            const auto& range = sceneData.blasRanges[b];
+            const uint32_t numNonOpaque = (range.triangleCount > range.numOpaqueTriangles) ? (range.triangleCount - range.numOpaqueTriangles) : 0u;
+            if (numNonOpaque > 0u && subrangeHasAlphaCutout(range.firstTriangle + range.numOpaqueTriangles, numNonOpaque, 0u)) {
+                blasHasAlphaCutout[b] = true;
+            }
+        }
+        for (size_t i = 0; i < sceneData.instances.size(); ++i) {
+            const uint32_t bIdx = sceneData.instances[i].blasIndex;
+            const uint32_t matOffset = (i < sceneData.instanceData.size()) ? sceneData.instanceData[i].materialOffset : 0u;
+            if (matOffset != 0u && bIdx < sceneData.blasRanges.size() && !blasHasAlphaCutout[bIdx]) {
+                const auto& range = sceneData.blasRanges[bIdx];
+                const uint32_t numNonOpaque = (range.triangleCount > range.numOpaqueTriangles) ? (range.triangleCount - range.numOpaqueTriangles) : 0u;
+                if (numNonOpaque > 0u && subrangeHasAlphaCutout(range.firstTriangle + range.numOpaqueTriangles, numNonOpaque, matOffset)) {
+                    blasHasAlphaCutout[bIdx] = true;
+                }
+            }
+        }
+
+        std::vector<std::vector<ASGeometryInput>> allBlasGeoms;
+        allBlasGeoms.reserve(sceneData.blasRanges.size());
+        for (size_t b = 0; b < sceneData.blasRanges.size(); ++b) {
+            const auto& range = sceneData.blasRanges[b];
+            std::vector<ASGeometryInput> geoms;
+            if (range.numOpaqueTriangles > 0u) {
+                ASGeometryInput geomOpaque{};
+                geomOpaque.vertexBufferAddress = vertexBaseAddr + static_cast<VkDeviceSize>(range.firstTriangle) * kTriVertexBytes;
+                geomOpaque.indexBufferAddress = 0;
+                geomOpaque.vertexCount = 3u * range.numOpaqueTriangles - 1u;
+                geomOpaque.triangleCount = range.numOpaqueTriangles;
+                geomOpaque.vertexStride = sizeof(glm::vec4);
+                geomOpaque.indexType = VK_INDEX_TYPE_NONE_KHR;
+                geomOpaque.isOpaque = true;
+                geoms.push_back(geomOpaque);
+            }
+            const uint32_t numNonOpaque = (range.triangleCount > range.numOpaqueTriangles) ? (range.triangleCount - range.numOpaqueTriangles) : 0u;
+            if (numNonOpaque > 0u) {
+                ASGeometryInput geomNonOpaque{};
+                geomNonOpaque.vertexBufferAddress = vertexBaseAddr + static_cast<VkDeviceSize>(range.firstTriangle + range.numOpaqueTriangles) * kTriVertexBytes;
+                geomNonOpaque.indexBufferAddress = 0;
+                geomNonOpaque.vertexCount = 3u * numNonOpaque - 1u;
+                geomNonOpaque.triangleCount = numNonOpaque;
+                geomNonOpaque.vertexStride = sizeof(glm::vec4);
+                geomNonOpaque.indexType = VK_INDEX_TYPE_NONE_KHR;
+                geomNonOpaque.isOpaque = !blasHasAlphaCutout[b];
+                geoms.push_back(geomNonOpaque);
+            }
+            if (geoms.empty()) {
+                ASGeometryInput dummyGeom{};
+                dummyGeom.vertexBufferAddress = vertexBaseAddr;
+                dummyGeom.indexBufferAddress = 0;
+                dummyGeom.vertexCount = 2;
+                dummyGeom.triangleCount = 1;
+                dummyGeom.vertexStride = sizeof(glm::vec4);
+                dummyGeom.indexType = VK_INDEX_TYPE_NONE_KHR;
+                dummyGeom.isOpaque = true;
+                geoms.push_back(dummyGeom);
+            }
+            allBlasGeoms.push_back(std::move(geoms));
+        }
+
+        auto builtBlases = m_services.asManager->buildBLASBatch(allBlasGeoms);
+        meshHandles.reserve(builtBlases.size());
+        for (size_t b = 0; b < builtBlases.size(); ++b) {
+            const auto& range = sceneData.blasRanges[b];
+            DynamicMeshRecord rec{};
+            rec.firstTriangle = range.firstTriangle;
+            rec.triangleCount = range.triangleCount;
+            rec.numOpaqueTriangles = range.numOpaqueTriangles;
+            rec.isOpaque = (range.triangleCount == range.numOpaqueTriangles);
+            rec.blas = std::shared_ptr<AccelerationStructure>(std::move(builtBlases[b]));
+            rec.cachedBlasAddress = rec.blas ? rec.blas->getDeviceAddress() : 0ull;
+            rec.cachedShadeTriAddress = staticTriAddr;
+            rec.residency = ResidencyState::Resident;
+            rec.evictable = false;
+            rec.pinned = true;
+            setMeshVramBytes(rec, computeMeshVramBytes(m_services.allocator, rec));
+            meshHandles.push_back(m_meshes.emplace(std::move(rec)));
+        }
+    } else {
+        std::vector<std::vector<ASGeometryInput>> allMonoGeoms;
+        allMonoGeoms.reserve(monoBuckets.size());
+        for (const auto& b : monoBuckets) {
+            std::vector<ASGeometryInput> geoms;
+            ASGeometryInput geom{};
+            if (b.triCount > 0u) {
+                geom.vertexBufferAddress = vertexBaseAddr + static_cast<VkDeviceSize>(b.firstTri) * kTriVertexBytes;
+                geom.indexBufferAddress = 0;
+                geom.vertexCount = 3u * b.triCount - 1u;
+                geom.triangleCount = b.triCount;
+                geom.vertexStride = sizeof(glm::vec4);
+                geom.indexType = VK_INDEX_TYPE_NONE_KHR;
+                geom.isOpaque = b.isGeomOpaque;
+            } else {
+                geom.vertexBufferAddress = vertexBaseAddr;
+                geom.indexBufferAddress = 0;
+                geom.vertexCount = 2;
+                geom.triangleCount = 1;
+                geom.vertexStride = sizeof(glm::vec4);
+                geom.indexType = VK_INDEX_TYPE_NONE_KHR;
+                geom.isOpaque = true;
+            }
+            geoms.push_back(geom);
+            allMonoGeoms.push_back(std::move(geoms));
+        }
+        std::vector<std::unique_ptr<AccelerationStructure>> builtBlases;
+        if (allMonoGeoms.size() == 1u) {
+            builtBlases.push_back(m_services.asManager->buildBLAS(allMonoGeoms[0]));
+        } else {
+            builtBlases = m_services.asManager->buildBLASBatch(allMonoGeoms);
+        }
+        meshHandles.reserve(builtBlases.size());
+        for (size_t idx = 0; idx < builtBlases.size(); ++idx) {
+            const auto& b = monoBuckets[idx];
+            DynamicMeshRecord rec{};
+            rec.firstTriangle = b.firstTri;
+            rec.triangleCount = b.triCount;
+            rec.numOpaqueTriangles = b.numOpaqueField;
+            rec.isOpaque = b.isGeomOpaque;
+            rec.blas = std::shared_ptr<AccelerationStructure>(std::move(builtBlases[idx]));
+            rec.cachedBlasAddress = rec.blas ? rec.blas->getDeviceAddress() : 0ull;
+            rec.cachedShadeTriAddress = staticTriAddr;
+            rec.residency = ResidencyState::Resident;
+            rec.evictable = false;
+            rec.pinned = true;
+            setMeshVramBytes(rec, computeMeshVramBytes(m_services.allocator, rec));
+            meshHandles.push_back(m_meshes.emplace(std::move(rec)));
+        }
+    }
+
+    // Transient vertex position buffer is no longer needed once static compacted BLASes are built
+    positionBuffer.reset();
+
+    // 6. Populate Instances & Build TLAS
+    std::vector<ASInstanceInput> asInstances;
+    if (isMultiBlas) {
+        m_gpuInstances = sceneData.instanceData;
+        for (size_t i = 0; i < m_gpuInstances.size(); ++i) {
+            if (i < sceneData.instances.size()) {
+                m_gpuInstances[i].transform = sceneData.instances[i].transform;
+                m_gpuInstances[i].invTransform = sceneData.instances[i].transform;
+            }
+            if (m_gpuInstances[i].triangleBufferAddress == 0) {
+                m_gpuInstances[i].triangleBufferAddress = staticTriAddr;
+            }
+        }
+        asInstances.reserve(sceneData.instances.size());
+        for (size_t i = 0; i < sceneData.instances.size(); ++i) {
+            const auto& inst = sceneData.instances[i];
+            const uint32_t bIdx = std::min(inst.blasIndex, static_cast<uint32_t>(meshHandles.size() - 1u));
+            const DynamicMeshRecord* mRec = m_meshes.get(meshHandles[bIdx]);
+            ASInstanceInput asInst{};
+            asInst.blasAddress = mRec ? mRec->cachedBlasAddress : 0ull;
+            asInst.transform = inst.transform;
+            asInst.customIndex = inst.customIndex;
+            const auto& range = sceneData.blasRanges[bIdx];
+            if (range.triangleCount == range.numOpaqueTriangles) {
+                asInst.mask = 0x01;
+            } else if (range.numOpaqueTriangles == 0u) {
+                asInst.mask = 0x02;
+            } else {
+                asInst.mask = 0x03;
+            }
+            asInst.hitGroupId = 0;
+            asInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            asInstances.push_back(asInst);
+
+            DynamicInstanceRecord irec{};
+            irec.mesh = meshHandles[bIdx];
+            irec.tlasSlot = static_cast<uint32_t>(i);
+            irec.worldTransform = glm::dmat4(inst.transform);
+            irec.transform = inst.transform;
+            irec.prevTransform = inst.transform;
+            irec.desiredVisibilityMask = asInst.mask;
+            irec.visibilityMask = asInst.mask;
+            irec.flags = (i < m_gpuInstances.size()) ? m_gpuInstances[i].flags : 0u;
+            irec.materialOffsetOverride = (i < m_gpuInstances.size()) ? m_gpuInstances[i].materialOffset : 0u;
+            const InstanceHandle ih = m_instances.emplace(std::move(irec));
+            m_instances.get(ih)->selfHandle = ih;
+            attachInstanceToMesh(meshHandles[bIdx], ih);
+            if (DynamicMeshRecord* mutM = m_meshes.get(meshHandles[bIdx])) {
+                mutM->instanceRefCount++;
+            }
+        }
+    } else {
+        m_gpuInstances.clear();
+        m_gpuInstances.reserve(monoBuckets.size());
+        asInstances.reserve(monoBuckets.size());
+        for (size_t idx = 0; idx < monoBuckets.size(); ++idx) {
+            const auto& b = monoBuckets[idx];
+            InstanceGPU gpuInst{};
+            gpuInst.firstTriangle = b.firstTri;
+            gpuInst.numOpaqueTriangles = b.numOpaqueField;
+            gpuInst.materialOffset = 0u;
+            gpuInst.flags = 0u;
+            gpuInst.transform = glm::mat4(1.0f);
+            gpuInst.invTransform = glm::mat4(1.0f);
+            gpuInst.triangleBufferAddress = staticTriAddr;
+            m_gpuInstances.push_back(gpuInst);
+
+            const DynamicMeshRecord* mRec = m_meshes.get(meshHandles[idx]);
+            ASInstanceInput asInst{};
+            asInst.blasAddress = mRec ? mRec->cachedBlasAddress : 0ull;
+            asInst.transform = glm::mat4(1.0f);
+            asInst.customIndex = static_cast<uint32_t>(idx);
+            asInst.mask = b.mask;
+            asInst.hitGroupId = 0;
+            asInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            asInstances.push_back(asInst);
+
+            DynamicInstanceRecord irec{};
+            irec.mesh = meshHandles[idx];
+            irec.tlasSlot = static_cast<uint32_t>(idx);
+            irec.desiredVisibilityMask = asInst.mask;
+            irec.visibilityMask = asInst.mask;
+            const InstanceHandle ih = m_instances.emplace(std::move(irec));
+            m_instances.get(ih)->selfHandle = ih;
+            attachInstanceToMesh(meshHandles[idx], ih);
+            if (DynamicMeshRecord* mutM = m_meshes.get(meshHandles[idx])) {
+                mutM->instanceRefCount++;
+            }
+        }
+    }
+
+    const VkDeviceSize instanceBufferSize = std::max<VkDeviceSize>(sizeof(InstanceGPU) * m_gpuInstances.size(), sizeof(InstanceGPU));
+    m_instanceBuffer = std::make_unique<Buffer>(
+        m_services.allocator, instanceBufferSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0
+    );
+    uploadBufferChunked(*m_instanceBuffer, m_gpuInstances.data(),
+                        sizeof(InstanceGPU) * m_gpuInstances.size(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+    m_tlas = m_services.asManager->buildTLAS(asInstances, input.allowTlasUpdate);
+    if (!m_tlas) {
+        throw std::runtime_error("Hardware Ray Tracing static scene TLAS build failed.");
+    }
+
+    if (m_tlasUpdate) {
+        m_tlasUpdate->setAllowTlasUpdate(input.allowTlasUpdate);
+        m_tlasUpdate->initBuffers(asInstances, m_services.asManager);
+        m_tlasUpdate->initShaderInstances(m_instanceBuffer.get(), m_gpuInstances);
+    }
+
+    m_totalTriangleCount = numTriangles;
+    m_totalOpaqueTriangleCount = numOpaqueTriangles;
+    m_materialsDirty = false;
+    m_lightsDirty = false;
+    m_instancesDirty = false;
+    m_dynamicLightsDirty = false;
+    updateStreamingStats();
+
+    Logger::info("Hardware Ray Tracing Acceleration Structures initialized via DynamicSceneRegistry ({} BLASes, {} TLAS Instances).",
+                 meshHandles.size(), asInstances.size());
+}
+
+void DynamicSceneRegistry::updateDynamicLights(SceneData& sceneData, bool immediateHostCopy) {
+    if (sceneData.lights.empty() || !m_lightBuffer) {
+        return;
+    }
+    buildLightAliasTable(sceneData.lights);
+    buildLightTree(sceneData.lights, sceneData.lightTreeNodes);
+    computeLightTreePaths(sceneData.lightTreeNodes, sceneData.lights);
+    m_packedLights = sceneData.lights;
+    m_packedLightTree = sceneData.lightTreeNodes;
+
+    if (immediateHostCopy) {
+        const VkDeviceSize lightBytes = sizeof(LightGPU) * sceneData.lights.size();
+        if (lightBytes <= m_lightBuffer->getSize()) {
+            uploadBufferChunked(*m_lightBuffer, sceneData.lights.data(), lightBytes,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        }
+        if (m_lightTreeBuffer && !sceneData.lightTreeNodes.empty()) {
+            const VkDeviceSize treeBytes = sizeof(LightTreeNodeGPU) * sceneData.lightTreeNodes.size();
+            if (treeBytes <= m_lightTreeBuffer->getSize()) {
+                uploadBufferChunked(*m_lightTreeBuffer, sceneData.lightTreeNodes.data(), treeBytes,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            }
+        }
+        m_dynamicLightsDirty = false;
+    } else {
+        m_cpuDynamicLights = sceneData.lights;
+        m_cpuDynamicLightTree = sceneData.lightTreeNodes;
+        m_dynamicLightsDirty = true;
+    }
+}
+
+void DynamicSceneRegistry::recordDynamicLightUpload(VkCommandBuffer cmd, uint32_t frameSlot) {
+    if (!m_dynamicLightsDirty || !m_lightBuffer || m_cpuDynamicLights.empty()) {
+        return;
+    }
+    const uint32_t slot = frameSlot % 2u;
+
+    const VkDeviceSize lightBytes = std::min<VkDeviceSize>(
+        sizeof(LightGPU) * m_cpuDynamicLights.size(), m_lightBuffer->getSize());
+    if (lightBytes > 0) {
+        if (!m_dynamicLightStaging[slot] || m_dynamicLightStaging[slot]->getSize() < lightBytes) {
+            m_dynamicLightStaging[slot] = std::make_unique<Buffer>(
+                m_services.allocator, std::max(lightBytes, m_lightBuffer->getSize()),
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+            );
+        }
+        m_dynamicLightStaging[slot]->copyFrom(m_cpuDynamicLights.data(), lightBytes);
+        VkBufferCopy copyRegion{ 0, 0, lightBytes };
+        vkCmdCopyBuffer(cmd, m_dynamicLightStaging[slot]->getBuffer(), m_lightBuffer->getBuffer(), 1, &copyRegion);
+    }
+
+    if (m_lightTreeBuffer && !m_cpuDynamicLightTree.empty()) {
+        const VkDeviceSize treeBytes = std::min<VkDeviceSize>(
+            sizeof(LightTreeNodeGPU) * m_cpuDynamicLightTree.size(), m_lightTreeBuffer->getSize());
+        if (treeBytes > 0) {
+            if (!m_dynamicLightTreeStaging[slot] || m_dynamicLightTreeStaging[slot]->getSize() < treeBytes) {
+                m_dynamicLightTreeStaging[slot] = std::make_unique<Buffer>(
+                    m_services.allocator, std::max(treeBytes, m_lightTreeBuffer->getSize()),
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                    VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+                );
+            }
+            m_dynamicLightTreeStaging[slot]->copyFrom(m_cpuDynamicLightTree.data(), treeBytes);
+            VkBufferCopy copyRegion{ 0, 0, treeBytes };
+            vkCmdCopyBuffer(cmd, m_dynamicLightTreeStaging[slot]->getBuffer(), m_lightTreeBuffer->getBuffer(), 1, &copyRegion);
+        }
+    }
+
+    recordPipelineBarrier2(
+        cmd,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+    );
+
+    m_dynamicLightsDirty = false;
 }
 
 MeshHandle DynamicSceneRegistry::createMesh(const MeshDesc& desc) {
@@ -2443,7 +3126,7 @@ void DynamicSceneRegistry::refreshInstanceGpuSlot(uint32_t instIndex) {
     }
 
     InstanceGPU gpu{};
-    gpu.firstTriangle = 0u;
+    gpu.firstTriangle = meshRec->firstTriangle;
     gpu.numOpaqueTriangles = meshRec->numOpaqueTriangles;
     gpu.materialOffset = m_materials.isAlive(rec.material) ? rec.material.index : rec.materialOffsetOverride;
     gpu.flags = rec.flags;

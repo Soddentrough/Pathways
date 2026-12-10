@@ -1,4 +1,5 @@
 #include "core/Config.hpp"
+#include "core/Engine.hpp"
 #include "utils/ImageDumper.hpp"
 #include "rt/DenoiserPipeline.hpp"
 #include "rt/WavefrontPipeline.hpp"
@@ -15,6 +16,8 @@
 #include <vector>
 #include <fstream>
 #include <filesystem>
+#include <chrono>
+#include <thread>
 
 using namespace pathways;
 
@@ -710,6 +713,67 @@ int main() {
             std::cout << "  -> 3-stage DenoiserPipeline (" << (denoiser.isUsingSdkProvider() ? "FFX SDK" : "Passthrough Fallback")
                       << ") multi-frame & energy conservation verified (0 validation errors)." << std::endl;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Headless Static <-> Open-World Runtime Scene Switching Test
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "\n[Engine] Headless Static <-> Open-World Runtime Switching Test..." << std::endl;
+        Config cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.validation_layers = true;
+        cfg.world_load_radius = 1;
+        cfg.world_horizon_cascades = 1;
+        cfg.scene_path = "cornell-box";
+
+        Engine engine(cfg);
+        check_true(!engine.isOpenWorldActive(), "Starts in static Cornell Box");
+        check_true(engine.getCurrentSceneIndex() == 0, "Initial scene index is 0");
+        check_true(engine.getAvailableScenes().size() >= 8u &&
+                   engine.getAvailableScenes()[5].filepath == "open-world" &&
+                   engine.getAvailableScenes()[6].filepath == "bvh-stress-churn" &&
+                   engine.getAvailableScenes()[7].filepath == "bvh-stress-sah",
+                   "SceneRegistry includes open-world and BVH stress streaming worlds");
+
+        for (int f = 0; f < 2; ++f) {
+            engine.renderFrame();
+        }
+
+        engine.requestSceneChange("open-world");
+        check_true(engine.isOpenWorldActive(), "Switched dynamically to Open World");
+        check_true(engine.getCurrentSceneIndex() == 5, "Open World scene index == 5");
+        for (int f = 0; f < 3; ++f) {
+            engine.renderFrame();
+        }
+
+        engine.requestSceneChange("bvh-stress-sah");
+        check_true(engine.isOpenWorldActive(), "Switched dynamically to BVH Stress (SAH Torture)");
+        check_true(engine.getCurrentSceneIndex() == 7, "BVH Stress SAH scene index == 7");
+        for (int f = 0; f < 3; ++f) {
+            engine.renderFrame();
+        }
+
+        engine.requestSceneChange("cornell-box");
+        for (int iter = 0; iter < 200; ++iter) {
+            engine.renderFrame();
+            if (!engine.isSceneLoading() && !engine.isOpenWorldActive()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check_true(!engine.isSceneLoading() && !engine.isOpenWorldActive(),
+                   "Switched dynamically back to Cornell Box");
+        check_true(engine.getCurrentSceneIndex() == 0, "Restored scene index == 0");
+        for (int f = 0; f < 2; ++f) {
+            engine.renderFrame();
+        }
+
+        check_true(engine.getValidationErrors() == 0u,
+                   "Zero Vulkan validation errors during Static <-> Open-World switching");
+        std::cout << "  -> Static <-> Open-World runtime switching verified (0 validation errors)." << std::endl;
     }
 
     std::cout << "==========================================================" << std::endl;

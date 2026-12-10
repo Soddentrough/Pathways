@@ -37,12 +37,12 @@
 #include "rt/GpuTlasUpdatePipeline.hpp"
 #include "rt/SpatialLightGridPipeline.hpp"
 #include "rt/GpuDeformBlasPipeline.hpp"
-#include "rt/AccelerationStructurePipeline.hpp"
 #include "core/TelemetryReporter.hpp"
 #include "vulkan/RenderTargetManager.hpp"
 #include "vulkan/Texture.hpp"
 #include "scene/SceneRegistry.hpp"
 #include "scene/SceneManager.hpp"
+#include "scene/SceneEnvironment.hpp"
 #include "vulkan/PresentationManager.hpp"
 #include "core/QualityGovernor.hpp"
 #include "vulkan/EngineDescriptorManager.hpp"
@@ -126,7 +126,6 @@ public:
     TelemetryReporter* getTelemetryReporter() const { return m_telemetryReporter.get(); }
     RenderTargetManager* getRenderTargets() const { return m_renderTargets.get(); }
     SceneManager* getSceneManager() const { return m_sceneManager.get(); }
-    AccelerationStructurePipeline* getAsPipeline() const { return m_asPipeline.get(); }
     EngineDescriptorManager* getDescriptorManager() const { return m_descriptorManager.get(); }
     DeletionQueue* getDeletionQueue() const { return m_deletionQueue.get(); }
     SamplerCache* getSamplerCache() const { return m_samplerCache.get(); }
@@ -141,6 +140,10 @@ public:
     void setBatchCount(uint32_t count) noexcept { m_config.batch_count = count; }
     void setBatchPixels(uint32_t pixels) noexcept { m_config.batch_pixels = pixels; }
     [[nodiscard]] bool isOpenWorldActive() const noexcept { return m_dynamicScene != nullptr && m_worldStreamer != nullptr; }
+    [[nodiscard]] bool isSpatialLightGridActive() const noexcept {
+        return m_spatialLightGrid != nullptr && m_useSpatialLightGrid && m_numLights > 0u;
+    }
+    [[nodiscard]] uint32_t getValidationErrors() const noexcept { return m_context ? m_context->getValidationErrors() : 0u; }
     Config& getMutableConfig() noexcept { return m_config; }
     const Config& getConfig() const noexcept { return m_config; }
     void requestAccumulationReset() noexcept { m_resetAccumulation = true; }
@@ -195,7 +198,7 @@ private:
 
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
 
-    // GPU Buffers (Observing pointers to resources owned by SceneManager)
+    // GPU Buffers & Acceleration Structures (Observing pointers to resources owned by DynamicSceneRegistry)
     Buffer* m_triangleBuffer = nullptr;
     Buffer* m_materialBuffer = nullptr;
     Buffer* m_materialArchetypeBuffer = nullptr;
@@ -209,29 +212,18 @@ private:
     float m_gpuCenterDepth = 0.0f;
     bool m_hasGpuCenterDepth = false;
 
-    // Hardware Acceleration Structures (VK_KHR_ray_query)
-    friend class AccelerationStructurePipeline;
-    std::unique_ptr<AccelerationStructurePipeline> m_asPipeline;
-    Buffer* m_positionBuffer = nullptr;
-    Buffer* m_asIndexBuffer = nullptr;
     Buffer* m_instanceBuffer = nullptr;
     AccelerationStructureManager* m_asManager = nullptr;
     AccelerationStructure* m_tlas = nullptr;
-    void syncAsPointers();
 
-    void createAccelerationStructures();
     void uploadToDeviceBuffer(Buffer& dstBuffer, const void* srcData, VkDeviceSize dataSize);
 
-    // Textures & Environment Map (Observing pointers to resources owned by SceneManager)
+    // Textures & Environment Map (Observing pointers to resources owned by DynamicSceneRegistry & SceneEnvironment)
     static constexpr uint32_t MAX_SCENE_TEXTURES = PATHWAYS_MAX_SCENE_TEXTURES;
     Texture* m_dummyWhite = nullptr;
     Texture* m_dummyNormal = nullptr;
     Texture* m_blueNoiseTexture = nullptr;
     Texture* m_environmentMap = nullptr;
-    const std::vector<std::unique_ptr<Texture>>& getSceneTextures() const {
-        static const std::vector<std::unique_ptr<Texture>> s_empty;
-        return m_sceneManager ? m_sceneManager->getSceneTextures() : s_empty;
-    }
 
     // Render Targets Subsystem
     friend class RenderTargetManager;
@@ -271,7 +263,6 @@ private:
     // GPU-Timeline TLAS Instance Update Pipeline & Dynamic Simulation (Tier 3)
     std::unique_ptr<GpuTlasUpdatePipeline> m_tlasUpdatePipeline;
     void initTlasBuffers(const std::vector<ASInstanceInput>& asInstances);
-    void initTlasBuffers(uint32_t instanceCount);
     void initTlasUpdatePipeline();
     void recordGpuTlasUpdate(VkCommandBuffer cmd, uint32_t frameSlot, bool updateMode = true);
     void updateInstanceTransform(uint32_t index, const glm::mat4& transform);
@@ -306,13 +297,19 @@ private:
     void updateSceneDescriptors();
     void updateWavefrontSceneDescriptors(int32_t singleFrameSlot = -1);
 
-    // Open-World Streaming Subsystem (optional mode: --open-world or --usd-world)
-    void initOpenWorldScene();
-    void syncOpenWorldScenePointers();
+    // Unified Scene & Streaming World Subsystem
+    void initStreamingWorldScene(const ResolvedSceneSpec& spec);
+    void ingestStaticSceneIntoDynamicRegistry(PreparedScenePayload* prebuilt = nullptr);
+    void shutdownActiveScene();
+    void switchToStreamingWorldScene(const ResolvedSceneSpec& spec);
+    void syncOpenWorldSceneIndex();
+    void syncDynamicScenePointers();
+    void syncEnvironmentPointers();
+    void applyOpenWorldTimeOfDay(const std::string& worldTime);
     void updateOpenWorldStreaming(uint64_t completedTimeline, uint64_t currentTimeline, float deltaTimeSec);
     void teleportOpenWorld(int action);
     std::unique_ptr<TransferManager> m_asyncTransferManager;
-    std::unique_ptr<AccelerationStructureManager> m_openWorldAsManager;
+    std::unique_ptr<AccelerationStructureManager> m_sceneAsManager;
     std::unique_ptr<AccelerationStructureManager> m_asyncAsManager;
     std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldProxyTlasUpdate;
     std::unique_ptr<SpatialLightGridPipeline> m_spatialLightGrid;
@@ -323,15 +320,14 @@ private:
     std::shared_ptr<IWorldSectorSource> m_worldSectorSource;
     const CookedBinarySectorSource* m_cookedWorldSource = nullptr;
     std::unique_ptr<WorldStreamer> m_worldStreamer;
-    std::unique_ptr<Texture> m_openWorldEnvMap;
-    std::unique_ptr<Buffer> m_openWorldEnvImportanceBuffer;
-    std::unique_ptr<Texture> m_openWorldDummyNormal;
-    std::unique_ptr<Texture> m_openWorldBlueNoise;
+    ResolvedSceneSpec m_activeSceneSpec{};
+    bool m_useSpatialLightGrid = false;
     LightHandle m_openWorldSunLight{};
     glm::dvec3 m_openWorldOrigin{0.0, 0.0, 0.0};
     float m_openWorldSimTimeSec = 0.0f;
     float m_prevOpenWorldSimTimeSec = 0.0f;
     bool m_resetRawAccumOnly = false;
+    bool m_openWorldSetSecondaryDist = false;
     VkAccelerationStructureKHR m_openWorldLastTlasHandle = VK_NULL_HANDLE;
     VkAccelerationStructureKHR m_openWorldLastProxyTlasHandle = VK_NULL_HANDLE;
     size_t m_openWorldLastTexCount = 0u;
@@ -417,6 +413,7 @@ private:
     // Scene Management Subsystem
     friend class SceneManager;
     std::unique_ptr<SceneManager> m_sceneManager;
+    std::unique_ptr<SceneEnvironment> m_sceneEnvironment;
     void syncScenePointers();
 
     // Deferred GUI configuration actions
@@ -436,6 +433,8 @@ private:
     bool m_pendingHdriReload = false;
     std::string m_pendingHdriPath = "";
     bool m_pendingHdriCustom = false;
+    bool m_pendingWorldTimeChange = false;
+    std::string m_pendingWorldTime = "";
 
     // Active configuration tracking for descriptor / resource resynchronization
     float m_lastRenderScale = 1.0f;

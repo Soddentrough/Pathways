@@ -6,13 +6,10 @@
 #include "scene/GltfLoader.hpp"
 #include "scene/UsdLoader.hpp"
 #include "scene/EnvMapImportance.hpp"
-#include "vulkan/Buffer.hpp"
-#include "vulkan/Texture.hpp"
 #include "scene/Camera.hpp"
 #include "scene/LightMapping.hpp"
+#include "vulkan/Texture.hpp"
 
-#include <vulkan/vulkan.h>
-#include <vk_mem_alloc.h>
 #include <memory>
 #include <array>
 #include <vector>
@@ -24,8 +21,7 @@
 namespace pathways {
 
 class SceneGeometryPipeline;
-class TransferManager;
-class SamplerCache;
+class Buffer;
 
 struct PreparedScenePayload {
     SceneData scene;
@@ -42,10 +38,15 @@ struct PreparedScenePayload {
     PreparedEnvCpuData preparedEnv{};
 };
 
+struct ResolvedSceneSpec {
+    SceneSourceKind kind = SceneSourceKind::StaticAsset;
+    std::string resolvedPath;
+    std::string displayName;
+};
+
 class SceneManager {
 public:
-    SceneManager(VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool commandPool,
-                 TransferManager* transferManager = nullptr, SamplerCache* samplerCache = nullptr);
+    SceneManager() = default;
     ~SceneManager();
 
     SceneManager(const SceneManager&) = delete;
@@ -55,6 +56,9 @@ public:
     static std::filesystem::path discoverScenesDirectory();
     void discoverScenes(const std::filesystem::path& scenesDir = "");
     static bool isProceduralCornellBoxPath(const std::string& path);
+    static bool isOpenWorldPath(const std::string& path);
+    static bool isStreamingWorldPath(const std::string& path);
+    ResolvedSceneSpec resolveSceneSpec(const std::string& inputPath) const;
     std::string resolveScenePath(const std::string& inputPath) const;
     std::string detectSceneHdri(const std::string& scenePath) const;
     std::string getActiveSceneName(const std::string& fallbackPath = "") const;
@@ -68,7 +72,7 @@ public:
     static SceneData loadRawSceneData(const std::string& filepath, const UsdLoadOptions& usdOptions);
 
     // Asynchronous scene loading
-    void requestSceneChange(const std::string& filepath, const Config& config);
+    void requestSceneChange(const std::string& filepath, const Config& config, const std::string& cachedEnvKey = "");
     [[nodiscard]] bool isSceneLoading() const noexcept { return m_isSceneLoading.load(); }
     [[nodiscard]] const std::string& getLoadingSceneName() const noexcept { return m_loadingSceneName; }
     [[nodiscard]] const std::string& getLoadingScenePath() const noexcept { return m_loadingScenePath; }
@@ -81,20 +85,12 @@ public:
     bool pollAsyncLoading(SceneData& outScene, std::string& outPath);
     bool pollAsyncLoadingPrepared(PreparedScenePayload& outPayload, std::string& outPath);
 
-    // Ingest & Apply Scene
+    // Ingest & Prepare Scene
     bool ingestSceneData(SceneData newScene, const std::string& filepath, const Config& config,
                          SceneGeometryPipeline* geomPipeline,
                          PreparedScenePayload* prebuilt = nullptr);
 
-    void uploadGpuBuffers(SceneGeometryPipeline* geomPipeline,
-                          PreparedScenePayload* prebuilt = nullptr);
-    void updateDynamicLights(SceneData& sceneData, bool immediateHostCopy = false);
-    void recordDynamicLightUpload(VkCommandBuffer cmd, uint32_t frameSlot);
-    void releasePositionBuffer() noexcept { m_positionBuffer.reset(); }
-    void loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri = false,
-                      const Config* config = nullptr, PreparedScenePayload* prebuilt = nullptr);
-    void updateEnvDomeHeader(const Config& config);
-    bool reloadEnvironmentMap(const Config& config);
+    void prepareCpuUploadData(PreparedScenePayload& outPayload);
     void updateCamera(Camera* camera, const Config& config);
 
     // Accessors for Scene Data
@@ -112,31 +108,6 @@ public:
     [[nodiscard]] float getCachedDivergentAreaRatio() const noexcept { return m_cachedDivergentAreaRatio; }
     void setCachedDivergentAreaRatio(float r) noexcept { m_cachedDivergentAreaRatio = r; }
 
-    // Accessors for Scene GPU Buffers
-    [[nodiscard]] Buffer* getPositionBuffer() const noexcept { return m_positionBuffer.get(); }
-    [[nodiscard]] Buffer* getTriangleBuffer() const noexcept { return m_triangleBuffer.get(); }
-    [[nodiscard]] Buffer* getMaterialBuffer() const noexcept { return m_materialBuffer.get(); }
-    [[nodiscard]] Buffer* getMaterialArchetypeBuffer() const noexcept { return m_materialArchetypeBuffer.get(); }
-    [[nodiscard]] Buffer* getShadeMaterialBuffer() const noexcept { return m_shadeMaterialBuffer.get(); }
-    [[nodiscard]] Buffer* getLightBuffer() const noexcept { return m_lightBuffer.get(); }
-    [[nodiscard]] Buffer* getLightTreeBuffer() const noexcept { return m_lightTreeBuffer.get(); }
-    [[nodiscard]] Buffer* getEnvImportanceBuffer() const noexcept { return m_envImportanceBuffer.get(); }
-    [[nodiscard]] const EnvImportanceTable& getEnvImportanceTable() const noexcept { return m_envImportanceTable; }
-    [[nodiscard]] bool isEnvNeeEnabled() const noexcept {
-        return m_envImportanceTable.header.width > 0u && m_envImportanceTable.header.envSelectProb > 0.0f;
-    }
-    [[nodiscard]] float getEffectiveEnvIntensity() const noexcept { return m_activeEnvIntensity; }
-    [[nodiscard]] bool hasDynamicLightUpdate() const noexcept { return m_dynamicLightsDirty; }
-    [[nodiscard]] const std::vector<LightGPU>& getCpuDynamicLights() const noexcept { return m_cpuDynamicLights; }
-    [[nodiscard]] const std::vector<LightTreeNodeGPU>& getCpuDynamicLightTree() const noexcept { return m_cpuDynamicLightTree; }
-
-    // Accessors for Textures
-    [[nodiscard]] Texture* getEnvironmentMap() const noexcept { return m_environmentMap.get(); }
-    [[nodiscard]] Texture* getDummyWhite() const noexcept { return m_dummyWhite.get(); }
-    [[nodiscard]] Texture* getDummyNormal() const noexcept { return m_dummyNormal.get(); }
-    [[nodiscard]] Texture* getBlueNoiseTexture() const noexcept { return m_blueNoiseTexture.get(); }
-    [[nodiscard]] const std::vector<std::unique_ptr<Texture>>& getSceneTextures() const noexcept { return m_sceneTextures; }
-
     // Reclaims host-side triangles and uncompressed texture pixels after upload
     void reclaimHostMemory() noexcept {
         m_sceneData.triangles.clear();
@@ -149,19 +120,13 @@ public:
         }
     }
     void reclaimHostTriangles() noexcept { reclaimHostMemory(); }
+    void clearSceneData() noexcept;
 
     // Reloads and prepares SceneData on demand (e.g. lazy secondary GPU init after host memory reclamation)
     SceneData reloadPreparedSceneData(const std::string& filepath, const Config& config,
                                       SceneGeometryPipeline* geomPipeline) const;
 
 private:
-    VkDevice m_device = VK_NULL_HANDLE;
-    VmaAllocator m_allocator = VK_NULL_HANDLE;
-    VkQueue m_queue = VK_NULL_HANDLE;
-    VkCommandPool m_commandPool = VK_NULL_HANDLE;
-    TransferManager* m_transferManager = nullptr;
-    SamplerCache* m_samplerCache = nullptr;
-
     std::filesystem::path m_scenesDir;
     std::vector<SceneEntry> m_availableScenes;
     int m_currentSceneIndex = -1;
@@ -185,40 +150,6 @@ private:
     bool m_sceneHasAlphaMask = false;
     bool m_sceneHasAlphaShadow = false;
     float m_cachedDivergentAreaRatio = -1.0f;
-
-    // Scene GPU Buffers
-    std::unique_ptr<Buffer> m_positionBuffer;
-    std::unique_ptr<Buffer> m_triangleBuffer;
-    std::unique_ptr<Buffer> m_materialBuffer;
-    std::unique_ptr<Buffer> m_materialArchetypeBuffer;
-    std::unique_ptr<Buffer> m_shadeMaterialBuffer;
-    std::unique_ptr<Buffer> m_lightBuffer;
-    std::unique_ptr<Buffer> m_lightTreeBuffer;
-    std::unique_ptr<Buffer> m_envImportanceBuffer;
-    EnvImportanceTable m_envImportanceTable{};
-    bool m_envIsExplicitOrDome = false;
-    std::string m_cachedEnvKey;
-    float m_baseEnvIntensity = 1.0f;
-    float m_activeEnvIntensity = 1.0f;
-    struct StagedBufferUpload {
-        Buffer* dst = nullptr;
-        const void* data = nullptr;
-        VkDeviceSize size = 0;
-    };
-    void uploadBuffersStaged(const std::vector<StagedBufferUpload>& uploads);
-    void uploadEnvImportanceBuffer(const Config* config = nullptr);
-    std::array<std::unique_ptr<Buffer>, 2> m_lightStaging;
-    std::array<std::unique_ptr<Buffer>, 2> m_lightTreeStaging;
-    std::vector<LightGPU> m_cpuDynamicLights;
-    std::vector<LightTreeNodeGPU> m_cpuDynamicLightTree;
-    bool m_dynamicLightsDirty = false;
-
-    // Scene Textures
-    std::vector<std::unique_ptr<Texture>> m_sceneTextures;
-    std::unique_ptr<Texture> m_environmentMap;
-    std::unique_ptr<Texture> m_dummyWhite;
-    std::unique_ptr<Texture> m_dummyNormal;
-    std::unique_ptr<Texture> m_blueNoiseTexture;
 };
 
 } // namespace pathways

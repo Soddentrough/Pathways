@@ -134,6 +134,7 @@ struct DynamicMeshRecord {
     std::shared_ptr<AccelerationStructure> blas;
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
+    uint32_t firstTriangle = 0;
     uint32_t triangleCount = 0;
     uint32_t numOpaqueTriangles = 0;
     BLASBuildPolicy blasPolicy = BLASBuildPolicy::StaticCompacted;
@@ -218,6 +219,19 @@ struct DynamicInstanceRecord {
     BvhDomain domain = BvhDomain::Both;
 };
 
+struct StaticSceneIngestInput {
+    const SceneData* sceneData = nullptr;
+    const std::vector<glm::vec4>* positions = nullptr;
+    const std::vector<TriangleShadeGPU>* shadeTriangles = nullptr;
+    const std::vector<uint32_t>* materialArchetypes = nullptr;
+    const std::vector<ShadeMaterialGPU>* shadeMaterials = nullptr;
+    uint32_t numTriangles = 0;
+    uint32_t numOpaqueTriangles = 0;
+    bool allowTlasUpdate = false;
+    AsBuildPreference blasPref = AsBuildPreference::FastTrace;
+    AsBuildPreference tlasPref = AsBuildPreference::FastTrace;
+};
+
 /// Dynamic streaming scene registry with generational handles, per-mesh BDA triangle buffers,
 /// bindless texture slot updates, and timeline-deferred GPU resource reclamation.
 class DynamicSceneRegistry {
@@ -232,6 +246,13 @@ public:
     void attachCausticsPipeline(CausticsPipeline* pipeline) noexcept { m_caustics = pipeline; }
     void attachTlasUpdatePipeline(GpuTlasUpdatePipeline* tlasPipe) noexcept;
     void attachProxyTlasUpdatePipeline(GpuTlasUpdatePipeline* proxyTlasPipe) noexcept;
+
+    // -------------------------------------------------------------------------
+    // Bulk Static Scene Ingestion & Dynamic Light Table Uploads
+    // -------------------------------------------------------------------------
+    void ingestStaticScene(const StaticSceneIngestInput& input);
+    void updateDynamicLights(SceneData& sceneData, bool immediateHostCopy = false);
+    void recordDynamicLightUpload(VkCommandBuffer cmd, uint32_t frameSlot);
 
     // -------------------------------------------------------------------------
     // Mesh Lifecycle (per-mesh BDA triangle buffers + static/dynamic BLAS)
@@ -370,11 +391,17 @@ public:
     [[nodiscard]] uint32_t getProxyTlasInstanceCount() const noexcept;
 
     [[nodiscard]] Buffer* getDummyTriangleBuffer() const noexcept { return m_dummySsbo.get(); }
+    [[nodiscard]] Buffer* getTriangleBuffer() const noexcept {
+        return m_staticShadeTriangleBuffer ? m_staticShadeTriangleBuffer.get() : m_dummySsbo.get();
+    }
     [[nodiscard]] Buffer* getMaterialBuffer() const noexcept { return m_materialBuffer ? m_materialBuffer.get() : m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getShadeMaterialBuffer() const noexcept { return m_shadeMaterialBuffer ? m_shadeMaterialBuffer.get() : m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getMaterialArchetypeBuffer() const noexcept { return m_materialArchetypeBuffer ? m_materialArchetypeBuffer.get() : m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getLightBuffer() const noexcept { return m_lightBuffer ? m_lightBuffer.get() : m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getLightTreeBuffer() const noexcept { return m_lightTreeBuffer ? m_lightTreeBuffer.get() : m_dummySsbo.get(); }
+    [[nodiscard]] bool hasDynamicLightUpdate() const noexcept { return m_dynamicLightsDirty; }
+    [[nodiscard]] const std::vector<LightGPU>& getCpuDynamicLights() const noexcept { return m_cpuDynamicLights; }
+    [[nodiscard]] const std::vector<LightTreeNodeGPU>& getCpuDynamicLightTree() const noexcept { return m_cpuDynamicLightTree; }
     [[nodiscard]] const std::vector<LightGPU>& getPackedLights() const noexcept { return m_packedLights; }
     [[nodiscard]] uint64_t getLightTreeRebuildCount() const noexcept { return m_lightTreeRebuildCount; }
     [[nodiscard]] Buffer* getInstanceBuffer() const noexcept { return m_instanceBuffer ? m_instanceBuffer.get() : m_dummySsbo.get(); }
@@ -419,6 +446,8 @@ private:
     void markInstanceGpuSlotDirty(uint32_t instIndex) noexcept;
     void markLightGpuSlotDirty(uint32_t lightIndex) noexcept;
     void insertPackedLightRecord(LightHandle handle, DynamicLightRecord& rec);
+    void uploadBufferChunked(Buffer& dst, const void* data, VkDeviceSize size,
+                             VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess);
 
     DynamicSceneServices m_services{};
     WavefrontPipeline* m_wavefront = nullptr;
@@ -449,6 +478,7 @@ private:
     std::vector<uint32_t> m_freeFallbackTlasSlots;
     std::vector<ASInstanceInput> m_fallbackTlasInputs;
 
+    std::unique_ptr<Buffer> m_staticShadeTriangleBuffer;
     std::unique_ptr<Buffer> m_materialBuffer;
     std::unique_ptr<Buffer> m_shadeMaterialBuffer;
     std::unique_ptr<Buffer> m_materialArchetypeBuffer;
@@ -457,6 +487,12 @@ private:
     std::unique_ptr<Buffer> m_instanceBuffer;
     std::unique_ptr<AccelerationStructure> m_tlas;
     std::unique_ptr<AccelerationStructure> m_proxyTlas;
+
+    std::array<std::unique_ptr<Buffer>, 2> m_dynamicLightStaging;
+    std::array<std::unique_ptr<Buffer>, 2> m_dynamicLightTreeStaging;
+    std::vector<LightGPU> m_cpuDynamicLights;
+    std::vector<LightTreeNodeGPU> m_cpuDynamicLightTree;
+    bool m_dynamicLightsDirty = false;
 
     bool m_materialsDirty = false;
     bool m_lightsDirty = false;

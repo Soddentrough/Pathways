@@ -324,7 +324,9 @@ void Config::printUsage(const char* progName) {
               << "  --early-bounce-cutoff   Terminate remaining ray bounces when active rays fall below threshold [default: enabled]\n"
               << "  --no-early-bounce-cutoff Disable early bounce cutoff (force all bounces to completion)\n"
               << "  --early-bounce-threshold <val> Ray fraction threshold for early bounce cutoff (default: 0.5% / 0.005)\n"
-              << "  --scene <path>          Path to glTF 2.0 scene (default: procedural Cornell box)\n"
+              << "  --scene <target>        Scene to load: cornell-box [default], many-lights, cyber-city,\n"
+              << "                          infinity-mirror, mineshaft, open-world, bvh-stress-churn, bvh-stress-sah,\n"
+              << "                          <file.glb|.gltf|.usd*>, or <cooked_world_dir>\n"
               << "  --hdri <path>           Path to HDR/EXR environment map (supports ~/ expansion; defaults to grounded dome)\n"
               << "  --hdri-ground           Enable Ground-Projected HDRI dome floor + shadow catcher\n"
               << "  --no-hdri-ground        Disable Ground-Projected HDRI dome (infinite sphere backdrop)\n"
@@ -410,22 +412,18 @@ void Config::printUsage(const char* progName) {
               << "Asset Ingestion & Point Instancing:\n"
               << "  --instance-density <float> Scale factor for point instancing (default: 1.0, alias: --density)\n"
               << "  --cull-distance <float> Max camera distance in meters to cull instances (default: 0 = disabled, alias: --cull-dist)\n\n"
-              << "Open-World Streaming:\n"
-              << "  --open-world            Launch interactive procedural open-world sector streaming mode\n"
-              << "  --usd-world <path.usda> Launch interactive OpenUSD Payload open-world streaming mode (/World/Sector_<x>_<z>)\n"
-              << "  --cook-world <dir>      Cook open-world sectors & horizon cascades to compressed .pwchunk/.pwmanifest on disk\n"
-              << "  --cooked-world <dir>    Stream pre-cooked .pwchunk/.pwmanifest sectors asynchronously from disk\n"
+              << "Streaming World Options:\n"
+              << "  --cook-world <dir>      Cook streaming world sectors & horizon cascades to .pwchunk/.pwmanifest\n"
               << "  --world-radius <int>    Sector streaming radius around camera [1..8] (default: 2 -> 5x5 sectors)\n"
               << "  --world-sector-size <m> Sector width/depth in meters [32..1000] (default: 160.0)\n"
               << "  --world-cascades <0..8> Cascaded horizon LOD rings (default: 6 -> ~25+ km draw distance, 0 = off)\n"
               << "  --world-vram-budget-mb <int> Optional soft streaming VRAM budget in MB (default: 0 = unlimited)\n"
-              << "  --no-world-aerial       Disable physical Rayleigh/Mie aerial perspective in open-world mode\n"
-              << "  --no-world-stochastic-lod Disable 6-bit stochastic RT LOD cross-fade in open-world mode\n"
+              << "  --no-world-aerial       Disable physical Rayleigh/Mie aerial perspective in streaming worlds\n"
+              << "  --no-world-stochastic-lod Disable 6-bit stochastic RT LOD cross-fade in streaming worlds\n"
               << "  --world-lod-error <px>  Target GPU Cluster-DAG screen-space error threshold in px (default: 1.0)\n"
               << "  --world-cluster-debug <0|1|2> Cluster visualization: 0=off, 1=DAG LOD levels, 2=cluster IDs\n"
-              << "  --no-world-proxy-bvh    Disable Dual-TLAS Detail/Proxy BVH split in open-world mode\n"
-              << "  --no-world-cell-bvh     Disable Partitioned Spatial Cell Forest BLASes in open-world mode\n"
-              << "  --world-stress <mode>   Launch pure-geometry BVH stress world: streaming-churn-100k | sah-torture\n"
+              << "  --no-world-proxy-bvh    Disable Dual-TLAS Detail/Proxy BVH split in streaming worlds\n"
+              << "  --no-world-cell-bvh     Disable Partitioned Spatial Cell Forest BLASes in streaming worlds\n"
               << "  --world-dynamic-swarm <N> Spawn N GPU-animated opaque pure-geometry instances per LOD 0 sector (default: 0)\n"
               << "  --world-deform-meshes <N> Spawn N unique GPU-deforming ALLOW_UPDATE BLAS meshes (0..512, default: 0)\n"
               << "  --world-deform-rebuild-cadence <K> Periodic full BLAS rebuild cadence for deforming meshes (0 = pure refit)\n"
@@ -434,7 +432,7 @@ void Config::printUsage(const char* progName) {
               << "  --bvh-blas-policy <p>   Static BLAS build preference: fast-trace (H-PLOC, default) | fast-build (LBVH)\n"
               << "  --bvh-tlas-policy <p>   TLAS build preference: auto (scale-aware, default) | fast-trace (H-PLOC) | fast-build (LBVH)\n"
               << "  --bvh-tlas-fast-build-threshold <N> Auto TLAS switch threshold in instance capacity (default: 65536)\n"
-              << "  --bvh-force-tlas-rebuild Force per-frame open-world TLAS rebuild for steady-state profiling\n\n"
+              << "  --bvh-force-tlas-rebuild Force per-frame streaming TLAS rebuild for steady-state profiling\n\n"
               << "Camera & Navigation:\n"
               << "  --adaptive-speed        Enable distance-adaptive camera speed (smooth approach) [default: enabled]\n"
               << "  --no-adaptive-speed     Disable distance-adaptive camera speed (constant velocity)\n"
@@ -1834,20 +1832,6 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.reference_mode = true;
             continue;
         }
-        if (arg == "--open-world") {
-            cfg.open_world = true;
-            continue;
-        }
-        if (arg == "--usd-world" && i + 1 < argc) {
-            cfg.open_world = true;
-            cfg.usd_world_path = argv[++i];
-            continue;
-        }
-        if (arg.starts_with("--usd-world=")) {
-            cfg.open_world = true;
-            cfg.usd_world_path = arg.substr(arg.find('=') + 1);
-            continue;
-        }
         if (arg == "--world-radius" && i + 1 < argc) {
             cfg.world_load_radius = std::clamp(std::stoi(argv[++i]), 1, 8);
             cfg.world_radius_explicit = true;
@@ -1927,34 +1911,20 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.world_partitioned_cell_bvh = true;
             continue;
         }
-        if (arg == "--world-stress" && i + 1 < argc) {
-            cfg.open_world = true;
-            cfg.world_stress_mode = argv[++i];
-            continue;
-        }
-        if (arg.starts_with("--world-stress=")) {
-            cfg.open_world = true;
-            cfg.world_stress_mode = arg.substr(arg.find('=') + 1);
-            continue;
-        }
         if (arg == "--world-dynamic-swarm" && i + 1 < argc) {
             cfg.world_dynamic_swarm = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 4096u);
-            if (cfg.world_dynamic_swarm > 0u) cfg.open_world = true;
             continue;
         }
         if (arg.starts_with("--world-dynamic-swarm=")) {
             cfg.world_dynamic_swarm = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 4096u);
-            if (cfg.world_dynamic_swarm > 0u) cfg.open_world = true;
             continue;
         }
         if (arg == "--world-deform-meshes" && i + 1 < argc) {
             cfg.world_deform_meshes = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 512u);
-            if (cfg.world_deform_meshes > 0u) cfg.open_world = true;
             continue;
         }
         if (arg.starts_with("--world-deform-meshes=")) {
             cfg.world_deform_meshes = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 512u);
-            if (cfg.world_deform_meshes > 0u) cfg.open_world = true;
             continue;
         }
         if (arg == "--world-deform-rebuild-cadence" && i + 1 < argc) {
@@ -1971,7 +1941,6 @@ Config Config::parse(int argc, char* argv[]) {
             if (t == "day" || t == "dusk" || t == "night") {
                 cfg.world_time = t;
                 cfg.world_time_explicit = true;
-                cfg.open_world = true;
             } else {
                 throw std::runtime_error("Unknown --world-time '" + t + "' (expected day, dusk, or night)");
             }
@@ -1983,7 +1952,6 @@ Config Config::parse(int argc, char* argv[]) {
             if (t == "day" || t == "dusk" || t == "night") {
                 cfg.world_time = t;
                 cfg.world_time_explicit = true;
-                cfg.open_world = true;
             } else {
                 throw std::runtime_error("Unknown --world-time '" + t + "' (expected day, dusk, or night)");
             }
@@ -1991,32 +1959,18 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--world-lights" && i + 1 < argc) {
             cfg.world_lights_per_sector = std::clamp(static_cast<int32_t>(std::stoi(argv[++i])), 0, 128);
-            if (cfg.world_lights_per_sector > 0) cfg.open_world = true;
             continue;
         }
         if (arg.starts_with("--world-lights=")) {
             cfg.world_lights_per_sector = std::clamp(static_cast<int32_t>(std::stoi(arg.substr(arg.find('=') + 1))), 0, 128);
-            if (cfg.world_lights_per_sector > 0) cfg.open_world = true;
             continue;
         }
         if (arg == "--cook-world" && i + 1 < argc) {
             cfg.cook_world_dir = argv[++i];
-            cfg.open_world = true;
             continue;
         }
         if (arg.starts_with("--cook-world=")) {
             cfg.cook_world_dir = arg.substr(arg.find('=') + 1);
-            cfg.open_world = true;
-            continue;
-        }
-        if (arg == "--cooked-world" && i + 1 < argc) {
-            cfg.cooked_world_dir = argv[++i];
-            cfg.open_world = true;
-            continue;
-        }
-        if (arg.starts_with("--cooked-world=")) {
-            cfg.cooked_world_dir = arg.substr(arg.find('=') + 1);
-            cfg.open_world = true;
             continue;
         }
         if (arg == "--bvh-blas-policy" && i + 1 < argc) {
@@ -2089,6 +2043,14 @@ Config Config::parse(int argc, char* argv[]) {
             printUsage(argv[0]);
             std::exit(0);
             continue;
+        }
+
+        if (arg == "--open-world" ||
+            arg == "--usd-world" || arg.starts_with("--usd-world=") ||
+            arg == "--cooked-world" || arg.starts_with("--cooked-world=") ||
+            arg == "--world-stress" || arg.starts_with("--world-stress=") ||
+            arg == "--bvh-stress-world" || arg.starts_with("--bvh-stress-world=")) {
+            throw std::runtime_error("Removed flag '" + arg + "': use --scene open-world | bvh-stress-churn | bvh-stress-sah | <cooked_dir> | <sector_world.usd>");
         }
 
         if (arg == "--svgf" || arg == "--esvgf" ||
@@ -2176,24 +2138,34 @@ Config Config::parse(int argc, char* argv[]) {
         }
     }
 
-    // Auto-detect co-located scene HDRI environment map if not explicitly specified
+    // Auto-detect co-located scene HDRI environment map for static file assets (skip streaming worlds / keywords)
     if (cfg.hdri_path.empty() && !cfg.scene_path.empty()) {
         std::filesystem::path sp(cfg.scene_path);
-        std::filesystem::path sceneDir = sp.has_parent_path() ? sp.parent_path() : std::filesystem::current_path();
+        std::error_code dirEc;
+        const bool isCookedDir = std::filesystem::is_directory(sp, dirEc) &&
+                                 std::filesystem::exists(sp / "world.pwmanifest", dirEc);
+        const bool isBuiltinSceneKeyword =
+            (cfg.scene_path == "cornell-box" || cfg.scene_path == "many-lights" ||
+             cfg.scene_path == "cyber-city" || cfg.scene_path == "infinity-mirror" ||
+             cfg.scene_path == "mineshaft" || cfg.scene_path == "open-world" ||
+             cfg.scene_path == "bvh-stress-churn" || cfg.scene_path == "bvh-stress-sah");
+        if (!isCookedDir && !isBuiltinSceneKeyword) {
+            std::filesystem::path sceneDir = sp.has_parent_path() ? sp.parent_path() : std::filesystem::current_path();
 
-        std::vector<std::filesystem::path> hdriCandidates = {
-            sceneDir / "textures and hdri" / "golden_gate_hills_2k.exr",
-            sceneDir / "textures" / "studio_small_08_4k.exr",
-            sceneDir / "textures" / "studio_small_08_4k.hdr",
-            sceneDir / ".." / "textures" / "studio_small_08_4k.exr",
-            sceneDir / "textures and hdri" / "golden_gate_hills_2k.hdr",
-        };
-        for (const auto& cand : hdriCandidates) {
-            std::error_code ec;
-            if (std::filesystem::exists(cand, ec)) {
-                cfg.hdri_path = cand.string();
-                Logger::info("Config: Auto-detected scene HDRI environment map: '{}'", cfg.hdri_path);
-                break;
+            std::vector<std::filesystem::path> hdriCandidates = {
+                sceneDir / "textures and hdri" / "golden_gate_hills_2k.exr",
+                sceneDir / "textures" / "studio_small_08_4k.exr",
+                sceneDir / "textures" / "studio_small_08_4k.hdr",
+                sceneDir / ".." / "textures" / "studio_small_08_4k.exr",
+                sceneDir / "textures and hdri" / "golden_gate_hills_2k.hdr",
+            };
+            for (const auto& cand : hdriCandidates) {
+                std::error_code ec;
+                if (std::filesystem::exists(cand, ec)) {
+                    cfg.hdri_path = cand.string();
+                    Logger::info("Config: Auto-detected scene HDRI environment map: '{}'", cfg.hdri_path);
+                    break;
+                }
             }
         }
     }

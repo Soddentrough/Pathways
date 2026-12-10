@@ -726,6 +726,34 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     settingsChanged = true;
                 }
                 ImGui::PopID();
+
+                ImGui::PushID("OpenWorldTimeBar");
+                ImGui::Text("Time:");
+                ImGui::SameLine();
+                auto drawTimeBtn = [&](const char* label, const char* key) {
+                    const bool active = (config.world_time == key);
+                    if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.90f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.60f, 0.96f, 1.0f));
+                    }
+                    if (ImGui::SmallButton(label) && !active) {
+                        config.world_time = key;
+                        config.world_time_explicit = true;
+                        if (actions) {
+                            actions->worldTimeChanged = true;
+                            actions->newWorldTime = key;
+                            actions->resetAccumulation = true;
+                        }
+                        settingsChanged = true;
+                    }
+                    if (active) ImGui::PopStyleColor(2);
+                };
+                drawTimeBtn("Day", "day");
+                ImGui::SameLine();
+                drawTimeBtn("Dusk", "dusk");
+                ImGui::SameLine();
+                drawTimeBtn("Night", "night");
+                ImGui::PopID();
             }
             ImGui::Separator();
         }
@@ -1064,51 +1092,17 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         }
         ImGui::PopStyleColor(2);
 
-        // 1. 3D SCENE SELECTION & ASSET LIBRARY (TOP-LEVEL ZERO-SCROLL ACCESS)
+        // 1. UNIFIED SCENE SELECTOR (TOP-LEVEL ZERO-SCROLL ACCESS)
         if (!availableScenes.empty()) {
+            char hdrBuf[64];
+            std::snprintf(hdrBuf, sizeof(hdrBuf), "SCENES (%zu)###SceneSelection", availableScenes.size());
             ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.12f, 0.28f, 0.48f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.18f, 0.38f, 0.62f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.24f, 0.48f, 0.75f, 1.0f));
-            bool sceneHeaderOpen = ImGui::CollapsingHeader("3D SCENE SELECTION & ASSET LIBRARY", ImGuiTreeNodeFlags_DefaultOpen);
+            bool sceneHeaderOpen = ImGui::CollapsingHeader(hdrBuf, ImGuiTreeNodeFlags_DefaultOpen);
             ImGui::PopStyleColor(3);
 
             if (sceneHeaderOpen) {
-                // Category Filter Tabs (default to 0 = All so all scenes are visible in the selector)
-                static int sceneCategoryFilter = 0; // 0: All, 1: Showcase, 2: Research, 3: USD, 4: Custom, 5: Procedural
-
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 3.0f * s));
-                auto drawFilterTab = [&](const char* name, int filterIdx) {
-                    bool active = (sceneCategoryFilter == filterIdx);
-                    if (active) {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.90f, 1.0f));
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-                    } else {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.18f, 0.24f, 1.0f));
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.75f, 0.80f, 1.0f));
-                    }
-                    if (ImGui::Button(name)) {
-                        sceneCategoryFilter = filterIdx;
-                    }
-                    ImGui::PopStyleColor(2);
-                };
-
-                char allBuf[32];
-                std::snprintf(allBuf, sizeof(allBuf), "All (%zu)", availableScenes.size());
-                drawFilterTab(allBuf, 0);
-                ImGui::SameLine();
-                drawFilterTab("Showcase", 1);
-                ImGui::SameLine();
-                drawFilterTab("Research", 2);
-                ImGui::SameLine();
-                drawFilterTab("USD", 3);
-                ImGui::SameLine();
-                drawFilterTab("Custom", 4);
-                ImGui::SameLine();
-                drawFilterTab("Procedural", 5);
-                ImGui::PopStyleVar();
-
-                ImGui::Spacing();
-
                 // Closed combo preview text with geometry stats
                 std::string previewText;
                 if (currentSceneIndex >= 0 && currentSceneIndex < static_cast<int>(availableScenes.size())) {
@@ -1133,20 +1127,14 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::SetNextItemWidth(-1);
 
                 if (ImGui::BeginCombo("##SceneSelector", previewText.c_str(), ImGuiComboFlags_HeightLarge)) {
-                    if (ImGui::BeginTable("##SceneSelectTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("Scene Asset", ImGuiTableColumnFlags_WidthStretch, 0.46f);
-                        ImGui::TableSetupColumn("Triangles", ImGuiTableColumnFlags_WidthFixed, 80.0f * s);
-                        ImGui::TableSetupColumn("Materials", ImGuiTableColumnFlags_WidthFixed, 65.0f * s);
-                        ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthFixed, 75.0f * s);
+                    if (ImGui::BeginTable("##SceneSelectTable", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Scene", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                        ImGui::TableSetupColumn("Geometry", ImGuiTableColumnFlags_WidthFixed, 95.0f * s);
+                        ImGui::TableSetupColumn("Materials", ImGuiTableColumnFlags_WidthFixed, 70.0f * s);
                         ImGui::TableHeadersRow();
 
                         for (int i = 0; i < static_cast<int>(availableScenes.size()); ++i) {
                             const auto& sc = availableScenes[i];
-                            if (sceneCategoryFilter == 1 && sc.group != "Showcase") continue;
-                            if (sceneCategoryFilter == 2 && sc.group != "Research") continue;
-                            if (sceneCategoryFilter == 3 && sc.group != "USD Scenes") continue;
-                            if (sceneCategoryFilter == 4 && sc.group != "Custom") continue;
-                            if (sceneCategoryFilter == 5 && sc.group != "Procedural") continue;
 
                             ImGui::TableNextRow();
                             ImGui::TableNextColumn();
@@ -1169,12 +1157,6 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
                             ImGui::TableNextColumn();
                             ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), "%u mats", sc.materialCount);
-
-                            ImGui::TableNextColumn();
-                            ImVec4 grpCol = (sc.group == "Showcase") ? ImVec4(1.0f, 0.82f, 0.28f, 1.0f) :
-                                            (sc.group == "Research") ? ImVec4(0.38f, 0.72f, 1.0f, 1.0f) :
-                                            (sc.group == "Procedural") ? ImVec4(0.85f, 0.55f, 1.0f, 1.0f) : ImVec4(0.6f, 0.6f, 0.6f, 1.0f);
-                            ImGui::TextColored(grpCol, "%s", sc.group.c_str());
                             ImGui::PopID();
                         }
                         ImGui::EndTable();

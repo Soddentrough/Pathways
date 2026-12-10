@@ -1,5 +1,6 @@
 #include "scene/SceneRegistry.hpp"
 #include "scene/UsdLoader.hpp"
+#include "streaming/UsdPayloadSectorSource.hpp"
 #include "core/Logger.hpp"
 #include "cgltf.h"
 
@@ -29,6 +30,10 @@
 namespace pathways {
 
 std::string SceneEntry::formatTriangles() const {
+    if (isStreamingWorld() || filepath == "open-world" ||
+        filepath == "bvh-stress-churn" || filepath == "bvh-stress-sah") {
+        return "Streamed";
+    }
     if (triangleCount == 0) return "0 tris";
     if (instancedTriangleCount > triangleCount) {
         char buf[64];
@@ -387,7 +392,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
     SceneEntry cornellBox;
     cornellBox.label = "Cornell Box";
     cornellBox.filepath = "cornell-box";
-    cornellBox.group = "Procedural";
+    cornellBox.group = "Scenes";
     cornellBox.triangleCount = 2048;
     cornellBox.materialCount = 7;
     cornellBox.fileSizeBytes = 0;
@@ -397,7 +402,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
     SceneEntry manyLights;
     manyLights.label = "Many-Lights (64 Lights)";
     manyLights.filepath = "many-lights";
-    manyLights.group = "Procedural";
+    manyLights.group = "Scenes";
     manyLights.triangleCount = 2176;
     manyLights.materialCount = 7;
     manyLights.fileSizeBytes = 0;
@@ -407,7 +412,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
     SceneEntry cyberCity;
     cyberCity.label = "Cyber City";
     cyberCity.filepath = "cyber-city";
-    cyberCity.group = "Procedural";
+    cyberCity.group = "Scenes";
     cyberCity.triangleCount = 26552; // 19 modular BLAS prototypes
     cyberCity.instancedTriangleCount = 13587182; // Over 13.5M instanced triangles
     cyberCity.instanceCount = 5521; // Hardware TLAS instances
@@ -419,7 +424,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
     SceneEntry infinityMirror;
     infinityMirror.label = "Infinity Mirror";
     infinityMirror.filepath = "infinity-mirror";
-    infinityMirror.group = "Procedural";
+    infinityMirror.group = "Scenes";
     infinityMirror.triangleCount = 22142;
     infinityMirror.materialCount = 18;
     infinityMirror.fileSizeBytes = 0;
@@ -429,13 +434,46 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
     SceneEntry mineshaft;
     mineshaft.label = "Mineshaft Coaster";
     mineshaft.filepath = "mineshaft";
-    mineshaft.group = "Procedural";
+    mineshaft.group = "Scenes";
     mineshaft.triangleCount = 14800;
     mineshaft.instancedTriangleCount = 185000;
     mineshaft.instanceCount = 240;
     mineshaft.materialCount = 15;
     mineshaft.fileSizeBytes = 0;
     entries.push_back(mineshaft);
+
+    // 0f. Add Open World as index 5
+    SceneEntry openWorld;
+    openWorld.label = "Open World";
+    openWorld.filepath = "open-world";
+    openWorld.group = "Scenes";
+    openWorld.triangleCount = 0; // Dynamically streamed per sector
+    openWorld.materialCount = 12;
+    openWorld.fileSizeBytes = 0;
+    openWorld.kind = SceneSourceKind::ProceduralWorld;
+    entries.push_back(openWorld);
+
+    // 0g. Add BVH Stress: 100k Churn as index 6
+    SceneEntry stressChurn;
+    stressChurn.label = "BVH Stress: 100k Churn";
+    stressChurn.filepath = "bvh-stress-churn";
+    stressChurn.group = "Scenes";
+    stressChurn.triangleCount = 0;
+    stressChurn.materialCount = 8;
+    stressChurn.fileSizeBytes = 0;
+    stressChurn.kind = SceneSourceKind::BvhStressChurn;
+    entries.push_back(stressChurn);
+
+    // 0h. Add BVH Stress: SAH Torture as index 7
+    SceneEntry stressSah;
+    stressSah.label = "BVH Stress: SAH Torture";
+    stressSah.filepath = "bvh-stress-sah";
+    stressSah.group = "Scenes";
+    stressSah.triangleCount = 0;
+    stressSah.materialCount = 8;
+    stressSah.fileSizeBytes = 0;
+    stressSah.kind = SceneSourceKind::BvhStressSah;
+    entries.push_back(stressSah);
 
     if (scenesDir.empty()) {
         return entries;
@@ -481,10 +519,21 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
                     continue; // In-development testbed: not included in default scene registry
                 }
                 std::string label = formatSceneName(stem);
-                std::string group = UsdLoader::isUsdFile(item.path().string()) ? "USD Scenes" : "Showcase";
-                SceneEntry e{ label, item.path().string(), group };
-                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
+                if (UsdLoader::isUsdFile(item.path().string()) &&
+                    UsdPayloadSectorSource::isUsdPayloadWorldStage(item.path().string())) {
+                    SceneEntry e{};
+                    e.label = label;
+                    e.filepath = item.path().string();
+                    e.group = "Scenes";
+                    e.materialCount = 8;
+                    e.fileSizeBytes = fs::file_size(item.path(), ec);
+                    e.kind = SceneSourceKind::UsdPayloadWorld;
                     addUniqueEntry(e);
+                } else {
+                    SceneEntry e{ label, item.path().string(), "Scenes" };
+                    if (populateSceneMetadata(e, registryCache, cacheDirty)) {
+                        addUniqueEntry(e);
+                    }
                 }
             }
         }
@@ -500,6 +549,21 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
                 continue; // In-development testbed: not included in default scene registry
             }
             std::string dirTitle = formatSceneName(dirName);
+
+            // Cooked Open-World directory check (contains world.pwmanifest)
+            const fs::path cookedManifest = item.path() / "world.pwmanifest";
+            if (fs::exists(cookedManifest)) {
+                std::error_code mEc;
+                SceneEntry e{};
+                e.label = dirTitle;
+                e.filepath = item.path().string();
+                e.group = "Scenes";
+                e.materialCount = 12;
+                e.fileSizeBytes = fs::file_size(cookedManifest, mEc);
+                e.kind = SceneSourceKind::CookedWorld;
+                addUniqueEntry(e);
+                continue;
+            }
 
             // Look for extended and core models or usd scenes
             fs::path extGlb = item.path() / (dirName + "_extended.glb");
@@ -525,20 +589,32 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
             bool hasUsd = !usdScene.empty();
 
             if (hasUsd) {
-                SceneEntry e{ dirTitle, usdScene.string(), "USD Scenes" };
-                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
+                if (UsdPayloadSectorSource::isUsdPayloadWorldStage(usdScene.string())) {
+                    std::error_code uEc;
+                    SceneEntry e{};
+                    e.label = dirTitle;
+                    e.filepath = usdScene.string();
+                    e.group = "Scenes";
+                    e.materialCount = 8;
+                    e.fileSizeBytes = fs::file_size(usdScene, uEc);
+                    e.kind = SceneSourceKind::UsdPayloadWorld;
                     addUniqueEntry(e);
+                } else {
+                    SceneEntry e{ dirTitle, usdScene.string(), "Scenes" };
+                    if (populateSceneMetadata(e, registryCache, cacheDirty)) {
+                        addUniqueEntry(e);
+                    }
                 }
             }
 
             // For research scenes, prefer the full-fidelity extended model, falling back to core
             if (hasExt) {
-                SceneEntry e{ dirTitle, extGlb.string(), "Research" };
+                SceneEntry e{ dirTitle, extGlb.string(), "Scenes" };
                 if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                     addUniqueEntry(e);
                 }
             } else if (hasCore) {
-                SceneEntry e{ dirTitle, coreGlb.string(), "Research" };
+                SceneEntry e{ dirTitle, coreGlb.string(), "Scenes" };
                 if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                     addUniqueEntry(e);
                 }
@@ -567,7 +643,6 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
                                 continue;
                             }
 
-                            std::string group = UsdLoader::isUsdFile(subItem.path().string()) ? "USD Scenes" : "Custom";
                             std::string labelName;
                             if (subStem.rfind(dirName, 0) == 0 || subStem.rfind(underscoreDir, 0) == 0) {
                                 labelName = formatSceneName(subStem);
@@ -577,9 +652,21 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
                             if (labelName == dirTitle || seenLabels.contains(labelName)) {
                                 continue;
                             }
-                            SceneEntry e{ labelName, subItem.path().string(), group };
-                            if (populateSceneMetadata(e, registryCache, cacheDirty)) {
+                            if (UsdLoader::isUsdFile(subItem.path().string()) &&
+                                UsdPayloadSectorSource::isUsdPayloadWorldStage(subItem.path().string())) {
+                                SceneEntry e{};
+                                e.label = labelName;
+                                e.filepath = subItem.path().string();
+                                e.group = "Scenes";
+                                e.materialCount = 8;
+                                e.fileSizeBytes = fs::file_size(subItem.path(), ec);
+                                e.kind = SceneSourceKind::UsdPayloadWorld;
                                 addUniqueEntry(e);
+                            } else {
+                                SceneEntry e{ labelName, subItem.path().string(), "Scenes" };
+                                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
+                                    addUniqueEntry(e);
+                                }
                             }
                         }
                     }
@@ -588,31 +675,36 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
         }
     }
 
-    // Sort file entries: Showcase first, then Research, then USD Scenes, then Custom; within groups alphabetically
+    // Sort file entries alphabetically within the unified "Scenes" group
     std::sort(fileEntries.begin(), fileEntries.end(), [](const SceneEntry& a, const SceneEntry& b) {
-        auto groupPriority = [](const std::string& g) {
-            if (g == "Showcase") return 1;
-            if (g == "Research") return 2;
-            if (g == "USD Scenes") return 3;
-            if (g == "Custom") return 4;
-            return 5;
-        };
-        int pa = groupPriority(a.group);
-        int pb = groupPriority(b.group);
-        if (pa != pb) return pa < pb;
         return a.label < b.label;
     });
 
     entries.insert(entries.end(), fileEntries.begin(), fileEntries.end());
 
-    // Disambiguate any duplicate scene labels across groups (e.g. Cornell Box Showcase vs Research)
+    // Disambiguate any duplicate scene labels using a concise format/kind tag
     std::unordered_map<std::string, int> labelCounts;
     for (const auto& e : entries) {
         labelCounts[e.label]++;
     }
+    auto disambigTag = [](const SceneEntry& e) -> const char* {
+        switch (e.kind) {
+            case SceneSourceKind::CookedWorld: return "Cooked";
+            case SceneSourceKind::UsdPayloadWorld: return "USD World";
+            case SceneSourceKind::ProceduralWorld:
+            case SceneSourceKind::BvhStressChurn:
+            case SceneSourceKind::BvhStressSah:
+                return "Procedural";
+            case SceneSourceKind::StaticAsset:
+            default:
+                if (UsdLoader::isUsdFile(e.filepath)) return "USD";
+                if (e.filepath.find('.') == std::string::npos) return "Procedural";
+                return "glTF";
+        }
+    };
     for (auto& e : entries) {
         if (labelCounts[e.label] > 1) {
-            e.label += " (" + e.group + ")";
+            e.label += std::string(" (") + disambigTag(e) + ")";
         }
     }
 

@@ -43,6 +43,8 @@ struct GuiActions {
     bool newHdriCustom = false;
     // Open-world interactive teleport actions: 0 = none, 1 = +5 km, 2 = +50 km, 3 = return to origin
     int openWorldTeleportAction = 0;
+    bool worldTimeChanged = false;
+    std::string newWorldTime = "";
 };
 
 class GuiManager {

@@ -199,8 +199,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             wfSceneData.numMaterials = m_engine->m_numMaterials;
             wfSceneData.numLights = m_engine->m_numLights;
             wfSceneData.hasEnvMap = m_engine->m_environmentMap ? 1u : 0u;
-            wfSceneData.envMapIntensity = m_engine->m_sceneManager
-                ? m_engine->m_sceneManager->getEffectiveEnvIntensity()
+            wfSceneData.envMapIntensity = m_engine->m_sceneEnvironment
+                ? m_engine->m_sceneEnvironment->getEffectiveEnvIntensity()
                 : ((!m_engine->m_config.custom_hdri && m_engine->m_sceneData.hasDomeLight) ? m_engine->m_sceneData.domeLightIntensity : 1.0f);
             wfSceneData.envNeeEnabled = m_engine->m_envNeeEnabled;
             wfSceneData.useMorton = m_engine->m_config.use_morton ? 1u : 0u;
@@ -465,8 +465,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         wfSceneData.numMaterials = m_engine->m_numMaterials;
         wfSceneData.numLights = m_engine->m_numLights;
         wfSceneData.hasEnvMap = m_engine->m_environmentMap ? 1u : 0u;
-        wfSceneData.envMapIntensity = m_engine->m_sceneManager
-            ? m_engine->m_sceneManager->getEffectiveEnvIntensity()
+        wfSceneData.envMapIntensity = m_engine->m_sceneEnvironment
+            ? m_engine->m_sceneEnvironment->getEffectiveEnvIntensity()
             : ((!m_engine->m_config.custom_hdri && m_engine->m_sceneData.hasDomeLight) ? m_engine->m_sceneData.domeLightIntensity : 1.0f);
         wfSceneData.envNeeEnabled = m_engine->m_envNeeEnabled;
         wfSceneData.frameIndex = frameIdx;
@@ -1519,9 +1519,9 @@ void TrainingCaptureManager::run() {
             if (m_engine->m_sceneData.coasterLeadCart2Inst != UINT32_MAX) {
                 m_engine->updateInstanceTransform(m_engine->m_sceneData.coasterLeadCart2Inst, lead2Mat);
             }
-            if (m_engine->m_sceneManager) {
-                m_engine->m_sceneManager->updateDynamicLights(m_engine->m_sceneData);
-                m_engine->m_numLights = m_engine->m_sceneManager->getNumLights();
+            if (m_engine->m_dynamicScene) {
+                m_engine->m_dynamicScene->updateDynamicLights(m_engine->m_sceneData, /*immediateHostCopy=*/true);
+                m_engine->m_numLights = m_engine->m_dynamicScene->getActiveLightCount();
             }
             if (m_engine->m_tlasUpdatePipeline && m_engine->m_tlas) {
                 VkCommandBuffer cmd = m_engine->m_commandBuffers[0];

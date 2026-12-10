@@ -94,7 +94,7 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
 
     for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
         if (!params.cameraUBOs || !(*params.cameraUBOs)[slot] || !params.frameImages[slot]) continue;
-        if (params.sceneTextureInfosOverride == nullptr && !texInfos.empty()) {
+        if (!texInfos.empty()) {
             texInfos[0] = params.videoBillboardTextures[slot]
                 ? params.videoBillboardTextures[slot]->getDescriptorInfo()
                 : baseTex0Info;

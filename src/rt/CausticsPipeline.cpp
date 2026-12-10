@@ -373,6 +373,38 @@ void CausticsPipeline::updateDescriptors(
     Image* motionVectorImage,
     Image* prevNormalDepthImage)
 {
+    const size_t activeTexCount = std::min<size_t>(sceneTextures.size(), MAX_SCENE_TEXTURES);
+    std::vector<VkDescriptorImageInfo> texInfos;
+    if (activeTexCount > 0) {
+        texInfos.resize(activeTexCount);
+        for (size_t i = 0; i < activeTexCount; ++i) {
+            if (sceneTextures[i]) {
+                texInfos[i] = sceneTextures[i]->getDescriptorInfo();
+            } else if (dummyWhite) {
+                texInfos[i] = dummyWhite->getDescriptorInfo();
+            }
+        }
+    }
+    updateDescriptors(
+        triangleBuffer, materialBuffer, lightBuffer, tlasHandle,
+        texInfos, dummyWhite, instanceBuffer, cameraUBOs,
+        normalDepthImage, motionVectorImage, prevNormalDepthImage
+    );
+}
+
+void CausticsPipeline::updateDescriptors(
+    Buffer* triangleBuffer,
+    Buffer* materialBuffer,
+    Buffer* lightBuffer,
+    VkAccelerationStructureKHR tlasHandle,
+    const std::vector<VkDescriptorImageInfo>& sceneTextureInfos,
+    Texture* dummyWhite,
+    Buffer* instanceBuffer,
+    const std::array<std::unique_ptr<Buffer>, MAX_FRAMES_IN_FLIGHT>& cameraUBOs,
+    Image* normalDepthImage,
+    Image* motionVectorImage,
+    Image* prevNormalDepthImage)
+{
     if (!m_descPool || !m_causticPhotonBuffer || !m_causticAtomicBuffer ||
         !m_filteredCausticImage || !m_prevCausticImage || !normalDepthImage ||
         !motionVectorImage || !triangleBuffer) {
@@ -387,17 +419,13 @@ void CausticsPipeline::updateDescriptors(
     asInfo.accelerationStructureCount = 1;
     asInfo.pAccelerationStructures = &tlasHandle;
 
-    const size_t activeTexCount = std::min<size_t>(sceneTextures.size(), MAX_SCENE_TEXTURES);
+    const size_t activeTexCount = std::min<size_t>(sceneTextureInfos.size(), MAX_SCENE_TEXTURES);
     std::vector<VkDescriptorImageInfo> texInfos;
     if (activeTexCount > 0) {
-        texInfos.resize(activeTexCount);
-        for (size_t i = 0; i < activeTexCount; ++i) {
-            if (sceneTextures[i]) {
-                texInfos[i] = sceneTextures[i]->getDescriptorInfo();
-            } else if (dummyWhite) {
-                texInfos[i] = dummyWhite->getDescriptorInfo();
-            }
-        }
+        texInfos.assign(
+            sceneTextureInfos.begin(),
+            sceneTextureInfos.begin() + static_cast<std::ptrdiff_t>(activeTexCount)
+        );
     } else if (dummyWhite) {
         texInfos.push_back(dummyWhite->getDescriptorInfo());
     }

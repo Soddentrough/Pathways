@@ -53,6 +53,19 @@ public:
         Image* motionVectorImage,
         Image* prevNormalDepthImage = nullptr
     );
+    void updateDescriptors(
+        Buffer* triangleBuffer,
+        Buffer* materialBuffer,
+        Buffer* lightBuffer,
+        VkAccelerationStructureKHR tlasHandle,
+        const std::vector<VkDescriptorImageInfo>& sceneTextureInfos,
+        Texture* dummyWhite,
+        Buffer* instanceBuffer,
+        const std::array<std::unique_ptr<Buffer>, MAX_FRAMES_IN_FLIGHT>& cameraUBOs,
+        Image* normalDepthImage,
+        Image* motionVectorImage,
+        Image* prevNormalDepthImage = nullptr
+    );
     void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo);
 
     void resetHistory() noexcept { m_hasHistory = false; }

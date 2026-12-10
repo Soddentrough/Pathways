@@ -314,11 +314,8 @@ struct Config {
     float instance_density = 1.0f; // Scale factor for point instancing (0.0 to 1.0, default: 1.0)
     float cull_distance = 0.0f;    // Max distance in meters from camera to cull instances (0 = disabled)
 
-    // Open-World Streaming Mode (Procedural or OpenUSD Payload sectors)
-    bool open_world = false;             // Enable interactive open-world streaming mode (--open-world)
-    std::string usd_world_path = "";     // Optional root OpenUSD stage with /World/Sector_<x>_<z> payloads (--usd-world <path>)
+    // Streaming World Options (active when --scene selects open-world, bvh-stress-*, cooked dir, or USD payload stage)
     std::string cook_world_dir = "";     // Optional offline cook target directory (--cook-world <dir>)
-    std::string cooked_world_dir = "";   // Optional pre-cooked .pwchunk streaming directory (--cooked-world <dir>)
     int32_t world_load_radius = 2;       // Sector load radius in sectors (2 -> 5x5 = 25 sectors around camera)
     float world_sector_size = 160.0f;    // Sector width/depth in meters (default: 160.0 m)
     uint32_t world_horizon_cascades = 6; // Cascaded horizon LOD rings beyond LOD 0 (default: 6 -> ~25+ km draw distance, 0 = disabled)
@@ -329,7 +326,6 @@ struct Config {
     uint32_t world_cluster_debug_mode = 0u; // 0 = Off, 1 = DAG LOD Levels, 2 = Cluster IDs
     bool world_proxy_bvh = true;          // Dual-TLAS Detail/Proxy BVH split for bounce >= 1 & distant shadow rays
     bool world_partitioned_cell_bvh = true; // Grounded per-tile spatial cell forest BLASes for close/midground rings
-    std::string world_stress_mode = "";   // Optional pure-geometry BVH stress source ("streaming-churn-100k", "sah-torture")
     uint32_t world_dynamic_swarm = 0;     // Opt-in GPU-animated pure-geometry dynamic swarm instances per LOD 0 sector (0 = off)
     uint32_t world_deform_meshes = 0;     // Number of unique DynamicUpdatable BLASes deformed on GPU each frame (0..512)
     uint32_t world_deform_rebuild_cadence = 0; // Periodic full BLAS rebuild cadence in frames for deforming meshes (0 = pure refit)

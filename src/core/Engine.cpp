@@ -203,11 +203,11 @@ Engine::Engine(const Config& config) : m_config(config) {
             hwDeviceCount++;
         }
     }
-    if (m_config.open_world && m_config.mgpu_mode != MultiGpuMode::Off) {
+    if (isOpenWorldActive() && m_config.mgpu_mode != MultiGpuMode::Off) {
         Logger::info("Open-World Streaming mode active; forcing Single-GPU execution.");
         m_config.mgpu_mode = MultiGpuMode::Off;
     }
-    if (!m_config.open_world && hwDeviceCount >= 2 && (!m_config.headless || m_config.mgpu_mode != MultiGpuMode::Off || m_config.benchmark)) {
+    if (!isOpenWorldActive() && hwDeviceCount >= 2 && (!m_config.headless || m_config.mgpu_mode != MultiGpuMode::Off || m_config.benchmark)) {
         const SceneData& mgrScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
         m_mgpu = std::make_unique<MultiGpuManager>(m_config, m_context.get(), mgrScene);
     }
@@ -331,8 +331,8 @@ Engine::~Engine() {
     if (m_asyncAsManager) {
         m_asyncAsManager->waitAllAsyncBlasBuilds(m_deletionQueue.get(), 1'000'000ull);
     }
-    if (m_openWorldAsManager) {
-        m_openWorldAsManager->waitAllAsyncBlasBuilds(m_deletionQueue.get(), 1'000'000ull);
+    if (m_sceneAsManager) {
+        m_sceneAsManager->waitAllAsyncBlasBuilds(m_deletionQueue.get(), 1'000'000ull);
     }
     if (m_asyncTransferManager) {
         m_asyncTransferManager->waitIdle();
@@ -369,25 +369,25 @@ Engine::~Engine() {
     m_deformBlasPipeline.reset();
     m_openWorldDeformInstances.clear();
     m_openWorldDeformMeshes.clear();
+    m_worldStreamer.reset();
     m_dynamicScene.reset();
     m_worldSectorSource.reset();
-    m_openWorldEnvMap.reset();
-    m_openWorldEnvImportanceBuffer.reset();
-    m_openWorldDummyNormal.reset();
-    m_openWorldBlueNoise.reset();
 
     m_tlasUpdatePipeline.reset();
     m_openWorldProxyTlasUpdate.reset();
     m_spatialLightGrid.reset();
-    m_asPipeline.reset();
-    syncAsPointers();
 
     m_asyncAsManager.reset();
-    m_openWorldAsManager.reset();
+    m_sceneAsManager.reset();
+    m_asManager = nullptr;
+    m_tlas = nullptr;
+    m_instanceBuffer = nullptr;
 
     m_videoBillboard.reset();
     m_sceneManager.reset();
     syncScenePointers();
+    m_sceneEnvironment.reset();
+    syncEnvironmentPointers();
 
     m_descriptorHeap.reset();
     m_asyncTransferManager.reset();
@@ -562,25 +562,55 @@ SceneData cloneLightweightSceneMetadata(const SceneData& src) {
     return dst;
 }
 
+LightGPU makeStreamingWorldSunLight(const std::string& worldTime) {
+    LightGPU sun{};
+    if (worldTime == "night") {
+        const glm::vec3 toMoonDir = glm::normalize(glm::vec3(-0.45f, 0.65f, -0.60f));
+        sun.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_DIRECTIONAL));
+        sun.emission = glm::vec4(0.28f, 0.38f, 0.58f, 1.0f);
+        sun.normal = glm::vec4(toMoonDir, 0.0f);
+    } else if (worldTime == "dusk") {
+        const glm::vec3 toDuskSunDir = glm::normalize(glm::vec3(-0.75f, 0.14f, 0.64f));
+        sun.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_DIRECTIONAL));
+        sun.emission = glm::vec4(2.10f, 0.92f, 0.38f, 1.0f);
+        sun.normal = glm::vec4(toDuskSunDir, 0.0f);
+    } else {
+        const glm::vec3 toSunDir = glm::normalize(glm::vec3(0.45f, 0.72f, 0.52f));
+        sun.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_DIRECTIONAL));
+        sun.emission = glm::vec4(3.8f, 3.45f, 2.95f, 1.0f);
+        sun.normal = glm::vec4(toSunDir, 0.0f);
+    }
+    sun.u = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+    sun.v = glm::vec4(0.0f, 0.0f, 1.0f, 0.0f);
+    return sun;
+}
+
 } // namespace
+
+void Engine::syncEnvironmentPointers() {
+    if (m_sceneEnvironment) {
+        m_environmentMap = m_sceneEnvironment->getEnvironmentMap();
+        m_envImportanceBuffer = m_sceneEnvironment->getEnvImportanceBuffer();
+        m_envNeeEnabled = m_sceneEnvironment->isEnvNeeEnabled();
+        m_dummyWhite = (m_dynamicScene && m_dynamicScene->getDummyWhiteTexture())
+            ? const_cast<Texture*>(m_dynamicScene->getDummyWhiteTexture())
+            : m_sceneEnvironment->getDummyWhite();
+        m_dummyNormal = m_sceneEnvironment->getDummyNormal();
+        m_blueNoiseTexture = m_sceneEnvironment->getBlueNoiseTexture();
+    } else {
+        m_environmentMap = nullptr;
+        m_envImportanceBuffer = nullptr;
+        m_envNeeEnabled = false;
+        m_dummyWhite = (m_dynamicScene && m_dynamicScene->getDummyWhiteTexture())
+            ? const_cast<Texture*>(m_dynamicScene->getDummyWhiteTexture())
+            : nullptr;
+        m_dummyNormal = nullptr;
+        m_blueNoiseTexture = nullptr;
+    }
+}
 
 void Engine::syncScenePointers() {
     if (m_sceneManager) {
-        m_triangleBuffer = m_sceneManager->getTriangleBuffer();
-        m_materialBuffer = m_sceneManager->getMaterialBuffer();
-        m_materialArchetypeBuffer = m_sceneManager->getMaterialArchetypeBuffer();
-        m_shadeMaterialBuffer = m_sceneManager->getShadeMaterialBuffer();
-        m_lightBuffer = m_sceneManager->getLightBuffer();
-        m_lightTreeBuffer = m_sceneManager->getLightTreeBuffer();
-        m_envImportanceBuffer = m_sceneManager->getEnvImportanceBuffer();
-        m_envNeeEnabled = m_sceneManager->isEnvNeeEnabled();
-        m_positionBuffer = m_sceneManager->getPositionBuffer();
-
-        m_dummyWhite = m_sceneManager->getDummyWhite();
-        m_dummyNormal = m_sceneManager->getDummyNormal();
-        m_blueNoiseTexture = m_sceneManager->getBlueNoiseTexture();
-        m_environmentMap = m_sceneManager->getEnvironmentMap();
-
         m_numTriangles = m_sceneManager->getNumTriangles();
         m_numInstancedTriangles = m_sceneManager->getNumInstancedTriangles();
         m_numInstances = m_sceneManager->getNumInstances();
@@ -594,21 +624,6 @@ void Engine::syncScenePointers() {
         m_currentSceneIndex = m_sceneManager->getCurrentSceneIndex();
         m_availableScenes = m_sceneManager->getAvailableScenes();
     } else {
-        m_triangleBuffer = nullptr;
-        m_materialBuffer = nullptr;
-        m_materialArchetypeBuffer = nullptr;
-        m_shadeMaterialBuffer = nullptr;
-        m_lightBuffer = nullptr;
-        m_lightTreeBuffer = nullptr;
-        m_envImportanceBuffer = nullptr;
-        m_envNeeEnabled = false;
-        m_positionBuffer = nullptr;
-
-        m_dummyWhite = nullptr;
-        m_dummyNormal = nullptr;
-        m_blueNoiseTexture = nullptr;
-        m_environmentMap = nullptr;
-
         m_numTriangles = 0;
         m_numInstancedTriangles = 0;
         m_numInstances = 1;
@@ -639,23 +654,6 @@ void Engine::syncPresentationPointers() {
     }
 }
 
-void Engine::syncAsPointers() {
-    if (m_asPipeline) {
-        m_tlas = m_asPipeline->getTlas();
-        m_asManager = m_asPipeline->getAsManager();
-        m_instanceBuffer = m_asPipeline->getInstanceBuffer();
-        m_asIndexBuffer = m_asPipeline->getIndexBuffer();
-    } else {
-        m_tlas = nullptr;
-        m_asManager = nullptr;
-        m_instanceBuffer = nullptr;
-        m_asIndexBuffer = nullptr;
-    }
-    if (m_tlasUpdatePipeline) {
-        m_tlasUpdatePipeline->setShaderInstanceBuffer(m_instanceBuffer);
-    }
-}
-
 void Engine::syncRayTracingPointers() {
     if (m_rtOrchestrator) {
         m_wavefrontPipeline = m_rtOrchestrator->getWavefrontPipeline();
@@ -668,45 +666,77 @@ void Engine::syncRayTracingPointers() {
     }
 }
 
-void Engine::createAccelerationStructures() {
+void Engine::ingestStaticSceneIntoDynamicRegistry(PreparedScenePayload* prebuilt) {
     if (!m_context->hasRayTracing()) {
         throw std::runtime_error("Hardware Ray Tracing is required under Vulkan 1.4 baseline but is not available.");
     }
 
-    if (!m_asPipeline) {
-        m_asPipeline = std::make_unique<AccelerationStructurePipeline>(
-            m_context->getDevice(),
-            m_context->getAllocator(),
-            m_context->getGraphicsQueue(),
-            m_context->getGraphicsQueueFamily()
-        );
-    }
+    VkDevice device = m_context->getDevice();
+    VmaAllocator allocator = m_context->getAllocator();
+    VkQueue queue = m_context->getGraphicsQueue();
+    const uint32_t gfxFamily = m_context->getGraphicsQueueFamily();
+
+    initTlasUpdatePipeline();
+
     const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
-    const VkDeviceAddress triBufAddr = m_triangleBuffer ? m_triangleBuffer->getDeviceAddress(m_context->getDevice()) : 0;
     const AsBuildPreference blasPref = parseAsBuildPreference(m_config.bvh_blas_policy);
     const AsBuildPreference rawTlasPref = parseAsBuildPreference(m_config.bvh_tlas_policy);
-    const bool isDynamicStaticScene = (!srcScene.animatedInstances.empty() || srcScene.isMineshaftCoaster);
-    const AsBuildPreference tlasPref = (rawTlasPref == AsBuildPreference::Auto && !isDynamicStaticScene)
+    const bool allowTlasUpdate = (!srcScene.animatedInstances.empty() || srcScene.isMineshaftCoaster);
+    const AsBuildPreference tlasPref = (rawTlasPref == AsBuildPreference::Auto && !allowTlasUpdate)
         ? AsBuildPreference::FastTrace
         : rawTlasPref;
-    m_asPipeline->build(srcScene, m_numTriangles, m_numOpaqueTriangles, m_positionBuffer, m_geometryPipeline.get(), triBufAddr, blasPref, tlasPref);
-    if (m_asPipeline->getAsManager()) {
-        m_asPipeline->getAsManager()->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
-        m_asPipeline->getAsManager()->setTlasFastBuildThreshold(m_config.bvh_tlas_fast_build_threshold);
-    }
-    if (m_sceneManager) {
-        m_sceneManager->releasePositionBuffer();
-        m_positionBuffer = nullptr;
-    }
-    syncAsPointers();
 
-    if (m_tlasUpdatePipeline) {
-        m_tlasUpdatePipeline->setAllowTlasUpdate(!srcScene.animatedInstances.empty() || srcScene.isMineshaftCoaster);
+    m_sceneAsManager = std::make_unique<AccelerationStructureManager>(device, allocator, queue, gfxFamily);
+    m_sceneAsManager->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
+    m_sceneAsManager->setBlasBuildPreference(blasPref);
+    m_sceneAsManager->setTlasBuildPreference(tlasPref);
+    m_sceneAsManager->setTlasFastBuildThreshold(m_config.bvh_tlas_fast_build_threshold);
+    m_sceneAsManager->setIndirectBuildSupported(m_context->hasAsIndirectBuild());
+
+    DynamicSceneServices services{
+        .device = device,
+        .allocator = allocator,
+        .transfer = m_transferManager.get(),
+        .asyncTransfer = nullptr,
+        .samplers = m_samplerCache.get(),
+        .asManager = m_sceneAsManager.get(),
+        .asyncAsManager = nullptr,
+        .deletionQueue = m_deletionQueue.get(),
+        .graphicsQueueFamily = gfxFamily,
+        .bufferSharingQueueFamilies = {}
+    };
+    m_dynamicScene = std::make_unique<DynamicSceneRegistry>(services);
+    m_dynamicScene->attachTlasUpdatePipeline(m_tlasUpdatePipeline.get());
+    if (m_wavefrontPipeline) {
+        m_dynamicScene->attachWavefrontPipeline(m_wavefrontPipeline);
     }
-    initTlasBuffers(m_asPipeline->getAsInstances());
-    if (m_tlasUpdatePipeline) {
-        m_tlasUpdatePipeline->initShaderInstances(m_instanceBuffer, m_asPipeline->getInitialShaderInstances());
+    if (m_causticsPipeline) {
+        m_dynamicScene->attachCausticsPipeline(m_causticsPipeline.get());
     }
+
+    PreparedScenePayload localPayload;
+    const PreparedScenePayload* effectivePayload = prebuilt;
+    if (!effectivePayload || !effectivePayload->cpuPrepared) {
+        if (m_sceneManager) {
+            m_sceneManager->prepareCpuUploadData(localPayload);
+        }
+        effectivePayload = &localPayload;
+    }
+
+    StaticSceneIngestInput ingestIn{};
+    ingestIn.sceneData = &srcScene;
+    ingestIn.positions = &effectivePayload->positions;
+    ingestIn.shadeTriangles = &effectivePayload->shadeTriangles;
+    ingestIn.materialArchetypes = &effectivePayload->materialArchetypes;
+    ingestIn.shadeMaterials = &effectivePayload->shadeMaterials;
+    ingestIn.numTriangles = m_numTriangles;
+    ingestIn.numOpaqueTriangles = m_numOpaqueTriangles;
+    ingestIn.allowTlasUpdate = allowTlasUpdate;
+    ingestIn.blasPref = blasPref;
+    ingestIn.tlasPref = tlasPref;
+
+    m_dynamicScene->ingestStaticScene(ingestIn);
+    syncDynamicScenePointers();
     Logger::info("Hardware Ray Tracing Pipeline Active. Extensions in use: VK_KHR_ray_query, VK_KHR_acceleration_structure, VK_KHR_buffer_device_address, VK_KHR_deferred_host_operations (SPIR-V: GL_EXT_ray_query)");
 }
 
@@ -737,19 +767,26 @@ void Engine::initScene() {
         );
     }
 
-    if (m_config.open_world) {
-        initOpenWorldScene();
+    m_sceneEnvironment = std::make_unique<SceneEnvironment>(
+        device, allocator, queue, pool, m_transferManager.get()
+    );
+    m_sceneEnvironment->initUtilityTextures();
+    syncEnvironmentPointers();
+
+    m_sceneManager = std::make_unique<SceneManager>();
+    m_sceneManager->discoverScenes();
+    m_availableScenes = m_sceneManager->getAvailableScenes();
+
+    const ResolvedSceneSpec spec = m_sceneManager->resolveSceneSpec(m_config.scene_path);
+    m_activeSceneSpec = spec;
+    if (spec.kind != SceneSourceKind::StaticAsset) {
+        m_config.scene_path = spec.resolvedPath;
+        initStreamingWorldScene(spec);
+        syncOpenWorldSceneIndex();
         return;
     }
 
-    m_sceneManager = std::make_unique<SceneManager>(
-        device, allocator, queue, pool,
-        m_transferManager.get(), m_samplerCache.get()
-    );
-    m_sceneManager->discoverScenes();
-
-    std::string scenePath = m_config.scene_path;
-    std::string resolvedScene = m_sceneManager->resolveScenePath(scenePath);
+    const std::string& resolvedScene = spec.resolvedPath;
     if (!m_config.custom_hdri && m_config.hdri_path.empty()) {
         std::string detected = m_sceneManager->detectSceneHdri(resolvedScene);
         if (!detected.empty()) {
@@ -767,7 +804,6 @@ void Engine::initScene() {
 
     SceneData loadedData = SceneManager::loadRawSceneData(resolvedScene, options);
     m_sceneManager->ingestSceneData(std::move(loadedData), resolvedScene, m_config, m_geometryPipeline.get());
-    m_sceneManager->uploadGpuBuffers(m_geometryPipeline.get());
     m_sceneManager->updateCamera(m_camera.get(), m_config);
 
     syncScenePointers();
@@ -778,13 +814,17 @@ void Engine::initScene() {
         Logger::info("Applied scene default max bounces: {} (from scene metadata)", m_config.max_bounces);
     }
 
-    // Hardware Acceleration Structures (VK_KHR_ray_query)
-    createAccelerationStructures();
+    // Unified Scene Ingestion (GPU buffers, textures, BLASes & TLAS)
+    ingestStaticSceneIntoDynamicRegistry();
 
-    // Textures & HDRI Environment Map Initialization
-    m_sceneManager->loadTextures(m_config.hdri_path, m_config.scene_path, m_config.custom_hdri, &m_config);
+    // HDRI Environment Map Initialization
+    m_sceneEnvironment->loadForStaticScene(
+        m_sceneManager->getSceneData(), m_numLights,
+        m_config.hdri_path, resolvedScene, m_config.custom_hdri, &m_config
+    );
 
     syncScenePointers();
+    syncDynamicScenePointers();
 
     if (m_videoBillboard) {
         const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
@@ -793,20 +833,30 @@ void Engine::initScene() {
 }
 
 void Engine::requestSceneChange(const std::string& filepath) {
-    if (isOpenWorldActive()) {
-        Logger::info("Scene switching disabled while Open-World Streaming mode is active.");
+    if (isSceneLoading()) {
+        Logger::warn("Scene loading already in progress; ignoring request for '{}'", filepath);
+        return;
+    }
+    const ResolvedSceneSpec spec = m_sceneManager
+        ? m_sceneManager->resolveSceneSpec(filepath)
+        : ResolvedSceneSpec{SceneSourceKind::StaticAsset, filepath, filepath};
+    if (spec.kind != SceneSourceKind::StaticAsset) {
+        if (isOpenWorldActive() &&
+            m_activeSceneSpec.kind == spec.kind &&
+            m_activeSceneSpec.resolvedPath == spec.resolvedPath) {
+            Logger::debug("Streaming world '{}' is already active.", spec.resolvedPath);
+            return;
+        }
+        switchToStreamingWorldScene(spec);
         return;
     }
     if (m_sceneManager) {
-        m_sceneManager->requestSceneChange(filepath, m_config);
+        const std::string cachedEnvKey = m_sceneEnvironment ? m_sceneEnvironment->getCachedEnvKey() : "";
+        m_sceneManager->requestSceneChange(filepath, m_config, cachedEnvKey);
     }
 }
 
 void Engine::cycleScene(int step) {
-    if (isOpenWorldActive()) {
-        Logger::info("Scene cycling disabled while Open-World Streaming mode is active.");
-        return;
-    }
     if (!m_sceneManager || m_availableScenes.empty()) {
         return;
     }
@@ -848,7 +898,14 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         vkDeviceWaitIdle(m_mgpu->getSecondaryContext()->getDevice());
     }
 
+    shutdownActiveScene();
+
     m_config.scene_path = filepath;
+    m_activeSceneSpec = ResolvedSceneSpec{
+        SceneSourceKind::StaticAsset,
+        filepath,
+        SceneRegistry::formatSceneName(std::filesystem::path(filepath).stem().string())
+    };
     if (!m_config.custom_hdri) {
         m_config.hdri_path = m_sceneManager ? m_sceneManager->detectSceneHdri(filepath) : "";
     }
@@ -859,7 +916,6 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     if (m_sceneManager) {
         m_sceneManager->ingestSceneData(std::move(prepared.scene), filepath, m_config,
                                         m_geometryPipeline.get(), &prepared);
-        m_sceneManager->uploadGpuBuffers(m_geometryPipeline.get(), &prepared);
     }
 
     syncScenePointers();
@@ -874,15 +930,19 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     }
     m_dynamicWavefrontBounces = m_config.max_bounces;
 
-    // Rebuild Acceleration Structures (BLAS & TLAS)
-    createAccelerationStructures();
+    // Unified Scene Ingestion (GPU buffers, textures, BLASes & TLAS)
+    ingestStaticSceneIntoDynamicRegistry(&prepared);
 
-    // Reload scene textures & environment map
-    if (m_sceneManager) {
-        m_sceneManager->loadTextures(m_config.hdri_path, filepath, m_config.custom_hdri, &m_config, &prepared);
+    // Reload environment map
+    if (m_sceneManager && m_sceneEnvironment) {
+        m_sceneEnvironment->loadForStaticScene(
+            m_sceneManager->getSceneData(), m_numLights,
+            m_config.hdri_path, filepath, m_config.custom_hdri, &m_config, &prepared
+        );
     }
 
     syncScenePointers();
+    syncDynamicScenePointers();
 
     if (m_videoBillboard) {
         const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
@@ -910,6 +970,9 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     // Update camera framing
     if (m_sceneManager) {
         m_sceneManager->updateCamera(m_camera.get(), m_config);
+    }
+    if (m_camera) {
+        m_camera->setDynamicScaling(m_config.adaptive_speed);
     }
 
     if (m_inputController) {
@@ -949,9 +1012,9 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         if (m_sceneData.coasterLeadCart2Inst != UINT32_MAX) {
             updateInstanceTransform(m_sceneData.coasterLeadCart2Inst, lead2Mat);
         }
-        if (m_sceneManager) {
-            m_sceneManager->updateDynamicLights(m_sceneData, /*immediateHostCopy=*/true);
-            m_numLights = m_sceneManager->getNumLights();
+        if (m_dynamicScene) {
+            m_dynamicScene->updateDynamicLights(m_sceneData, /*immediateHostCopy=*/true);
+            m_numLights = m_dynamicScene->getActiveLightCount();
         }
         if (m_camera) {
             m_camera->setAnimatedPose(cCamPos, cCamTarget, cCamUp, cCamFov);
@@ -959,6 +1022,8 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         }
     }
     m_resetAccumulation = true;
+    m_temporalResetRequested = true;
+    m_hasPrevReblurCamera = false;
     if (m_causticsPipeline) {
         m_causticsPipeline->resetHistory();
     }
@@ -982,8 +1047,15 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
 }
 
 bool Engine::loadScene(const std::string& filepath) {
+    const ResolvedSceneSpec spec = m_sceneManager
+        ? m_sceneManager->resolveSceneSpec(filepath)
+        : ResolvedSceneSpec{SceneSourceKind::StaticAsset, filepath, filepath};
+    if (spec.kind != SceneSourceKind::StaticAsset) {
+        switchToStreamingWorldScene(spec);
+        return isOpenWorldActive();
+    }
     m_dynamicWavefrontBounces = m_config.max_bounces;
-    std::string resolved = m_sceneManager ? m_sceneManager->resolveScenePath(filepath) : filepath;
+    const std::string& resolved = spec.resolvedPath;
     std::string activeHdri = m_config.custom_hdri
         ? m_config.hdri_path
         : (m_sceneManager ? m_sceneManager->detectSceneHdri(resolved) : "");
@@ -1089,12 +1161,12 @@ uint32_t Engine::getEffectiveBatchPixels(uint32_t renderW, uint32_t renderH, uin
 }
 
 float Engine::getDivergentAreaRatio() const {
-    const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
+    const SceneData& srcScene = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
     return m_rtOrchestrator ? m_rtOrchestrator->getDivergentAreaRatio(srcScene) : 0.0f;
 }
 
 WavefrontSortMode Engine::getEffectiveWavefrontSortMode() const {
-    const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
+    const SceneData& srcScene = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
     return m_rtOrchestrator ? m_rtOrchestrator->getEffectiveWavefrontSortMode(m_config, srcScene) : WavefrontSortMode::None;
 }
 
@@ -1634,6 +1706,9 @@ void Engine::initCaustics() {
         );
 
         m_context->savePipelineCache();
+        if (m_dynamicScene) {
+            m_dynamicScene->attachCausticsPipeline(m_causticsPipeline.get());
+        }
         updateAllImageDescriptors();
     } catch (const std::exception& e) {
         Logger::warn("CausticsPipeline initialization failed: {}", e.what());
@@ -1661,13 +1736,18 @@ void Engine::updateCausticsDescriptors() {
     if (!m_causticsPipeline) {
         return;
     }
-    VkAccelerationStructureKHR tlasHandle = m_tlas ? m_tlas->getHandle() : VK_NULL_HANDLE;
+    const VkAccelerationStructureKHR tlasHandle = m_tlas ? m_tlas->getHandle() : VK_NULL_HANDLE;
+    if (isOpenWorldActive() && tlasHandle == VK_NULL_HANDLE) {
+        return;
+    }
+    static const std::vector<VkDescriptorImageInfo> s_emptyTexInfos;
+    const auto& texInfos = m_dynamicScene ? m_dynamicScene->getBindlessDescriptorInfos() : s_emptyTexInfos;
     m_causticsPipeline->updateDescriptors(
         m_triangleBuffer,
         m_materialBuffer,
         m_lightBuffer,
         tlasHandle,
-        getSceneTextures(),
+        texInfos,
         m_dummyWhite,
         m_instanceBuffer,
         m_cameraUBOs,
@@ -1706,7 +1786,7 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
     wfParams.proxyTlasHandle = (isOpenWorldActive() && m_dynamicScene)
         ? m_dynamicScene->getProxyTlasHandle()
         : VK_NULL_HANDLE;
-    if (isOpenWorldActive() && m_spatialLightGrid) {
+    if (m_useSpatialLightGrid && m_spatialLightGrid) {
         wfParams.spatialLightGridBuffers = {
             m_spatialLightGrid->getGridBuffer(0),
             m_spatialLightGrid->getGridBuffer(1)
@@ -1714,18 +1794,13 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
     }
     wfParams.environmentMap = m_environmentMap;
     wfParams.dummyWhite = m_dummyWhite;
-    const auto& wfSceneTextures = getSceneTextures();
-    if (isOpenWorldActive()) {
-        wfParams.sceneTextureInfosOverride = &m_dynamicScene->getBindlessDescriptorInfos();
-        wfParams.sceneTextures = nullptr;
-    } else {
-        wfParams.sceneTextures = &wfSceneTextures;
-        if (m_videoBillboard) {
-            wfParams.videoBillboardTextures = {
-                m_videoBillboard->getTexture(0),
-                m_videoBillboard->getTexture(1)
-            };
-        }
+    wfParams.sceneTextureInfosOverride = m_dynamicScene ? &m_dynamicScene->getBindlessDescriptorInfos() : nullptr;
+    wfParams.sceneTextures = nullptr;
+    if (!isOpenWorldActive() && m_videoBillboard) {
+        wfParams.videoBillboardTextures = {
+            m_videoBillboard->getTexture(0),
+            m_videoBillboard->getTexture(1)
+        };
     }
     wfParams.singleFrameSlot = singleFrameSlot;
     wfParams.motionVectorImage = m_motionVectorImage;
@@ -1816,13 +1891,6 @@ void Engine::initTlasBuffers(const std::vector<ASInstanceInput>& asInstances) {
     }
 }
 
-void Engine::initTlasBuffers(uint32_t instanceCount) {
-    if (m_tlasUpdatePipeline) {
-        VkDeviceAddress defaultBlasAddr = m_asPipeline ? m_asPipeline->getDefaultBlasAddress() : 0;
-        m_tlasUpdatePipeline->initBuffers(instanceCount, m_asManager, defaultBlasAddr);
-    }
-}
-
 void Engine::initTlasUpdatePipeline() {
     if (m_tlasUpdatePipeline && m_tlasUpdatePipeline->getPipeline() == VK_NULL_HANDLE) {
         auto compCode = loadShaderSPIRV("update_tlas_instances.comp.spv");
@@ -1830,7 +1898,10 @@ void Engine::initTlasUpdatePipeline() {
     }
 }
 
-void Engine::initOpenWorldScene() {
+void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
+    m_activeSceneSpec = spec;
+    m_useSpatialLightGrid = true;
+
     VkDevice device = m_context->getDevice();
     VmaAllocator allocator = m_context->getAllocator();
     VkQueue queue = m_context->getGraphicsQueue();
@@ -1879,14 +1950,14 @@ void Engine::initOpenWorldScene() {
     const AsBuildPreference blasPref = parseAsBuildPreference(m_config.bvh_blas_policy);
     const AsBuildPreference tlasPref = parseAsBuildPreference(m_config.bvh_tlas_policy);
 
-    m_openWorldAsManager = std::make_unique<AccelerationStructureManager>(
+    m_sceneAsManager = std::make_unique<AccelerationStructureManager>(
         device, allocator, queue, gfxFamily, asSharingFamilies
     );
-    m_openWorldAsManager->setTimestampPeriod(tsPeriod);
-    m_openWorldAsManager->setBlasBuildPreference(blasPref);
-    m_openWorldAsManager->setTlasBuildPreference(tlasPref);
-    m_openWorldAsManager->setTlasFastBuildThreshold(m_config.bvh_tlas_fast_build_threshold);
-    m_openWorldAsManager->setIndirectBuildSupported(m_context->hasAsIndirectBuild());
+    m_sceneAsManager->setTimestampPeriod(tsPeriod);
+    m_sceneAsManager->setBlasBuildPreference(blasPref);
+    m_sceneAsManager->setTlasBuildPreference(tlasPref);
+    m_sceneAsManager->setTlasFastBuildThreshold(m_config.bvh_tlas_fast_build_threshold);
+    m_sceneAsManager->setIndirectBuildSupported(m_context->hasAsIndirectBuild());
     if (m_context->hasDedicatedAsyncCompute()) {
         m_asyncAsManager = std::make_unique<AccelerationStructureManager>(
             device, allocator, m_context->getAsyncComputeQueue(), asyncComputeFamily, asSharingFamilies
@@ -1904,13 +1975,19 @@ void Engine::initOpenWorldScene() {
         .transfer = m_transferManager.get(),
         .asyncTransfer = m_asyncTransferManager.get(),
         .samplers = m_samplerCache.get(),
-        .asManager = m_openWorldAsManager.get(),
+        .asManager = m_sceneAsManager.get(),
         .asyncAsManager = m_asyncAsManager.get(),
         .deletionQueue = m_deletionQueue.get(),
         .graphicsQueueFamily = gfxFamily,
         .bufferSharingQueueFamilies = bufferSharingFamilies
     };
     m_dynamicScene = std::make_unique<DynamicSceneRegistry>(services);
+    if (m_wavefrontPipeline) {
+        m_dynamicScene->attachWavefrontPipeline(m_wavefrontPipeline);
+    }
+    if (m_causticsPipeline) {
+        m_dynamicScene->attachCausticsPipeline(m_causticsPipeline.get());
+    }
     if (m_tlasUpdatePipeline) {
         m_tlasUpdatePipeline->setAllowTlasUpdate(false);
     }
@@ -1930,10 +2007,10 @@ void Engine::initOpenWorldScene() {
     m_spatialLightGrid->createPipeline(loadShaderSPIRV("build_light_grid.comp.spv"));
 
     std::shared_ptr<CookedBinarySectorSource> preloadedCookedSrc;
-    if (!m_config.cooked_world_dir.empty() && m_config.cook_world_dir.empty()) {
-        preloadedCookedSrc = std::make_shared<CookedBinarySectorSource>(m_config.cooked_world_dir, nullptr);
+    if (spec.kind == SceneSourceKind::CookedWorld && m_config.cook_world_dir.empty()) {
+        preloadedCookedSrc = std::make_shared<CookedBinarySectorSource>(spec.resolvedPath, nullptr);
         if (!preloadedCookedSrc->isValid()) {
-            throw std::runtime_error("Failed to load cooked world manifest from: " + m_config.cooked_world_dir);
+            throw std::runtime_error("Failed to load cooked world manifest from: " + spec.resolvedPath);
         }
         const CookedWorldMetadata& meta = preloadedCookedSrc->metadata();
         if (meta.hasMetadata) {
@@ -1968,10 +2045,10 @@ void Engine::initOpenWorldScene() {
         preReserveCap <<= 1u;
     }
     if (m_tlasUpdatePipeline) {
-        m_tlasUpdatePipeline->reserveCapacity(preReserveCap, m_openWorldAsManager.get());
+        m_tlasUpdatePipeline->reserveCapacity(preReserveCap, m_sceneAsManager.get());
     }
     if (m_openWorldProxyTlasUpdate) {
-        m_openWorldProxyTlasUpdate->reserveCapacity(8192u, m_openWorldAsManager.get());
+        m_openWorldProxyTlasUpdate->reserveCapacity(8192u, m_sceneAsManager.get());
     }
 
     StreamingBudgetConfig budget{};
@@ -1986,116 +2063,71 @@ void Engine::initOpenWorldScene() {
     }
     m_dynamicScene->setStreamingBudget(budget);
 
-    m_openWorldDummyNormal = Texture::createDummyNormal(device, allocator, queue, m_commandPool);
-    m_openWorldBlueNoise = Texture::createBlueNoise64(device, allocator, queue, m_commandPool);
+    if (m_sceneEnvironment) {
+        m_sceneEnvironment->loadForStreamingWorld(m_config.world_time, m_config.hdri_path, m_config);
+        syncEnvironmentPointers();
+    }
 
-    EnvImportanceTable envImpTable{};
     const bool isNight = (m_config.world_time == "night");
     const bool isDusk = (m_config.world_time == "dusk");
-    if (!m_config.hdri_path.empty()) {
-        bool envIsExplicit = true;
-        m_openWorldEnvMap = Texture::createSceneEnvironmentMap(
-            device, allocator, queue, m_commandPool,
-            m_config.hdri_path, "", "",
-            &envImpTable, glm::vec3(1.0f), false, &envIsExplicit
-        );
-        envImpTable.header.envSelectProb = 0.25f;
-    } else if (isNight) {
-        m_openWorldEnvMap = Texture::createProceduralNightHdrSky(
-            device, allocator, queue, m_commandPool, 4096u, 2048u, &envImpTable
-        );
-        envImpTable.header.envSelectProb = 0.12f;
-    } else if (isDusk) {
-        m_openWorldEnvMap = Texture::createProceduralDuskHdrSky(
-            device, allocator, queue, m_commandPool, 2048u, 1024u, &envImpTable
-        );
-        envImpTable.header.envSelectProb = 0.18f;
-    } else {
-        m_openWorldEnvMap = Texture::createProceduralHdrSky(
-            device, allocator, queue, m_commandPool, 1024u, 512u, &envImpTable
-        );
-        envImpTable.header.envSelectProb = 0.25f;
-    }
-    const std::vector<uint8_t> envBytes = packEnvImportanceBufferBytes(envImpTable);
-    m_openWorldEnvImportanceBuffer = std::make_unique<Buffer>(
-        allocator, static_cast<VkDeviceSize>(envBytes.size()),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-        0
-    );
-    m_transferManager->beginBatch();
-    m_transferManager->uploadBuffer(
-        *m_openWorldEnvImportanceBuffer, envBytes.data(), static_cast<VkDeviceSize>(envBytes.size()), 0,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-    );
-    const uint64_t envTicket = m_transferManager->submitBatch();
-    m_transferManager->wait(envTicket);
-
-    LightGPU sun{};
-    if (isNight) {
-        const glm::vec3 toMoonDir = glm::normalize(glm::vec3(-0.45f, 0.65f, -0.60f));
-        sun.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_DIRECTIONAL));
-        sun.emission = glm::vec4(0.28f, 0.38f, 0.58f, 1.0f);
-        sun.normal = glm::vec4(toMoonDir, 0.0f);
-    } else if (isDusk) {
-        const glm::vec3 toDuskSunDir = glm::normalize(glm::vec3(-0.75f, 0.14f, 0.64f));
-        sun.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_DIRECTIONAL));
-        sun.emission = glm::vec4(2.10f, 0.92f, 0.38f, 1.0f);
-        sun.normal = glm::vec4(toDuskSunDir, 0.0f);
-    } else {
-        const glm::vec3 toSunDir = glm::normalize(glm::vec3(0.45f, 0.72f, 0.52f));
-        sun.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_DIRECTIONAL));
-        sun.emission = glm::vec4(3.8f, 3.45f, 2.95f, 1.0f);
-        sun.normal = glm::vec4(toSunDir, 0.0f);
-    }
-    sun.u = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
-    sun.v = glm::vec4(0.0f, 0.0f, 1.0f, 0.0f);
-    m_openWorldSunLight = m_dynamicScene->createLight(sun);
+    m_openWorldSunLight = m_dynamicScene->createLight(makeStreamingWorldSunLight(m_config.world_time));
 
     std::shared_ptr<IWorldSectorSource> baseSectorSource;
-    if (!m_config.world_stress_mode.empty()) {
-        BvhStressConfig stressCfg{};
-        if (m_config.world_stress_mode == "sah-torture" || m_config.world_stress_mode == "sah_torture") {
+    const bool isStress = (spec.kind == SceneSourceKind::BvhStressChurn ||
+                           spec.kind == SceneSourceKind::BvhStressSah);
+    switch (spec.kind) {
+        case SceneSourceKind::BvhStressSah: {
+            BvhStressConfig stressCfg{};
             stressCfg.mode = BvhStressMode::SahTorture;
-        } else if (m_config.world_stress_mode == "streaming-churn-100k" || m_config.world_stress_mode == "streaming_churn_100k") {
+            stressCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
+            baseSectorSource = std::make_shared<BvhStressSectorSource>(stressCfg);
+            break;
+        }
+        case SceneSourceKind::BvhStressChurn: {
+            BvhStressConfig stressCfg{};
             stressCfg.mode = BvhStressMode::StreamingChurn100k;
-        } else {
-            throw std::runtime_error("Unknown --world-stress mode '" + m_config.world_stress_mode + "' (expected streaming-churn-100k or sah-torture)");
+            stressCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
+            baseSectorSource = std::make_shared<BvhStressSectorSource>(stressCfg);
+            break;
         }
-        stressCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
-        baseSectorSource = std::make_shared<BvhStressSectorSource>(stressCfg);
-    } else if (!m_config.usd_world_path.empty()) {
-        UsdPayloadWorldConfig usdCfg{};
-        usdCfg.rootStagePath = m_config.usd_world_path;
-        usdCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
-        usdCfg.enableMeshletClusterLods = true;
-        auto usdSrc = std::make_shared<UsdPayloadSectorSource>(usdCfg);
-        if (!usdSrc->isOpen()) {
-            throw std::runtime_error("Failed to open OpenUSD Payload world stage: " + m_config.usd_world_path);
+        case SceneSourceKind::UsdPayloadWorld: {
+            UsdPayloadWorldConfig usdCfg{};
+            usdCfg.rootStagePath = spec.resolvedPath;
+            usdCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
+            usdCfg.enableMeshletClusterLods = true;
+            auto usdSrc = std::make_shared<UsdPayloadSectorSource>(usdCfg);
+            if (!usdSrc->isOpen()) {
+                throw std::runtime_error("Failed to open OpenUSD Payload world stage: " + spec.resolvedPath);
+            }
+            Logger::info("Open-World OpenUSD Payload Source: '{}' ({} sectors indexed)",
+                         spec.resolvedPath, usdSrc->indexedSectorCount());
+            baseSectorSource = std::move(usdSrc);
+            break;
         }
-        Logger::info("Open-World OpenUSD Payload Source: '{}' ({} sectors indexed)",
-                     m_config.usd_world_path, usdSrc->indexedSectorCount());
-        baseSectorSource = std::move(usdSrc);
-    } else {
-        ProceduralWorldConfig procCfg{};
-        procCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
-        procCfg.terrainSubdivisions = 16u;
-        procCfg.buildingsPerSector = 4u;
-        procCfg.foliageClustersPerSector = 14u;
-        const uint32_t effLightsPerSector = (m_config.world_lights_per_sector >= 0)
-            ? static_cast<uint32_t>(m_config.world_lights_per_sector)
-            : ((isNight || isDusk) ? 8u : 0u);
-        procCfg.localLightsPerSector = effLightsPerSector;
-        procCfg.useFiniteRadiusLights = true;
-        procCfg.lowResTexSize = 16u;
-        procCfg.highResTexSize = 128u;
-        procCfg.includeHighResTextureUpgrade = true;
-        procCfg.enableMeshletClusterLods = true;
-        procCfg.enableVirtualizedClusterDags = true;
-        procCfg.enablePartitionedCellBvh = m_config.world_partitioned_cell_bvh;
-        procCfg.enableProxyBvh = m_config.world_proxy_bvh;
-        procCfg.dynamicSwarmPerSector = m_config.world_dynamic_swarm;
-        baseSectorSource = std::make_shared<ProceduralWorldGenerator>(procCfg);
+        case SceneSourceKind::CookedWorld:
+        case SceneSourceKind::ProceduralWorld:
+        default: {
+            ProceduralWorldConfig procCfg{};
+            procCfg.sectorSizeMeters = static_cast<double>(m_config.world_sector_size);
+            procCfg.terrainSubdivisions = 16u;
+            procCfg.buildingsPerSector = 4u;
+            procCfg.foliageClustersPerSector = 14u;
+            const uint32_t effLightsPerSector = (m_config.world_lights_per_sector >= 0)
+                ? static_cast<uint32_t>(m_config.world_lights_per_sector)
+                : ((isNight || isDusk) ? 8u : 0u);
+            procCfg.localLightsPerSector = effLightsPerSector;
+            procCfg.useFiniteRadiusLights = true;
+            procCfg.lowResTexSize = 16u;
+            procCfg.highResTexSize = 128u;
+            procCfg.includeHighResTextureUpgrade = true;
+            procCfg.enableMeshletClusterLods = true;
+            procCfg.enableVirtualizedClusterDags = true;
+            procCfg.enablePartitionedCellBvh = m_config.world_partitioned_cell_bvh;
+            procCfg.enableProxyBvh = m_config.world_proxy_bvh;
+            procCfg.dynamicSwarmPerSector = m_config.world_dynamic_swarm;
+            baseSectorSource = std::make_shared<ProceduralWorldGenerator>(procCfg);
+            break;
+        }
     }
 
     if (!m_config.cook_world_dir.empty()) {
@@ -2108,7 +2140,7 @@ void Engine::initOpenWorldScene() {
             static_cast<int32_t>(std::floor(static_cast<double>(cookRefPos.z) / cookSectorSize))
         };
         cookCfg.loadRadiusSectors = m_config.world_load_radius;
-        cookCfg.horizonCascadeCount = m_config.world_stress_mode.empty() ? m_config.world_horizon_cascades : 0u;
+        cookCfg.horizonCascadeCount = isStress ? 0u : m_config.world_horizon_cascades;
         cookCfg.horizonRingRadiusTiles = 2;
         cookCfg.workerThreads = 8u;
         cookCfg.worldTime = m_config.world_time;
@@ -2122,21 +2154,22 @@ void Engine::initOpenWorldScene() {
             : 1.0;
         Logger::info("Cooked Open-World to '{}': {} LOD0 sectors + {} horizon tiles | {:.2f} MB -> {:.2f} MB ({:.2f}x) in {:.1f} ms",
                      m_config.cook_world_dir, cs.sectorsCooked, cs.horizonTilesCooked, rawMb, compMb, ratio, cs.elapsedMs);
+        m_config.cook_world_dir.clear();
     }
 
     m_cookedWorldSource = nullptr;
-    if (!m_config.cooked_world_dir.empty()) {
+    if (spec.kind == SceneSourceKind::CookedWorld) {
         std::shared_ptr<CookedBinarySectorSource> cookedSrc = preloadedCookedSrc;
         if (cookedSrc) {
             cookedSrc->setFallbackSource(baseSectorSource);
         } else {
-            cookedSrc = std::make_shared<CookedBinarySectorSource>(m_config.cooked_world_dir, baseSectorSource);
+            cookedSrc = std::make_shared<CookedBinarySectorSource>(spec.resolvedPath, baseSectorSource);
             if (!cookedSrc->isValid()) {
-                throw std::runtime_error("Failed to load cooked world manifest from: " + m_config.cooked_world_dir);
+                throw std::runtime_error("Failed to load cooked world manifest from: " + spec.resolvedPath);
             }
         }
         Logger::info("Cooked Binary Sector Source Active: '{}' ({} chunks indexed)",
-                     m_config.cooked_world_dir, cookedSrc->indexedChunkCount());
+                     spec.resolvedPath, cookedSrc->indexedChunkCount());
         m_cookedWorldSource = cookedSrc.get();
         m_worldSectorSource = std::move(cookedSrc);
     } else {
@@ -2151,7 +2184,7 @@ void Engine::initOpenWorldScene() {
     wsCfg.workerThreadCount = 4u;
     wsCfg.maxCompletedSectorsIngestedPerFrame = 16u;
     wsCfg.maxSectorsUnloadedPerFrame = 8u;
-    wsCfg.horizonCascadeCount = m_config.world_stress_mode.empty() ? m_config.world_horizon_cascades : 0u;
+    wsCfg.horizonCascadeCount = isStress ? 0u : m_config.world_horizon_cascades;
     wsCfg.horizonRingRadiusTiles = 2;
     wsCfg.enableStochasticLodFade = m_config.world_stochastic_lod;
     wsCfg.lodCrossFadeDurationSec = 0.55f;
@@ -2416,8 +2449,9 @@ void Engine::initOpenWorldScene() {
                 m_openWorldDeformInstances.push_back(ih);
             }
         }
-        m_deformBlasPipeline->finalizeBatch(m_transferManager.get(), m_openWorldAsManager.get());
-        m_dynamicScene->flushUploads(1ull);
+        const uint64_t initTimeline = static_cast<uint64_t>(m_totalFramesRendered) + 1ull;
+        m_deformBlasPipeline->finalizeBatch(m_transferManager.get(), m_sceneAsManager.get());
+        m_dynamicScene->flushUploads(initTimeline);
         Logger::info("Deforming ALLOW_UPDATE BLAS Batch Active: {} unique meshes ({} tris, {} verts)",
                      m_deformBlasPipeline->getMeshCount(),
                      m_deformBlasPipeline->getTotalTriangles(),
@@ -2426,13 +2460,14 @@ void Engine::initOpenWorldScene() {
 
     glm::vec3 defaultCamPos(0.0f, 48.0f, -72.0f);
     glm::vec3 defaultCamTarget(60.0f, 38.0f, 240.0f);
-    if (m_config.world_stress_mode == "sah-torture" || m_config.world_stress_mode == "sah_torture") {
+    if (spec.kind == SceneSourceKind::BvhStressSah) {
         defaultCamPos = glm::vec3(0.0f, 28.0f, -60.0f);
         defaultCamTarget = glm::vec3(45.0f, 16.0f, 80.0f);
-    } else if (!m_config.world_stress_mode.empty()) {
+    } else if (spec.kind == SceneSourceKind::BvhStressChurn) {
         defaultCamPos = glm::vec3(0.0f, 65.0f, -80.0f);
         defaultCamTarget = glm::vec3(60.0f, 15.0f, 180.0f);
-    } else if (m_config.usd_world_path.empty()) {
+    } else if (spec.kind == SceneSourceKind::ProceduralWorld ||
+               spec.kind == SceneSourceKind::CookedWorld) {
         const double groundY = ProceduralWorldGenerator::sampleHeight(0x5041544857415953ull, 0.0, -72.0);
         defaultCamPos = glm::vec3(0.0f, static_cast<float>(groundY) + 48.0f, -72.0f);
         defaultCamTarget = glm::vec3(60.0f, static_cast<float>(groundY) + 38.0f, 240.0f);
@@ -2459,8 +2494,13 @@ void Engine::initOpenWorldScene() {
     m_sceneData.centralTarget = camTarget;
     m_sceneData.hasDomeLight = true;
     m_sceneData.domeLightIntensity = 1.0f;
+    m_sceneHasNonOpaque = false;
+    m_sceneHasAlphaMask = false;
+    m_sceneHasAlphaShadow = false;
+    m_openWorldSetSecondaryDist = false;
     if (m_config.distance_clamping && m_config.max_secondary_distance <= 0.0f) {
         m_config.max_secondary_distance = 600.0f;
+        m_openWorldSetSecondaryDist = true;
     }
 
     m_openWorldOrigin = glm::dvec3(0.0, 0.0, 0.0);
@@ -2473,11 +2513,15 @@ void Engine::initOpenWorldScene() {
     m_openWorldDescriptorsDirtySlots = { true, true };
     m_openWorldLastSceneMutationCount = 0u;
 
+    const uint64_t initTimeline = static_cast<uint64_t>(m_totalFramesRendered) + 1ull;
+    const uint64_t initCompleted = (m_totalFramesRendered >= MAX_FRAMES_IN_FLIGHT)
+        ? static_cast<uint64_t>(m_totalFramesRendered - MAX_FRAMES_IN_FLIGHT)
+        : 0ull;
     const auto startKick = std::chrono::steady_clock::now();
     for (int k = 0; k < 100; ++k) {
-        m_worldStreamer->update(glm::dvec3(camPos), 1ull);
-        m_dynamicScene->tickStreaming(0ull, 1ull);
-        m_dynamicScene->flushUploads(1ull);
+        m_worldStreamer->update(glm::dvec3(camPos), initTimeline);
+        m_dynamicScene->tickStreaming(initCompleted, initTimeline);
+        m_dynamicScene->flushUploads(initTimeline);
         const auto& wsStats = m_worldStreamer->stats();
         const bool innerReady = (wsStats.residentSectors >= 4u);
         const bool horizonReady = (wsCfg.horizonCascadeCount == 0u || !m_worldSectorSource->supportsHorizonCascades() || wsStats.visibleHorizonTiles > 0u);
@@ -2492,7 +2536,7 @@ void Engine::initOpenWorldScene() {
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
 
-    syncOpenWorldScenePointers();
+    syncDynamicScenePointers();
     Logger::info("Open-World Streaming Mode Active (source: {}, time={}, lightsPerSector={}, loadRadius={}, sectorSize={:.1f}m, horizon={:.1f}km)",
                  getActiveSceneName(), m_config.world_time,
                  (m_config.world_lights_per_sector >= 0) ? m_config.world_lights_per_sector : ((isNight || isDusk) ? 8 : 0),
@@ -2500,11 +2544,226 @@ void Engine::initOpenWorldScene() {
                  m_worldStreamer->stats().horizonDrawDistanceMeters * 0.001);
 }
 
-void Engine::syncOpenWorldScenePointers() {
-    if (!m_dynamicScene) {
+void Engine::syncOpenWorldSceneIndex() {
+    int owIdx = -1;
+    for (size_t i = 0; i < m_availableScenes.size(); ++i) {
+        if (m_availableScenes[i].kind == m_activeSceneSpec.kind &&
+            m_availableScenes[i].filepath == m_activeSceneSpec.resolvedPath) {
+            owIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (owIdx < 0 && !m_activeSceneSpec.resolvedPath.empty()) {
+        std::error_code ec;
+        const std::filesystem::path targetPath = std::filesystem::weakly_canonical(m_activeSceneSpec.resolvedPath, ec);
+        for (size_t i = 0; i < m_availableScenes.size(); ++i) {
+            if (m_availableScenes[i].kind == m_activeSceneSpec.kind) {
+                std::error_code entryEc;
+                const std::filesystem::path entryPath = std::filesystem::weakly_canonical(m_availableScenes[i].filepath, entryEc);
+                if (!ec && !entryEc && entryPath == targetPath) {
+                    owIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+    }
+    m_currentSceneIndex = owIdx;
+    if (m_sceneManager) {
+        m_sceneManager->setCurrentSceneIndex(owIdx);
+    }
+}
+
+void Engine::shutdownActiveScene() {
+    if (m_context) {
+        vkDeviceWaitIdle(m_context->getDevice());
+    }
+    if (m_worldStreamer) {
+        m_worldStreamer->shutdown(static_cast<uint64_t>(m_totalFramesRendered) + 100ull);
+        m_worldStreamer.reset();
+    }
+    if (m_asyncAsManager) {
+        m_asyncAsManager->waitAllAsyncBlasBuilds(m_deletionQueue.get(), 1'000'000ull);
+    }
+    if (m_sceneAsManager) {
+        m_sceneAsManager->waitAllAsyncBlasBuilds(m_deletionQueue.get(), 1'000'000ull);
+    }
+    if (m_asyncTransferManager) {
+        m_asyncTransferManager->waitIdle();
+    }
+    if (m_transferManager) {
+        m_transferManager->waitIdle();
+    }
+
+    m_deformBlasPipeline.reset();
+    m_openWorldDeformInstances.clear();
+    m_openWorldDeformMeshes.clear();
+    m_openWorldSunLight = LightHandle{};
+    m_dynamicScene.reset();
+    m_cookedWorldSource = nullptr;
+    m_worldSectorSource.reset();
+    m_openWorldProxyTlasUpdate.reset();
+    m_spatialLightGrid.reset();
+    m_useSpatialLightGrid = false;
+    m_asyncAsManager.reset();
+    m_sceneAsManager.reset();
+    m_asyncTransferManager.reset();
+
+    if (m_deletionQueue) {
+        m_deletionQueue->flushAll();
+    }
+
+    m_tlasUpdatePipeline.reset();
+    if (m_context) {
+        m_tlasUpdatePipeline = std::make_unique<GpuTlasUpdatePipeline>(
+            m_context->getDevice(),
+            m_context->getAllocator(),
+            m_context->hasSubgroupSizeControl(),
+            m_context->getPipelineCache()
+        );
+        m_tlasUpdatePipeline->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
+        initTlasUpdatePipeline();
+    }
+
+    m_triangleBuffer = nullptr;
+    m_materialBuffer = nullptr;
+    m_materialArchetypeBuffer = nullptr;
+    m_shadeMaterialBuffer = nullptr;
+    m_lightBuffer = nullptr;
+    m_lightTreeBuffer = nullptr;
+    m_envImportanceBuffer = nullptr;
+    m_envNeeEnabled = false;
+    m_instanceBuffer = nullptr;
+    m_tlas = nullptr;
+    m_asManager = nullptr;
+    m_environmentMap = nullptr;
+    m_dummyWhite = nullptr;
+    m_dummyNormal = nullptr;
+    m_blueNoiseTexture = nullptr;
+
+    m_numTriangles = 0;
+    m_numInstancedTriangles = 0;
+    m_numOpaqueTriangles = 0;
+    m_numMaterials = 0;
+    m_numLights = 0;
+    m_numInstances = 1;
+    m_sceneHasNonOpaque = false;
+    m_sceneHasAlphaMask = false;
+    m_sceneHasAlphaShadow = false;
+
+    m_openWorldOrigin = glm::dvec3(0.0, 0.0, 0.0);
+    m_openWorldSimTimeSec = 0.0f;
+    m_prevOpenWorldSimTimeSec = 0.0f;
+    m_resetRawAccumOnly = false;
+    m_openWorldLastTlasHandle = VK_NULL_HANDLE;
+    m_openWorldLastProxyTlasHandle = VK_NULL_HANDLE;
+    m_openWorldLastTexCount = 0u;
+    m_openWorldDescriptorsDirtySlots = { true, true };
+    m_openWorldLastSceneMutationCount = 0u;
+    m_pendingOpenWorldTeleport = 0;
+    m_pendingWorldTimeChange = false;
+    m_pendingWorldTime.clear();
+    m_activeSceneSpec = ResolvedSceneSpec{};
+    if (m_openWorldSetSecondaryDist) {
+        m_config.max_secondary_distance = 0.0f;
+        m_openWorldSetSecondaryDist = false;
+    }
+}
+
+void Engine::switchToStreamingWorldScene(const ResolvedSceneSpec& spec) {
+    if (!m_context) {
         return;
     }
-    m_triangleBuffer = m_dynamicScene->getDummyTriangleBuffer();
+    VkDevice device = m_context->getDevice();
+    if (m_mgpu) {
+        m_mgpu->waitWorkerIdle();
+    }
+    vkDeviceWaitIdle(device);
+    if (m_mgpu && m_mgpu->getSecondaryContext()) {
+        vkDeviceWaitIdle(m_mgpu->getSecondaryContext()->getDevice());
+    }
+
+    if (m_config.mgpu_mode != MultiGpuMode::Off) {
+        Logger::info("Open-World Streaming mode active; forcing Single-GPU execution.");
+        m_config.mgpu_mode = MultiGpuMode::Off;
+    }
+    if (m_mgpu) {
+        m_mgpu->setMode(MultiGpuMode::Off);
+    }
+
+    if (m_videoBillboard) {
+        m_videoBillboard->reset();
+    }
+    shutdownActiveScene();
+    if (m_sceneManager) {
+        m_sceneManager->clearSceneData();
+        syncScenePointers();
+    }
+
+    m_config.camera_pos.reset();
+    m_config.camera_target.reset();
+    m_config.camera_up.reset();
+    m_config.camera_fov.reset();
+    m_config.scene_path = spec.resolvedPath;
+    if (m_mgpu) {
+        m_mgpu->setConfig(m_config);
+    }
+
+    initStreamingWorldScene(spec);
+    syncOpenWorldSceneIndex();
+
+    if (m_tlas && m_tlas->getHandle() != VK_NULL_HANDLE) {
+        updateSceneDescriptors();
+    }
+    m_openWorldDescriptorsDirtySlots = { true, true };
+
+    if (m_inputController) {
+        m_inputController->setSceneTarget(m_sceneData.centralTarget, m_sceneData.focalRadius);
+    }
+
+    m_frameIndex = m_config.rng_seed << 20;
+    m_coasterSimTime = 0.0f;
+    m_coasterLastEvalTime = -999.0f;
+    m_dynamicWavefrontBounces = m_config.max_bounces;
+    m_resetAccumulation = true;
+    m_temporalResetRequested = true;
+    m_hasPrevReblurCamera = false;
+    if (m_causticsPipeline) {
+        m_causticsPipeline->resetHistory();
+    }
+    m_frameTimesMs.clear();
+    m_lastFrameWasUpwaysBandParallel = false;
+    m_lastFrameWasReblurBandParallel = false;
+    if (m_mgpuCoordinator) {
+        m_mgpuCoordinator->resetUpwaysBandBalance();
+    }
+    if (m_rtOrchestrator) {
+        m_rtOrchestrator->invalidateDivergentAreaCache();
+    }
+
+    Logger::info("Switched to Streaming World scene '{}' (Index: {}).", spec.displayName, m_currentSceneIndex);
+}
+
+void Engine::syncDynamicScenePointers() {
+    if (!m_dynamicScene) {
+        m_triangleBuffer = nullptr;
+        m_materialBuffer = nullptr;
+        m_materialArchetypeBuffer = nullptr;
+        m_shadeMaterialBuffer = nullptr;
+        m_lightBuffer = nullptr;
+        m_lightTreeBuffer = nullptr;
+        m_instanceBuffer = nullptr;
+        m_tlas = nullptr;
+        m_asManager = m_sceneAsManager.get();
+        if (m_tlasUpdatePipeline) {
+            m_tlasUpdatePipeline->setShaderInstanceBuffer(nullptr);
+        }
+        syncEnvironmentPointers();
+        return;
+    }
+
+    m_triangleBuffer = isOpenWorldActive()
+        ? m_dynamicScene->getDummyTriangleBuffer()
+        : m_dynamicScene->getTriangleBuffer();
     m_materialBuffer = m_dynamicScene->getMaterialBuffer();
     m_materialArchetypeBuffer = m_dynamicScene->getMaterialArchetypeBuffer();
     m_shadeMaterialBuffer = m_dynamicScene->getShadeMaterialBuffer();
@@ -2512,21 +2771,21 @@ void Engine::syncOpenWorldScenePointers() {
     m_lightTreeBuffer = m_dynamicScene->getLightTreeBuffer();
     m_instanceBuffer = m_dynamicScene->getInstanceBuffer();
     m_tlas = m_dynamicScene->getTlas();
-    m_asManager = m_openWorldAsManager.get();
+    m_asManager = m_sceneAsManager.get();
+    if (m_tlasUpdatePipeline) {
+        m_tlasUpdatePipeline->setShaderInstanceBuffer(m_instanceBuffer);
+    }
 
-    m_envImportanceBuffer = m_openWorldEnvImportanceBuffer.get();
-    m_envNeeEnabled = (m_openWorldEnvImportanceBuffer != nullptr);
-    m_environmentMap = m_openWorldEnvMap.get();
-    m_dummyWhite = const_cast<Texture*>(m_dynamicScene->getDummyWhiteTexture());
-    m_dummyNormal = m_openWorldDummyNormal.get();
-    m_blueNoiseTexture = m_openWorldBlueNoise.get();
+    syncEnvironmentPointers();
 
-    m_numTriangles = m_dynamicScene->getTotalTriangleCount();
-    m_numInstancedTriangles = m_numTriangles;
-    m_numInstances = static_cast<uint32_t>(m_dynamicScene->aliveInstanceCount());
-    m_numOpaqueTriangles = m_dynamicScene->getTotalOpaqueTriangleCount();
-    m_numMaterials = m_dynamicScene->getMaterialSlotCount();
-    m_numLights = m_dynamicScene->getActiveLightCount();
+    if (isOpenWorldActive()) {
+        m_numTriangles = m_dynamicScene->getTotalTriangleCount();
+        m_numInstancedTriangles = m_numTriangles;
+        m_numInstances = static_cast<uint32_t>(m_dynamicScene->aliveInstanceCount());
+        m_numOpaqueTriangles = m_dynamicScene->getTotalOpaqueTriangleCount();
+        m_numMaterials = m_dynamicScene->getMaterialSlotCount();
+        m_numLights = m_dynamicScene->getActiveLightCount();
+    }
 }
 
 void Engine::teleportOpenWorld(int action) {
@@ -2535,8 +2794,10 @@ void Engine::teleportOpenWorld(int action) {
     }
     const glm::dvec3 currentWorldPos = m_openWorldOrigin + glm::dvec3(m_camera->getPosition());
     glm::dvec3 targetWorldPos = currentWorldPos;
+    const bool isProceduralTerrain = (m_activeSceneSpec.kind == SceneSourceKind::ProceduralWorld ||
+                                      m_activeSceneSpec.kind == SceneSourceKind::CookedWorld);
     auto groundYAt = [&](double wx, double wz) -> double {
-        return (m_config.usd_world_path.empty() && m_config.world_stress_mode.empty())
+        return isProceduralTerrain
             ? ProceduralWorldGenerator::sampleHeight(0x5041544857415953ull, wx, wz)
             : 0.0;
     };
@@ -2562,6 +2823,50 @@ void Engine::teleportOpenWorld(int action) {
     Logger::info("Open-World Teleport ({}): target world position ({:.1f}, {:.1f}, {:.1f}) m",
                  action == 1 ? "+5 km" : (action == 2 ? "+50 km" : "Origin"),
                  targetWorldPos.x, targetWorldPos.y, targetWorldPos.z);
+}
+
+void Engine::applyOpenWorldTimeOfDay(const std::string& worldTime) {
+    std::string norm = worldTime;
+    std::transform(norm.begin(), norm.end(), norm.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (norm != "day" && norm != "dusk" && norm != "night") {
+        Logger::warn("Ignoring unknown Open-World time of day '{}'", worldTime);
+        return;
+    }
+    if (!isOpenWorldActive()) {
+        m_config.world_time = norm;
+        return;
+    }
+    if (m_config.world_time == norm) {
+        return;
+    }
+
+    if (m_context) {
+        vkDeviceWaitIdle(m_context->getDevice());
+    }
+    m_config.world_time = norm;
+    m_config.world_time_explicit = true;
+
+    if (m_sceneEnvironment) {
+        m_sceneEnvironment->loadForStreamingWorld(m_config.world_time, m_config.hdri_path, m_config);
+        syncEnvironmentPointers();
+    }
+    if (m_dynamicScene && m_openWorldSunLight.isValid()) {
+        m_dynamicScene->updateLight(m_openWorldSunLight, makeStreamingWorldSunLight(m_config.world_time));
+        const uint64_t tl = static_cast<uint64_t>(m_totalFramesRendered) + 1ull;
+        m_dynamicScene->flushUploads(tl);
+    }
+    syncDynamicScenePointers();
+    m_openWorldDescriptorsDirtySlots = { true, true };
+    if (m_tlas && m_tlas->getHandle() != VK_NULL_HANDLE) {
+        updateSceneDescriptors();
+    }
+    m_resetAccumulation = true;
+    m_temporalResetRequested = true;
+    m_hasPrevReblurCamera = false;
+    if (!m_config.headless) {
+        m_frameTimesMs.clear();
+    }
+    Logger::info("Open-World Time of Day switched to '{}'", m_config.world_time);
 }
 
 void Engine::updateOpenWorldStreaming(uint64_t completedTimeline, uint64_t currentTimeline, float deltaTimeSec) {
@@ -2911,7 +3216,12 @@ void Engine::renderFrame() {
         requestSceneChange(targetPath);
     }
 
-    if (m_pendingHdriReload && m_sceneManager) {
+    if (m_pendingWorldTimeChange) {
+        m_pendingWorldTimeChange = false;
+        applyOpenWorldTimeOfDay(m_pendingWorldTime);
+    }
+
+    if (m_pendingHdriReload && m_sceneEnvironment) {
         m_pendingHdriReload = false;
         m_pendingEnvDomeUpdate = false;
         if (m_mgpu) {
@@ -2921,27 +3231,35 @@ void Engine::renderFrame() {
         m_config.custom_hdri = m_pendingHdriCustom;
         if (m_pendingHdriCustom) {
             m_config.hdri_path = m_pendingHdriPath;
-        } else {
+        } else if (isOpenWorldActive()) {
+            m_config.hdri_path.clear();
+        } else if (m_sceneManager) {
             m_config.hdri_path = m_sceneManager->detectSceneHdri(m_sceneManager->resolveScenePath(m_config.scene_path));
         }
-        if (m_sceneManager->reloadEnvironmentMap(m_config)) {
-            syncScenePointers();
+        const SceneData& activeSd = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
+        if (m_sceneEnvironment->reloadHdri(m_config, activeSd, m_numLights, isOpenWorldActive())) {
+            syncEnvironmentPointers();
+            if (isOpenWorldActive()) {
+                m_openWorldDescriptorsDirtySlots = { true, true };
+            }
             updateSceneDescriptors();
-            if (m_mgpu && m_mgpu->isSecondaryInitialized()) {
-                m_mgpu->reloadEnvironmentMap(m_sceneManager->getSceneData(), m_config);
+            if (!isOpenWorldActive() && m_mgpu && m_mgpu->isSecondaryInitialized()) {
+                m_mgpu->reloadEnvironmentMap(activeSd, m_config);
             }
         }
         m_resetAccumulation = true;
         if (!m_config.headless) m_frameTimesMs.clear();
-    } else if (m_pendingEnvDomeUpdate && m_sceneManager) {
+    } else if (m_pendingEnvDomeUpdate && m_sceneEnvironment) {
         m_pendingEnvDomeUpdate = false;
         if (m_mgpu) {
             m_mgpu->waitWorkerIdle();
         }
         vkDeviceWaitIdle(device);
-        m_sceneManager->updateEnvDomeHeader(m_config);
-        if (m_mgpu && m_mgpu->isSecondaryInitialized()) {
-            m_mgpu->updateEnvDomeHeader(m_sceneManager->getEnvImportanceTable().header);
+        const SceneData& activeSd = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
+        m_sceneEnvironment->updateDomeHeader(m_config, activeSd, m_numLights, isOpenWorldActive());
+        syncEnvironmentPointers();
+        if (!isOpenWorldActive() && m_mgpu && m_mgpu->isSecondaryInitialized()) {
+            m_mgpu->updateEnvDomeHeader(m_sceneEnvironment->getEnvImportanceTable().header);
         }
         m_resetAccumulation = true;
         if (!m_config.headless) m_frameTimesMs.clear();
@@ -3139,6 +3457,10 @@ void Engine::renderFrame() {
         }
 
         if (m_pendingMgpuModeChange) {
+            if (isOpenWorldActive() && m_newMgpuMode != MultiGpuMode::Off) {
+                Logger::info("Open-World Streaming mode active; forcing Single-GPU execution.");
+                m_newMgpuMode = MultiGpuMode::Off;
+            }
             if (m_mgpu) {
                 m_mgpu->waitWorkerIdle();
             }
@@ -3351,7 +3673,7 @@ void Engine::renderFrame() {
         }
     }
 
-    if (isOpenWorldActive()) {
+    if (isOpenWorldActive() && !sceneLoadingActive) {
         if (m_dynamicScene) {
             m_dynamicScene->advanceFramePrevTransforms();
         }
@@ -3370,7 +3692,7 @@ void Engine::renderFrame() {
         }
         m_openWorldSimTimeSec += m_config.headless ? (1.0f / 60.0f) : owDt;
         updateOpenWorldStreaming(openWorldCompleted, openWorldTimeline, owDt);
-        syncOpenWorldScenePointers();
+        syncDynamicScenePointers();
     }
 
     const bool coasterFrozen = (m_config.camera_path_freeze_time >= 0.0f);
@@ -3426,9 +3748,9 @@ void Engine::renderFrame() {
                 updateInstanceTransform(m_sceneData.coasterLeadCart2Inst, lead2Mat);
             }
 
-            if (m_sceneManager) {
-                m_sceneManager->updateDynamicLights(m_sceneData);
-                m_numLights = m_sceneManager->getNumLights();
+            if (m_dynamicScene) {
+                m_dynamicScene->updateDynamicLights(m_sceneData);
+                m_numLights = m_dynamicScene->getActiveLightCount();
             }
 
             if (!pathActive && !m_config.camera_pos.has_value() && m_camera) {
@@ -3513,11 +3835,11 @@ void Engine::renderFrame() {
     if (m_sceneHasAlphaMask)            flags |= (1 << 10);
     if (m_sceneHasAlphaShadow)          flags |= (1 << 27);
     if (m_config.inline_primary_shadows) flags |= (1 << 6);
-    const bool hasSpatialLightGrid = isOpenWorldActive() && m_spatialLightGrid && m_numLights > 0u;
+    const bool hasSpatialLightGrid = isSpatialLightGridActive();
     if (hasSpatialLightGrid) {
         flags |= (1u << 22);
     }
-    const bool hasActiveLightTree = isOpenWorldActive() ? m_dynamicScene->hasLightTree() : (!m_sceneData.lightTreeNodes.empty());
+    const bool hasActiveLightTree = (m_dynamicScene && m_dynamicScene->hasLightTree());
     if (!hasSpatialLightGrid && m_config.enable_light_tree && hasActiveLightTree) flags |= (1 << 7);
     if (m_config.enable_caustics) {
         if (m_sceneData.hasDielectrics && m_numLights > 0) {
@@ -3722,9 +4044,7 @@ void Engine::renderFrame() {
     VkCommandBuffer activeCmd = cmd;
 
     uint32_t hasEnvMap = m_environmentMap ? 1 : 0;
-    float envIntensity = m_sceneManager
-        ? m_sceneManager->getEffectiveEnvIntensity()
-        : ((!m_config.custom_hdri && m_sceneData.hasDomeLight) ? m_sceneData.domeLightIntensity : 1.0f);
+    float envIntensity = m_sceneEnvironment ? m_sceneEnvironment->getEffectiveEnvIntensity() : 1.0f;
     MultiGpuFramePlan mgpuPlan{};
     VkSemaphoreSubmitInfo videoUploadWaitSem{};
     bool hasVideoUploadWait = false;
@@ -3804,7 +4124,7 @@ void Engine::renderFrame() {
             lodCut.prevSimTimeSec = (m_totalFramesRendered == 0) ? m_openWorldSimTimeSec : m_prevOpenWorldSimTimeSec;
             if (m_deformBlasPipeline && m_deformBlasPipeline->getMeshCount() > 0u && !skipRayTracing) {
                 m_deformBlasPipeline->recordDeformAndRefit(
-                    cmd, m_currentFrame, m_openWorldAsManager.get(), m_openWorldSimTimeSec);
+                    cmd, m_currentFrame, m_sceneAsManager.get(), m_openWorldSimTimeSec);
                 if (m_tlasUpdatePipeline) {
                     m_tlasUpdatePipeline->markDirty();
                 }
@@ -3825,7 +4145,7 @@ void Engine::renderFrame() {
                 m_openWorldDescriptorsDirtySlots[0] = true;
                 m_openWorldDescriptorsDirtySlots[1] = true;
             }
-            syncOpenWorldScenePointers();
+            syncDynamicScenePointers();
             if (m_openWorldDescriptorsDirtySlots[m_currentFrame] && curTlas != VK_NULL_HANDLE) {
                 updateWavefrontSceneDescriptors(static_cast<int32_t>(m_currentFrame));
                 m_openWorldDescriptorsDirtySlots[m_currentFrame] = false;
@@ -3843,8 +4163,8 @@ void Engine::renderFrame() {
             if (m_tlasUpdatePipeline && m_tlasUpdatePipeline->needsGpuUpdate() && m_tlas) {
                 recordGpuTlasUpdate(cmd, m_currentFrame, true);
             }
-            if (m_sceneManager) {
-                m_sceneManager->recordDynamicLightUpload(cmd, m_currentFrame);
+            if (m_dynamicScene) {
+                m_dynamicScene->recordDynamicLightUpload(cmd, m_currentFrame);
             }
         }
 
@@ -4175,10 +4495,10 @@ void Engine::renderFrame() {
                         true
                     );
                 }
-                if (m_sceneManager && m_sceneManager->hasDynamicLightUpdate()) {
+                if (m_dynamicScene && m_dynamicScene->hasDynamicLightUpdate()) {
                     m_mgpu->syncDynamicLights(
-                        m_sceneManager->getCpuDynamicLights(),
-                        m_sceneManager->getCpuDynamicLightTree()
+                        m_dynamicScene->getCpuDynamicLights(),
+                        m_dynamicScene->getCpuDynamicLightTree()
                     );
                 }
                 if (m_videoBillboard && m_videoBillboard->hasNewFrame() && m_videoBillboard->getDecoder()) {
@@ -4220,8 +4540,8 @@ void Engine::renderFrame() {
                 if (m_tlasUpdatePipeline && m_tlasUpdatePipeline->needsGpuUpdate() && m_tlas) {
                     recordGpuTlasUpdate(c, m_currentFrame, true);
                 }
-                if (m_sceneManager) {
-                    m_sceneManager->recordDynamicLightUpload(c, m_currentFrame);
+                if (m_dynamicScene) {
+                    m_dynamicScene->recordDynamicLightUpload(c, m_currentFrame);
                 }
                 // Update animated video billboard texture if a new frame is ready
                 if (m_videoBillboard && m_videoBillboard->isOpen()) {
@@ -4705,6 +5025,10 @@ void Engine::renderFrame() {
         if (guiActions.openWorldTeleportAction != 0) {
             m_pendingOpenWorldTeleport = guiActions.openWorldTeleportAction;
         }
+        if (guiActions.worldTimeChanged) {
+            m_pendingWorldTimeChange = true;
+            m_pendingWorldTime = guiActions.newWorldTime;
+        }
     }
 
     if (hasPostSubmission) {
@@ -5088,13 +5412,19 @@ void Engine::onResize(uint32_t newWidth, uint32_t newHeight, bool forceRecreate)
 
 std::string Engine::getActiveSceneName() const {
     if (isOpenWorldActive()) {
-        if (!m_config.world_stress_mode.empty()) {
-            return std::string("BVH Stress (") + m_config.world_stress_mode + ")";
+        switch (m_activeSceneSpec.kind) {
+            case SceneSourceKind::BvhStressChurn:
+                return "BVH Stress (Churn 100k)";
+            case SceneSourceKind::BvhStressSah:
+                return "BVH Stress (SAH Torture)";
+            case SceneSourceKind::UsdPayloadWorld:
+                return std::string("Open World (") + std::filesystem::path(m_activeSceneSpec.resolvedPath).filename().string() + ")";
+            case SceneSourceKind::CookedWorld:
+                return std::string("Cooked World (") + std::filesystem::path(m_activeSceneSpec.resolvedPath).filename().string() + ")";
+            case SceneSourceKind::ProceduralWorld:
+            default:
+                return "Open World (Procedural)";
         }
-        if (!m_config.usd_world_path.empty()) {
-            return std::string("Open World (") + std::filesystem::path(m_config.usd_world_path).filename().string() + ")";
-        }
-        return "Open World (Procedural)";
     }
     if (m_sceneManager) {
         return m_sceneManager->getActiveSceneName(m_config.scene_path);

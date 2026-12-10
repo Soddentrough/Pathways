@@ -606,9 +606,9 @@ FrameStats TelemetryReporter::getStats() const {
     stats.num_spheres = 0;
     stats.num_materials = m_engine->m_numMaterials;
     stats.num_lights = m_engine->m_numLights;
-    stats.num_textures = m_engine->isOpenWorldActive()
+    stats.num_textures = m_engine->m_dynamicScene
         ? static_cast<uint32_t>(m_engine->m_dynamicScene->aliveTextureCount())
-        : static_cast<uint32_t>(m_engine->getSceneTextures().size());
+        : 0u;
     stats.width = m_engine->m_config.width;
     stats.height = m_engine->m_config.height;
     stats.spp = m_engine->m_config.spp;
@@ -1132,8 +1132,8 @@ FrameStats TelemetryReporter::getStats() const {
     if (m_engine->isOpenWorldActive()) {
         auto* asyncAs = m_engine->m_asyncAsManager
             ? m_engine->m_asyncAsManager.get()
-            : m_engine->m_openWorldAsManager.get();
-        auto* detailAs = m_engine->m_openWorldAsManager.get();
+            : m_engine->m_sceneAsManager.get();
+        auto* detailAs = m_engine->m_sceneAsManager.get();
         const auto asyncMetrics = asyncAs ? asyncAs->getAsyncBlasMetrics() : BvhAsyncBlasMetrics{};
         const auto detailMetrics = (detailAs && detailAs != asyncAs)
             ? detailAs->getAsyncBlasMetrics()
@@ -1563,7 +1563,7 @@ void TelemetryReporter::printExecutionSummary() const {
                          df.meshCount, df.totalTriangles, df.refitCount, df.rebuildCount, df.scratchKb);
         }
     }
-    if (m_engine->m_dynamicScene) {
+    if (m_engine->isOpenWorldActive() && m_engine->m_dynamicScene) {
         const auto& dsStats = m_engine->m_dynamicScene->getStreamingStats();
         Logger::info("  Streaming VRAM:      tracked={:.2f} MB (mesh={:.2f} MB, tex={:.2f} MB) | demotedTex={} | evictedMesh={} | evictedTex={}",
                      static_cast<double>(dsStats.trackedTotalVramBytes) / (1024.0 * 1024.0),
@@ -1573,8 +1573,8 @@ void TelemetryReporter::printExecutionSummary() const {
                      dsStats.meshesEvictedTotal,
                      dsStats.texturesEvictedTotal);
     }
-    if (m_engine->m_asyncAsManager || m_engine->m_openWorldAsManager) {
-        AccelerationStructureManager* slabMgr = m_engine->m_asyncAsManager ? m_engine->m_asyncAsManager.get() : m_engine->m_openWorldAsManager.get();
+    if (m_engine->m_asyncAsManager || m_engine->m_sceneAsManager) {
+        AccelerationStructureManager* slabMgr = m_engine->m_asyncAsManager ? m_engine->m_asyncAsManager.get() : m_engine->m_sceneAsManager.get();
         if (slabMgr) {
             const BlasSlabPoolStats sp = slabMgr->getBlasSlabPoolStats();
             if (sp.totalSubAllocs > 0ull) {
