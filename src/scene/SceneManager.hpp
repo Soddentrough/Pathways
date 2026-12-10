@@ -177,6 +177,7 @@ private:
     std::unique_ptr<Buffer> m_envImportanceBuffer;
     EnvImportanceTable m_envImportanceTable{};
     bool m_envIsExplicitOrDome = false;
+    std::string m_cachedEnvKey;
     float m_baseEnvIntensity = 1.0f;
     float m_activeEnvIntensity = 1.0f;
     struct StagedBufferUpload {

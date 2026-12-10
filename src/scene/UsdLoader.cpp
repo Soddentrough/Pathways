@@ -183,12 +183,19 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
     std::unordered_map<std::string, uint32_t> loadedTextures;
     std::unordered_map<std::string, uint32_t> packedMrTextures;
 
+    auto canonicalizeTexPath = [](const std::filesystem::path& p) -> std::filesystem::path {
+        if (p.empty()) return {};
+        std::error_code ec;
+        std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        return (!ec && !canon.empty()) ? canon : p.lexically_normal();
+    };
+
     auto resolveTexturePath = [&](const std::string& authoredPath) -> std::filesystem::path {
         if (authoredPath.empty()) return {};
         namespace fs = std::filesystem;
         fs::path authored(authoredPath);
         if (authored.is_absolute() && fs::exists(authored)) {
-            return authored;
+            return canonicalizeTexPath(authored);
         }
 
         fs::path baseDir = fs::path(filepath).parent_path();
@@ -201,15 +208,15 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
 
         // 1. Relative to baseDir
         fs::path p1 = baseDir / relPath;
-        if (fs::exists(p1)) return p1;
+        if (fs::exists(p1)) return canonicalizeTexPath(p1);
 
         // 2. In textures/, "textures and hdri"/, or usd/textures/ subdirectories
         fs::path p2 = baseDir / "textures" / relPath.filename();
-        if (fs::exists(p2)) return p2;
+        if (fs::exists(p2)) return canonicalizeTexPath(p2);
         fs::path p3 = baseDir / "textures and hdri" / relPath.filename();
-        if (fs::exists(p3)) return p3;
+        if (fs::exists(p3)) return canonicalizeTexPath(p3);
         fs::path p4 = baseDir / "usd" / "textures" / relPath.filename();
-        if (fs::exists(p4)) return p4;
+        if (fs::exists(p4)) return canonicalizeTexPath(p4);
 
         // 3. Handle Blender export suffixes like foo.jpg.001.jpg or foo.001.png
         std::string stem = relPath.filename().stem().string();
@@ -220,9 +227,9 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
             std::string stripped = stem.substr(0, dotPos);
             for (const auto& dir : {baseDir, baseDir / "textures", baseDir / "textures and hdri", baseDir / "usd" / "textures"}) {
                 fs::path p = dir / (stripped + ext);
-                if (fs::exists(p)) return p;
+                if (fs::exists(p)) return canonicalizeTexPath(p);
                 fs::path pBase = dir / stripped;
-                if (fs::exists(pBase)) return pBase;
+                if (fs::exists(pBase)) return canonicalizeTexPath(pBase);
             }
         }
 
@@ -230,11 +237,11 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
         for (const auto& altExt : {".png", ".jpg", ".jpeg", ".exr"}) {
             for (const auto& dir : {baseDir, baseDir / "textures", baseDir / "textures and hdri", baseDir / "usd" / "textures"}) {
                 fs::path p = dir / (stem + altExt);
-                if (fs::exists(p)) return p;
+                if (fs::exists(p)) return canonicalizeTexPath(p);
                 if (dotPos != std::string::npos) {
                     std::string stripped = stem.substr(0, dotPos);
                     fs::path pStrip = dir / (stripped + altExt);
-                    if (fs::exists(pStrip)) return pStrip;
+                    if (fs::exists(pStrip)) return canonicalizeTexPath(pStrip);
                 }
             }
         }
@@ -304,20 +311,32 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
         return false;
     };
 
+    struct PendingUsdTextureJob {
+        size_t texSlot = 0;
+        std::filesystem::path primaryPath;
+        std::filesystem::path secondaryPath;
+        bool isSrgb = false;
+        bool isMrPack = false;
+        float defaultRoughness = 0.5f;
+        float defaultMetallic = 0.0f;
+    };
+    std::vector<PendingUsdTextureJob> pendingTextureJobs;
+
     auto getOrCreateTexture = [&](const std::filesystem::path& imgPath, bool isSrgb) -> uint32_t {
         if (imgPath.empty()) return 0;
-        std::string key = imgPath.string() + (isSrgb ? "_srgb" : "_linear");
+        std::filesystem::path canon = canonicalizeTexPath(imgPath);
+        std::string key = canon.string() + (isSrgb ? "_srgb" : "_linear");
         auto it = loadedTextures.find(key);
         if (it != loadedTextures.end()) return it->second;
 
-        TextureData texData{};
-        if (loadSingleImage(imgPath, texData, isSrgb)) {
-            uint32_t idx = static_cast<uint32_t>(data.textures.size()) + 1; // 1-based index
-            data.textures.push_back(std::move(texData));
-            loadedTextures[key] = idx;
-            return idx;
-        }
-        return 0;
+        size_t slot = data.textures.size();
+        uint32_t idx = static_cast<uint32_t>(slot) + 1; // 1-based index
+        data.textures.emplace_back();
+        loadedTextures[key] = idx;
+        pendingTextureJobs.push_back(PendingUsdTextureJob{
+            slot, std::move(canon), {}, isSrgb, false, 0.5f, 0.0f
+        });
+        return idx;
     };
 
     auto getOrCreateMrTexture = [&](const std::filesystem::path& roughPath,
@@ -326,59 +345,19 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
                                     float defaultMetallic) -> uint32_t {
         if (roughPath.empty() && metalPath.empty()) return 0;
 
-        std::string key = roughPath.string() + "|" + metalPath.string();
+        std::filesystem::path canonRough = canonicalizeTexPath(roughPath);
+        std::filesystem::path canonMetal = canonicalizeTexPath(metalPath);
+        std::string key = canonRough.string() + "|" + canonMetal.string();
         auto it = packedMrTextures.find(key);
         if (it != packedMrTextures.end()) return it->second;
 
-        TextureData roughTex{};
-        TextureData metalTex{};
-        bool hasRough = !roughPath.empty() && loadSingleImage(roughPath, roughTex, false);
-        bool hasMetal = !metalPath.empty() && loadSingleImage(metalPath, metalTex, false);
-
-        if (!hasRough && !hasMetal) return 0;
-
-        uint32_t w = hasRough ? roughTex.width : metalTex.width;
-        uint32_t h = hasRough ? roughTex.height : metalTex.height;
-
-        TextureData packedTex{};
-        packedTex.width = w;
-        packedTex.height = h;
-        packedTex.isSrgb = false;
-        packedTex.pixels.resize(w * h * 4);
-
-        uint8_t defR = static_cast<uint8_t>(std::clamp(defaultRoughness * 255.0f, 0.0f, 255.0f));
-        uint8_t defM = static_cast<uint8_t>(std::clamp(defaultMetallic * 255.0f, 0.0f, 255.0f));
-
-        for (uint32_t y = 0; y < h; ++y) {
-            for (uint32_t x = 0; x < w; ++x) {
-                uint32_t dstIdx = (y * w + x) * 4;
-
-                uint8_t rVal = defR;
-                if (hasRough) {
-                    uint32_t rx = (x * roughTex.width) / w;
-                    uint32_t ry = (y * roughTex.height) / h;
-                    uint32_t srcIdx = (ry * roughTex.width + rx) * 4;
-                    rVal = roughTex.pixels[srcIdx];
-                }
-
-                uint8_t mVal = defM;
-                if (hasMetal) {
-                    uint32_t mx = (x * metalTex.width) / w;
-                    uint32_t my = (y * metalTex.height) / h;
-                    uint32_t srcIdx = (my * metalTex.width + mx) * 4;
-                    mVal = metalTex.pixels[srcIdx];
-                }
-
-                packedTex.pixels[dstIdx + 0] = 255;  // R: Occlusion
-                packedTex.pixels[dstIdx + 1] = rVal; // G: Roughness
-                packedTex.pixels[dstIdx + 2] = mVal; // B: Metallic
-                packedTex.pixels[dstIdx + 3] = 255;  // A: 1.0
-            }
-        }
-
-        uint32_t idx = static_cast<uint32_t>(data.textures.size()) + 1;
-        data.textures.push_back(std::move(packedTex));
+        size_t slot = data.textures.size();
+        uint32_t idx = static_cast<uint32_t>(slot) + 1; // 1-based index
+        data.textures.emplace_back();
         packedMrTextures[key] = idx;
+        pendingTextureJobs.push_back(PendingUsdTextureJob{
+            slot, std::move(canonRough), std::move(canonMetal), false, true, defaultRoughness, defaultMetallic
+        });
         return idx;
     };
 
@@ -961,6 +940,16 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
             }
 
             // Polygon Triangulation & Vertex Assembly
+            size_t meshTris = 0;
+            for (int count : faceVertexCounts) {
+                if (count >= 3) meshTris += static_cast<size_t>(count - 2);
+            }
+            if (meshTris > 0) {
+                size_t needed = data.triangles.size() + meshTris;
+                if (needed > data.triangles.capacity()) {
+                    data.triangles.reserve(std::max(needed, data.triangles.capacity() * 2));
+                }
+            }
             size_t indexOffset = 0;
             for (size_t f = 0; f < faceVertexCounts.size(); ++f) {
                 int count = faceVertexCounts[f];
@@ -1854,14 +1843,22 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
             bool paired = false;
         };
         std::vector<EmissiveTriInfo> candTris;
+        std::vector<uint8_t> isExplicitEmissiveMat(data.materials.size(), 0);
+        bool anyExplicitEmissiveMat = false;
+        for (size_t mIdx = 0; mIdx < data.materials.size(); ++mIdx) {
+            const auto& mat = data.materials[mIdx];
+            float emPower = glm::length(glm::vec3(mat.emissive));
+            if ((mat.type == MATERIAL_EMISSIVE) || (emPower >= 2.0f && mat.albedoTex == 0 && mat.mrTex == 0)) {
+                isExplicitEmissiveMat[mIdx] = 1;
+                anyExplicitEmissiveMat = true;
+            }
+        }
 
-        for (const auto& tri : data.triangles) {
-            if (tri.materialId < data.materials.size()) {
-                const auto& mat = data.materials[tri.materialId];
-                glm::vec3 em = glm::vec3(mat.emissive);
-                float emPower = glm::length(em);
-                bool isExplicitLight = (mat.type == MATERIAL_EMISSIVE) || (emPower >= 2.0f && mat.albedoTex == 0 && mat.mrTex == 0);
-                if (isExplicitLight) {
+        if (anyExplicitEmissiveMat) {
+            for (const auto& tri : data.triangles) {
+                if (tri.materialId < data.materials.size() && isExplicitEmissiveMat[tri.materialId]) {
+                    const auto& mat = data.materials[tri.materialId];
+                    glm::vec3 em = glm::vec3(mat.emissive);
                     glm::vec3 p0 = glm::vec3(tri.v0.position);
                     glm::vec3 p1 = glm::vec3(tri.v1.position);
                     glm::vec3 p2 = glm::vec3(tri.v2.position);
@@ -2023,6 +2020,89 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
         range.firstTriangle = 0;
         range.triangleCount = static_cast<uint32_t>(data.triangles.size());
         data.meshRanges.push_back(range);
+    }
+
+    if (!pendingTextureJobs.empty()) {
+        auto runTextureJob = [&](size_t jobIdx) {
+            const auto& job = pendingTextureJobs[jobIdx];
+            if (!job.isMrPack) {
+                TextureData texData{};
+                if (loadSingleImage(job.primaryPath, texData, job.isSrgb)) {
+                    data.textures[job.texSlot] = std::move(texData);
+                }
+                return;
+            }
+
+            TextureData roughTex{};
+            TextureData metalTex{};
+            bool hasRough = !job.primaryPath.empty() && loadSingleImage(job.primaryPath, roughTex, false);
+            bool hasMetal = !job.secondaryPath.empty() && loadSingleImage(job.secondaryPath, metalTex, false);
+            if (!hasRough && !hasMetal) return;
+
+            uint32_t w = hasRough ? roughTex.width : metalTex.width;
+            uint32_t h = hasRough ? roughTex.height : metalTex.height;
+
+            TextureData packedTex{};
+            packedTex.width = w;
+            packedTex.height = h;
+            packedTex.isSrgb = false;
+            packedTex.pixels.resize(static_cast<size_t>(w) * h * 4u);
+
+            uint8_t defR = static_cast<uint8_t>(std::clamp(job.defaultRoughness * 255.0f, 0.0f, 255.0f));
+            uint8_t defM = static_cast<uint8_t>(std::clamp(job.defaultMetallic * 255.0f, 0.0f, 255.0f));
+
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    size_t dstIdx = (static_cast<size_t>(y) * w + x) * 4u;
+
+                    uint8_t rVal = defR;
+                    if (hasRough) {
+                        uint32_t rx = (x * roughTex.width) / w;
+                        uint32_t ry = (y * roughTex.height) / h;
+                        size_t srcIdx = (static_cast<size_t>(ry) * roughTex.width + rx) * 4u;
+                        rVal = roughTex.pixels[srcIdx];
+                    }
+
+                    uint8_t mVal = defM;
+                    if (hasMetal) {
+                        uint32_t mx = (x * metalTex.width) / w;
+                        uint32_t my = (y * metalTex.height) / h;
+                        size_t srcIdx = (static_cast<size_t>(my) * metalTex.width + mx) * 4u;
+                        mVal = metalTex.pixels[srcIdx];
+                    }
+
+                    packedTex.pixels[dstIdx + 0] = 255;  // R: Occlusion
+                    packedTex.pixels[dstIdx + 1] = rVal; // G: Roughness
+                    packedTex.pixels[dstIdx + 2] = mVal; // B: Metallic
+                    packedTex.pixels[dstIdx + 3] = 255;  // A: 1.0
+                }
+            }
+            data.textures[job.texSlot] = std::move(packedTex);
+        };
+
+        const uint32_t numWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+        if (pendingTextureJobs.size() <= 1 || numWorkers <= 1u) {
+            for (size_t i = 0; i < pendingTextureJobs.size(); ++i) {
+                runTextureJob(i);
+            }
+        } else {
+            const uint32_t threadCount = std::min<uint32_t>(numWorkers, static_cast<uint32_t>(pendingTextureJobs.size()));
+            std::vector<std::thread> workers;
+            workers.reserve(threadCount);
+            std::atomic<size_t> nextJob{0};
+            for (uint32_t w = 0; w < threadCount; ++w) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        size_t idx = nextJob.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= pendingTextureJobs.size()) break;
+                        runTextureJob(idx);
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
+            }
+        }
     }
 
     if (!data.blasRanges.empty()) {

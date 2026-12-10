@@ -59,6 +59,20 @@ void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_
     sceneData.numOpaqueTriangles = 0;
     sceneData.numSolidNonOpaqueTriangles = 0;
 
+    bool anyNonOpaqueMat = false;
+    bool anyAlphaMat = false;
+    bool anyDielectricMat = false;
+    for (const auto& mat : sceneData.materials) {
+        if (mat.alphaMode != ALPHA_MODE_OPAQUE) {
+            anyNonOpaqueMat = true;
+            anyAlphaMat = true;
+        }
+        if (mat.transmission > 0.05f || mat.type == MATERIAL_DIELECTRIC) {
+            anyNonOpaqueMat = true;
+            anyDielectricMat = true;
+        }
+    }
+
     if (!sceneData.triangles.empty()) {
         auto isOpaqueTriangle = [&sceneData](const TriangleGPU& tri) {
         if (tri.materialId >= sceneData.materials.size()) {
@@ -72,10 +86,14 @@ void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_
         uint32_t totalOpaque = 0;
         for (auto& range : sceneData.blasRanges) {
             if (range.firstTriangle + range.triangleCount <= sceneData.triangles.size()) {
-                auto rangeBegin = sceneData.triangles.begin() + range.firstTriangle;
-                auto rangeEnd = rangeBegin + range.triangleCount;
-                auto it = std::stable_partition(rangeBegin, rangeEnd, isOpaqueTriangle);
-                range.numOpaqueTriangles = static_cast<uint32_t>(std::distance(rangeBegin, it));
+                if (!anyNonOpaqueMat) {
+                    range.numOpaqueTriangles = range.triangleCount;
+                } else {
+                    auto rangeBegin = sceneData.triangles.begin() + range.firstTriangle;
+                    auto rangeEnd = rangeBegin + range.triangleCount;
+                    auto it = std::stable_partition(rangeBegin, rangeEnd, isOpaqueTriangle);
+                    range.numOpaqueTriangles = static_cast<uint32_t>(std::distance(rangeBegin, it));
+                }
                 totalOpaque += range.numOpaqueTriangles;
             }
         }
@@ -93,26 +111,45 @@ void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_
         Logger::info("Geometry Partitioning: {} Opaque triangles, {} Non-Opaque triangles (Total: {})",
                      outNumOpaqueTriangles, sceneData.triangles.size() - outNumOpaqueTriangles, sceneData.triangles.size());
     } else {
-        auto it = std::stable_partition(sceneData.triangles.begin(), sceneData.triangles.end(), isOpaqueTriangle);
-        outNumOpaqueTriangles = static_cast<uint32_t>(std::distance(sceneData.triangles.begin(), it));
-        sceneData.numOpaqueTriangles = outNumOpaqueTriangles;
+        if (!anyNonOpaqueMat) {
+            outNumOpaqueTriangles = static_cast<uint32_t>(sceneData.triangles.size());
+            sceneData.numOpaqueTriangles = outNumOpaqueTriangles;
+            sceneData.numSolidNonOpaqueTriangles = 0;
+            Logger::info("Geometry Partitioning: {} Opaque, 0 Solid Non-Opaque, 0 Alpha Non-Opaque triangles (Total: {})",
+                         outNumOpaqueTriangles, sceneData.triangles.size());
+        } else {
+            auto it = std::stable_partition(sceneData.triangles.begin(), sceneData.triangles.end(), isOpaqueTriangle);
+            outNumOpaqueTriangles = static_cast<uint32_t>(std::distance(sceneData.triangles.begin(), it));
+            sceneData.numOpaqueTriangles = outNumOpaqueTriangles;
 
-        auto isSolidNonOpaqueTriangle = [&sceneData](const TriangleGPU& tri) {
-            if (tri.materialId >= sceneData.materials.size()) {
-                return true;
+            uint32_t numAlphaNonOpaque = 0;
+            if (!anyAlphaMat) {
+                sceneData.numSolidNonOpaqueTriangles = static_cast<uint32_t>(std::distance(it, sceneData.triangles.end()));
+            } else {
+                auto isSolidNonOpaqueTriangle = [&sceneData](const TriangleGPU& tri) {
+                    if (tri.materialId >= sceneData.materials.size()) {
+                        return true;
+                    }
+                    return sceneData.materials[tri.materialId].alphaMode == ALPHA_MODE_OPAQUE;
+                };
+                auto itSolid = std::stable_partition(it, sceneData.triangles.end(), isSolidNonOpaqueTriangle);
+                sceneData.numSolidNonOpaqueTriangles = static_cast<uint32_t>(std::distance(it, itSolid));
+                numAlphaNonOpaque = static_cast<uint32_t>(std::distance(itSolid, sceneData.triangles.end()));
             }
-            return sceneData.materials[tri.materialId].alphaMode == ALPHA_MODE_OPAQUE;
-        };
-        auto itSolid = std::stable_partition(it, sceneData.triangles.end(), isSolidNonOpaqueTriangle);
-        sceneData.numSolidNonOpaqueTriangles = static_cast<uint32_t>(std::distance(it, itSolid));
-        uint32_t numAlphaNonOpaque = static_cast<uint32_t>(std::distance(itSolid, sceneData.triangles.end()));
 
-        Logger::info("Geometry Partitioning: {} Opaque, {} Solid Non-Opaque, {} Alpha Non-Opaque triangles (Total: {})",
-                     outNumOpaqueTriangles, sceneData.numSolidNonOpaqueTriangles, numAlphaNonOpaque, sceneData.triangles.size());
+            Logger::info("Geometry Partitioning: {} Opaque, {} Solid Non-Opaque, {} Alpha Non-Opaque triangles (Total: {})",
+                         outNumOpaqueTriangles, sceneData.numSolidNonOpaqueTriangles, numAlphaNonOpaque, sceneData.triangles.size());
+        }
     }
     }
 
     // Compute Dielectric Target Bounding Box for Caustic Photon Injection
+    if (!anyDielectricMat) {
+        return;
+    }
+    if (sceneData.instances.empty() && sceneData.hasDielectrics) {
+        return;
+    }
     bool foundDielectric = false;
     glm::vec3 dMin(1e30f);
     glm::vec3 dMax(-1e30f);

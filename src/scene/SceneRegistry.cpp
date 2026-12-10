@@ -8,8 +8,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <vector>
 
 namespace pathways {
 
@@ -91,7 +96,166 @@ std::string SceneRegistry::formatSceneName(const std::string& rawName) {
     return out;
 }
 
-static bool populateSceneMetadata(SceneEntry& entry) {
+namespace {
+
+struct RegistryCacheRecord {
+    uint64_t fileSizeBytes = 0;
+    long long mtimeTicks = 0;
+    uint64_t triangleCount = 0;
+    uint32_t materialCount = 0;
+    bool valid = false;
+};
+
+using RegistryCacheMap = std::unordered_map<std::string, RegistryCacheRecord>;
+
+std::filesystem::path getRegistryCachePath() {
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    const char* localAppData = std::getenv("LOCALAPPDATA");
+    if (localAppData && *localAppData) {
+        return fs::path(localAppData) / "pathways" / "scene_registry_v1.cache";
+    }
+    const char* userProfile = std::getenv("USERPROFILE");
+    if (userProfile && *userProfile) {
+        return fs::path(userProfile) / ".cache" / "pathways" / "scene_registry_v1.cache";
+    }
+#else
+    const char* xdgCache = std::getenv("XDG_CACHE_HOME");
+    if (xdgCache && *xdgCache) {
+        return fs::path(xdgCache) / "pathways" / "scene_registry_v1.cache";
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        return fs::path(home) / ".cache" / "pathways" / "scene_registry_v1.cache";
+    }
+#endif
+    return {};
+}
+
+bool isCacheableScenePath(const std::filesystem::path& filepath, const std::filesystem::path& canonPath) {
+    std::string ext = filepath.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext != ".glb" && ext != ".usd" && ext != ".usda" && ext != ".usdc" && ext != ".usdz") {
+        return false; // Never cache .gltf (external .bin files must be validated live)
+    }
+    std::error_code ec;
+    std::filesystem::path tmpDir = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path(ec), ec);
+    if (!ec && !tmpDir.empty()) {
+        std::string tmpStr = tmpDir.generic_string();
+        std::string canonStr = canonPath.generic_string();
+        if (!tmpStr.empty() && canonStr.rfind(tmpStr, 0) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+RegistryCacheMap loadRegistryCache(const std::filesystem::path& cachePath) {
+    RegistryCacheMap map;
+    if (cachePath.empty()) return map;
+    std::ifstream in(cachePath);
+    if (!in.is_open()) return map;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        std::istringstream iss(line);
+        std::string pathStr;
+        std::string sizeStr, mtimeStr, triStr, matStr, validStr;
+        if (!std::getline(iss, pathStr, '\t') ||
+            !std::getline(iss, sizeStr, '\t') ||
+            !std::getline(iss, mtimeStr, '\t') ||
+            !std::getline(iss, triStr, '\t') ||
+            !std::getline(iss, matStr, '\t') ||
+            !std::getline(iss, validStr)) {
+            continue;
+        }
+        try {
+            RegistryCacheRecord rec{};
+            rec.fileSizeBytes = std::stoull(sizeStr);
+            rec.mtimeTicks = std::stoll(mtimeStr);
+            rec.triangleCount = std::stoull(triStr);
+            rec.materialCount = static_cast<uint32_t>(std::stoul(matStr));
+            rec.valid = (validStr == "1");
+            map[pathStr] = rec;
+        } catch (...) {
+            continue;
+        }
+    }
+    return map;
+}
+
+void saveRegistryCache(const std::filesystem::path& cachePath, const RegistryCacheMap& map) {
+    if (cachePath.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(cachePath.parent_path(), ec);
+    if (ec) return;
+
+    std::filesystem::path tmpPath = cachePath.parent_path() / (
+        cachePath.filename().string() + ".tmp." +
+        std::to_string(static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()))
+    );
+    std::ofstream out(tmpPath, std::ios::trunc);
+    if (!out.is_open()) return;
+    for (const auto& [pathStr, rec] : map) {
+        if (pathStr.find('\t') != std::string::npos || pathStr.find('\n') != std::string::npos) {
+            continue;
+        }
+        out << pathStr << '\t'
+            << rec.fileSizeBytes << '\t'
+            << rec.mtimeTicks << '\t'
+            << rec.triangleCount << '\t'
+            << rec.materialCount << '\t'
+            << (rec.valid ? '1' : '0') << '\n';
+    }
+    out.close();
+    if (!out) {
+        std::filesystem::remove(tmpPath, ec);
+        return;
+    }
+    std::filesystem::rename(tmpPath, cachePath, ec);
+    if (ec) {
+        std::filesystem::remove(tmpPath, ec);
+    }
+}
+
+cgltf_result parseGltfMetadataFast(const std::string& filepath, cgltf_data** outData) {
+    cgltf_options options{};
+    std::string ext = std::filesystem::path(filepath).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (ext == ".glb") {
+        std::ifstream f(filepath, std::ios::binary);
+        if (f.is_open()) {
+            uint32_t hdr[5] = { 0, 0, 0, 0, 0 };
+            if (f.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
+                constexpr uint32_t kGlbMagic = 0x46546C67u;  // "glTF"
+                constexpr uint32_t kGlbJsonType = 0x4E4F534Au; // "JSON"
+                constexpr uint32_t kMaxJsonChunkBytes = 64u * 1024u * 1024u;
+                const uint32_t magic = hdr[0];
+                const uint32_t version = hdr[1];
+                const uint32_t chunk0Len = hdr[3];
+                const uint32_t chunk0Type = hdr[4];
+                if (magic == kGlbMagic && version == 2u && chunk0Type == kGlbJsonType &&
+                    chunk0Len > 0u && chunk0Len <= kMaxJsonChunkBytes) {
+                    std::vector<char> jsonBuf(chunk0Len);
+                    if (f.read(jsonBuf.data(), static_cast<std::streamsize>(chunk0Len))) {
+                        cgltf_result res = cgltf_parse(&options, jsonBuf.data(), jsonBuf.size(), outData);
+                        if (res == cgltf_result_success) {
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return cgltf_parse_file(&options, filepath.c_str(), outData);
+}
+
+} // namespace
+
+static bool populateSceneMetadata(SceneEntry& entry, RegistryCacheMap& cache, bool& cacheDirty) {
     if (entry.filepath.empty()) return false;
 
     std::error_code ec;
@@ -99,6 +263,26 @@ static bool populateSceneMetadata(SceneEntry& entry) {
         return false;
     }
     entry.fileSizeBytes = std::filesystem::file_size(entry.filepath, ec);
+    const auto mtime = std::filesystem::last_write_time(entry.filepath, ec);
+    const long long mtimeTicks = ec ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
+
+    std::filesystem::path canonPath = std::filesystem::weakly_canonical(entry.filepath, ec);
+    if (ec || canonPath.empty()) {
+        canonPath = std::filesystem::path(entry.filepath).lexically_normal();
+    }
+    const bool useCache = isCacheableScenePath(entry.filepath, canonPath);
+    const std::string cacheKey = canonPath.string();
+
+    if (useCache) {
+        auto it = cache.find(cacheKey);
+        if (it != cache.end() &&
+            it->second.fileSizeBytes == entry.fileSizeBytes &&
+            it->second.mtimeTicks == mtimeTicks) {
+            entry.triangleCount = it->second.triangleCount;
+            entry.materialCount = it->second.materialCount;
+            return it->second.valid;
+        }
+    }
 
     if (UsdLoader::isUsdFile(entry.filepath)) {
         // Attempt metadata extraction; if it fails (e.g. non-USD build or Windows resolver fallback),
@@ -107,12 +291,17 @@ static bool populateSceneMetadata(SceneEntry& entry) {
             entry.triangleCount = 0;
             entry.materialCount = 0;
         }
+        if (useCache) {
+            cache[cacheKey] = RegistryCacheRecord{
+                entry.fileSizeBytes, mtimeTicks, entry.triangleCount, entry.materialCount, true
+            };
+            cacheDirty = true;
+        }
         return true;
     }
 
-    cgltf_options options{};
     cgltf_data* data = nullptr;
-    cgltf_result res = cgltf_parse_file(&options, entry.filepath.c_str(), &data);
+    cgltf_result res = parseGltfMetadataFast(entry.filepath, &data);
     if (res != cgltf_result_success || !data) {
         Logger::warn("SceneRegistry: Failed to parse glTF manifest '{}'.", entry.filepath);
         return false;
@@ -164,7 +353,14 @@ static bool populateSceneMetadata(SceneEntry& entry) {
     entry.triangleCount = tris;
     entry.materialCount = static_cast<uint32_t>(data->materials_count);
     cgltf_free(data);
-    return (tris > 0);
+    const bool valid = (tris > 0);
+    if (useCache) {
+        cache[cacheKey] = RegistryCacheRecord{
+            entry.fileSizeBytes, mtimeTicks, entry.triangleCount, entry.materialCount, valid
+        };
+        cacheDirty = true;
+    }
+    return valid;
 }
 
 std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
@@ -237,6 +433,9 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
     std::vector<SceneEntry> fileEntries;
     std::unordered_set<std::string> seenCanonicalPaths;
     std::unordered_set<std::string> seenLabels;
+    const std::filesystem::path cachePath = getRegistryCachePath();
+    RegistryCacheMap registryCache = loadRegistryCache(cachePath);
+    bool cacheDirty = false;
 
     auto addUniqueEntry = [&](const SceneEntry& e) {
         std::error_code ec;
@@ -268,7 +467,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
                 std::string label = formatSceneName(stem);
                 std::string group = UsdLoader::isUsdFile(item.path().string()) ? "USD Scenes" : "Showcase";
                 SceneEntry e{ label, item.path().string(), group };
-                if (populateSceneMetadata(e)) {
+                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                     addUniqueEntry(e);
                 }
             }
@@ -311,7 +510,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
 
             if (hasUsd) {
                 SceneEntry e{ dirTitle, usdScene.string(), "USD Scenes" };
-                if (populateSceneMetadata(e)) {
+                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                     addUniqueEntry(e);
                 }
             }
@@ -319,12 +518,12 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
             // For research scenes, prefer the full-fidelity extended model, falling back to core
             if (hasExt) {
                 SceneEntry e{ dirTitle, extGlb.string(), "Research" };
-                if (populateSceneMetadata(e)) {
+                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                     addUniqueEntry(e);
                 }
             } else if (hasCore) {
                 SceneEntry e{ dirTitle, coreGlb.string(), "Research" };
-                if (populateSceneMetadata(e)) {
+                if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                     addUniqueEntry(e);
                 }
             }
@@ -363,7 +562,7 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
                                 continue;
                             }
                             SceneEntry e{ labelName, subItem.path().string(), group };
-                            if (populateSceneMetadata(e)) {
+                            if (populateSceneMetadata(e, registryCache, cacheDirty)) {
                                 addUniqueEntry(e);
                             }
                         }
@@ -399,6 +598,10 @@ std::vector<SceneEntry> SceneRegistry::scan(const std::string& scenesDir) {
         if (labelCounts[e.label] > 1) {
             e.label += " (" + e.group + ")";
         }
+    }
+
+    if (cacheDirty) {
+        saveRegistryCache(cachePath, registryCache);
     }
 
     Logger::info("SceneRegistry: Discovered and indexed {} canonical scene(s) in '{}':", entries.size(), scenesDir);

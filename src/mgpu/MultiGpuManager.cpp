@@ -148,7 +148,7 @@ static void uploadToDeviceBufferSec(GpuDeviceNode& secNode, Buffer& dstBuffer, c
     vkFreeCommandBuffers(device, secNode.commandPool, 1, &cmd);
 }
 
-static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config& config, const SceneData& scene) {
+static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config& config, const SceneData& scene, bool forceReload = false) {
     VkDevice secDevice = secNode.context->getDevice();
     VmaAllocator secAlloc = secNode.context->getAllocator();
     VkQueue secQueue = secNode.context->getGraphicsQueue();
@@ -159,26 +159,35 @@ static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config
     const bool solidColorDome = useDomeAttrs && scene.domeLightHdriPath.empty();
     const float activeEnvIntensity = (useDomeAttrs ? scene.domeLightIntensity : 1.0f) * std::max(0.0f, config.hdri_intensity);
 
-    EnvImportanceTable envImpTable{};
-    bool usedExplicitOrDome = false;
-    secNode.environmentMap = Texture::createSceneEnvironmentMap(
-        secDevice, secAlloc, secQueue, secPool,
-        config.hdri_path, config.scene_path, scene.domeLightHdriPath,
-        &envImpTable, envTint, solidColorDome, &usedExplicitOrDome
-    );
+    const std::string envKey = Texture::computeEnvironmentCacheKey(
+        config.hdri_path, config.scene_path, scene.domeLightHdriPath, envTint, solidColorDome);
+    const bool cacheHit = !forceReload &&
+                          secNode.environmentMap != nullptr &&
+                          secNode.envImportanceBuffer != nullptr &&
+                          !envKey.empty() &&
+                          secNode.cachedEnvKey == envKey;
+
+    if (!cacheHit) {
+        secNode.environmentMap = Texture::createSceneEnvironmentMap(
+            secDevice, secAlloc, secQueue, secPool,
+            config.hdri_path, config.scene_path, scene.domeLightHdriPath,
+            &secNode.envImportanceTable, envTint, solidColorDome, &secNode.envIsExplicitOrDome
+        );
+        secNode.cachedEnvKey = secNode.environmentMap ? envKey : std::string();
+    }
 
     const float explicitIrr = computeExplicitLightIrradianceEstimate(scene.lights, scene.sceneRadius);
-    envImpTable.header.envSelectProb = computeEnvSelectProb(
+    secNode.envImportanceTable.header.envSelectProb = computeEnvSelectProb(
         secNode.environmentMap != nullptr,
-        envImpTable.header.envTotalFlux,
+        secNode.envImportanceTable.header.envTotalFlux,
         activeEnvIntensity,
         static_cast<uint32_t>(scene.lights.size()),
         explicitIrr,
-        usedExplicitOrDome,
+        secNode.envIsExplicitOrDome,
         scene.hasFallbackSun
     );
     populateEnvDomeHeader(
-        envImpTable.header,
+        secNode.envImportanceTable.header,
         scene.focalBoundsMin,
         scene.focalBoundsMax,
         scene.focalRadius,
@@ -188,9 +197,16 @@ static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config
         config.hdri_dome_radius,
         config.hdri_shadow_strength
     );
-    secNode.envNeeEnabled = (envImpTable.header.width > 0u && envImpTable.header.envSelectProb > 0.0f);
+    secNode.envNeeEnabled = (secNode.envImportanceTable.header.width > 0u &&
+                             secNode.envImportanceTable.header.envSelectProb > 0.0f);
 
-    const std::vector<uint8_t> bytes = packEnvImportanceBufferBytes(envImpTable);
+    if (cacheHit) {
+        uploadToDeviceBufferSec(secNode, *secNode.envImportanceBuffer,
+                                &secNode.envImportanceTable.header, sizeof(EnvImportanceHeader));
+        return;
+    }
+
+    const std::vector<uint8_t> bytes = packEnvImportanceBufferBytes(secNode.envImportanceTable);
     secNode.envImportanceBuffer = std::make_unique<Buffer>(
         secAlloc, static_cast<VkDeviceSize>(bytes.size()),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -198,6 +214,116 @@ static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config
         0
     );
     uploadToDeviceBufferSec(secNode, *secNode.envImportanceBuffer, bytes.data(), bytes.size());
+}
+
+static void uploadSecondarySceneTextures(GpuDeviceNode& secNode, const SceneData& scene) {
+    VkDevice secDevice = secNode.context->getDevice();
+    VmaAllocator secAlloc = secNode.context->getAllocator();
+    VkQueue secQueue = secNode.context->getGraphicsQueue();
+    VkCommandPool secPool = secNode.commandPool;
+
+    secNode.sceneTextures.clear();
+    if (scene.textures.empty()) {
+        return;
+    }
+
+    if (secNode.transferManager && secNode.samplerCache) {
+        const VkDeviceSize maxBatchBytes = std::max<VkDeviceSize>(
+            secNode.transferManager->getRingSize() / 2, 16ull * 1024ull * 1024ull);
+        VkDeviceSize batchBytes = 0;
+        bool batchOpen = false;
+        uint64_t prevTicket = 0;
+        uint64_t lastTicket = 0;
+
+        auto flushAndWaitPrev = [&]() {
+            if (!batchOpen) return;
+            const uint64_t curTicket = secNode.transferManager->submitBatch();
+            lastTicket = curTicket;
+            if (prevTicket != 0) {
+                secNode.transferManager->wait(prevTicket);
+            }
+            prevTicket = curTicket;
+            batchOpen = false;
+            batchBytes = 0;
+        };
+
+        secNode.sceneTextures.reserve(scene.textures.size());
+        static constexpr uint8_t kFallbackWhite[4] = { 255, 255, 255, 255 };
+        for (const auto& texData : scene.textures) {
+            VkDeviceSize texBytes = sizeof(kFallbackWhite);
+            if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+                texBytes = static_cast<VkDeviceSize>(texData.hdrPixels.size()) * sizeof(uint16_t);
+            } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+                texBytes = static_cast<VkDeviceSize>(texData.pixels.size());
+            }
+
+            if (batchOpen && batchBytes > 0 && (batchBytes + texBytes > maxBatchBytes)) {
+                flushAndWaitPrev();
+            }
+            if (!batchOpen) {
+                secNode.transferManager->beginBatch();
+                batchOpen = true;
+            }
+
+            if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+                const bool genMips = (texData.width >= 64 && texData.height >= 64);
+                secNode.sceneTextures.push_back(Texture::createBatched(
+                    secDevice, secAlloc, *secNode.transferManager, *secNode.samplerCache,
+                    texData.width, texData.height,
+                    VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
+                    texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
+                ));
+            } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+                const VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                const bool genMips = (texData.width >= 64 && texData.height >= 64);
+                secNode.sceneTextures.push_back(Texture::createBatched(
+                    secDevice, secAlloc, *secNode.transferManager, *secNode.samplerCache,
+                    texData.width, texData.height,
+                    fmt, texData.pixels.data(),
+                    texData.pixels.size(), false, genMips
+                ));
+            } else {
+                secNode.sceneTextures.push_back(Texture::createBatched(
+                    secDevice, secAlloc, *secNode.transferManager, *secNode.samplerCache,
+                    1, 1, VK_FORMAT_R8G8B8A8_UNORM, kFallbackWhite, sizeof(kFallbackWhite), false, false
+                ));
+            }
+            batchBytes += texBytes;
+            if (texBytes > maxBatchBytes) {
+                flushAndWaitPrev();
+            }
+        }
+        flushAndWaitPrev();
+        if (lastTicket != 0) {
+            secNode.transferManager->wait(lastTicket);
+        }
+        return;
+    }
+
+    for (const auto& texData : scene.textures) {
+        if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
+            bool genMips = (texData.width >= 64 && texData.height >= 64);
+            auto tex = Texture::createFromPixels(
+                secDevice, secAlloc, secQueue, secPool,
+                texData.width, texData.height,
+                VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
+                texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
+            );
+            secNode.sceneTextures.push_back(std::move(tex));
+        } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
+            VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            bool genMips = (texData.width >= 64 && texData.height >= 64);
+            auto tex = Texture::createFromPixels(
+                secDevice, secAlloc, secQueue, secPool,
+                texData.width, texData.height,
+                fmt, texData.pixels.data(),
+                texData.pixels.size(), false, genMips
+            );
+            secNode.sceneTextures.push_back(std::move(tex));
+        } else {
+            secNode.sceneTextures.push_back(Texture::createDummyWhite(secDevice, secAlloc, secQueue, secPool));
+        }
+    }
 }
 
 static bool sceneHasAlphaMaterials(const SceneData& scene) {
@@ -517,6 +643,14 @@ GpuDeviceNode::~GpuDeviceNode() {
         videoStagingBuffers[i].reset();
     }
     if (secTimelineSemaphore) vkDestroySemaphore(device, secTimelineSemaphore, nullptr);
+    sceneTextures.clear();
+    environmentMap.reset();
+    dummyWhite.reset();
+    dummyNormal.reset();
+    blueNoiseTexture.reset();
+    envImportanceBuffer.reset();
+    transferManager.reset();
+    samplerCache.reset();
     if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     if (commandPool) vkDestroyCommandPool(device, commandPool, nullptr);
 
@@ -1491,6 +1625,14 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
     poolInfo.queueFamilyIndex = secNode->context->getGraphicsQueueFamily();
     vkCreateCommandPool(secDevice, &poolInfo, nullptr, &secNode->commandPool);
 
+    secNode->samplerCache = std::make_unique<SamplerCache>(secDevice);
+    secNode->transferManager = std::make_unique<TransferManager>(
+        secDevice,
+        secAlloc,
+        secNode->context->getGraphicsQueue(),
+        secNode->context->getGraphicsQueueFamily()
+    );
+
     VkCommandBufferAllocateInfo cmdAllocInfo{};
     cmdAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cmdAllocInfo.commandPool = secNode->commandPool;
@@ -1799,32 +1941,7 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
     secNode->blueNoiseTexture = Texture::createBlueNoise64(secDevice, secAlloc, secQueue, secPool);
 
     uploadSecondaryEnvAndImportance(*secNode, config, scene);
-
-    secNode->sceneTextures.clear();
-    for (const auto& texData : scene.textures) {
-        if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
-            bool genMips = (texData.width >= 64 && texData.height >= 64);
-            auto tex = Texture::createFromPixels(
-                secDevice, secAlloc, secQueue, secPool,
-                texData.width, texData.height,
-                VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
-                texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
-            );
-            secNode->sceneTextures.push_back(std::move(tex));
-        } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
-            VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-            bool genMips = (texData.width >= 64 && texData.height >= 64);
-            auto tex = Texture::createFromPixels(
-                secDevice, secAlloc, secQueue, secPool,
-                texData.width, texData.height,
-                fmt, texData.pixels.data(),
-                texData.pixels.size(), false, genMips
-            );
-            secNode->sceneTextures.push_back(std::move(tex));
-        } else {
-            secNode->sceneTextures.push_back(Texture::createDummyWhite(secDevice, secAlloc, secQueue, secPool));
-        }
-    }
+    uploadSecondarySceneTextures(*secNode, scene);
 
     // 5. Descriptor Pool & Sets on secondary device
     std::vector<VkDescriptorPoolSize> poolSizes = {
@@ -2580,7 +2697,7 @@ void MultiGpuManager::reloadEnvironmentMap(const SceneData& scene, const Config&
     GpuDeviceNode* secNode = m_devices[0].get();
     if (!secNode || !secNode->context) return;
     vkDeviceWaitIdle(secNode->context->getDevice());
-    uploadSecondaryEnvAndImportance(*secNode, m_config, scene);
+    uploadSecondaryEnvAndImportance(*secNode, m_config, scene, /*forceReload=*/true);
     updateSecondaryWavefrontDescriptors(secNode);
 }
 
@@ -4432,34 +4549,10 @@ bool MultiGpuManager::loadScene(const SceneData& scene, const std::string& scene
     secNode->positionBuffer.reset();
 
     // 3. Upload scene textures on secondary device
-    secNode->sceneTextures.clear();
-    for (const auto& texData : scene.textures) {
-        if (texData.isHdr && !texData.hdrPixels.empty() && texData.width > 0 && texData.height > 0) {
-            bool genMips = (texData.width >= 64 && texData.height >= 64);
-            auto tex = Texture::createFromPixels(
-                secDevice, secAlloc, secQueue, secPool,
-                texData.width, texData.height,
-                VK_FORMAT_R16G16B16A16_SFLOAT, texData.hdrPixels.data(),
-                texData.hdrPixels.size() * sizeof(uint16_t), true, genMips
-            );
-            secNode->sceneTextures.push_back(std::move(tex));
-        } else if (!texData.pixels.empty() && texData.width > 0 && texData.height > 0) {
-            VkFormat fmt = texData.isSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-            bool genMips = (texData.width >= 64 && texData.height >= 64);
-            auto tex = Texture::createFromPixels(
-                secDevice, secAlloc, secQueue, secPool,
-                texData.width, texData.height,
-                fmt, texData.pixels.data(),
-                texData.pixels.size(), false, genMips
-            );
-            secNode->sceneTextures.push_back(std::move(tex));
-        } else {
-            secNode->sceneTextures.push_back(Texture::createDummyWhite(secDevice, secAlloc, secQueue, secPool));
-        }
-    }
+    uploadSecondarySceneTextures(*secNode, scene);
 
     // 3b. Unified HDRI sky dome + 2D importance alias synchronization on secondary GPU
-    uploadSecondaryEnvAndImportance(*secNode, m_config, scene);
+    uploadSecondaryEnvAndImportance(*secNode, m_config, scene, /*forceReload=*/false);
 
     if (secNode->nrcManager) {
         secNode->nrcManager->resetWeights();

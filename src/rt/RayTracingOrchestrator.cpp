@@ -315,7 +315,6 @@ WavefrontSortMode RayTracingOrchestrator::getEffectiveWavefrontSortMode(const Co
 
     // Pure Archetype sorting consistently outperforms 12-bit Dual Morton sorting across
     // non-ReSTIR scenes without spatial shuffle scatter penalties (10/11 sorted scenes faster).
-    (void)getDivergentAreaRatio(sceneData);
     return WavefrontSortMode::Archetype;
 }
 

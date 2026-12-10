@@ -82,7 +82,8 @@ public:
 
     static std::unique_ptr<Texture> createFloatEnvFromPixels(
         VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-        uint32_t width, uint32_t height, const float* rgbaPixels
+        uint32_t width, uint32_t height, const float* rgbaPixels,
+        bool alreadySanitized = false
     );
 
     static std::unique_ptr<Texture> createProceduralHdrSky(
@@ -118,6 +119,14 @@ public:
     static std::unique_ptr<Texture> loadFromFile(
         VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
         const std::string& filepath
+    );
+
+    static std::string computeEnvironmentCacheKey(
+        const std::string& hdriPath,
+        const std::string& scenePath,
+        const std::string& domeLightHdriPath = "",
+        const glm::vec3& envTint = glm::vec3(1.0f),
+        bool solidColorDome = false
     );
 
     static std::unique_ptr<Texture> createSceneEnvironmentMap(

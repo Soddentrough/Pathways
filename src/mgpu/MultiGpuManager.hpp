@@ -16,6 +16,8 @@
 #include "rt/UpwaysPipeline.hpp"
 #include "rt/ReblurDenoiserPipeline.hpp"
 #include "vulkan/Texture.hpp"
+#include "vulkan/TransferManager.hpp"
+#include "vulkan/SamplerCache.hpp"
 #include <memory>
 #include <vector>
 #include <array>
@@ -65,6 +67,9 @@ struct GpuDeviceNode {
     std::unique_ptr<Buffer> lightTreeBuffer;
     std::unique_ptr<Buffer> envImportanceBuffer;
     bool envNeeEnabled = false;
+    EnvImportanceTable envImportanceTable{};
+    bool envIsExplicitOrDome = false;
+    std::string cachedEnvKey;
     std::array<std::unique_ptr<Buffer>, NUM_IN_FLIGHT> cameraUBOs;
 
     // Secondary Hardware Acceleration Structures (VK_KHR_ray_query)
@@ -77,6 +82,8 @@ struct GpuDeviceNode {
 
     // Secondary Textures & Environment Map (Set 0 binding 7 & Set 1 bindless binding 0)
     static constexpr uint32_t MAX_SCENE_TEXTURES = 4095;
+    std::unique_ptr<SamplerCache> samplerCache;
+    std::unique_ptr<TransferManager> transferManager;
     std::unique_ptr<Texture> dummyWhite;
     std::unique_ptr<Texture> dummyNormal;
     std::unique_ptr<Texture> environmentMap;

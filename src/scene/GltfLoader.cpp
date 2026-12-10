@@ -420,8 +420,9 @@ bool GltfLoader::load(const std::string& filepath, GltfScene& outScene) {
         outScene.materials.push_back(defMat);
     }
 
-    // 2. Parse Meshes
-    for (size_t m = 0; m < data->meshes_count; ++m) {
+    // 2. Parse Meshes in parallel across CPU worker threads
+    outScene.meshes.resize(data->meshes_count);
+    auto parseMeshWorker = [&](size_t m) {
         const auto& mesh = data->meshes[m];
         GltfMesh outMesh;
         outMesh.name = mesh.name ? mesh.name : ("Mesh_" + std::to_string(m));
@@ -460,12 +461,12 @@ bool GltfLoader::load(const std::string& filepath, GltfScene& outScene) {
             cgltf_accessor_unpack_floats(posAccessor, posData.data(), posData.size());
             if (posAccessor->normalized) {
                 if (posAccessor->component_type == cgltf_component_type_r_8 || posAccessor->component_type == cgltf_component_type_r_16) {
-                    for (float& p : posData) {
-                        p = std::clamp(p, -1.0f, 1.0f);
+                    for (float& pVal : posData) {
+                        pVal = std::clamp(pVal, -1.0f, 1.0f);
                     }
                 } else {
-                    for (float& p : posData) {
-                        p = std::clamp(p, 0.0f, 1.0f);
+                    for (float& pVal : posData) {
+                        pVal = std::clamp(pVal, 0.0f, 1.0f);
                     }
                 }
             }
@@ -595,7 +596,30 @@ bool GltfLoader::load(const std::string& filepath, GltfScene& outScene) {
             outMesh.primitives.push_back(std::move(outPrim));
         }
 
-        outScene.meshes.push_back(std::move(outMesh));
+        outScene.meshes[m] = std::move(outMesh);
+    };
+
+    if (data->meshes_count <= 1 || numWorkers <= 1) {
+        for (size_t m = 0; m < data->meshes_count; ++m) {
+            parseMeshWorker(m);
+        }
+    } else {
+        uint32_t meshThreadCount = std::min<uint32_t>(numWorkers, static_cast<uint32_t>(data->meshes_count));
+        std::vector<std::thread> meshWorkers;
+        meshWorkers.reserve(meshThreadCount);
+        std::atomic<size_t> nextMesh{0};
+        for (uint32_t id = 0; id < meshThreadCount; ++id) {
+            meshWorkers.emplace_back([&]() {
+                while (true) {
+                    size_t m = nextMesh.fetch_add(1, std::memory_order_relaxed);
+                    if (m >= data->meshes_count) break;
+                    parseMeshWorker(m);
+                }
+            });
+        }
+        for (auto& w : meshWorkers) {
+            if (w.joinable()) w.join();
+        }
     }
 
     // 3. Parse Nodes & Hierarchy
@@ -890,169 +914,87 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
 
     struct MeshInfo {
         std::string name;
+        size_t nodeIndex = 0;
         glm::vec3 minBound{1e30f};
         glm::vec3 maxBound{-1e30f};
         uint32_t firstTriangle = 0;
         uint32_t triCount = 0;
     };
-    std::vector<MeshInfo> meshInfos;
 
-    for (const auto& node : gltfScene.nodes) {
-        if (node.meshIndex < 0 || static_cast<size_t>(node.meshIndex) >= gltfScene.meshes.size()) {
-            continue;
+    std::vector<size_t> candidateNodeIndices;
+    candidateNodeIndices.reserve(gltfScene.nodes.size());
+    for (size_t ni = 0; ni < gltfScene.nodes.size(); ++ni) {
+        const auto& node = gltfScene.nodes[ni];
+        if (node.meshIndex >= 0 && static_cast<size_t>(node.meshIndex) < gltfScene.meshes.size()) {
+            candidateNodeIndices.push_back(ni);
         }
+    }
 
+    std::vector<MeshInfo> rawMeshInfos(candidateNodeIndices.size());
+    auto computeNodeBounds = [&](size_t idx) {
+        const size_t ni = candidateNodeIndices[idx];
+        const auto& node = gltfScene.nodes[ni];
         const auto& mesh = gltfScene.meshes[node.meshIndex];
+        const glm::mat4& M = node.worldTransform;
         MeshInfo mInfo;
         mInfo.name = mesh.name;
-        mInfo.firstTriangle = static_cast<uint32_t>(data.triangles.size());
-        const glm::mat4& M = node.worldTransform;
-        glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(M)));
+        mInfo.nodeIndex = ni;
 
         for (const auto& prim : mesh.primitives) {
-            uint32_t matId = prim.materialIndex;
-            if (matId >= data.materials.size()) matId = 0;
-
-            auto computeTangents = [&](TriangleGPU& tri, const GltfVertex& v0_in, const GltfVertex& v1_in, const GltfVertex& v2_in, const glm::vec3& geoNormal) {
-                glm::vec3 p0 = glm::vec3(tri.v0.position);
-                glm::vec3 p1 = glm::vec3(tri.v1.position);
-                glm::vec3 p2 = glm::vec3(tri.v2.position);
-                glm::vec3 e1 = p1 - p0;
-                glm::vec3 e2 = p2 - p0;
-                glm::vec2 uv0 = glm::vec2(v0_in.position.w, v0_in.normal.w);
-                glm::vec2 uv1 = glm::vec2(v1_in.position.w, v1_in.normal.w);
-                glm::vec2 uv2 = glm::vec2(v2_in.position.w, v2_in.normal.w);
-                glm::vec2 duv1 = uv1 - uv0;
-                glm::vec2 duv2 = uv2 - uv0;
-                float det = duv1.x * duv2.y - duv2.x * duv1.y;
-                glm::vec3 defaultTan;
-                if (std::abs(det) > 1e-6f) {
-                    defaultTan = glm::normalize((e1 * duv2.y - e2 * duv1.y) / det);
-                } else {
-                    glm::vec3 up = std::abs(geoNormal.z) < 0.999f ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
-                    defaultTan = glm::normalize(glm::cross(up, geoNormal));
-                }
-
-                auto getVertTangent = [&](const GltfVertex& vert, const glm::vec3& norm) -> glm::vec4 {
-                    glm::vec3 t = glm::vec3(vert.tangent);
-                    if (glm::length(t) > 1e-4f) {
-                        glm::vec3 worldT = glm::normalize(glm::mat3(M) * t);
-                        worldT = glm::normalize(worldT - norm * glm::dot(worldT, norm));
-                        float sign = vert.tangent.w != 0.0f ? vert.tangent.w : 1.0f;
-                        return glm::vec4(worldT, sign);
-                    } else {
-                        glm::vec3 worldT = glm::normalize(defaultTan - norm * glm::dot(defaultTan, norm));
-                        return glm::vec4(worldT, 1.0f);
-                    }
-                };
-
-                tri.v0.tangent = getVertTangent(v0_in, glm::vec3(tri.v0.normal));
-                tri.v1.tangent = getVertTangent(v1_in, glm::vec3(tri.v1.normal));
-                tri.v2.tangent = getVertTangent(v2_in, glm::vec3(tri.v2.normal));
-            };
-
+            const size_t primTriCount = !prim.indices.empty()
+                ? (prim.indices.size() / 3u)
+                : (prim.vertices.size() / 3u);
+            if (primTriCount == 0u) continue;
+            mInfo.triCount += static_cast<uint32_t>(primTriCount);
+            const size_t count = primTriCount * 3u;
             if (!prim.indices.empty()) {
-                for (size_t i = 0; i + 2 < prim.indices.size(); i += 3) {
-                    const auto& v0_in = prim.vertices[prim.indices[i]];
-                    const auto& v1_in = prim.vertices[prim.indices[i + 1]];
-                    const auto& v2_in = prim.vertices[prim.indices[i + 2]];
-
-                    TriangleGPU tri{};
-                    glm::vec4 p0 = M * glm::vec4(glm::vec3(v0_in.position), 1.0f);
-                    glm::vec4 p1 = M * glm::vec4(glm::vec3(v1_in.position), 1.0f);
-                    glm::vec4 p2 = M * glm::vec4(glm::vec3(v2_in.position), 1.0f);
-
-                    tri.v0.position = glm::vec4(glm::vec3(p0), v0_in.position.w);
-                    tri.v1.position = glm::vec4(glm::vec3(p1), v1_in.position.w);
-                    tri.v2.position = glm::vec4(glm::vec3(p2), v2_in.position.w);
-
-                    glm::vec3 p0_3 = glm::vec3(p0);
-                    glm::vec3 p1_3 = glm::vec3(p1);
-                    glm::vec3 p2_3 = glm::vec3(p2);
-                    glm::vec3 geoNormal = glm::cross(p1_3 - p0_3, p2_3 - p0_3);
-                    if (glm::length(geoNormal) > 1e-7f) {
-                        geoNormal = glm::normalize(geoNormal);
-                    } else {
-                        geoNormal = glm::vec3(0.0f, 1.0f, 0.0f);
-                    }
-
-                    glm::vec3 n0 = glm::vec3(v0_in.normal);
-                    glm::vec3 n1 = glm::vec3(v1_in.normal);
-                    glm::vec3 n2 = glm::vec3(v2_in.normal);
-                    tri.v0.normal = glm::vec4(glm::length(n0) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n0), v0_in.normal.w);
-                    tri.v1.normal = glm::vec4(glm::length(n1) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n1), v1_in.normal.w);
-                    tri.v2.normal = glm::vec4(glm::length(n2) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n2), v2_in.normal.w);
-
-                    computeTangents(tri, v0_in, v1_in, v2_in, geoNormal);
-
-                    tri.materialId = matId;
-                    data.triangles.push_back(tri);
-
-                    mInfo.minBound = glm::min(mInfo.minBound, p0_3);
-                    mInfo.minBound = glm::min(mInfo.minBound, p1_3);
-                    mInfo.minBound = glm::min(mInfo.minBound, p2_3);
-                    mInfo.maxBound = glm::max(mInfo.maxBound, p0_3);
-                    mInfo.maxBound = glm::max(mInfo.maxBound, p1_3);
-                    mInfo.maxBound = glm::max(mInfo.maxBound, p2_3);
-                    mInfo.triCount++;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& v = prim.vertices[prim.indices[i]];
+                    const glm::vec3 wp = glm::vec3(M * glm::vec4(glm::vec3(v.position), 1.0f));
+                    mInfo.minBound = glm::min(mInfo.minBound, wp);
+                    mInfo.maxBound = glm::max(mInfo.maxBound, wp);
                 }
             } else {
-                for (size_t i = 0; i + 2 < prim.vertices.size(); i += 3) {
-                    const auto& v0_in = prim.vertices[i];
-                    const auto& v1_in = prim.vertices[i + 1];
-                    const auto& v2_in = prim.vertices[i + 2];
-
-                    TriangleGPU tri{};
-                    glm::vec4 p0 = M * glm::vec4(glm::vec3(v0_in.position), 1.0f);
-                    glm::vec4 p1 = M * glm::vec4(glm::vec3(v1_in.position), 1.0f);
-                    glm::vec4 p2 = M * glm::vec4(glm::vec3(v2_in.position), 1.0f);
-
-                    tri.v0.position = glm::vec4(glm::vec3(p0), v0_in.position.w);
-                    tri.v1.position = glm::vec4(glm::vec3(p1), v1_in.position.w);
-                    tri.v2.position = glm::vec4(glm::vec3(p2), v2_in.position.w);
-
-                    glm::vec3 p0_3 = glm::vec3(p0);
-                    glm::vec3 p1_3 = glm::vec3(p1);
-                    glm::vec3 p2_3 = glm::vec3(p2);
-                    glm::vec3 geoNormal = glm::cross(p1_3 - p0_3, p2_3 - p0_3);
-                    if (glm::length(geoNormal) > 1e-7f) {
-                        geoNormal = glm::normalize(geoNormal);
-                    } else {
-                        geoNormal = glm::vec3(0.0f, 1.0f, 0.0f);
-                    }
-
-                    glm::vec3 n0 = glm::vec3(v0_in.normal);
-                    glm::vec3 n1 = glm::vec3(v1_in.normal);
-                    glm::vec3 n2 = glm::vec3(v2_in.normal);
-                    tri.v0.normal = glm::vec4(glm::length(n0) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n0), v0_in.normal.w);
-                    tri.v1.normal = glm::vec4(glm::length(n1) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n1), v1_in.normal.w);
-                    tri.v2.normal = glm::vec4(glm::length(n2) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n2), v2_in.normal.w);
-
-                    computeTangents(tri, v0_in, v1_in, v2_in, geoNormal);
-
-                    tri.materialId = matId;
-                    data.triangles.push_back(tri);
-
-                    mInfo.minBound = glm::min(mInfo.minBound, p0_3);
-                    mInfo.minBound = glm::min(mInfo.minBound, p1_3);
-                    mInfo.minBound = glm::min(mInfo.minBound, p2_3);
-                    mInfo.maxBound = glm::max(mInfo.maxBound, p0_3);
-                    mInfo.maxBound = glm::max(mInfo.maxBound, p1_3);
-                    mInfo.maxBound = glm::max(mInfo.maxBound, p2_3);
-                    mInfo.triCount++;
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& v = prim.vertices[i];
+                    const glm::vec3 wp = glm::vec3(M * glm::vec4(glm::vec3(v.position), 1.0f));
+                    mInfo.minBound = glm::min(mInfo.minBound, wp);
+                    mInfo.maxBound = glm::max(mInfo.maxBound, wp);
                 }
             }
         }
+        rawMeshInfos[idx] = std::move(mInfo);
+    };
 
-        if (mInfo.triCount > 0) {
-            meshInfos.push_back(mInfo);
-            MeshRange mr{};
-            mr.name = mInfo.name.empty() ? ("Mesh_" + std::to_string(meshInfos.size())) : mInfo.name;
-            mr.minBound = mInfo.minBound;
-            mr.maxBound = mInfo.maxBound;
-            mr.firstTriangle = mInfo.firstTriangle;
-            mr.triangleCount = mInfo.triCount;
-            data.meshRanges.push_back(mr);
+    const uint32_t numWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    if (candidateNodeIndices.size() <= 4 || numWorkers <= 1) {
+        for (size_t idx = 0; idx < candidateNodeIndices.size(); ++idx) {
+            computeNodeBounds(idx);
+        }
+    } else {
+        uint32_t threadCount = std::min<uint32_t>(numWorkers, static_cast<uint32_t>(candidateNodeIndices.size()));
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+        std::atomic<size_t> nextIdx{0};
+        for (uint32_t w = 0; w < threadCount; ++w) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= candidateNodeIndices.size()) break;
+                    computeNodeBounds(idx);
+                }
+            });
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    std::vector<MeshInfo> meshInfos;
+    meshInfos.reserve(rawMeshInfos.size());
+    for (auto& mi : rawMeshInfos) {
+        if (mi.triCount > 0) {
+            meshInfos.push_back(std::move(mi));
         }
     }
 
@@ -1068,32 +1010,12 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
         maxBound = glm::vec3(1.0f);
     }
 
-    // Compute Dielectric Target Bounding Box for Caustic Photon Injection
-    for (const auto& tri : data.triangles) {
-        if (tri.materialId < data.materials.size()) {
-            const auto& mat = data.materials[tri.materialId];
-            if (mat.type == MATERIAL_DIELECTRIC || mat.transmission > 0.05f) {
-                data.hasDielectrics = true;
-                glm::vec3 p0(tri.v0.position);
-                glm::vec3 p1(tri.v1.position);
-                glm::vec3 p2(tri.v2.position);
-                data.dielectricBoundsMin = glm::min(data.dielectricBoundsMin, glm::min(p0, glm::min(p1, p2)));
-                data.dielectricBoundsMax = glm::max(data.dielectricBoundsMax, glm::max(p0, glm::max(p1, p2)));
-            }
-        }
-    }
-    if (data.hasDielectrics) {
-        Logger::info("Dielectric Caustic Target Bounding Box: [({:.3f}, {:.3f}, {:.3f}) to ({:.3f}, {:.3f}, {:.3f})]",
-                     data.dielectricBoundsMin.x, data.dielectricBoundsMin.y, data.dielectricBoundsMin.z,
-                     data.dielectricBoundsMax.x, data.dielectricBoundsMax.y, data.dielectricBoundsMax.z);
-    }
-
     glm::vec3 extent = maxBound - minBound;
     float fullDiag = glm::length(extent);
     float maxDim = std::max({extent.x, extent.y, extent.z});
     if (maxDim < 1e-4f) maxDim = 2.0f;
 
-    // Detect outlier backdrop/ground plane meshes
+    // Detect outlier backdrop/ground plane meshes BEFORE allocating/building triangles
     glm::vec3 focalMin(1e30f);
     glm::vec3 focalMax(-1e30f);
     size_t nonBackdropCount = 0;
@@ -1123,7 +1045,6 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
 
         isExplicitBackdropName[miIdx] = isNamedBackdrop;
         if (meshInfos.size() > 1 && (isNamedGround || isFlatY || isFlatZ) && coversScene) {
-            // Outlier studio ground / backdrop plane excluded from focal calculation
             isOutlierBackdrop[miIdx] = true;
             continue;
         }
@@ -1143,10 +1064,10 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
     float focalRadius = std::max(glm::length(focalExtent) * 0.5f, 0.1f);
 
     // Optional studio backdrop / cyclorama stripping for grounded HDRI lookdev
+    std::vector<bool> stripMask(meshInfos.size(), false);
     if (stripStudioBackdrop && meshInfos.size() > 1 && nonBackdropCount > 0) {
         const float focalDiag = glm::length(focalExtent);
-        bool anyStripped = false;
-        std::vector<bool> stripMask(meshInfos.size(), false);
+        uint32_t keptTrisIfStripped = 0;
         for (size_t miIdx = 0; miIdx < meshInfos.size(); ++miIdx) {
             const auto& mi = meshInfos[miIdx];
             glm::vec3 mExt = mi.maxBound - mi.minBound;
@@ -1157,46 +1078,247 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
                  mDiag > 1.8f * std::max(focalDiag, 0.1f));
             if (isExplicitBackdropName[miIdx] || oversizedOutlier) {
                 stripMask[miIdx] = true;
-                anyStripped = true;
                 Logger::info("GltfLoader: Stripped studio backdrop mesh '{}' ({} triangles) for grounded HDRI dome.",
                              mi.name, mi.triCount);
+            } else {
+                keptTrisIfStripped += mi.triCount;
             }
         }
-        if (anyStripped) {
-            std::vector<TriangleGPU> filteredTris;
-            filteredTris.reserve(data.triangles.size());
-            std::vector<MeshRange> filteredRanges;
-            filteredRanges.reserve(data.meshRanges.size());
+        if (keptTrisIfStripped == 0) {
+            std::fill(stripMask.begin(), stripMask.end(), false);
+        } else {
             glm::vec3 newMin(1e30f);
             glm::vec3 newMax(-1e30f);
+            bool anyKept = false;
             for (size_t miIdx = 0; miIdx < meshInfos.size(); ++miIdx) {
                 if (stripMask[miIdx]) continue;
-                const auto& mi = meshInfos[miIdx];
-                uint32_t newFirst = static_cast<uint32_t>(filteredTris.size());
-                filteredTris.insert(
-                    filteredTris.end(),
-                    data.triangles.begin() + mi.firstTriangle,
-                    data.triangles.begin() + mi.firstTriangle + mi.triCount
-                );
-                MeshRange mr{};
-                mr.name = mi.name.empty() ? ("Mesh_" + std::to_string(filteredRanges.size() + 1)) : mi.name;
-                mr.minBound = mi.minBound;
-                mr.maxBound = mi.maxBound;
-                mr.firstTriangle = newFirst;
-                mr.triangleCount = mi.triCount;
-                filteredRanges.push_back(mr);
-                newMin = glm::min(newMin, mi.minBound);
-                newMax = glm::max(newMax, mi.maxBound);
+                newMin = glm::min(newMin, meshInfos[miIdx].minBound);
+                newMax = glm::max(newMax, meshInfos[miIdx].maxBound);
+                anyKept = true;
             }
-            if (!filteredTris.empty()) {
-                data.triangles = std::move(filteredTris);
-                data.meshRanges = std::move(filteredRanges);
+            if (anyKept) {
                 minBound = newMin;
                 maxBound = newMax;
                 extent = maxBound - minBound;
                 fullDiag = glm::length(extent);
             }
         }
+    }
+
+    // Build flattened parallel triangle assembly tasks & reserve exact triangle buffer once
+    struct TriBuildTask {
+        size_t nodeIndex = 0;
+        size_t primIndex = 0;
+        size_t triStart = 0;
+        size_t triCount = 0;
+        uint32_t dstOffset = 0;
+    };
+    std::vector<TriBuildTask> triTasks;
+    uint32_t totalKeptTriangles = 0;
+    data.meshRanges.reserve(meshInfos.size());
+
+    for (size_t miIdx = 0; miIdx < meshInfos.size(); ++miIdx) {
+        if (stripMask[miIdx]) continue;
+        const auto& mi = meshInfos[miIdx];
+        const auto& node = gltfScene.nodes[mi.nodeIndex];
+        const auto& mesh = gltfScene.meshes[node.meshIndex];
+
+        const uint32_t rangeStart = totalKeptTriangles;
+        for (size_t pi = 0; pi < mesh.primitives.size(); ++pi) {
+            const auto& prim = mesh.primitives[pi];
+            const size_t primTriCount = !prim.indices.empty()
+                ? (prim.indices.size() / 3u)
+                : (prim.vertices.size() / 3u);
+            if (primTriCount == 0u) continue;
+
+            constexpr size_t kChunkTris = 8192u;
+            for (size_t tOff = 0; tOff < primTriCount; tOff += kChunkTris) {
+                const size_t chunk = std::min(kChunkTris, primTriCount - tOff);
+                triTasks.push_back(TriBuildTask{
+                    mi.nodeIndex,
+                    pi,
+                    tOff,
+                    chunk,
+                    totalKeptTriangles
+                });
+                totalKeptTriangles += static_cast<uint32_t>(chunk);
+            }
+        }
+
+        MeshRange mr{};
+        mr.name = mi.name.empty() ? ("Mesh_" + std::to_string(data.meshRanges.size() + 1)) : mi.name;
+        mr.minBound = mi.minBound;
+        mr.maxBound = mi.maxBound;
+        mr.firstTriangle = rangeStart;
+        mr.triangleCount = totalKeptTriangles - rangeStart;
+        data.meshRanges.push_back(std::move(mr));
+    }
+
+    data.triangles.resize(totalKeptTriangles);
+
+    // Precompute per-material dielectric flag for fused caustic target AABB reduction
+    std::vector<uint8_t> isDielectricMat(data.materials.size(), 0);
+    for (size_t mIdx = 0; mIdx < data.materials.size(); ++mIdx) {
+        const auto& mat = data.materials[mIdx];
+        if (mat.type == MATERIAL_DIELECTRIC || mat.transmission > 0.05f) {
+            isDielectricMat[mIdx] = 1;
+        }
+    }
+
+    auto runTriTask = [&](const TriBuildTask& task, bool& localHasDielectric, glm::vec3& localDMin, glm::vec3& localDMax) {
+        const auto& node = gltfScene.nodes[task.nodeIndex];
+        const auto& mesh = gltfScene.meshes[node.meshIndex];
+        const auto& prim = mesh.primitives[task.primIndex];
+        const glm::mat4& M = node.worldTransform;
+        const glm::mat3 M3 = glm::mat3(M);
+        const glm::mat3 normalMatrix = glm::transpose(glm::inverse(M3));
+        uint32_t matId = prim.materialIndex;
+        if (matId >= data.materials.size()) matId = 0;
+        const bool matIsDielectric = (matId < isDielectricMat.size() && isDielectricMat[matId] != 0);
+
+        auto computeTangents = [&](TriangleGPU& tri, const GltfVertex& v0_in, const GltfVertex& v1_in, const GltfVertex& v2_in, const glm::vec3& geoNormal) {
+            const bool hasT0 = glm::dot(glm::vec3(v0_in.tangent), glm::vec3(v0_in.tangent)) > 1e-8f;
+            const bool hasT1 = glm::dot(glm::vec3(v1_in.tangent), glm::vec3(v1_in.tangent)) > 1e-8f;
+            const bool hasT2 = glm::dot(glm::vec3(v2_in.tangent), glm::vec3(v2_in.tangent)) > 1e-8f;
+
+            glm::vec3 defaultTan(1.0f, 0.0f, 0.0f);
+            if (!(hasT0 && hasT1 && hasT2)) {
+                glm::vec3 p0 = glm::vec3(tri.v0.position);
+                glm::vec3 p1 = glm::vec3(tri.v1.position);
+                glm::vec3 p2 = glm::vec3(tri.v2.position);
+                glm::vec3 e1 = p1 - p0;
+                glm::vec3 e2 = p2 - p0;
+                glm::vec2 uv0 = glm::vec2(v0_in.position.w, v0_in.normal.w);
+                glm::vec2 uv1 = glm::vec2(v1_in.position.w, v1_in.normal.w);
+                glm::vec2 uv2 = glm::vec2(v2_in.position.w, v2_in.normal.w);
+                glm::vec2 duv1 = uv1 - uv0;
+                glm::vec2 duv2 = uv2 - uv0;
+                float det = duv1.x * duv2.y - duv2.x * duv1.y;
+                if (std::abs(det) > 1e-6f) {
+                    defaultTan = glm::normalize((e1 * duv2.y - e2 * duv1.y) / det);
+                } else {
+                    glm::vec3 up = std::abs(geoNormal.z) < 0.999f ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+                    defaultTan = glm::normalize(glm::cross(up, geoNormal));
+                }
+            }
+
+            auto getVertTangent = [&](const GltfVertex& vert, bool hasAuthored, const glm::vec3& norm) -> glm::vec4 {
+                if (hasAuthored) {
+                    glm::vec3 worldT = glm::normalize(M3 * glm::vec3(vert.tangent));
+                    worldT = glm::normalize(worldT - norm * glm::dot(worldT, norm));
+                    float sign = vert.tangent.w != 0.0f ? vert.tangent.w : 1.0f;
+                    return glm::vec4(worldT, sign);
+                } else {
+                    glm::vec3 worldT = glm::normalize(defaultTan - norm * glm::dot(defaultTan, norm));
+                    return glm::vec4(worldT, 1.0f);
+                }
+            };
+
+            tri.v0.tangent = getVertTangent(v0_in, hasT0, glm::vec3(tri.v0.normal));
+            tri.v1.tangent = getVertTangent(v1_in, hasT1, glm::vec3(tri.v1.normal));
+            tri.v2.tangent = getVertTangent(v2_in, hasT2, glm::vec3(tri.v2.normal));
+        };
+
+        const bool hasIndices = !prim.indices.empty();
+        for (size_t localT = 0; localT < task.triCount; ++localT) {
+            const size_t i = (task.triStart + localT) * 3u;
+            const auto& v0_in = hasIndices ? prim.vertices[prim.indices[i]]     : prim.vertices[i];
+            const auto& v1_in = hasIndices ? prim.vertices[prim.indices[i + 1]] : prim.vertices[i + 1];
+            const auto& v2_in = hasIndices ? prim.vertices[prim.indices[i + 2]] : prim.vertices[i + 2];
+
+            TriangleGPU& tri = data.triangles[task.dstOffset + localT];
+            glm::vec4 p0 = M * glm::vec4(glm::vec3(v0_in.position), 1.0f);
+            glm::vec4 p1 = M * glm::vec4(glm::vec3(v1_in.position), 1.0f);
+            glm::vec4 p2 = M * glm::vec4(glm::vec3(v2_in.position), 1.0f);
+
+            tri.v0.position = glm::vec4(glm::vec3(p0), v0_in.position.w);
+            tri.v1.position = glm::vec4(glm::vec3(p1), v1_in.position.w);
+            tri.v2.position = glm::vec4(glm::vec3(p2), v2_in.position.w);
+
+            glm::vec3 p0_3 = glm::vec3(p0);
+            glm::vec3 p1_3 = glm::vec3(p1);
+            glm::vec3 p2_3 = glm::vec3(p2);
+            glm::vec3 geoNormal = glm::cross(p1_3 - p0_3, p2_3 - p0_3);
+            if (glm::length(geoNormal) > 1e-7f) {
+                geoNormal = glm::normalize(geoNormal);
+            } else {
+                geoNormal = glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+
+            glm::vec3 n0 = glm::vec3(v0_in.normal);
+            glm::vec3 n1 = glm::vec3(v1_in.normal);
+            glm::vec3 n2 = glm::vec3(v2_in.normal);
+            tri.v0.normal = glm::vec4(glm::length(n0) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n0), v0_in.normal.w);
+            tri.v1.normal = glm::vec4(glm::length(n1) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n1), v1_in.normal.w);
+            tri.v2.normal = glm::vec4(glm::length(n2) < 1e-4f ? geoNormal : glm::normalize(normalMatrix * n2), v2_in.normal.w);
+
+            computeTangents(tri, v0_in, v1_in, v2_in, geoNormal);
+            tri.materialId = matId;
+            tri.padding[0] = 0;
+            tri.padding[1] = 0;
+            tri.padding[2] = 0;
+
+            if (matIsDielectric) {
+                localHasDielectric = true;
+                localDMin = glm::min(localDMin, glm::min(p0_3, glm::min(p1_3, p2_3)));
+                localDMax = glm::max(localDMax, glm::max(p0_3, glm::max(p1_3, p2_3)));
+            }
+        }
+    };
+
+    if (triTasks.size() <= 1 || totalKeptTriangles < 16384u || numWorkers <= 1u) {
+        bool localHasDielectric = false;
+        glm::vec3 localDMin(1e30f);
+        glm::vec3 localDMax(-1e30f);
+        for (const auto& task : triTasks) {
+            runTriTask(task, localHasDielectric, localDMin, localDMax);
+        }
+        if (localHasDielectric) {
+            data.hasDielectrics = true;
+            data.dielectricBoundsMin = localDMin;
+            data.dielectricBoundsMax = localDMax;
+        }
+    } else {
+        const uint32_t threadCount = std::min<uint32_t>(numWorkers, static_cast<uint32_t>(triTasks.size()));
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+        std::vector<uint8_t> threadHasDielectric(threadCount, 0);
+        std::vector<glm::vec3> threadDMin(threadCount, glm::vec3(1e30f));
+        std::vector<glm::vec3> threadDMax(threadCount, glm::vec3(-1e30f));
+        std::atomic<size_t> nextTask{0};
+        for (uint32_t w = 0; w < threadCount; ++w) {
+            workers.emplace_back([&, w]() {
+                bool localHas = false;
+                glm::vec3 lMin(1e30f);
+                glm::vec3 lMax(-1e30f);
+                while (true) {
+                    size_t tIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
+                    if (tIdx >= triTasks.size()) break;
+                    runTriTask(triTasks[tIdx], localHas, lMin, lMax);
+                }
+                if (localHas) {
+                    threadHasDielectric[w] = 1;
+                    threadDMin[w] = lMin;
+                    threadDMax[w] = lMax;
+                }
+            });
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        for (uint32_t w = 0; w < threadCount; ++w) {
+            if (threadHasDielectric[w]) {
+                data.hasDielectrics = true;
+                data.dielectricBoundsMin = glm::min(data.dielectricBoundsMin, threadDMin[w]);
+                data.dielectricBoundsMax = glm::max(data.dielectricBoundsMax, threadDMax[w]);
+            }
+        }
+    }
+
+    if (data.hasDielectrics) {
+        Logger::info("Dielectric Caustic Target Bounding Box: [({:.3f}, {:.3f}, {:.3f}) to ({:.3f}, {:.3f}, {:.3f})]",
+                     data.dielectricBoundsMin.x, data.dielectricBoundsMin.y, data.dielectricBoundsMin.z,
+                     data.dielectricBoundsMax.x, data.dielectricBoundsMax.y, data.dielectricBoundsMax.z);
     }
 
     // Identify central target point at (0, Y_center, 0) if within focal bounds, or focalCenter
@@ -1254,18 +1376,25 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
         bool paired = false;
     };
     std::vector<EmissiveTriInfo> candTris;
+    std::vector<uint8_t> isExplicitEmissiveMat(data.materials.size(), 0);
+    bool anyExplicitEmissiveMat = false;
+    for (size_t mIdx = 0; mIdx < data.materials.size(); ++mIdx) {
+        const auto& mat = data.materials[mIdx];
+        float emPower = glm::length(glm::vec3(mat.emissive));
+        bool isExplicitLight = gltfScene.lights.empty() ?
+                               ((mat.type == MATERIAL_EMISSIVE) || (emPower >= 2.0f && mat.albedoTex == 0 && mat.mrTex == 0)) :
+                               (emPower >= 20.0f && mat.albedoTex == 0 && mat.mrTex == 0);
+        if (isExplicitLight) {
+            isExplicitEmissiveMat[mIdx] = 1;
+            anyExplicitEmissiveMat = true;
+        }
+    }
 
-    for (const auto& tri : data.triangles) {
-        if (tri.materialId < data.materials.size()) {
-            const auto& mat = data.materials[tri.materialId];
-            glm::vec3 em = glm::vec3(mat.emissive);
-            float emPower = glm::length(em);
-            // Only extract as a physical area light if explicitly MATERIAL_EMISSIVE
-            // or an untextured emissive source with high radiant flux
-            bool isExplicitLight = gltfScene.lights.empty() ? 
-                                   ((mat.type == MATERIAL_EMISSIVE) || (emPower >= 2.0f && mat.albedoTex == 0 && mat.mrTex == 0)) :
-                                   (emPower >= 20.0f && mat.albedoTex == 0 && mat.mrTex == 0);
-            if (isExplicitLight) {
+    if (anyExplicitEmissiveMat) {
+        for (const auto& tri : data.triangles) {
+            if (tri.materialId < data.materials.size() && isExplicitEmissiveMat[tri.materialId]) {
+                const auto& mat = data.materials[tri.materialId];
+                glm::vec3 em = glm::vec3(mat.emissive);
                 glm::vec3 p0 = glm::vec3(tri.v0.position);
                 glm::vec3 p1 = glm::vec3(tri.v1.position);
                 glm::vec3 p2 = glm::vec3(tri.v2.position);

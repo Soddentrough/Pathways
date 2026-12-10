@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace pathways {
@@ -137,15 +138,35 @@ inline void sanitizeHdrRgbaPixels(float* rgba, size_t pixelCount, const glm::vec
         (std::isfinite(tint.y) && tint.y > 0.0f) ? tint.y : 0.0f,
         (std::isfinite(tint.z) && tint.z > 0.0f) ? tint.z : 0.0f
     );
-    for (size_t i = 0; i < pixelCount; ++i) {
-        float* p = rgba + i * 4;
-        float r = (std::isfinite(p[0]) && p[0] > 0.0f) ? p[0] * safeTint.x : 0.0f;
-        float g = (std::isfinite(p[1]) && p[1] > 0.0f) ? p[1] * safeTint.y : 0.0f;
-        float b = (std::isfinite(p[2]) && p[2] > 0.0f) ? p[2] * safeTint.z : 0.0f;
-        p[0] = r;
-        p[1] = g;
-        p[2] = b;
-        p[3] = 1.0f;
+    auto sanitizeRange = [rgba, safeTint](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            float* p = rgba + i * 4;
+            const float r = (std::isfinite(p[0]) && p[0] > 0.0f) ? p[0] * safeTint.x : 0.0f;
+            const float g = (std::isfinite(p[1]) && p[1] > 0.0f) ? p[1] * safeTint.y : 0.0f;
+            const float b = (std::isfinite(p[2]) && p[2] > 0.0f) ? p[2] * safeTint.z : 0.0f;
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+            p[3] = 1.0f;
+        }
+    };
+    const uint32_t maxWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    if (pixelCount < 262144u || maxWorkers <= 1u) {
+        sanitizeRange(0, pixelCount);
+        return;
+    }
+    const uint32_t threadCount = std::min<uint32_t>(maxWorkers, static_cast<uint32_t>((pixelCount + 65535u) / 65536u));
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+    const size_t chunkSize = (pixelCount + threadCount - 1u) / threadCount;
+    for (uint32_t t = 0; t < threadCount; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunkSize;
+        if (begin >= pixelCount) break;
+        const size_t end = std::min(pixelCount, begin + chunkSize);
+        workers.emplace_back(sanitizeRange, begin, end);
+    }
+    for (auto& w : workers) {
+        if (w.joinable()) w.join();
     }
 }
 
@@ -187,35 +208,56 @@ inline EnvImportanceTable buildEnvImportanceTable(
     const uint32_t W = std::min(srcW, maxGridW);
     const uint32_t H = std::min(srcH, maxGridH);
     const size_t totalCells = static_cast<size_t>(W) * static_cast<size_t>(H);
+    const uint32_t maxWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
 
     // 1. Box-downsample source luminance onto target importance grid (W x H)
     std::vector<double> cellLuma(totalCells, 0.0);
-    for (uint32_t y = 0; y < H; ++y) {
-        uint32_t y0 = static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / H);
-        uint32_t y1 = static_cast<uint32_t>(((static_cast<uint64_t>(y + 1) * srcH) + H - 1u) / H);
-        y1 = std::max(y0 + 1u, std::min(y1, srcH));
-        for (uint32_t x = 0; x < W; ++x) {
-            uint32_t x0 = static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / W);
-            uint32_t x1 = static_cast<uint32_t>(((static_cast<uint64_t>(x + 1) * srcW) + W - 1u) / W);
-            x1 = std::max(x0 + 1u, std::min(x1, srcW));
+    auto downsampleRowRange = [&](uint32_t yBegin, uint32_t yEnd) {
+        for (uint32_t y = yBegin; y < yEnd; ++y) {
+            uint32_t y0 = static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / H);
+            uint32_t y1 = static_cast<uint32_t>(((static_cast<uint64_t>(y + 1) * srcH) + H - 1u) / H);
+            y1 = std::max(y0 + 1u, std::min(y1, srcH));
+            for (uint32_t x = 0; x < W; ++x) {
+                uint32_t x0 = static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / W);
+                uint32_t x1 = static_cast<uint32_t>(((static_cast<uint64_t>(x + 1) * srcW) + W - 1u) / W);
+                x1 = std::max(x0 + 1u, std::min(x1, srcW));
 
-            double sum = 0.0;
-            uint64_t count = 0;
-            for (uint32_t sy = y0; sy < y1; ++sy) {
-                const float* row = rgba + static_cast<size_t>(sy) * srcW * 4;
-                for (uint32_t sx = x0; sx < x1; ++sx) {
-                    const float r = row[sx * 4 + 0];
-                    const float g = row[sx * 4 + 1];
-                    const float b = row[sx * 4 + 2];
-                    float l = 0.0f;
-                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
-                        l = detail::envLuminance(std::max(r, 0.0f), std::max(g, 0.0f), std::max(b, 0.0f));
+                double sum = 0.0;
+                uint64_t count = 0;
+                for (uint32_t sy = y0; sy < y1; ++sy) {
+                    const float* row = rgba + static_cast<size_t>(sy) * srcW * 4;
+                    for (uint32_t sx = x0; sx < x1; ++sx) {
+                        const float r = row[sx * 4 + 0];
+                        const float g = row[sx * 4 + 1];
+                        const float b = row[sx * 4 + 2];
+                        float l = 0.0f;
+                        if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                            l = detail::envLuminance(std::max(r, 0.0f), std::max(g, 0.0f), std::max(b, 0.0f));
+                        }
+                        sum += static_cast<double>(l);
+                        ++count;
                     }
-                    sum += static_cast<double>(l);
-                    ++count;
                 }
+                cellLuma[static_cast<size_t>(y) * W + x] = (count > 0) ? (sum / static_cast<double>(count)) : 0.0;
             }
-            cellLuma[static_cast<size_t>(y) * W + x] = (count > 0) ? (sum / static_cast<double>(count)) : 0.0;
+        }
+    };
+    const size_t srcPixels = static_cast<size_t>(srcW) * static_cast<size_t>(srcH);
+    if (srcPixels < 262144u || H <= 1u || maxWorkers <= 1u) {
+        downsampleRowRange(0, H);
+    } else {
+        const uint32_t threadCount = std::min(maxWorkers, H);
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+        const uint32_t rowsPerThread = (H + threadCount - 1u) / threadCount;
+        for (uint32_t t = 0; t < threadCount; ++t) {
+            const uint32_t yBegin = t * rowsPerThread;
+            if (yBegin >= H) break;
+            const uint32_t yEnd = std::min(H, yBegin + rowsPerThread);
+            workers.emplace_back(downsampleRowRange, yBegin, yEnd);
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
         }
     }
 
@@ -245,25 +287,50 @@ inline EnvImportanceTable buildEnvImportanceTable(
     const double meanLuma = lumaSum / static_cast<double>(totalCells);
     const double tinyFloor = 1e-6 * std::max(meanLuma, 1e-12);
     std::vector<double> weights(totalCells, 0.0);
+    std::vector<double> rowSums(H, 0.0);
+    auto dilateRowRange = [&](uint32_t yBegin, uint32_t yEnd) {
+        for (uint32_t y = yBegin; y < yEnd; ++y) {
+            double theta = detail::kEnvPiD * (static_cast<double>(y) + 0.5) / static_cast<double>(H);
+            double sinTheta = std::max(std::sin(theta), 1e-6);
+            double rowSum = 0.0;
+            for (uint32_t x = 0; x < W; ++x) {
+                double nbrSum = 0.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int yy = std::clamp(static_cast<int>(y) + dy, 0, static_cast<int>(H) - 1);
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int xx = (static_cast<int>(x) + dx + static_cast<int>(W)) % static_cast<int>(W);
+                        nbrSum += cellLuma[static_cast<size_t>(yy) * W + static_cast<size_t>(xx)];
+                    }
+                }
+                double center = cellLuma[static_cast<size_t>(y) * W + x];
+                double smoothed = 0.5 * center + 0.5 * (nbrSum / 9.0);
+                double w = std::max(smoothed, tinyFloor) * sinTheta;
+                weights[static_cast<size_t>(y) * W + x] = w;
+                rowSum += w;
+            }
+            rowSums[y] = rowSum;
+        }
+    };
+    if (totalCells < 65536u || H <= 1u || maxWorkers <= 1u) {
+        dilateRowRange(0, H);
+    } else {
+        const uint32_t threadCount = std::min(maxWorkers, H);
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+        const uint32_t rowsPerThread = (H + threadCount - 1u) / threadCount;
+        for (uint32_t t = 0; t < threadCount; ++t) {
+            const uint32_t yBegin = t * rowsPerThread;
+            if (yBegin >= H) break;
+            const uint32_t yEnd = std::min(H, yBegin + rowsPerThread);
+            workers.emplace_back(dilateRowRange, yBegin, yEnd);
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
     double sumWeights = 0.0;
     for (uint32_t y = 0; y < H; ++y) {
-        double theta = detail::kEnvPiD * (static_cast<double>(y) + 0.5) / static_cast<double>(H);
-        double sinTheta = std::max(std::sin(theta), 1e-6);
-        for (uint32_t x = 0; x < W; ++x) {
-            double nbrSum = 0.0;
-            for (int dy = -1; dy <= 1; ++dy) {
-                int yy = std::clamp(static_cast<int>(y) + dy, 0, static_cast<int>(H) - 1);
-                for (int dx = -1; dx <= 1; ++dx) {
-                    int xx = (static_cast<int>(x) + dx + static_cast<int>(W)) % static_cast<int>(W);
-                    nbrSum += cellLuma[static_cast<size_t>(yy) * W + static_cast<size_t>(xx)];
-                }
-            }
-            double center = cellLuma[static_cast<size_t>(y) * W + x];
-            double smoothed = 0.5 * center + 0.5 * (nbrSum / 9.0);
-            double w = std::max(smoothed, tinyFloor) * sinTheta;
-            weights[static_cast<size_t>(y) * W + x] = w;
-            sumWeights += w;
-        }
+        sumWeights += rowSums[y];
     }
 
     if (sumWeights <= 0.0 || !std::isfinite(sumWeights)) {

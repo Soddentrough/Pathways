@@ -9,10 +9,13 @@
 #include "tinyexr.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <filesystem>
+#include <thread>
 #include <glm/glm.hpp>
 
 namespace pathways {
@@ -340,7 +343,7 @@ std::unique_ptr<Texture> Texture::createFromPixels(
 
 std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
     VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
-    uint32_t width, uint32_t height, const float* rgbaPixels
+    uint32_t width, uint32_t height, const float* rgbaPixels, bool alreadySanitized
 ) {
     if (!rgbaPixels || width == 0 || height == 0) {
         throw std::runtime_error("Texture::createFloatEnvFromPixels: invalid pixel parameters!");
@@ -357,14 +360,23 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
         uint32_t w = 0;
         uint32_t h = 0;
         VkDeviceSize byteOffset = 0;
+        const float* readPtr = nullptr;
         std::vector<float> pixels;
     };
     std::vector<MipLevelData> mips(mipLevels);
     mips[0].w = width;
     mips[0].h = height;
-    mips[0].pixels.assign(rgbaPixels, rgbaPixels + static_cast<size_t>(width) * height * 4);
-    sanitizeHdrRgbaPixels(mips[0].pixels.data(), static_cast<size_t>(width) * height);
+    if (alreadySanitized) {
+        mips[0].readPtr = rgbaPixels;
+    } else {
+        const size_t numFloats = static_cast<size_t>(width) * height * 4u;
+        mips[0].pixels.resize(numFloats);
+        std::memcpy(mips[0].pixels.data(), rgbaPixels, numFloats * sizeof(float));
+        sanitizeHdrRgbaPixels(mips[0].pixels.data(), static_cast<size_t>(width) * height);
+        mips[0].readPtr = mips[0].pixels.data();
+    }
 
+    const uint32_t maxWorkers = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
     VkDeviceSize totalStagingBytes = static_cast<VkDeviceSize>(width) * height * 4 * sizeof(float);
     for (uint32_t m = 1; m < mipLevels; ++m) {
         const auto& prev = mips[m - 1];
@@ -373,24 +385,56 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
         curr.h = std::max(1u, prev.h / 2u);
         curr.byteOffset = totalStagingBytes;
         curr.pixels.resize(static_cast<size_t>(curr.w) * curr.h * 4);
+        curr.readPtr = curr.pixels.data();
 
-        for (uint32_t y = 0; y < curr.h; ++y) {
-            uint32_t sy0 = std::min(y * 2u, prev.h - 1u);
-            uint32_t sy1 = std::min(sy0 + 1u, prev.h - 1u);
-            for (uint32_t x = 0; x < curr.w; ++x) {
-                uint32_t sx0 = (x * 2u) % prev.w;
-                uint32_t sx1 = (sx0 + 1u) % prev.w;
-                const float* p00 = &prev.pixels[(static_cast<size_t>(sy0) * prev.w + sx0) * 4];
-                const float* p10 = &prev.pixels[(static_cast<size_t>(sy0) * prev.w + sx1) * 4];
-                const float* p01 = &prev.pixels[(static_cast<size_t>(sy1) * prev.w + sx0) * 4];
-                const float* p11 = &prev.pixels[(static_cast<size_t>(sy1) * prev.w + sx1) * 4];
-                float* dst = &curr.pixels[(static_cast<size_t>(y) * curr.w + x) * 4];
-                dst[0] = 0.25f * (p00[0] + p10[0] + p01[0] + p11[0]);
-                dst[1] = 0.25f * (p00[1] + p10[1] + p01[1] + p11[1]);
-                dst[2] = 0.25f * (p00[2] + p10[2] + p01[2] + p11[2]);
-                dst[3] = 1.0f;
+        const float* prevPixels = prev.readPtr;
+        const uint32_t prevW = prev.w;
+        const uint32_t prevH = prev.h;
+        const uint32_t currW = curr.w;
+        float* currPixels = curr.pixels.data();
+
+        auto downsampleMipRows = [prevPixels, prevW, prevH, currW, currPixels](uint32_t yBegin, uint32_t yEnd) {
+            for (uint32_t y = yBegin; y < yEnd; ++y) {
+                const uint32_t sy0 = std::min(y * 2u, prevH - 1u);
+                const uint32_t sy1 = std::min(sy0 + 1u, prevH - 1u);
+                const float* row0 = prevPixels + static_cast<size_t>(sy0) * prevW * 4u;
+                const float* row1 = prevPixels + static_cast<size_t>(sy1) * prevW * 4u;
+                float* dstRow = currPixels + static_cast<size_t>(y) * currW * 4u;
+                for (uint32_t x = 0; x < currW; ++x) {
+                    const uint32_t sx0 = (x * 2u) % prevW;
+                    const uint32_t sx1 = (sx0 + 1u) % prevW;
+                    const float* p00 = row0 + sx0 * 4u;
+                    const float* p10 = row0 + sx1 * 4u;
+                    const float* p01 = row1 + sx0 * 4u;
+                    const float* p11 = row1 + sx1 * 4u;
+                    float* dst = dstRow + x * 4u;
+                    dst[0] = 0.25f * (p00[0] + p10[0] + p01[0] + p11[0]);
+                    dst[1] = 0.25f * (p00[1] + p10[1] + p01[1] + p11[1]);
+                    dst[2] = 0.25f * (p00[2] + p10[2] + p01[2] + p11[2]);
+                    dst[3] = 1.0f;
+                }
+            }
+        };
+
+        const size_t currPixCount = static_cast<size_t>(curr.w) * curr.h;
+        if (currPixCount < 65536u || curr.h <= 1u || maxWorkers <= 1u) {
+            downsampleMipRows(0, curr.h);
+        } else {
+            const uint32_t threadCount = std::min(maxWorkers, curr.h);
+            std::vector<std::thread> workers;
+            workers.reserve(threadCount);
+            const uint32_t rowsPerThread = (curr.h + threadCount - 1u) / threadCount;
+            for (uint32_t t = 0; t < threadCount; ++t) {
+                const uint32_t yBegin = t * rowsPerThread;
+                if (yBegin >= curr.h) break;
+                const uint32_t yEnd = std::min(curr.h, yBegin + rowsPerThread);
+                workers.emplace_back(downsampleMipRows, yBegin, yEnd);
+            }
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
             }
         }
+
         totalStagingBytes += static_cast<VkDeviceSize>(curr.w) * curr.h * 4 * sizeof(float);
     }
 
@@ -409,8 +453,8 @@ std::unique_ptr<Texture> Texture::createFloatEnvFromPixels(
     uint8_t* mapped = static_cast<uint8_t*>(staging.map());
     std::vector<VkBufferImageCopy> regions(mipLevels);
     for (uint32_t m = 0; m < mipLevels; ++m) {
-        const VkDeviceSize levelBytes = mips[m].pixels.size() * sizeof(float);
-        std::memcpy(mapped + mips[m].byteOffset, mips[m].pixels.data(), levelBytes);
+        const VkDeviceSize levelBytes = static_cast<VkDeviceSize>(mips[m].w) * mips[m].h * 4 * sizeof(float);
+        std::memcpy(mapped + mips[m].byteOffset, mips[m].readPtr, static_cast<size_t>(levelBytes));
         VkBufferImageCopy region{};
         region.bufferOffset = mips[m].byteOffset;
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -981,7 +1025,9 @@ bool loadHdrFileRgbaFloat(
         }
         outW = static_cast<uint32_t>(w);
         outH = static_cast<uint32_t>(h);
-        outRgba.assign(rgba, rgba + static_cast<size_t>(outW) * outH * 4);
+        const size_t numFloats = static_cast<size_t>(outW) * outH * 4u;
+        outRgba.resize(numFloats);
+        std::memcpy(outRgba.data(), rgba, numFloats * sizeof(float));
         free(rgba);
         sanitizeHdrRgbaPixels(outRgba.data(), static_cast<size_t>(outW) * outH, tint);
         Logger::info("Loaded EXR environment map: {} ({}x{}, 32-bit Float)", filepath, w, h);
@@ -996,7 +1042,9 @@ bool loadHdrFileRgbaFloat(
     }
     outW = static_cast<uint32_t>(w);
     outH = static_cast<uint32_t>(h);
-    outRgba.assign(data, data + static_cast<size_t>(outW) * outH * 4);
+    const size_t numFloats = static_cast<size_t>(outW) * outH * 4u;
+    outRgba.resize(numFloats);
+    std::memcpy(outRgba.data(), data, numFloats * sizeof(float));
     stbi_image_free(data);
     sanitizeHdrRgbaPixels(outRgba.data(), static_cast<size_t>(outW) * outH, tint);
     Logger::info("Loaded {} environment map: {} ({}x{}, 32-bit Float)", (ext == ".hdr") ? "HDRI" : "LDR->Float", filepath, w, h);
@@ -1043,6 +1091,63 @@ std::unique_ptr<Texture> Texture::loadFromFile(
     return tex;
 }
 
+std::string Texture::computeEnvironmentCacheKey(
+    const std::string& hdriPath,
+    const std::string& scenePath,
+    const std::string& domeLightHdriPath,
+    const glm::vec3& envTint,
+    bool solidColorDome
+) {
+    const bool isBuiltinKeyword = (hdriPath == "night" || hdriPath == "night-sky" ||
+                                   hdriPath == "studio" || hdriPath == "dark");
+
+    auto formatTint = [&envTint]() -> std::string {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%08x_%08x_%08x",
+                      std::bit_cast<uint32_t>(envTint.r),
+                      std::bit_cast<uint32_t>(envTint.g),
+                      std::bit_cast<uint32_t>(envTint.b));
+        return buf;
+    };
+
+    auto fileKey = [&formatTint](const std::string& p) -> std::string {
+        if (p.empty()) return {};
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) return {};
+        std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        std::string pathStr = ec ? p : canon.string();
+        uint64_t fsize = std::filesystem::file_size(p, ec);
+        auto mtime = std::filesystem::last_write_time(p, ec);
+        long long mtimeTicks = ec ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
+        return "file:" + pathStr + "|sz=" + std::to_string(fsize) +
+               "|mt=" + std::to_string(mtimeTicks) + "|tint=" + formatTint();
+    };
+
+    if (!hdriPath.empty() && !isBuiltinKeyword) {
+        std::string k = fileKey(hdriPath);
+        if (!k.empty()) return k;
+    }
+    if (!isBuiltinKeyword && !domeLightHdriPath.empty()) {
+        std::string k = fileKey(domeLightHdriPath);
+        if (!k.empty()) return k;
+    }
+    if (!isBuiltinKeyword && solidColorDome) {
+        return "solid:" + formatTint();
+    }
+
+    const bool isCyber = (hdriPath == "night" || hdriPath == "night-sky" ||
+                          scenePath == "cyber-city" || scenePath == "procedural:cyber-city" ||
+                          scenePath == "procedural:cyber_city" || scenePath == "cyber_city" ||
+                          scenePath == "Procedural Cyber City" || scenePath == "Cyber City");
+    const bool isInfinityMirror = (hdriPath == "studio" || hdriPath == "dark" ||
+                                   scenePath == "infinity-mirror" || scenePath == "procedural:infinity-mirror" ||
+                                   scenePath == "procedural:infinity_mirror" || scenePath == "infinity_mirror" ||
+                                   scenePath == "Procedural Infinity Mirror" || scenePath == "Infinity Mirror");
+    if (isCyber) return "proc:night";
+    if (isInfinityMirror) return "proc:studio";
+    return "proc:day";
+}
+
 std::unique_ptr<Texture> Texture::createSceneEnvironmentMap(
     VkDevice device, VmaAllocator allocator, VkQueue queue, VkCommandPool pool,
     const std::string& hdriPath, const std::string& scenePath,
@@ -1072,7 +1177,7 @@ std::unique_ptr<Texture> Texture::createSceneEnvironmentMap(
         if (outImportance) {
             *outImportance = buildEnvImportanceTable(rgba.data(), w, h);
         }
-        return createFloatEnvFromPixels(device, allocator, queue, pool, w, h, rgba.data());
+        return createFloatEnvFromPixels(device, allocator, queue, pool, w, h, rgba.data(), /*alreadySanitized=*/true);
     };
 
     // 1. Explicit user-provided or scene-associated HDRI path (excluding built-in keywords)

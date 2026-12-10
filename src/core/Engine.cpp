@@ -214,7 +214,6 @@ Engine::Engine(const Config& config) : m_config(config) {
     initPipelines();
     // Pre-cache true geometric divergent area ratio while host triangles are still resident,
     // then immediately reclaim host triangles & uncompressed texture pixel buffers.
-    (void)getDivergentAreaRatio();
     if (m_sceneManager) {
         m_sceneManager->reclaimHostMemory();
     }
@@ -451,7 +450,8 @@ void Engine::initVulkan() {
         device,
         allocator,
         m_context->getGraphicsQueue(),
-        m_context->getGraphicsQueueFamily()
+        m_context->getGraphicsQueueFamily(),
+        128ull * 1024ull * 1024ull
     );
     if (m_context->hasDescriptorHeap()) {
         m_descriptorHeap = std::make_unique<DescriptorHeap>(*m_context);
@@ -962,8 +962,6 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
     }
     if (m_rtOrchestrator) {
         m_rtOrchestrator->invalidateDivergentAreaCache();
-        const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
-        m_rtOrchestrator->getDivergentAreaRatio(srcScene);
     }
 
     // Reclaim host memory used for scene geometry & texture ingestion (now safely resident in device VRAM)
@@ -1397,7 +1395,6 @@ void Engine::initPipelines() {
     }
 
     updateAllImageDescriptors();
-    updateSceneDescriptors();
     m_context->savePipelineCache();
 }
 
