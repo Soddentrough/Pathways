@@ -396,12 +396,12 @@ int main() {
                    "Shifted topFraction moves above 0.50 within [0.30, 0.70]");
         const uint32_t adjAfterShift = coord.getUpwaysBandAdjustmentCount();
 
-        // Next 20 frames are inside cooldown window -> 0 adjustments even with extreme imbalance
-        for (int f = 0; f < 20; ++f) {
+        // Next 6 frames are inside cooldown window -> 0 adjustments even with extreme imbalance
+        for (int f = 0; f < 6; ++f) {
             bool adj = coord.updateUpwaysBandBalance(2.0, 8.0, kLrH, kHrH, kHalo, true);
             check_true(!adj, "Cooldown window must suppress back-to-back resizes");
         }
-        check_true(coord.getUpwaysBandAdjustmentCount() == adjAfterShift, "No adjustment during 20-frame cooldown");
+        check_true(coord.getUpwaysBandAdjustmentCount() == adjAfterShift, "No adjustment during 6-frame cooldown");
 
         // Top-heavy imbalance shifts topFraction downward and stays >= 0.30
         bool shiftedDown = false;

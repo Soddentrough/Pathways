@@ -14,10 +14,10 @@ Checks enforced:
   3. Continuous-motion frame k=30 across core modes:
      - default_1spp:     raw PT variance ceilings (Zero%, FF5x%), dynamic_bounces == 4
      - restir_nrc_1spp:  |GlassBias_ub| < 0.04 and MirZero% < 0.5%
-     - upways_auto_1spp: Auto selects V5 ("5.0"), PSNR_ub >= 25.0 dB,
+     - upways_auto_1spp: Auto selects Upways v6.3 ("6.3"), PSNR_ub >= 25.0 dB,
                          HDR relMSE <= 0.05 (when EXR readable),
                          white_wall LocStd <= 0.003, MirZero% < 0.5%, 0 VVL errors
-     - upways5_1spp:     Explicit V5 ("5.0"), PSNR_ub >= 25.0 dB,
+     - upways_int8_1spp: Explicit INT8 Upways v6.3 ("6.3"), PSNR_ub >= 25.0 dB,
                          HDR relMSE <= 0.05 (when EXR readable),
                          white_wall LocStd <= 0.003, MirZero% < 0.5%, 0 VVL errors
      - reblur_1spp:      Analytical ReBLUR ("ReBLUR"), PSNR_ub >= 27.5 dB,
@@ -71,11 +71,11 @@ THRESHOLDS = {
     "default_1spp_max_ff5x_pct": 1.5,       # catches bounce-1 shadow RR firefly regression (was 2.85%)
     "restir_nrc_max_abs_glass_bias": 0.04,  # catches milky opaque glass (+0.082 ub / +0.214 mc)
     "restir_nrc_max_mirror_zero_pct": 0.5,  # catches mirror black crescent (was 0.91%)
-    "upways_min_psnr_ub": 25.0,             # V5 >= 25.0 dB vs unbiased 4-bounce GT (V4 was 24.38 dB)
-    "upways_max_hdr_relmse": 0.05,          # V5 <= 0.05 HDR relMSE (V4 was 0.064)
-    "upways_max_white_wall_loc_std": 0.003, # V5 <= 0.003 (V4 was 0.0062, V5 ~0.0011)
+    "upways_min_psnr_ub": 25.0,             # Upways v6.3 >= 25.0 dB vs unbiased 4-bounce GT
+    "upways_max_hdr_relmse": 0.05,          # Upways v6.3 <= 0.05 HDR relMSE
+    "upways_max_white_wall_loc_std": 0.003, # Upways v6.3 <= 0.003
     "upways_max_mirror_zero_pct": 0.5,      # no black crescent on mirror
-    "upways_expected_version": "5.0",       # Auto must select V5, never dead-head V4
+    "upways_expected_version": "6.3",       # Auto/explicit must report Upways v6.3
     "reblur_min_psnr_ub": 27.5,             # ReBLUR >= 27.5 dB vs unbiased 4-bounce GT (tighten after GPU 1 run)
     "reblur_max_hdr_relmse": 0.035,         # ReBLUR <= 0.035 HDR relMSE
     "reblur_max_white_wall_loc_std": 0.002, # ReBLUR <= 0.002 white wall LocStd
@@ -572,7 +572,7 @@ def main():
         ("default_1spp",     ["--spp", "1"]),
         ("restir_nrc_1spp",  ["--spp", "1", "--restir", "--nrc"]),
         ("upways_auto_1spp", ["--spp", "1", "--denoiser", "upways"]),
-        ("upways5_fp16_1spp", ["--spp", "1", "--denoiser", "upways", "--upways-precision", "fp16"]),
+        ("upways_int8_1spp", ["--spp", "1", "--denoiser", "upways", "--upways-precision", "int8"]),
         ("reblur_1spp",      ["--spp", "1", "--denoiser", "reblur"]),
     ]
 
@@ -645,7 +645,7 @@ def main():
                 f"MirZero%={mir_zero:.3f}% < {THRESHOLDS['restir_nrc_max_mirror_zero_pct']:.2f}%",
             )
 
-        elif mode_name in ("upways_auto_1spp", "upways5_1spp"):
+        elif mode_name in ("upways_auto_1spp", "upways_int8_1spp"):
             expected_ver = THRESHOLDS["upways_expected_version"]
             record_check(
                 checks, mode_name, "denoiser_is_upways",
@@ -653,10 +653,16 @@ def main():
                 f"denoiser_mode={st['denoiser_mode'] if st else None}",
             )
             record_check(
-                checks, mode_name, "upways_version_is_v5",
+                checks, mode_name, "upways_version_is_v6_3",
                 st is not None and st["upways_version"] == expected_ver,
                 f"upways_version={st['upways_version'] if st else None} (expected '{expected_ver}')",
             )
+            if mode_name == "upways_int8_1spp":
+                record_check(
+                    checks, mode_name, "upways_precision_is_int8",
+                    st is not None and st["upways_precision"] == "int8",
+                    f"upways_precision={st['upways_precision'] if st else None} (expected 'int8')",
+                )
             record_check(
                 checks, mode_name, "psnr_ub_floor",
                 full["psnr"] >= THRESHOLDS["upways_min_psnr_ub"],
