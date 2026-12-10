@@ -328,6 +328,10 @@ struct Config {
     uint32_t world_deform_rebuild_cadence = 0; // Periodic full BLAS rebuild cadence in frames for deforming meshes (0 = pure refit)
     std::string world_time = "day";       // Open-world time-of-day preset: "day" | "dusk" | "night"
     int32_t world_lights_per_sector = -1; // Local lights per LOD 0 sector (-1 = auto: 0 for day, 8 for dusk/night)
+    bool world_time_explicit = false;
+    bool world_radius_explicit = false;
+    bool world_sector_size_explicit = false;
+    bool world_cascades_explicit = false;
     std::string bvh_blas_policy = "fast-trace"; // Static BLAS build policy: "fast-trace" (H-PLOC) | "fast-build" (LBVH)
     std::string bvh_tlas_policy = "auto";       // TLAS build policy: "auto" (scale-aware) | "fast-trace" (H-PLOC) | "fast-build" (LBVH)
     uint32_t bvh_tlas_fast_build_threshold = 65536; // Dynamic TLAS instance capacity threshold for auto -> fast-build (LBVH)

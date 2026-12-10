@@ -22,6 +22,7 @@ constexpr uint32_t PWCK_MAGIC = 0x4B435750u; // "PWCK"
 constexpr uint32_t PWWM_MAGIC = 0x4D575750u; // "PWWM"
 constexpr uint32_t COOKED_FORMAT_VERSION = 1u;
 constexpr uint32_t CHUNK_FLAG_ZLIB = 1u;
+constexpr uint32_t MANIFEST_FLAG_HAS_WORLD_META = 1u;
 
 static_assert(std::is_trivially_copyable_v<MaterialGPU>, "MaterialGPU must be POD for binary serialization");
 static_assert(std::is_trivially_copyable_v<LightGPU>, "LightGPU must be POD for binary serialization");
@@ -63,11 +64,31 @@ struct ManifestChunkIndexEntry {
     uint32_t uncompressedBytes = 0u;
     uint32_t reserved = 0u;
 };
+
+struct ManifestWorldMetaPayload {
+    uint32_t timeOfDayCode = 0u; // 0: day, 1: dusk, 2: night
+    int32_t loadRadiusSectors = 2;
+    int32_t lightsPerSector = -1;
+    int32_t horizonRingRadiusTiles = 2;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(ChunkHeader) == 48, "ChunkHeader must be 48 bytes");
 static_assert(sizeof(ManifestHeader) == 56, "ManifestHeader must be 56 bytes");
 static_assert(sizeof(ManifestChunkIndexEntry) == 24, "ManifestChunkIndexEntry must be 24 bytes");
+static_assert(sizeof(ManifestWorldMetaPayload) == 16, "ManifestWorldMetaPayload must be 16 bytes");
+
+uint32_t encodeTimeOfDay(const std::string& worldTime) noexcept {
+    if (worldTime == "dusk") return 1u;
+    if (worldTime == "night") return 2u;
+    return 0u;
+}
+
+std::string decodeTimeOfDay(uint32_t code) {
+    if (code == 1u) return "dusk";
+    if (code == 2u) return "night";
+    return "day";
+}
 
 uint64_t computeFnv1a64(const void* data, size_t len) noexcept {
     const auto* bytes = static_cast<const uint8_t*>(data);
@@ -727,11 +748,18 @@ CookedWorldCookStats cookWorldToDirectory(
 
     mbw.writePodVector(indexEntries);
 
+    ManifestWorldMetaPayload metaPayload{};
+    metaPayload.timeOfDayCode = encodeTimeOfDay(cfg.worldTime);
+    metaPayload.loadRadiusSectors = std::clamp(cfg.loadRadiusSectors, 1, 8);
+    metaPayload.lightsPerSector = cfg.lightsPerSector;
+    metaPayload.horizonRingRadiusTiles = cfg.horizonRingRadiusTiles;
+    mbw.writePod(metaPayload);
+
     const std::vector<uint8_t>& manBody = mbw.data();
     ManifestHeader mhdr{};
     mhdr.magic = PWWM_MAGIC;
     mhdr.version = COOKED_FORMAT_VERSION;
-    mhdr.flags = 0u;
+    mhdr.flags = MANIFEST_FLAG_HAS_WORLD_META;
     mhdr.indexedChunks = numJobs;
     mhdr.sectorSizeMeters = source.sectorSizeMeters();
     mhdr.worldSeed = firstSeed.load(std::memory_order_relaxed);
@@ -839,6 +867,22 @@ bool CookedBinarySectorSource::loadManifest() {
     m_supportsHorizonCascades = (mhdr.supportsHorizonCascades != 0u);
     m_maxHorizonLod = mhdr.maxHorizonLod;
     m_indexedChunks = mhdr.indexedChunks;
+
+    m_worldMeta = CookedWorldMetadata{};
+    m_worldMeta.sectorSizeMeters = m_sectorSizeMeters;
+    m_worldMeta.supportsHorizonCascades = m_supportsHorizonCascades;
+    m_worldMeta.horizonCascadeCount = m_maxHorizonLod;
+    if ((mhdr.flags & MANIFEST_FLAG_HAS_WORLD_META) != 0u) {
+        ManifestWorldMetaPayload metaPayload{};
+        if (!br.readPod(metaPayload)) {
+            return false;
+        }
+        m_worldMeta.hasMetadata = true;
+        m_worldMeta.worldTime = decodeTimeOfDay(metaPayload.timeOfDayCode);
+        m_worldMeta.loadRadiusSectors = std::clamp(metaPayload.loadRadiusSectors, 1, 8);
+        m_worldMeta.lightsPerSector = metaPayload.lightsPerSector;
+        m_worldMeta.horizonRingRadiusTiles = metaPayload.horizonRingRadiusTiles;
+    }
     return true;
 }
 

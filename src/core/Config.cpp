@@ -1823,26 +1823,32 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--world-radius" && i + 1 < argc) {
             cfg.world_load_radius = std::clamp(std::stoi(argv[++i]), 1, 8);
+            cfg.world_radius_explicit = true;
             continue;
         }
         if (arg.starts_with("--world-radius=")) {
             cfg.world_load_radius = std::clamp(std::stoi(arg.substr(arg.find('=') + 1)), 1, 8);
+            cfg.world_radius_explicit = true;
             continue;
         }
         if (arg == "--world-sector-size" && i + 1 < argc) {
             cfg.world_sector_size = std::clamp(std::stof(argv[++i]), 32.0f, 1000.0f);
+            cfg.world_sector_size_explicit = true;
             continue;
         }
         if (arg.starts_with("--world-sector-size=")) {
             cfg.world_sector_size = std::clamp(std::stof(arg.substr(arg.find('=') + 1)), 32.0f, 1000.0f);
+            cfg.world_sector_size_explicit = true;
             continue;
         }
         if (arg == "--world-cascades" && i + 1 < argc) {
             cfg.world_horizon_cascades = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 8u);
+            cfg.world_cascades_explicit = true;
             continue;
         }
         if (arg.starts_with("--world-cascades=")) {
             cfg.world_horizon_cascades = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 8u);
+            cfg.world_cascades_explicit = true;
             continue;
         }
         if (arg == "--world-vram-budget-mb" && i + 1 < argc) {
@@ -1937,6 +1943,7 @@ Config Config::parse(int argc, char* argv[]) {
             std::transform(t.begin(), t.end(), t.begin(), ::tolower);
             if (t == "day" || t == "dusk" || t == "night") {
                 cfg.world_time = t;
+                cfg.world_time_explicit = true;
                 cfg.open_world = true;
             } else {
                 throw std::runtime_error("Unknown --world-time '" + t + "' (expected day, dusk, or night)");
@@ -1948,6 +1955,7 @@ Config Config::parse(int argc, char* argv[]) {
             std::transform(t.begin(), t.end(), t.begin(), ::tolower);
             if (t == "day" || t == "dusk" || t == "night") {
                 cfg.world_time = t;
+                cfg.world_time_explicit = true;
                 cfg.open_world = true;
             } else {
                 throw std::runtime_error("Unknown --world-time '" + t + "' (expected day, dusk, or night)");

@@ -214,7 +214,7 @@ private:
                                 uint64_t retireTimeline, const glm::dvec3& cameraWorldPos,
                                 double projScale, float deltaTimeSec);
     void applyEntryVisibilityMask(SectorEntry& entry, uint32_t mask, bool countSwap = false);
-    void releaseSectorResources(SectorEntry& entry, uint64_t retireTimeline);
+    void releaseSectorResources(SectorEntry& entry, uint64_t retireTimeline, bool countAsEviction = false);
 
     DynamicSceneRegistry& m_registry;
     const IWorldSectorSource& m_source;

@@ -322,6 +322,10 @@ public:
     void setStreamingBudget(const StreamingBudgetConfig& budget) noexcept { m_budget = budget; }
     [[nodiscard]] const StreamingBudgetConfig& getStreamingBudget() const noexcept { return m_budget; }
     [[nodiscard]] const StreamingStats& getStreamingStats() const noexcept { return m_streamingStats; }
+    void recordExternalEviction(uint64_t meshesEvicted, uint64_t texturesEvicted) noexcept {
+        m_streamingStats.meshesEvictedTotal += meshesEvicted;
+        m_streamingStats.texturesEvictedTotal += texturesEvicted;
+    }
     [[nodiscard]] VkDeviceSize getTrackedStreamingVramBytes() const noexcept {
         return m_trackedMeshVramBytes + m_trackedTextureVramBytes;
     }

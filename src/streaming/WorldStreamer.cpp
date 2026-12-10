@@ -809,7 +809,24 @@ void WorldStreamer::evaluateEntryResidency(
     }
 }
 
-void WorldStreamer::releaseSectorResources(SectorEntry& entry, uint64_t retireTimeline) {
+void WorldStreamer::releaseSectorResources(SectorEntry& entry, uint64_t retireTimeline, bool countAsEviction) {
+    uint64_t evictedMeshes = 0ull;
+    uint64_t evictedTextures = 0ull;
+    auto tallyEvictMesh = [&](MeshHandle mh) noexcept {
+        if (!countAsEviction || !mh.isValid()) return;
+        const ResidencyState st = m_registry.getMeshResidency(mh);
+        if (st == ResidencyState::Resident || st == ResidencyState::BuildingBlas) {
+            evictedMeshes++;
+        }
+    };
+    auto tallyEvictTex = [&](TextureHandle th) noexcept {
+        if (!countAsEviction || !th.isValid()) return;
+        const ResidencyState st = m_registry.getTextureResidency(th);
+        if (st == ResidencyState::Resident || st == ResidencyState::StagingDma) {
+            evictedTextures++;
+        }
+    };
+
     for (auto& cg : entry.clusterGroups) {
         if (cg.coarseInstance.isValid()) {
             m_registry.destroyInstance(cg.coarseInstance, retireTimeline);
@@ -818,9 +835,11 @@ void WorldStreamer::releaseSectorResources(SectorEntry& entry, uint64_t retireTi
             m_registry.destroyInstance(fi, retireTimeline);
         }
         if (cg.coarseMesh.isValid()) {
+            tallyEvictMesh(cg.coarseMesh);
             m_registry.destroyMesh(cg.coarseMesh, retireTimeline);
         }
         for (MeshHandle fm : cg.fineMeshes) {
+            tallyEvictMesh(fm);
             m_registry.destroyMesh(fm, retireTimeline);
         }
     }
@@ -831,6 +850,7 @@ void WorldStreamer::releaseSectorResources(SectorEntry& entry, uint64_t retireTi
             m_registry.destroyInstance(ih, retireTimeline);
         }
         for (MeshHandle mh : dr.ownedNodeMeshes) {
+            tallyEvictMesh(mh);
             m_registry.destroyMesh(mh, retireTimeline);
         }
     }
@@ -855,10 +875,16 @@ void WorldStreamer::releaseSectorResources(SectorEntry& entry, uint64_t retireTi
         m_registry.destroyMaterial(mh, retireTimeline);
     }
     for (MeshHandle mh : entry.meshes) {
+        tallyEvictMesh(mh);
         m_registry.destroyMesh(mh, retireTimeline);
     }
     for (TextureHandle th : entry.textures) {
+        tallyEvictTex(th);
         m_registry.destroyTexture(th, retireTimeline);
+    }
+
+    if (countAsEviction && (evictedMeshes > 0ull || evictedTextures > 0ull)) {
+        m_registry.recordExternalEviction(evictedMeshes, evictedTextures);
     }
 
     entry.instances.clear();
@@ -1073,7 +1099,168 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
         }
     }
 
+    // 2b. Zero-hole LRU eviction of outer-ring LOD 0 sectors and outer horizon tiles when VRAM exceeds budget
+    const StreamingBudgetConfig vramBudget = m_registry.getStreamingBudget();
+    const VkDeviceSize softCap = vramBudget.softVramBudgetBytes;
+    const VkDeviceSize hardCap = (vramBudget.hardVramBudgetBytes > 0ull) ? vramBudget.hardVramBudgetBytes : softCap;
+    const VkDeviceSize evictTarget = (softCap * 90ull) / 100ull;
+    const VkDeviceSize admitCap = (softCap * 92ull) / 100ull;
+    const VkDeviceSize hiResCap = (softCap * 85ull) / 100ull;
+
+    if (softCap > 0ull && m_registry.getTrackedStreamingVramBytes() > hardCap) {
+        // Throttle bulk eviction per frame so retire/deallocation overhead never stalls frame pacing.
+        constexpr uint32_t kMaxEvictGroupsPerFrame = 6u;
+        uint32_t evictedGroupsThisFrame = 0u;
+
+        if (horizonEnabled) {
+            struct ParentEvictGroup {
+                HorizonTileCoord parentTc{};
+                bool parentResident = false;
+                int32_t maxDistSq = 0;
+                std::vector<SectorCoord> children;
+            };
+            std::unordered_map<HorizonTileCoord, size_t, HorizonTileCoordHash> groupIdxMap;
+            std::vector<ParentEvictGroup> groups;
+
+            for (const auto& [coord, entry] : m_sectors) {
+                if (entry.stage == SectorStage::Generating) continue;
+                if (chebyshevDistance(coord, camSector) <= 1) continue;
+                const HorizonTileCoord ptc{ floorDivPow2(coord.x, 1u), floorDivPow2(coord.z, 1u), 1u };
+                auto [it, inserted] = groupIdxMap.emplace(ptc, groups.size());
+                if (inserted) {
+                    auto hIt = m_horizonTiles.find(ptc);
+                    const bool pRes = (hIt != m_horizonTiles.end() && hIt->second.stage == SectorStage::Resident);
+                    groups.push_back(ParentEvictGroup{ ptc, pRes, distanceSquared(coord, camSector), { coord } });
+                } else {
+                    ParentEvictGroup& grp = groups[it->second];
+                    grp.maxDistSq = std::max(grp.maxDistSq, distanceSquared(coord, camSector));
+                    grp.children.push_back(coord);
+                }
+            }
+
+            std::sort(groups.begin(), groups.end(), [](const ParentEvictGroup& a, const ParentEvictGroup& b) {
+                if (a.parentResident != b.parentResident) {
+                    return a.parentResident && !b.parentResident;
+                }
+                return a.maxDistSq > b.maxDistSq;
+            });
+
+            for (const ParentEvictGroup& grp : groups) {
+                if (m_registry.getTrackedStreamingVramBytes() <= evictTarget ||
+                    evictedGroupsThisFrame >= kMaxEvictGroupsPerFrame) {
+                    break;
+                }
+                m_activeFades.erase(grp.parentTc);
+                for (const SectorCoord& sc : grp.children) {
+                    auto sIt = m_sectors.find(sc);
+                    if (sIt != m_sectors.end() && sIt->second.stage != SectorStage::Generating) {
+                        releaseSectorResources(sIt->second, retireTimeline, /*countAsEviction=*/true);
+                        m_sectors.erase(sIt);
+                        m_stats.sectorsUnloadedTotal++;
+                    }
+                }
+                evictedGroupsThisFrame++;
+            }
+        }
+
+        if (m_registry.getTrackedStreamingVramBytes() > evictTarget &&
+            evictedGroupsThisFrame < kMaxEvictGroupsPerFrame) {
+            std::vector<std::pair<int32_t, SectorCoord>> remSectors;
+            for (const auto& [coord, entry] : m_sectors) {
+                if (entry.stage == SectorStage::Generating) continue;
+                if (chebyshevDistance(coord, camSector) <= 1) continue;
+                remSectors.emplace_back(distanceSquared(coord, camSector), coord);
+            }
+            std::sort(remSectors.begin(), remSectors.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first;
+            });
+            for (const auto& [d2, sc] : remSectors) {
+                (void)d2;
+                if (m_registry.getTrackedStreamingVramBytes() <= evictTarget ||
+                    evictedGroupsThisFrame >= kMaxEvictGroupsPerFrame) {
+                    break;
+                }
+                auto sIt = m_sectors.find(sc);
+                if (sIt != m_sectors.end() && sIt->second.stage != SectorStage::Generating) {
+                    releaseSectorResources(sIt->second, retireTimeline, /*countAsEviction=*/true);
+                    m_sectors.erase(sIt);
+                    m_stats.sectorsUnloadedTotal++;
+                    evictedGroupsThisFrame++;
+                }
+            }
+        }
+
+        if (horizonEnabled &&
+            m_registry.getTrackedStreamingVramBytes() > evictTarget &&
+            evictedGroupsThisFrame < kMaxEvictGroupsPerFrame) {
+            struct HorizonParentEvictGroup {
+                HorizonTileCoord parentTc{};
+                uint32_t childLod = 1u;
+                int32_t maxDistSq = 0;
+                bool hasProtectedOrGeneratingChild = false;
+                std::vector<HorizonTileCoord> children;
+            };
+            std::unordered_map<HorizonTileCoord, size_t, HorizonTileCoordHash> hGroupIdxMap;
+            std::vector<HorizonParentEvictGroup> hGroups;
+
+            for (const auto& [tc, entry] : m_horizonTiles) {
+                if (tc.lod == 0u || tc.lod >= m_config.horizonCascadeCount) continue;
+                const SectorCoord camTile = floorDivPow2Coord(camSector, tc.lod);
+                const HorizonTileCoord ptc{ floorDivPow2(tc.x, 1u), floorDivPow2(tc.z, 1u), tc.lod + 1u };
+                auto pIt = m_horizonTiles.find(ptc);
+                if (pIt == m_horizonTiles.end() || pIt->second.stage != SectorStage::Resident) {
+                    continue;
+                }
+                const bool protectedOrGen =
+                    (entry.stage == SectorStage::Generating) ||
+                    (chebyshevDistance({ tc.x, tc.z }, camTile) <= 1);
+                const int32_t d2 = distanceSquared({ tc.x, tc.z }, camTile);
+                auto [it, inserted] = hGroupIdxMap.emplace(ptc, hGroups.size());
+                if (inserted) {
+                    hGroups.push_back(HorizonParentEvictGroup{
+                        ptc, tc.lod, d2, protectedOrGen, { tc }
+                    });
+                } else {
+                    HorizonParentEvictGroup& grp = hGroups[it->second];
+                    grp.maxDistSq = std::max(grp.maxDistSq, d2);
+                    grp.hasProtectedOrGeneratingChild = grp.hasProtectedOrGeneratingChild || protectedOrGen;
+                    grp.children.push_back(tc);
+                }
+            }
+
+            std::erase_if(hGroups, [](const HorizonParentEvictGroup& g) {
+                return g.hasProtectedOrGeneratingChild || g.children.empty();
+            });
+
+            // Evict finest cascades first and farthest groups within each cascade first.
+            std::sort(hGroups.begin(), hGroups.end(), [](const HorizonParentEvictGroup& a, const HorizonParentEvictGroup& b) {
+                if (a.childLod != b.childLod) {
+                    return a.childLod < b.childLod;
+                }
+                return a.maxDistSq > b.maxDistSq;
+            });
+
+            for (const HorizonParentEvictGroup& grp : hGroups) {
+                if (m_registry.getTrackedStreamingVramBytes() <= evictTarget ||
+                    evictedGroupsThisFrame >= kMaxEvictGroupsPerFrame) {
+                    break;
+                }
+                m_activeFades.erase(grp.parentTc);
+                for (const HorizonTileCoord& ctc : grp.children) {
+                    m_activeFades.erase(ctc);
+                    auto hIt = m_horizonTiles.find(ctc);
+                    if (hIt != m_horizonTiles.end() && hIt->second.stage != SectorStage::Generating) {
+                        releaseSectorResources(hIt->second, retireTimeline, /*countAsEviction=*/true);
+                        m_horizonTiles.erase(hIt);
+                    }
+                }
+                evictedGroupsThisFrame++;
+            }
+        }
+    }
+
     // 3. Distance-prioritized enqueue inside LOD 0 load window + 2x2 sibling-aligned Horizon Cascades
+    const bool vramTight = (admitCap > 0ull && m_registry.getTrackedStreamingVramBytes() >= admitCap);
     struct EnqueueCandidate {
         SectorCoord coord{};
         uint32_t lod = 0u;
@@ -1090,6 +1277,9 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                 for (int32_t oz = 0; oz < 2; ++oz) {
                     for (int32_t ox = 0; ox < 2; ++ox) {
                         const SectorCoord c{ p.x * 2 + ox, p.z * 2 + oz };
+                        if (vramTight && chebyshevDistance(c, camSector) >= 2) {
+                            continue;
+                        }
                         if (m_sectors.find(c) == m_sectors.end()) {
                             const int32_t cheb = chebyshevDistance(c, camSector);
                             const int32_t d2 = distanceSquared(c, camSector);
@@ -1117,6 +1307,9 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                         for (int32_t oz = 0; oz < 2; ++oz) {
                             for (int32_t ox = 0; ox < 2; ++ox) {
                                 const HorizonTileCoord tc{ p.x * 2 + ox, p.z * 2 + oz, lod };
+                                if (vramTight && chebyshevDistance({ tc.x, tc.z }, camTile) >= 2) {
+                                    continue;
+                                }
                                 if (m_horizonTiles.find(tc) == m_horizonTiles.end()) {
                                     const int32_t key = 100 + invLod * 200 +
                                                         distanceSquared({ tc.x, tc.z }, camTile);
@@ -1143,6 +1336,9 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
         for (int32_t dz = -m_config.loadRadiusSectors; dz <= m_config.loadRadiusSectors; ++dz) {
             for (int32_t dx = -m_config.loadRadiusSectors; dx <= m_config.loadRadiusSectors; ++dx) {
                 const SectorCoord c{ camSector.x + dx, camSector.z + dz };
+                if (vramTight && chebyshevDistance(c, camSector) >= 2) {
+                    continue;
+                }
                 if (m_sectors.find(c) == m_sectors.end()) {
                     enqueueList.push_back({ c, 0u, distanceSquared(c, camSector) });
                 }
@@ -1191,12 +1387,17 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
         }
     }
 
+    const bool vramAdmitFull = (admitCap > 0ull && m_registry.getTrackedStreamingVramBytes() >= admitCap);
     for (CompletedJob& cj : toIngest) {
         if (cj.lod == 0u) {
             auto it = m_sectors.find(cj.payload.coord);
             if (it == m_sectors.end() ||
                 it->second.stage != SectorStage::Generating ||
                 it->second.jobToken != cj.jobToken) {
+                continue;
+            }
+            if (vramAdmitFull && chebyshevDistance(cj.payload.coord, camSector) >= 2) {
+                m_sectors.erase(it);
                 continue;
             }
             const int32_t d2 = distanceSquared(cj.payload.coord, camSector);
@@ -1222,6 +1423,13 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
                 continue;
             }
             const SectorCoord camTile = floorDivPow2Coord(camSector, cj.lod);
+            const bool vramFullNow = (admitCap > 0ull && m_registry.getTrackedStreamingVramBytes() >= admitCap);
+            if (cj.lod < m_config.horizonCascadeCount &&
+                vramFullNow &&
+                chebyshevDistance(cj.payload.coord, camTile) >= 2) {
+                m_horizonTiles.erase(it);
+                continue;
+            }
             const int32_t d2 = distanceSquared(cj.payload.coord, camTile);
             const uint32_t basePrio = static_cast<uint32_t>(
                 std::max<int32_t>(600, 760 + static_cast<int32_t>(cj.lod) * 45 - d2 * 12));
@@ -1249,12 +1457,13 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
     const double halfFovRad = glm::radians(std::clamp(static_cast<double>(m_config.cameraFovDegrees), 5.0, 170.0)) * 0.5;
     const double projScale = (static_cast<double>(std::max(1.0f, m_config.viewportHeightPx)) * 0.5) / std::tan(halfFovRad);
 
+    const bool vramAllowHiRes = !(hiResCap > 0ull && m_registry.getTrackedStreamingVramBytes() >= hiResCap);
     for (auto& [coord, entry] : m_sectors) {
         if (entry.stage == SectorStage::Generating) {
             m_stats.generatingSectors++;
             continue;
         }
-        const bool allowHiRes = (chebyshevDistance(coord, camSector) <= m_config.highResTexRadiusSectors);
+        const bool allowHiRes = (chebyshevDistance(coord, camSector) <= m_config.highResTexRadiusSectors) && vramAllowHiRes;
         evaluateEntryResidency(entry, allowHiRes, frameIndex, retireTimeline, cameraWorldPos, projScale, deltaTimeSec);
         if (entry.stage == SectorStage::Resident) {
             m_stats.residentSectors++;

@@ -1941,6 +1941,38 @@ void Engine::initOpenWorldScene() {
     m_spatialLightGrid->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
     m_spatialLightGrid->createPipeline(loadShaderSPIRV("build_light_grid.comp.spv"));
 
+    std::shared_ptr<CookedBinarySectorSource> preloadedCookedSrc;
+    if (!m_config.cooked_world_dir.empty() && m_config.cook_world_dir.empty()) {
+        preloadedCookedSrc = std::make_shared<CookedBinarySectorSource>(m_config.cooked_world_dir, nullptr);
+        if (!preloadedCookedSrc->isValid()) {
+            throw std::runtime_error("Failed to load cooked world manifest from: " + m_config.cooked_world_dir);
+        }
+        const CookedWorldMetadata& meta = preloadedCookedSrc->metadata();
+        if (meta.hasMetadata) {
+            if (!m_config.world_time_explicit) {
+                m_config.world_time = meta.worldTime;
+            }
+            if (!m_config.world_radius_explicit) {
+                m_config.world_load_radius = std::clamp(meta.loadRadiusSectors, 1, 8);
+            }
+            if (m_config.world_lights_per_sector < 0 && meta.lightsPerSector >= 0) {
+                m_config.world_lights_per_sector = meta.lightsPerSector;
+            }
+        }
+        if (!m_config.world_sector_size_explicit) {
+            m_config.world_sector_size = std::clamp(static_cast<float>(meta.sectorSizeMeters), 32.0f, 1000.0f);
+        }
+        if (!m_config.world_cascades_explicit) {
+            m_config.world_horizon_cascades = meta.supportsHorizonCascades
+                ? std::min<uint32_t>(meta.horizonCascadeCount, 8u)
+                : 0u;
+        }
+        Logger::info("Restored Cooked World Manifest Metadata: time={}, loadRadius={}, lightsPerSector={}, sectorSize={:.1f}m, cascades={}",
+                     m_config.world_time, m_config.world_load_radius,
+                     m_config.world_lights_per_sector, m_config.world_sector_size,
+                     m_config.world_horizon_cascades);
+    }
+
     const uint32_t sideSectors = static_cast<uint32_t>(std::max(1, m_config.world_load_radius) * 2 + 4);
     const uint32_t estInstances = sideSectors * sideSectors * (80u + m_config.world_dynamic_swarm) + 4096u;
     uint32_t preReserveCap = 4096u;
@@ -2091,6 +2123,9 @@ void Engine::initOpenWorldScene() {
         cookCfg.horizonCascadeCount = m_config.world_stress_mode.empty() ? m_config.world_horizon_cascades : 0u;
         cookCfg.horizonRingRadiusTiles = 2;
         cookCfg.workerThreads = 8u;
+        cookCfg.worldTime = m_config.world_time;
+        cookCfg.lightsPerSector = static_cast<int32_t>(
+            (m_config.world_lights_per_sector >= 0) ? m_config.world_lights_per_sector : ((isNight || isDusk) ? 8 : 0));
         const CookedWorldCookStats cs = cookWorldToDirectory(*baseSectorSource, cookCfg);
         const double rawMb = static_cast<double>(cs.uncompressedBytes) / (1024.0 * 1024.0);
         const double compMb = static_cast<double>(cs.compressedBytes) / (1024.0 * 1024.0);
@@ -2103,9 +2138,14 @@ void Engine::initOpenWorldScene() {
 
     m_cookedWorldSource = nullptr;
     if (!m_config.cooked_world_dir.empty()) {
-        auto cookedSrc = std::make_shared<CookedBinarySectorSource>(m_config.cooked_world_dir, baseSectorSource);
-        if (!cookedSrc->isValid()) {
-            throw std::runtime_error("Failed to load cooked world manifest from: " + m_config.cooked_world_dir);
+        std::shared_ptr<CookedBinarySectorSource> cookedSrc = preloadedCookedSrc;
+        if (cookedSrc) {
+            cookedSrc->setFallbackSource(baseSectorSource);
+        } else {
+            cookedSrc = std::make_shared<CookedBinarySectorSource>(m_config.cooked_world_dir, baseSectorSource);
+            if (!cookedSrc->isValid()) {
+                throw std::runtime_error("Failed to load cooked world manifest from: " + m_config.cooked_world_dir);
+            }
         }
         Logger::info("Cooked Binary Sector Source Active: '{}' ({} chunks indexed)",
                      m_config.cooked_world_dir, cookedSrc->indexedChunkCount());

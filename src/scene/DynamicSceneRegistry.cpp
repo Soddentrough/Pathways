@@ -1522,6 +1522,10 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
     uint32_t frameBlasTris = 0u;
     uint32_t frameBlasBuilds = 0u;
     uint32_t frameTexUploads = 0u;
+    const VkDeviceSize vramHardCap = (m_budget.hardVramBudgetBytes > 0ull)
+        ? m_budget.hardVramBudgetBytes
+        : m_budget.softVramBudgetBytes;
+    VkDeviceSize projectedVram = getTrackedStreamingVramBytes();
 
     const bool blasQueueFull = asyncAs && (asyncAs->getPendingAsyncBlasBatchCount() >= 3u);
     std::vector<MeshHandle> selectedMeshes;
@@ -1536,7 +1540,9 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
                 rec->pendingShadeTris.size() * sizeof(TriangleShadeGPU);
             const uint32_t itemTris = rec->triangleCount;
 
-            const bool forceFirst = selectedMeshes.empty() && (frameTexUploads == 0u);
+            const bool essentialMesh = (rec->priority >= 600u);
+            const bool vramOk = essentialMesh || (vramHardCap == 0ull) || (projectedVram + itemBytes <= vramHardCap);
+            const bool forceFirst = essentialMesh && selectedMeshes.empty() && (frameTexUploads == 0u);
             const bool bytesOk = (m_budget.maxUploadBytesPerFrame == 0ull) ||
                                  (frameUploadBytes + itemBytes <= m_budget.maxUploadBytesPerFrame);
             const bool trisOk = (m_budget.maxBlasTrianglesPerFrame == 0u) ||
@@ -1544,9 +1550,10 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
             const bool buildsOk = (m_budget.maxBlasBuildsPerFrame == 0u) ||
                                   (frameBlasBuilds + 1u <= m_budget.maxBlasBuildsPerFrame);
 
-            if (forceFirst || (bytesOk && trisOk && buildsOk)) {
+            if (forceFirst || (vramOk && bytesOk && trisOk && buildsOk)) {
                 selectedMeshes.push_back(mh);
                 frameUploadBytes += itemBytes;
+                projectedVram += itemBytes;
                 frameBlasTris += itemTris;
                 frameBlasBuilds++;
             } else {
@@ -1566,15 +1573,18 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
             itemBytes += static_cast<VkDeviceSize>(s.bytes.size());
         }
 
-        const bool forceFirst = selectedMeshes.empty() && selectedTextures.empty();
+        const bool upgradeTex = rec->isUpgrade;
+        const bool vramOk = !upgradeTex || (vramHardCap == 0ull) || (projectedVram + itemBytes <= vramHardCap);
+        const bool forceFirst = !upgradeTex && selectedMeshes.empty() && selectedTextures.empty();
         const bool bytesOk = (m_budget.maxUploadBytesPerFrame == 0ull) ||
                              (frameUploadBytes + itemBytes <= m_budget.maxUploadBytesPerFrame);
         const bool countOk = (m_budget.maxTextureUploadsPerFrame == 0u) ||
                              (frameTexUploads + 1u <= m_budget.maxTextureUploadsPerFrame);
 
-        if (forceFirst || (bytesOk && countOk)) {
+        if (forceFirst || (vramOk && bytesOk && countOk)) {
             selectedTextures.push_back(th);
             frameUploadBytes += itemBytes;
+            projectedVram += itemBytes;
             frameTexUploads++;
         } else {
             remainingTextures.push_back(th);

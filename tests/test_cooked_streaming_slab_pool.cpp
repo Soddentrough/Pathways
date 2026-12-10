@@ -5,6 +5,7 @@
 #include "scene/DynamicSceneRegistry.hpp"
 #include "streaming/CookedBinarySectorSource.hpp"
 #include "streaming/ProceduralWorldGenerator.hpp"
+#include "streaming/WorldStreamer.hpp"
 #include "vulkan/DeletionQueue.hpp"
 #include "vulkan/SamplerCache.hpp"
 #include "vulkan/TransferManager.hpp"
@@ -111,7 +112,7 @@ int main() {
     std::cout << "[TEST 1] Cooked .pwchunk / .pwmanifest round-trip & checksum validation..." << std::endl;
     {
         const std::filesystem::path testDir =
-            "/home/naoki/.gemini/antigravity/brain/a76dd00b-dc06-4cca-b924-16722f5c5bad/scratch/test_cooked_unit";
+            std::filesystem::temp_directory_path() / "pathways_test_cooked_unit";
         std::error_code ec;
         std::filesystem::remove_all(testDir, ec);
 
@@ -135,6 +136,8 @@ int main() {
         cookCfg.horizonCascadeCount = 2u;
         cookCfg.horizonRingRadiusTiles = 2;
         cookCfg.workerThreads = 4u;
+        cookCfg.worldTime = "night";
+        cookCfg.lightsPerSector = 4;
         const CookedWorldCookStats cookStats = cookWorldToDirectory(procGen, cookCfg);
 
         std::cout << "  -> Cooked " << cookStats.sectorsCooked << " LOD0 sectors + "
@@ -149,6 +152,12 @@ int main() {
         CookedBinarySectorSource cookedSrc(testDir.string(), nullptr);
         checkTrue(cookedSrc.isValid(), "CookedBinarySectorSource manifest must load cleanly");
         checkTrue(cookedSrc.supportsHorizonCascades(), "Cooked manifest must preserve horizon cascade support");
+        const CookedWorldMetadata& meta = cookedSrc.metadata();
+        checkTrue(meta.hasMetadata, "Cooked manifest must carry world metadata");
+        checkTrue(meta.worldTime == "night", "Cooked manifest must preserve worldTime='night'");
+        checkTrue(meta.loadRadiusSectors == 1, "Cooked manifest must preserve loadRadiusSectors=1");
+        checkTrue(meta.lightsPerSector == 4, "Cooked manifest must preserve lightsPerSector=4");
+        checkTrue(meta.horizonCascadeCount == 2u, "Cooked manifest must preserve horizonCascadeCount=2");
         checkTrue(cookedSrc.sharedDagPrototypes().size() == procGen.sharedDagPrototypes().size(),
                   "Cooked shared DAG prototypes count must match");
         checkTrue(cookedSrc.sharedMeshPrototypes().size() == procGen.sharedMeshPrototypes().size(),
@@ -571,7 +580,122 @@ int main() {
         vkDestroyCommandPool(device, cmdPool, nullptr);
     }
 
+    // -------------------------------------------------------------------------
+    // TEST 5: WorldStreamer Outer-Sector VRAM Eviction Under Tight Budget
+    // -------------------------------------------------------------------------
+    std::cout << "[TEST 5] WorldStreamer outer-sector eviction under tight VRAM budget..." << std::endl;
+    {
+        AccelerationStructureManager asMgr(device, allocator, queue, qFamily);
+        DynamicSceneServices services{
+            .device = device,
+            .allocator = allocator,
+            .transfer = &transferMgr,
+            .asyncTransfer = nullptr,
+            .samplers = &samplerCache,
+            .asManager = &asMgr,
+            .asyncAsManager = nullptr,
+            .deletionQueue = &deletionQueue,
+            .graphicsQueueFamily = qFamily,
+            .bufferSharingQueueFamilies = { qFamily }
+        };
+        DynamicSceneRegistry scene(services);
+
+        StreamingBudgetConfig uncap{};
+        uncap.maxUploadBytesPerFrame = 32ull * 1024ull * 1024ull;
+        uncap.maxBlasTrianglesPerFrame = 500'000u;
+        uncap.maxBlasBuildsPerFrame = 32u;
+        uncap.maxTextureUploadsPerFrame = 32u;
+        scene.setStreamingBudget(uncap);
+
+        ProceduralWorldConfig procCfg{};
+        procCfg.sectorSizeMeters = 160.0;
+        procCfg.terrainSubdivisions = 8u;
+        procCfg.buildingsPerSector = 2u;
+        procCfg.foliageClustersPerSector = 4u;
+        procCfg.localLightsPerSector = 0u;
+        procCfg.enableMeshletClusterLods = false;
+        procCfg.enableVirtualizedClusterDags = false;
+        procCfg.enablePartitionedCellBvh = false;
+        procCfg.enableProxyBvh = false;
+        ProceduralWorldGenerator procGen(procCfg);
+
+        WorldStreamerConfig wsCfg{};
+        wsCfg.loadRadiusSectors = 2;
+        wsCfg.unloadRadiusSectors = 3;
+        wsCfg.highResTexRadiusSectors = 1;
+        wsCfg.horizonCascadeCount = 2u;
+        wsCfg.horizonRingRadiusTiles = 2;
+        wsCfg.workerThreadCount = 2u;
+        wsCfg.maxCompletedSectorsIngestedPerFrame = 8u;
+        WorldStreamer streamer(scene, procGen, wsCfg);
+
+        VkCommandPoolCreateInfo cpInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        cpInfo.queueFamilyIndex = qFamily;
+        cpInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        VkCommandPool cmdPool = VK_NULL_HANDLE;
+        checkTrue(vkCreateCommandPool(device, &cpInfo, nullptr, &cmdPool) == VK_SUCCESS, "Command pool created");
+        VkCommandBufferAllocateInfo cbAlloc{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cbAlloc.commandPool = cmdPool;
+        cbAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbAlloc.commandBufferCount = 1u;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        checkTrue(vkAllocateCommandBuffers(device, &cbAlloc, &cmd) == VK_SUCCESS, "Command buffer allocated");
+
+        uint64_t frameIdx = 1ull;
+        auto tickFrames = [&](uint32_t count) {
+            for (uint32_t i = 0u; i < count; ++i) {
+                streamer.update(glm::dvec3(0.0, 20.0, 0.0), frameIdx, 1.0f / 60.0f);
+                const uint64_t completed = (frameIdx > 2ull) ? (frameIdx - 2ull) : 0ull;
+                scene.tickStreaming(completed, frameIdx);
+                scene.flushUploads(frameIdx);
+
+                VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkResetCommandBuffer(cmd, 0u);
+                vkBeginCommandBuffer(cmd, &bi);
+                scene.recordStreamingBarriers(cmd, frameIdx);
+                vkEndCommandBuffer(cmd);
+                VkSubmitInfo sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                sub.commandBufferCount = 1u;
+                sub.pCommandBuffers = &cmd;
+                checkTrue(vkQueueSubmit(queue, 1u, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit streaming");
+                vkQueueWaitIdle(queue);
+                deletionQueue.flush(completed);
+                frameIdx++;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        };
+
+        tickFrames(20u);
+        const VkDeviceSize peakUnbudgeted = scene.getTrackedStreamingVramBytes();
+        const uint32_t beforeSectors = streamer.stats().activeSectors;
+        checkTrue(peakUnbudgeted > 0ull && beforeSectors >= 9u, "Expected streaming sectors loaded before budgeting");
+
+        // Enforce a cap slightly below peakUnbudgeted so outer LOD0 sectors must evict cleanly
+        StreamingBudgetConfig tight = uncap;
+        tight.softVramBudgetBytes = (peakUnbudgeted * 75ull) / 100ull;
+        tight.hardVramBudgetBytes = tight.softVramBudgetBytes;
+        scene.setStreamingBudget(tight);
+
+        tickFrames(10u);
+        const VkDeviceSize clampedVram = scene.getTrackedStreamingVramBytes();
+        const StreamingStats& s = scene.getStreamingStats();
+        std::cout << "  -> WorldStreamer eviction: unbudgeted=" << (peakUnbudgeted / (1024.0 * 1024.0))
+                  << " MB, cap=" << (tight.hardVramBudgetBytes / (1024.0 * 1024.0))
+                  << " MB, clamped=" << (clampedVram / (1024.0 * 1024.0))
+                  << " MB, activeSectors=" << beforeSectors << " -> " << streamer.stats().activeSectors
+                  << ", evictedMesh=" << s.meshesEvictedTotal << ", evictedTex=" << s.texturesEvictedTotal
+                  << std::endl;
+        checkTrue(clampedVram <= tight.hardVramBudgetBytes, "Tracked VRAM must drop within hard cap after outer eviction");
+        checkTrue(s.meshesEvictedTotal > 0ull || s.texturesEvictedTotal > 0ull, "Expected outer-sector resources evicted");
+        checkTrue(streamer.stats().activeSectors >= 9u, "Near ring (3x3) must stay resident");
+
+        streamer.shutdown(frameIdx + 4u);
+        deletionQueue.flushAll();
+        vkDestroyCommandPool(device, cmdPool, nullptr);
+    }
+
     checkTrue(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors expected");
-    std::cout << "[PASS] All 4 Cooked Streaming, BLAS Slab Pool, Mip-Demotion & Indirect TLAS checks PASSED." << std::endl;
+    std::cout << "[PASS] All 5 Cooked Streaming, BLAS Slab Pool, Mip-Demotion, Eviction & Indirect TLAS checks PASSED." << std::endl;
     return 0;
 }

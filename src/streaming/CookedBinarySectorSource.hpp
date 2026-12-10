@@ -16,6 +16,19 @@ struct CookedWorldCookConfig {
     uint32_t horizonCascadeCount = 6u;
     int32_t horizonRingRadiusTiles = 2;
     uint32_t workerThreads = 8u;
+    std::string worldTime = "day";
+    int32_t lightsPerSector = -1;
+};
+
+struct CookedWorldMetadata {
+    bool hasMetadata = false;
+    std::string worldTime = "day";
+    int32_t loadRadiusSectors = 2;
+    int32_t lightsPerSector = -1;
+    double sectorSizeMeters = 160.0;
+    bool supportsHorizonCascades = false;
+    uint32_t horizonCascadeCount = 0u;
+    int32_t horizonRingRadiusTiles = 2;
 };
 
 struct CookedWorldCookStats {
@@ -71,6 +84,10 @@ public:
 
     [[nodiscard]] CookedStreamingStats getStats() const noexcept;
     [[nodiscard]] uint32_t indexedChunkCount() const noexcept { return m_indexedChunks; }
+    [[nodiscard]] const CookedWorldMetadata& metadata() const noexcept { return m_worldMeta; }
+    void setFallbackSource(std::shared_ptr<const IWorldSectorSource> fallback) noexcept {
+        m_fallbackSource = std::move(fallback);
+    }
 
     static std::string sectorChunkFilename(SectorCoord coord);
     static std::string horizonChunkFilename(HorizonTileCoord coord);
@@ -91,6 +108,7 @@ private:
     bool m_supportsHorizonCascades = false;
     uint32_t m_maxHorizonLod = 0u;
     uint32_t m_indexedChunks = 0u;
+    CookedWorldMetadata m_worldMeta{};
 
     std::vector<SharedDagPrototype> m_sharedDagPrototypes;
     std::vector<SharedMeshPrototype> m_sharedMeshPrototypes;
