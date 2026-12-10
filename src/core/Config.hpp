@@ -281,6 +281,15 @@ struct Config {
     std::string scene_path = "";
     std::string hdri_path = "";
     bool custom_hdri = false; // User explicitly provided --hdri on CLI (do not auto-override during scene changes)
+    bool hdri_ground_projection = false;
+    bool hdri_ground_explicit = false;
+    bool hdri_strip_backdrop = false;
+    bool hdri_keep_backdrop_explicit = false;
+    float hdri_rotation_deg = 0.0f;
+    float hdri_intensity = 1.0f;
+    float hdri_dome_height = 0.0f;   // 0 = auto from focal bounds
+    float hdri_dome_radius = 0.0f;   // 0 = auto from focal bounds
+    float hdri_shadow_strength = 1.0f;
     std::string dump_frame_path = "";
     std::string dump_ui_path = "";
     std::string dump_hdr_path = "";

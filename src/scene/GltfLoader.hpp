@@ -62,7 +62,7 @@ struct GltfScene {
 class GltfLoader {
 public:
     static bool load(const std::string& filepath, GltfScene& outScene);
-    static SceneData loadSceneData(const std::string& filepath, bool suppressFallbackSun = false);
+    static SceneData loadSceneData(const std::string& filepath, bool suppressFallbackSun = false, bool stripStudioBackdrop = false);
 };
 
 } // namespace pathways

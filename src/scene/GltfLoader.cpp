@@ -858,7 +858,7 @@ bool GltfLoader::load(const std::string& filepath, GltfScene& outScene) {
     return true;
 }
 
-SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFallbackSun) {
+SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFallbackSun, bool stripStudioBackdrop) {
     GltfScene gltfScene;
     if (!load(filepath, gltfScene)) {
         Logger::warn("GltfLoader: Failed to load '{}', falling back to Cornell Box.", filepath);
@@ -1097,8 +1097,11 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
     glm::vec3 focalMin(1e30f);
     glm::vec3 focalMax(-1e30f);
     size_t nonBackdropCount = 0;
+    std::vector<bool> isOutlierBackdrop(meshInfos.size(), false);
+    std::vector<bool> isExplicitBackdropName(meshInfos.size(), false);
 
-    for (const auto& mi : meshInfos) {
+    for (size_t miIdx = 0; miIdx < meshInfos.size(); ++miIdx) {
+        const auto& mi = meshInfos[miIdx];
         glm::vec3 mExt = mi.maxBound - mi.minBound;
         float mDiag = glm::length(mExt);
         bool isFlatY = mExt.y < 0.05f * std::max({mExt.x, mExt.z, 0.01f});
@@ -1107,14 +1110,21 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
 
         std::string nameLower = mi.name;
         std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        bool isNamedGround = (nameLower.find("ground") != std::string::npos ||
+        bool isNamedBackdrop = (nameLower.find("backdrop") != std::string::npos ||
+                                nameLower.find("cyclorama") != std::string::npos ||
+                                nameLower.find("sweep") != std::string::npos ||
+                                nameLower.find("studio_floor") != std::string::npos ||
+                                nameLower.find("studiofloor") != std::string::npos);
+        bool isNamedGround = (isNamedBackdrop ||
+                              nameLower.find("ground") != std::string::npos ||
                               nameLower.find("floor") != std::string::npos ||
-                              nameLower.find("backdrop") != std::string::npos ||
                               nameLower.find("bounce") != std::string::npos ||
                               nameLower.find("mattefloor") != std::string::npos);
 
+        isExplicitBackdropName[miIdx] = isNamedBackdrop;
         if (meshInfos.size() > 1 && (isNamedGround || isFlatY || isFlatZ) && coversScene) {
             // Outlier studio ground / backdrop plane excluded from focal calculation
+            isOutlierBackdrop[miIdx] = true;
             continue;
         }
 
@@ -1131,6 +1141,63 @@ SceneData GltfLoader::loadSceneData(const std::string& filepath, bool suppressFa
     glm::vec3 focalCenter = (focalMin + focalMax) * 0.5f;
     glm::vec3 focalExtent = focalMax - focalMin;
     float focalRadius = std::max(glm::length(focalExtent) * 0.5f, 0.1f);
+
+    // Optional studio backdrop / cyclorama stripping for grounded HDRI lookdev
+    if (stripStudioBackdrop && meshInfos.size() > 1 && nonBackdropCount > 0) {
+        const float focalDiag = glm::length(focalExtent);
+        bool anyStripped = false;
+        std::vector<bool> stripMask(meshInfos.size(), false);
+        for (size_t miIdx = 0; miIdx < meshInfos.size(); ++miIdx) {
+            const auto& mi = meshInfos[miIdx];
+            glm::vec3 mExt = mi.maxBound - mi.minBound;
+            float mDiag = glm::length(mExt);
+            bool oversizedOutlier = isOutlierBackdrop[miIdx] &&
+                (mExt.x > 1.8f * std::max(focalExtent.x, 0.1f) ||
+                 mExt.z > 1.8f * std::max(focalExtent.z, 0.1f) ||
+                 mDiag > 1.8f * std::max(focalDiag, 0.1f));
+            if (isExplicitBackdropName[miIdx] || oversizedOutlier) {
+                stripMask[miIdx] = true;
+                anyStripped = true;
+                Logger::info("GltfLoader: Stripped studio backdrop mesh '{}' ({} triangles) for grounded HDRI dome.",
+                             mi.name, mi.triCount);
+            }
+        }
+        if (anyStripped) {
+            std::vector<TriangleGPU> filteredTris;
+            filteredTris.reserve(data.triangles.size());
+            std::vector<MeshRange> filteredRanges;
+            filteredRanges.reserve(data.meshRanges.size());
+            glm::vec3 newMin(1e30f);
+            glm::vec3 newMax(-1e30f);
+            for (size_t miIdx = 0; miIdx < meshInfos.size(); ++miIdx) {
+                if (stripMask[miIdx]) continue;
+                const auto& mi = meshInfos[miIdx];
+                uint32_t newFirst = static_cast<uint32_t>(filteredTris.size());
+                filteredTris.insert(
+                    filteredTris.end(),
+                    data.triangles.begin() + mi.firstTriangle,
+                    data.triangles.begin() + mi.firstTriangle + mi.triCount
+                );
+                MeshRange mr{};
+                mr.name = mi.name.empty() ? ("Mesh_" + std::to_string(filteredRanges.size() + 1)) : mi.name;
+                mr.minBound = mi.minBound;
+                mr.maxBound = mi.maxBound;
+                mr.firstTriangle = newFirst;
+                mr.triangleCount = mi.triCount;
+                filteredRanges.push_back(mr);
+                newMin = glm::min(newMin, mi.minBound);
+                newMax = glm::max(newMax, mi.maxBound);
+            }
+            if (!filteredTris.empty()) {
+                data.triangles = std::move(filteredTris);
+                data.meshRanges = std::move(filteredRanges);
+                minBound = newMin;
+                maxBound = newMax;
+                extent = maxBound - minBound;
+                fullDiag = glm::length(extent);
+            }
+        }
+    }
 
     // Identify central target point at (0, Y_center, 0) if within focal bounds, or focalCenter
     glm::vec3 centralTarget = focalCenter;

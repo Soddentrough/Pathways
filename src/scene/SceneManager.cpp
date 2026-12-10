@@ -247,7 +247,7 @@ SceneData SceneManager::loadRawSceneData(const std::string& filepath, const UsdL
         if (UsdLoader::isUsdFile(filepath)) {
             return UsdLoader::loadSceneData(filepath, usdOptions);
         } else {
-            return GltfLoader::loadSceneData(filepath, usdOptions.suppressFallbackSun);
+            return GltfLoader::loadSceneData(filepath, usdOptions.suppressFallbackSun, usdOptions.stripStudioBackdrop);
         }
     }
 }
@@ -295,6 +295,7 @@ void SceneManager::requestSceneChange(const std::string& filepath, const Config&
     std::string resolvedNext = resolveScenePath(filepath);
     std::string nextHdri = config.custom_hdri ? config.hdri_path : detectSceneHdri(resolvedNext);
     usdOptions.suppressFallbackSun = !nextHdri.empty();
+    usdOptions.stripStudioBackdrop = config.hdri_strip_backdrop;
 
     m_sceneLoadingFuture = std::async(std::launch::async, [filepath, usdOptions]() -> SceneData {
         return SceneManager::loadRawSceneData(filepath, usdOptions);
@@ -730,7 +731,7 @@ void SceneManager::recordDynamicLightUpload(VkCommandBuffer cmd, uint32_t frameS
     m_dynamicLightsDirty = false;
 }
 
-void SceneManager::uploadEnvImportanceBuffer() {
+void SceneManager::uploadEnvImportanceBuffer(const Config* config) {
     const float explicitIrr = computeExplicitLightIrradianceEstimate(m_sceneData.lights, m_sceneData.sceneRadius);
     m_envImportanceTable.header.envSelectProb = computeEnvSelectProb(
         m_environmentMap != nullptr,
@@ -740,6 +741,17 @@ void SceneManager::uploadEnvImportanceBuffer() {
         explicitIrr,
         m_envIsExplicitOrDome,
         m_sceneData.hasFallbackSun
+    );
+    populateEnvDomeHeader(
+        m_envImportanceTable.header,
+        m_sceneData.focalBoundsMin,
+        m_sceneData.focalBoundsMax,
+        m_sceneData.focalRadius,
+        config ? config->hdri_ground_projection : false,
+        config ? config->hdri_rotation_deg : 0.0f,
+        config ? config->hdri_dome_height : 0.0f,
+        config ? config->hdri_dome_radius : 0.0f,
+        config ? config->hdri_shadow_strength : 1.0f
     );
 
     const std::vector<uint8_t> bytes = packEnvImportanceBufferBytes(m_envImportanceTable);
@@ -830,7 +842,7 @@ void SceneManager::uploadEnvImportanceBuffer() {
                  m_activeEnvIntensity);
 }
 
-void SceneManager::loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri) {
+void SceneManager::loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri, const Config* config) {
     if (!m_dummyWhite) {
         m_dummyWhite = Texture::createDummyWhite(m_device, m_allocator, m_queue, m_commandPool);
     }
@@ -844,14 +856,15 @@ void SceneManager::loadTextures(const std::string& hdriPath, const std::string& 
     const bool useDomeAttrs = (!customHdri && m_sceneData.hasDomeLight);
     const glm::vec3 envTint = useDomeAttrs ? m_sceneData.domeLightColor : glm::vec3(1.0f);
     const bool solidColorDome = useDomeAttrs && m_sceneData.domeLightHdriPath.empty();
-    m_activeEnvIntensity = useDomeAttrs ? m_sceneData.domeLightIntensity : 1.0f;
+    m_baseEnvIntensity = useDomeAttrs ? m_sceneData.domeLightIntensity : 1.0f;
+    m_activeEnvIntensity = m_baseEnvIntensity * (config ? std::max(0.0f, config->hdri_intensity) : 1.0f);
 
     m_environmentMap = Texture::createSceneEnvironmentMap(
         m_device, m_allocator, m_queue, m_commandPool,
         hdriPath, scenePath, m_sceneData.domeLightHdriPath,
         &m_envImportanceTable, envTint, solidColorDome, &m_envIsExplicitOrDome
     );
-    uploadEnvImportanceBuffer();
+    uploadEnvImportanceBuffer(config);
 
     m_sceneTextures.clear();
     if (m_transferManager && m_samplerCache && !m_sceneData.textures.empty()) {
@@ -913,6 +926,105 @@ void SceneManager::loadTextures(const std::string& hdriPath, const std::string& 
     Logger::info("Scene textures loaded: {} texture(s).", m_sceneTextures.size());
 }
 
+void SceneManager::updateEnvDomeHeader(const Config& config) {
+    m_activeEnvIntensity = m_baseEnvIntensity * std::max(0.0f, config.hdri_intensity);
+    const float explicitIrr = computeExplicitLightIrradianceEstimate(m_sceneData.lights, m_sceneData.sceneRadius);
+    m_envImportanceTable.header.envSelectProb = computeEnvSelectProb(
+        m_environmentMap != nullptr,
+        m_envImportanceTable.header.envTotalFlux,
+        m_activeEnvIntensity,
+        m_numLights,
+        explicitIrr,
+        m_envIsExplicitOrDome,
+        m_sceneData.hasFallbackSun
+    );
+    populateEnvDomeHeader(
+        m_envImportanceTable.header,
+        m_sceneData.focalBoundsMin,
+        m_sceneData.focalBoundsMax,
+        m_sceneData.focalRadius,
+        config.hdri_ground_projection,
+        config.hdri_rotation_deg,
+        config.hdri_dome_height,
+        config.hdri_dome_radius,
+        config.hdri_shadow_strength
+    );
+
+    if (!m_envImportanceBuffer) return;
+
+    if (m_transferManager) {
+        m_transferManager->beginBatch();
+        m_transferManager->uploadBuffer(
+            *m_envImportanceBuffer,
+            &m_envImportanceTable.header,
+            sizeof(EnvImportanceHeader),
+            0,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+        );
+        const uint64_t ticket = m_transferManager->submitBatch();
+        m_transferManager->wait(ticket);
+        return;
+    }
+
+    if (m_device != VK_NULL_HANDLE && m_queue != VK_NULL_HANDLE) {
+        vkQueueWaitIdle(m_queue);
+        VkCommandBufferAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        allocInfo.commandPool = m_commandPool;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        vkAllocateCommandBuffers(m_device, &allocInfo, &cmd);
+
+        VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &beginInfo);
+
+        vkCmdUpdateBuffer(cmd, m_envImportanceBuffer->getBuffer(), 0, sizeof(EnvImportanceHeader), &m_envImportanceTable.header);
+
+        VkMemoryBarrier2 barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        vkEndCommandBuffer(cmd);
+
+        VkCommandBufferSubmitInfo cmdSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+        cmdSubmitInfo.commandBuffer = cmd;
+        VkSubmitInfo2 submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+        submitInfo.commandBufferInfoCount = 1;
+        submitInfo.pCommandBufferInfos = &cmdSubmitInfo;
+        vkQueueSubmit2(m_queue, 1, &submitInfo, VK_NULL_HANDLE);
+        vkQueueWaitIdle(m_queue);
+        vkFreeCommandBuffers(m_device, m_commandPool, 1, &cmd);
+    }
+}
+
+bool SceneManager::reloadEnvironmentMap(const Config& config) {
+    const bool useDomeAttrs = (!config.custom_hdri && m_sceneData.hasDomeLight);
+    const glm::vec3 envTint = useDomeAttrs ? m_sceneData.domeLightColor : glm::vec3(1.0f);
+    const bool solidColorDome = useDomeAttrs && m_sceneData.domeLightHdriPath.empty();
+    m_baseEnvIntensity = useDomeAttrs ? m_sceneData.domeLightIntensity : 1.0f;
+    m_activeEnvIntensity = m_baseEnvIntensity * std::max(0.0f, config.hdri_intensity);
+
+    auto nextEnv = Texture::createSceneEnvironmentMap(
+        m_device, m_allocator, m_queue, m_commandPool,
+        config.hdri_path, config.scene_path, m_sceneData.domeLightHdriPath,
+        &m_envImportanceTable, envTint, solidColorDome, &m_envIsExplicitOrDome
+    );
+    if (!nextEnv) {
+        return false;
+    }
+    m_environmentMap = std::move(nextEnv);
+    uploadEnvImportanceBuffer(&config);
+    return true;
+}
+
 void SceneManager::updateCamera(Camera* camera, const Config& config) {
     if (!camera) return;
 
@@ -970,6 +1082,7 @@ SceneData SceneManager::reloadPreparedSceneData(const std::string& filepath, con
     std::string resolvedPath = resolveScenePath(filepath);
     std::string activeHdri = config.custom_hdri ? config.hdri_path : detectSceneHdri(resolvedPath);
     usdOptions.suppressFallbackSun = !activeHdri.empty();
+    usdOptions.stripStudioBackdrop = config.hdri_strip_backdrop;
     SceneData prepared = loadRawSceneData(resolvedPath, usdOptions);
     if (prepared.triangles.empty()) {
         prepared = ProceduralScene::createCornellBox();

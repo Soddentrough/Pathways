@@ -147,7 +147,7 @@ void main() {
         if (isMiss) {
             vec3 skyColor;
             if (pc.hasEnvMap == 1u) {
-                vec2 envUv = directionToEquirectangular(rayDir);
+                vec2 envUv = envSampleMissUv(origin, rayDir, inPdfCode);
                 skyColor = texture(environmentMap, envUv).rgb * pc.envMapIntensity;
             } else {
                 float t = 0.5 * (rayDir.y + 1.0);

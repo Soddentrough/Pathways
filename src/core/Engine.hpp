@@ -431,6 +431,10 @@ private:
     bool m_newDoubleBuffer = true;
     bool m_pendingTileSizeChange = false;
     uint32_t m_newTileSize = 64;
+    bool m_pendingEnvDomeUpdate = false;
+    bool m_pendingHdriReload = false;
+    std::string m_pendingHdriPath = "";
+    bool m_pendingHdriCustom = false;
 
     // Active configuration tracking for descriptor / resource resynchronization
     float m_lastRenderScale = 1.0f;

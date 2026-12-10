@@ -13,13 +13,18 @@
 namespace pathways {
 
 // =============================================================================
-// 2D Equirectangular Environment Importance Table (Binding 42 SSBO)
+// 2D Equirectangular Environment Importance Table (Binding 46 SSBO)
 // =============================================================================
 // Builds a luminance * sin(theta) weighted Vose Alias Table on the CPU for O(1)
-// GPU environment-map Next Event Estimation (NEE) and exact balance-heuristic MIS.
+// GPU environment-map Next Event Estimation (NEE) and exact balance-heuristic MIS,
+// plus an upper-hemisphere cosine-weighted Vose Alias Table for grounded dome
+// shadow-catcher sampling and Ground-Projected HDRI dome parameters.
 //
 // Layout matches shaders/compute/env_importance.glsl (std430):
-//   Header (16 bytes): width, height, envSelectProb, envTotalFlux
+//   Header (64 bytes): width, height, envSelectProb, envTotalFlux,
+//     domeCenterRadius (xyz = center, w = radius),
+//     domeParams (x = tripodHeight, y = yawRad, z = cosYaw, w = sinYaw),
+//     upperAliasOffset, upperAliasCount, shadowStrength, domeFlags
 //   Entries (16 bytes each): q (threshold), alias (uint32 index), pdf (P * W * H), pad
 // =============================================================================
 
@@ -28,8 +33,15 @@ struct EnvImportanceHeader {
     uint32_t height = 0;        // Importance grid height
     float envSelectProb = 0.0f; // Mixture probability p_env in [0, 1]
     float envTotalFlux = 0.0f;  // Integral_{S^2} L_luma(w) dw
+
+    glm::vec4 domeCenterRadius = glm::vec4(0.0f);             // xyz = (centerX, groundY, centerZ), w = domeRadius (> 0 enables)
+    glm::vec4 domeParams = glm::vec4(1.6f, 0.0f, 1.0f, 0.0f); // x = tripodHeight, y = yawRad, z = cos(yaw), w = sin(yaw)
+    uint32_t upperAliasOffset = 0; // Start offset in entries[] of upper-hemisphere cos-weighted alias table
+    uint32_t upperAliasCount = 0;  // Entry count = width * upperH
+    float shadowStrength = 1.0f;   // [0..1] shadow catcher strength
+    uint32_t domeFlags = 0;        // bit 0: groundProjectionEnabled, bit 1: shadowCatcherEnabled
 };
-static_assert(sizeof(EnvImportanceHeader) == 16, "EnvImportanceHeader must be 16 bytes (std430)");
+static_assert(sizeof(EnvImportanceHeader) == 64, "EnvImportanceHeader must be 64 bytes (std430)");
 
 struct EnvAliasEntry {
     float q = 1.0f;             // Vose alias threshold in [0, 1]
@@ -50,6 +62,69 @@ constexpr double kEnvPiD = 3.14159265358979323846;
 
 inline float envLuminance(float r, float g, float b) {
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+/// Builds a Vose Alias Table into outEntries[outOffset .. outOffset + weights.size() - 1].
+inline bool buildVoseAliasSlice(
+    const double* weights,
+    size_t count,
+    double sumWeights,
+    EnvAliasEntry* outEntries
+) {
+    if (!weights || !outEntries || count == 0 || !(sumWeights > 0.0) || !std::isfinite(sumWeights)) {
+        return false;
+    }
+
+    std::vector<double> scaledProb(count);
+    std::vector<size_t> smallList;
+    std::vector<size_t> largeList;
+    smallList.reserve(count);
+    largeList.reserve(count);
+
+    const double invSum = 1.0 / sumWeights;
+    const double fTotal = static_cast<double>(count);
+    for (size_t i = 0; i < count; ++i) {
+        double p = weights[i] * invSum;
+        outEntries[i].pdf = static_cast<float>(p * fTotal);
+        outEntries[i].pad = 0.0f;
+        scaledProb[i] = p * fTotal;
+        if (scaledProb[i] < 1.0) {
+            smallList.push_back(i);
+        } else {
+            largeList.push_back(i);
+        }
+    }
+
+    while (!smallList.empty() && !largeList.empty()) {
+        size_t s = smallList.back();
+        smallList.pop_back();
+        size_t l = largeList.back();
+        largeList.pop_back();
+
+        outEntries[s].q = static_cast<float>(std::clamp(scaledProb[s], 0.0, 1.0));
+        outEntries[s].alias = static_cast<uint32_t>(l);
+
+        scaledProb[l] = (scaledProb[l] + scaledProb[s]) - 1.0;
+        if (scaledProb[l] < 1.0) {
+            smallList.push_back(l);
+        } else {
+            largeList.push_back(l);
+        }
+    }
+
+    while (!largeList.empty()) {
+        size_t l = largeList.back();
+        largeList.pop_back();
+        outEntries[l].q = 1.0f;
+        outEntries[l].alias = static_cast<uint32_t>(l);
+    }
+    while (!smallList.empty()) {
+        size_t s = smallList.back();
+        smallList.pop_back();
+        outEntries[s].q = 1.0f;
+        outEntries[s].alias = static_cast<uint32_t>(s);
+    }
+    return true;
 }
 } // namespace detail
 
@@ -195,64 +270,94 @@ inline EnvImportanceTable buildEnvImportanceTable(
         return table;
     }
 
-    // 4. Construct exact O(1) Vose Alias Table
+    // 4. Construct exact O(1) Vose Alias Tables (full-sphere NEE + upper-hemisphere cosine-weighted)
+    const uint32_t upperH = std::max(1u, H / 2u);
+    const size_t upperCells = static_cast<size_t>(W) * static_cast<size_t>(upperH);
+
     table.header.width = W;
     table.header.height = H;
     table.header.envSelectProb = 0.0f; // Caller fills via computeEnvSelectProb()
     table.header.envTotalFlux = static_cast<float>(totalFlux);
-    table.entries.resize(totalCells);
+    table.header.upperAliasOffset = static_cast<uint32_t>(totalCells);
+    table.header.upperAliasCount = static_cast<uint32_t>(upperCells);
+    table.entries.resize(totalCells + upperCells);
 
-    std::vector<double> scaledProb(totalCells);
-    std::vector<size_t> smallList;
-    std::vector<size_t> largeList;
-    smallList.reserve(totalCells);
-    largeList.reserve(totalCells);
+    if (!detail::buildVoseAliasSlice(weights.data(), totalCells, sumWeights, table.entries.data())) {
+        return EnvImportanceTable{};
+    }
 
-    const double invSum = 1.0 / sumWeights;
-    const double fTotal = static_cast<double>(totalCells);
-    for (size_t i = 0; i < totalCells; ++i) {
-        double p = weights[i] * invSum;
-        table.entries[i].pdf = static_cast<float>(p * fTotal);
-        table.entries[i].pad = 0.0f;
-        scaledProb[i] = p * fTotal;
-        if (scaledProb[i] < 1.0) {
-            smallList.push_back(i);
-        } else {
-            largeList.push_back(i);
+    // Build upper-hemisphere cosine-weighted alias table over rows y in [0, upperH).
+    std::vector<double> upperWeights(upperCells, 0.0);
+    double upperSum = 0.0;
+    for (uint32_t y = 0; y < upperH; ++y) {
+        double theta = detail::kEnvPiD * (static_cast<double>(y) + 0.5) / static_cast<double>(H);
+        double cosTheta = std::max(std::cos(theta), 1e-4);
+        const size_t rowOff = static_cast<size_t>(y) * W;
+        for (uint32_t x = 0; x < W; ++x) {
+            double uw = weights[rowOff + x] * cosTheta;
+            upperWeights[rowOff + x] = uw;
+            upperSum += uw;
         }
     }
 
-    while (!smallList.empty() && !largeList.empty()) {
-        size_t s = smallList.back();
-        smallList.pop_back();
-        size_t l = largeList.back();
-        largeList.pop_back();
-
-        table.entries[s].q = static_cast<float>(std::clamp(scaledProb[s], 0.0, 1.0));
-        table.entries[s].alias = static_cast<uint32_t>(l);
-
-        scaledProb[l] = (scaledProb[l] + scaledProb[s]) - 1.0;
-        if (scaledProb[l] < 1.0) {
-            smallList.push_back(l);
-        } else {
-            largeList.push_back(l);
+    if (!(upperSum > 1e-12) || !std::isfinite(upperSum)) {
+        upperSum = 0.0;
+        for (uint32_t y = 0; y < upperH; ++y) {
+            double theta = detail::kEnvPiD * (static_cast<double>(y) + 0.5) / static_cast<double>(H);
+            double uw = std::max(std::sin(theta), 1e-6) * std::max(std::cos(theta), 1e-4);
+            const size_t rowOff = static_cast<size_t>(y) * W;
+            for (uint32_t x = 0; x < W; ++x) {
+                upperWeights[rowOff + x] = uw;
+                upperSum += uw;
+            }
         }
     }
 
-    while (!largeList.empty()) {
-        size_t l = largeList.back();
-        largeList.pop_back();
-        table.entries[l].q = 1.0f;
-        table.entries[l].alias = static_cast<uint32_t>(l);
-    }
-    while (!smallList.empty()) {
-        size_t s = smallList.back();
-        smallList.pop_back();
-        table.entries[s].q = 1.0f;
-        table.entries[s].alias = static_cast<uint32_t>(s);
+    if (!detail::buildVoseAliasSlice(upperWeights.data(), upperCells, upperSum, table.entries.data() + totalCells)) {
+        table.header.upperAliasOffset = 0u;
+        table.header.upperAliasCount = 0u;
+        table.entries.resize(totalCells);
     }
 
     return table;
+}
+
+/// Populates ground-projected HDRI dome and yaw rotation fields in EnvImportanceHeader.
+inline void populateEnvDomeHeader(
+    EnvImportanceHeader& hdr,
+    const glm::vec3& focalMin,
+    const glm::vec3& focalMax,
+    float focalRadius,
+    bool groundEnabled,
+    float rotationDeg,
+    float customHeight,
+    float customRadius,
+    float shadowStrength
+) {
+    const float yawRad = glm::radians(rotationDeg);
+    const float cosYaw = std::cos(yawRad);
+    const float sinYaw = std::sin(yawRad);
+
+    const float objectHeight = std::max(focalMax.y - focalMin.y, 0.2f);
+    const glm::vec3 center(
+        0.5f * (focalMin.x + focalMax.x),
+        focalMin.y,
+        0.5f * (focalMin.z + focalMax.z)
+    );
+    const float safeFocalR = std::max(focalRadius, 0.5f);
+    const float tripodHeight = (customHeight > 0.0f) ? customHeight : std::max(0.85f * objectHeight, 0.25f * safeFocalR);
+    const float domeRadius = (customRadius > 0.0f) ? customRadius : std::max(6.0f * safeFocalR, 12.0f * objectHeight);
+
+    hdr.domeParams = glm::vec4(tripodHeight, yawRad, cosYaw, sinYaw);
+    if (groundEnabled) {
+        hdr.domeCenterRadius = glm::vec4(center, domeRadius);
+        hdr.shadowStrength = std::clamp(shadowStrength, 0.0f, 1.0f);
+        hdr.domeFlags = 3u;
+    } else {
+        hdr.domeCenterRadius = glm::vec4(0.0f);
+        hdr.shadowStrength = 0.0f;
+        hdr.domeFlags = 0u;
+    }
 }
 
 /// Estimates explicit light irradiance at scene scale vs environment irradiance
@@ -305,7 +410,7 @@ inline float computeEnvSelectProb(
     return 0.0f;
 }
 
-/// Packs EnvImportanceTable into contiguous std430 bytes (at least 32 bytes).
+/// Packs EnvImportanceTable into contiguous std430 bytes (at least 80 bytes).
 inline std::vector<uint8_t> packEnvImportanceBufferBytes(const EnvImportanceTable& table) {
     const size_t entryCount = std::max<size_t>(1, table.entries.size());
     std::vector<uint8_t> bytes(sizeof(EnvImportanceHeader) + entryCount * sizeof(EnvAliasEntry), 0);

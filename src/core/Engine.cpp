@@ -763,6 +763,7 @@ void Engine::initScene() {
     options.cameraPosOverride = m_config.camera_pos;
     options.viewportAspect = (m_config.height > 0) ? (static_cast<float>(m_config.width) / static_cast<float>(m_config.height)) : (16.0f / 9.0f);
     options.suppressFallbackSun = !m_config.hdri_path.empty();
+    options.stripStudioBackdrop = m_config.hdri_strip_backdrop;
 
     SceneData loadedData = SceneManager::loadRawSceneData(resolvedScene, options);
     m_sceneManager->ingestSceneData(std::move(loadedData), resolvedScene, m_config, m_geometryPipeline.get());
@@ -781,7 +782,7 @@ void Engine::initScene() {
     createAccelerationStructures();
 
     // Textures & HDRI Environment Map Initialization
-    m_sceneManager->loadTextures(m_config.hdri_path, m_config.scene_path, m_config.custom_hdri);
+    m_sceneManager->loadTextures(m_config.hdri_path, m_config.scene_path, m_config.custom_hdri, &m_config);
 
     syncScenePointers();
 
@@ -870,7 +871,7 @@ bool Engine::applyLoadedScene(SceneData newScene, const std::string& filepath) {
 
     // Reload scene textures & environment map
     if (m_sceneManager) {
-        m_sceneManager->loadTextures(m_config.hdri_path, filepath, m_config.custom_hdri);
+        m_sceneManager->loadTextures(m_config.hdri_path, filepath, m_config.custom_hdri, &m_config);
     }
 
     syncScenePointers();
@@ -986,6 +987,7 @@ bool Engine::loadScene(const std::string& filepath) {
     options.cameraPosOverride = m_config.camera_pos;
     options.viewportAspect = (m_config.height > 0) ? (static_cast<float>(m_config.width) / static_cast<float>(m_config.height)) : (16.0f / 9.0f);
     options.suppressFallbackSun = !activeHdri.empty();
+    options.stripStudioBackdrop = m_config.hdri_strip_backdrop;
 
     SceneData newScene = SceneManager::loadRawSceneData(resolved, options);
     return applyLoadedScene(std::move(newScene), resolved);
@@ -2904,6 +2906,42 @@ void Engine::renderFrame() {
         requestSceneChange(targetPath);
     }
 
+    if (m_pendingHdriReload && m_sceneManager) {
+        m_pendingHdriReload = false;
+        m_pendingEnvDomeUpdate = false;
+        if (m_mgpu) {
+            m_mgpu->waitWorkerIdle();
+        }
+        vkDeviceWaitIdle(device);
+        m_config.custom_hdri = m_pendingHdriCustom;
+        if (m_pendingHdriCustom) {
+            m_config.hdri_path = m_pendingHdriPath;
+        } else {
+            m_config.hdri_path = m_sceneManager->detectSceneHdri(m_sceneManager->resolveScenePath(m_config.scene_path));
+        }
+        if (m_sceneManager->reloadEnvironmentMap(m_config)) {
+            syncScenePointers();
+            updateSceneDescriptors();
+            if (m_mgpu && m_mgpu->isSecondaryInitialized()) {
+                m_mgpu->reloadEnvironmentMap(m_sceneManager->getSceneData(), m_config);
+            }
+        }
+        m_resetAccumulation = true;
+        if (!m_config.headless) m_frameTimesMs.clear();
+    } else if (m_pendingEnvDomeUpdate && m_sceneManager) {
+        m_pendingEnvDomeUpdate = false;
+        if (m_mgpu) {
+            m_mgpu->waitWorkerIdle();
+        }
+        vkDeviceWaitIdle(device);
+        m_sceneManager->updateEnvDomeHeader(m_config);
+        if (m_mgpu && m_mgpu->isSecondaryInitialized()) {
+            m_mgpu->updateEnvDomeHeader(m_sceneManager->getEnvImportanceTable().header);
+        }
+        m_resetAccumulation = true;
+        if (!m_config.headless) m_frameTimesMs.clear();
+    }
+
     if (m_config.upscaler_mode != m_lastUpscalerMode || m_config.fsr_version != m_lastFsrVersion) {
         const bool fsr3Supported = m_context &&
                                    FfxSdkRuntime::instance().isUpscalerVersionSupported(
@@ -4627,6 +4665,14 @@ void Engine::renderFrame() {
         if (guiActions.tileSizeChanged) {
             m_pendingTileSizeChange = true;
             m_newTileSize = guiActions.newTileSize;
+        }
+        if (guiActions.hdriReloadRequested) {
+            m_pendingHdriReload = true;
+            m_pendingHdriPath = guiActions.newHdriPath;
+            m_pendingHdriCustom = guiActions.newHdriCustom;
+        }
+        if (guiActions.envDomeUpdated) {
+            m_pendingEnvDomeUpdate = true;
         }
         if (guiActions.resetAccumulation) {
             m_resetAccumulation = true;

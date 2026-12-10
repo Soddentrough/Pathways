@@ -831,6 +831,15 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
             std::transform(lowerPrimPath.begin(), lowerPrimPath.end(), lowerPrimPath.begin(),
                            [](unsigned char c) { return std::tolower(c); });
 
+            if (options.stripStudioBackdrop &&
+                (lowerPrimPath.find("cyclorama") != std::string::npos ||
+                 lowerPrimPath.find("backdrop") != std::string::npos ||
+                 lowerPrimPath.find("studiofloor") != std::string::npos ||
+                 lowerPrimPath.find("studio_floor") != std::string::npos)) {
+                Logger::info("UsdLoader: Stripped studio backdrop mesh '{}' for grounded HDRI dome.", primPathStr);
+                continue;
+            }
+
 
             // If this mesh is part of any PointInstancer prototype hierarchy, skip it here
             bool isPrototypePrim = false;
@@ -1113,6 +1122,16 @@ SceneData UsdLoader::loadSceneData(const std::string& filepath, const UsdLoadOpt
         }
         else if (prim.IsA<UsdLuxRectLight>() || prim.IsA<UsdLuxDiskLight>() ||
                  prim.IsA<UsdLuxSphereLight>() || prim.IsA<UsdLuxDistantLight>()) {
+            if (options.stripStudioBackdrop) {
+                std::string lightPathStr = prim.GetPath().GetString();
+                std::string lowerLightPath = lightPathStr;
+                std::transform(lowerLightPath.begin(), lowerLightPath.end(), lowerLightPath.begin(),
+                               [](unsigned char c) { return std::tolower(c); });
+                if (lowerLightPath.find("softbox") != std::string::npos) {
+                    Logger::info("UsdLoader: Stripped studio softbox light '{}' for grounded HDRI dome.", lightPathStr);
+                    continue;
+                }
+            }
             GfMatrix4d usdWorldMat = xformCache.GetLocalToWorldTransform(prim);
             glm::mat4 M = stageTransform * gfToGlmMatrix(usdWorldMat);
             glm::vec3 pos = glm::vec3(M[3]);

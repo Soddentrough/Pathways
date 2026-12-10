@@ -195,6 +195,8 @@ public:
     AccelerationStructureManager* getSecondaryAsManager() const { return m_devices.empty() ? nullptr : m_devices[0]->asManager.get(); }
     void resize(uint32_t width, uint32_t height);
     bool loadScene(const SceneData& scene, const std::string& scenePath = "");
+    void updateEnvDomeHeader(const EnvImportanceHeader& hdr);
+    void reloadEnvironmentMap(const SceneData& scene, const Config& config);
 
     // Thread-safe dynamic scene synchronization from primary GPU before secondary launch
     void syncDynamicInstances(const std::vector<InstanceGPU>& shaderInstances,

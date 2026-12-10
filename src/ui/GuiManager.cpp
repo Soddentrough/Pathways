@@ -14,6 +14,8 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <filesystem>
 
 namespace pathways {
 
@@ -1041,14 +1043,14 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         if (cameraMode) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.22f, 0.22f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.3f, 0.3f, 1.0f));
-            if (ImGui::Button("FPS NAVIGATION ACTIVE\n[Click, TAB, or Start to release]", ImVec2(topBtnW, 38.0f * s))) {
+            if (ImGui::Button("SCENE NAVIGATION\nClick or TAB", ImVec2(topBtnW, 38.0f * s))) {
                 cameraMode = false;
             }
             ImGui::PopStyleColor(2);
         } else {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.55f, 0.28f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.68f, 0.35f, 1.0f));
-            if (ImGui::Button("ENTER SCENE NAVIGATION\n[Click, TAB, or Start to capture]", ImVec2(topBtnW, 38.0f * s))) {
+            if (ImGui::Button("SCENE NAVIGATION\nClick or TAB", ImVec2(topBtnW, 38.0f * s))) {
                 cameraMode = true;
             }
             ImGui::PopStyleColor(2);
@@ -1062,136 +1064,250 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         }
         ImGui::PopStyleColor(2);
 
-        // 0. MULTI-GPU & HARDWARE SCALING (TOP-LEVEL ZERO-SCROLL ACCESS)
-        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.10f, 0.30f, 0.44f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.16f, 0.42f, 0.60f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.22f, 0.52f, 0.72f, 1.0f));
-        bool mgpuHeaderOpen = ImGui::CollapsingHeader("MULTI-GPU & HARDWARE SCALING", ImGuiTreeNodeFlags_DefaultOpen);
-        ImGui::PopStyleColor(3);
+        // 1. 3D SCENE SELECTION & ASSET LIBRARY (TOP-LEVEL ZERO-SCROLL ACCESS)
+        if (!availableScenes.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.12f, 0.28f, 0.48f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.18f, 0.38f, 0.62f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.24f, 0.48f, 0.75f, 1.0f));
+            bool sceneHeaderOpen = ImGui::CollapsingHeader("3D SCENE SELECTION & ASSET LIBRARY", ImGuiTreeNodeFlags_DefaultOpen);
+            ImGui::PopStyleColor(3);
 
-        if (mgpuHeaderOpen) {
-            ImGui::PushID("CtrlPanelMgpu");
-            float availW = ImGui::GetContentRegionAvail().x;
-            float spacingX = ImGui::GetStyle().ItemSpacing.x;
-            float modeBtnW = (availW - spacingX * 3.0f) * 0.25f;
+            if (sceneHeaderOpen) {
+                // Category Filter Tabs (default to 0 = All so all scenes are visible in the selector)
+                static int sceneCategoryFilter = 0; // 0: All, 1: Showcase, 2: Research, 3: USD, 4: Custom, 5: Procedural
 
-            auto drawMgpuModeBtn = [&](MultiGpuMode mode, const char* label, const char* tooltip) {
-                bool isCurrent = (config.mgpu_mode == mode);
-                if (isCurrent) {
-                    ImVec4 activeBg = (mode == MultiGpuMode::Off)
-                        ? ImVec4(0.20f, 0.42f, 0.68f, 1.0f)
-                        : ImVec4(0.14f, 0.60f, 0.38f, 1.0f);
-                    ImGui::PushStyleColor(ImGuiCol_Button, activeBg);
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(activeBg.x + 0.08f, activeBg.y + 0.08f, activeBg.z + 0.08f, 1.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 3.0f * s));
+                auto drawFilterTab = [&](const char* name, int filterIdx) {
+                    bool active = (sceneCategoryFilter == filterIdx);
+                    if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.90f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                    } else {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.18f, 0.24f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.75f, 0.80f, 1.0f));
+                    }
+                    if (ImGui::Button(name)) {
+                        sceneCategoryFilter = filterIdx;
+                    }
+                    ImGui::PopStyleColor(2);
+                };
+
+                char allBuf[32];
+                std::snprintf(allBuf, sizeof(allBuf), "All (%zu)", availableScenes.size());
+                drawFilterTab(allBuf, 0);
+                ImGui::SameLine();
+                drawFilterTab("Showcase", 1);
+                ImGui::SameLine();
+                drawFilterTab("Research", 2);
+                ImGui::SameLine();
+                drawFilterTab("USD", 3);
+                ImGui::SameLine();
+                drawFilterTab("Custom", 4);
+                ImGui::SameLine();
+                drawFilterTab("Procedural", 5);
+                ImGui::PopStyleVar();
+
+                ImGui::Spacing();
+
+                // Closed combo preview text with geometry stats
+                std::string previewText;
+                if (currentSceneIndex >= 0 && currentSceneIndex < static_cast<int>(availableScenes.size())) {
+                    const auto& cur = availableScenes[currentSceneIndex];
+                    previewText = cur.label + "  [" + cur.formatTriangles();
+                    if (cur.materialCount > 0) {
+                        previewText += ", " + std::to_string(cur.materialCount) + (cur.materialCount == 1 ? " mat" : " mats");
+                    }
+                    previewText += "]";
                 } else {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.18f, 0.24f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.28f, 0.38f, 1.0f));
+                    previewText = "Cornell Box  [2.0K tris, 7 mats]";
                 }
-                if (ImGui::Button(label, ImVec2(modeBtnW, 30.0f * s))) {
-                    if (mode != config.mgpu_mode) {
-                        if (actions) {
-                            actions->mgpuModeChanged = true;
-                            actions->newMgpuMode = mode;
-                            actions->resetAccumulation = true;
+
+                // If a scene load is currently in-flight, disable selection controls to prevent duplicate requests
+                ImGui::BeginDisabled(stats.is_scene_loading);
+
+                // Styled prominent dropdown combo
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s, 8.0f * s));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.10f, 0.16f, 0.26f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.16f, 0.25f, 0.38f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.35f, 0.70f, 1.0f, 0.9f));
+                ImGui::SetNextItemWidth(-1);
+
+                if (ImGui::BeginCombo("##SceneSelector", previewText.c_str(), ImGuiComboFlags_HeightLarge)) {
+                    if (ImGui::BeginTable("##SceneSelectTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Scene Asset", ImGuiTableColumnFlags_WidthStretch, 0.46f);
+                        ImGui::TableSetupColumn("Triangles", ImGuiTableColumnFlags_WidthFixed, 80.0f * s);
+                        ImGui::TableSetupColumn("Materials", ImGuiTableColumnFlags_WidthFixed, 65.0f * s);
+                        ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthFixed, 75.0f * s);
+                        ImGui::TableHeadersRow();
+
+                        for (int i = 0; i < static_cast<int>(availableScenes.size()); ++i) {
+                            const auto& sc = availableScenes[i];
+                            if (sceneCategoryFilter == 1 && sc.group != "Showcase") continue;
+                            if (sceneCategoryFilter == 2 && sc.group != "Research") continue;
+                            if (sceneCategoryFilter == 3 && sc.group != "USD Scenes") continue;
+                            if (sceneCategoryFilter == 4 && sc.group != "Custom") continue;
+                            if (sceneCategoryFilter == 5 && sc.group != "Procedural") continue;
+
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::PushID(i);
+                            bool isSelected = (currentSceneIndex == i);
+                            if (ImGui::Selectable(sc.label.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns)) {
+                                if (i != currentSceneIndex && actions) {
+                                    actions->sceneChanged = true;
+                                    actions->newScenePath = sc.filepath;
+                                    actions->newSceneIndex = i;
+                                    settingsChanged = true;
+                                }
+                            }
+                            if (isSelected) {
+                                ImGui::SetItemDefaultFocus();
+                            }
+
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "%s", sc.formatTriangles().c_str());
+
+                            ImGui::TableNextColumn();
+                            ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), "%u mats", sc.materialCount);
+
+                            ImGui::TableNextColumn();
+                            ImVec4 grpCol = (sc.group == "Showcase") ? ImVec4(1.0f, 0.82f, 0.28f, 1.0f) :
+                                            (sc.group == "Research") ? ImVec4(0.38f, 0.72f, 1.0f, 1.0f) :
+                                            (sc.group == "Procedural") ? ImVec4(0.85f, 0.55f, 1.0f, 1.0f) : ImVec4(0.6f, 0.6f, 0.6f, 1.0f);
+                            ImGui::TextColored(grpCol, "%s", sc.group.c_str());
+                            ImGui::PopID();
                         }
-                        config.mgpu_mode = mode;
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::PopStyleColor(3);
+                ImGui::PopStyleVar();
+
+                // Quick Navigation Stepper Buttons
+                float navBtnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
+                if (ImGui::Button("< Prev Scene", ImVec2(navBtnW, 26.0f * s))) {
+                    int newIdx = (currentSceneIndex - 1 + static_cast<int>(availableScenes.size())) % static_cast<int>(availableScenes.size());
+                    if (actions) {
+                        actions->sceneChanged = true;
+                        actions->newScenePath = availableScenes[newIdx].filepath;
+                        actions->newSceneIndex = newIdx;
                         settingsChanged = true;
                     }
                 }
-                ImGui::PopStyleColor(2);
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && tooltip) {
-                    ImGui::SetTooltip("%s", tooltip);
-                }
-            };
-
-            drawMgpuModeBtn(MultiGpuMode::Off, "Single GPU", "Run solely on Primary GPU (GPU 0). Secondary GPU (GPU 1) remains in low-power standby.");
-            ImGui::SameLine();
-            drawMgpuModeBtn(MultiGpuMode::CheckerboardTile, "Checkerboard", "Dual-GPU spatial checkerboard tiling (even tiles on GPU 0, odd tiles on GPU 1). Optimal for 1 SPP real-time path tracing.");
-            ImGui::SameLine();
-            drawMgpuModeBtn(MultiGpuMode::SampleParallel, "Sample Split", "Dual-GPU temporal sample parallelism (each GPU traces half the SPP over the full frame). Best when SPP >= 2.");
-            ImGui::SameLine();
-            drawMgpuModeBtn(MultiGpuMode::Auto, "Auto (Adaptive)", "Automatically chooses Checkerboard Tiling at 1 SPP and Sample Parallelism when SPP >= 2.");
-
-            if (config.mgpu_mode == MultiGpuMode::Off) {
-                ImGui::TextDisabled("Active: Single GPU (GPU 0)  |  Click 'Checkerboard' or 'Sample Split' to engage Dual GPU");
-            } else {
-                ImGui::Spacing();
-                if (config.mgpu_mode == MultiGpuMode::CheckerboardTile || config.mgpu_mode == MultiGpuMode::Auto) {
-                    ImGui::TextDisabled("Tile Size:");
-                    ImGui::SameLine();
-                    auto drawTilePreset = [&](uint32_t sz, const char* lbl) {
-                        bool isCur = (config.tile_size == sz);
-                        if (isCur) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.90f, 1.0f));
-                        if (ImGui::SmallButton(lbl)) {
-                            if (sz != config.tile_size) {
-                                if (actions) {
-                                    actions->tileSizeChanged = true;
-                                    actions->newTileSize = sz;
-                                    actions->resetAccumulation = true;
-                                }
-                                config.tile_size = sz;
-                                settingsChanged = true;
-                            }
-                        }
-                        if (isCur) ImGui::PopStyleColor();
-                        ImGui::SameLine();
-                    };
-                    drawTilePreset(16, "16x16");
-                    drawTilePreset(32, "32x32");
-                    drawTilePreset(64, "64x64 (Default)");
-                    drawTilePreset(128, "128x128");
-                    ImGui::NewLine();
-                } else if (config.mgpu_mode == MultiGpuMode::SampleParallel) {
-                    uint32_t currentTotalSpp = config.spp;
-                    uint32_t primSpp = std::max(1u, (currentTotalSpp + 1) / 2);
-                    uint32_t secSpp = std::max(1u, currentTotalSpp / 2);
-                    ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), "Sample Split: GPU 0 = %u SPP  |  GPU 1 = %u SPP", primSpp, secSpp);
-                }
-
-                if (ImGui::Checkbox("Visualize GPU Load Split (GPU 0 Cyan / GPU 1 Amber)", &config.visualize_mgpu_split)) {
-                    // Immediate push constant update
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Overlays on-screen color tints (GPU 0 Cyan, GPU 1 Amber) to visually inspect multi-GPU work distribution.");
-                }
-            }
-
-            if (ImGui::TreeNode("Advanced Multi-GPU Memory & Transfer Settings")) {
-                const char* accumFormats[] = {
-                    "RGBA16_SFLOAT (64-bit Half Float HDR) [Default]",
-                    "RGBA32_SFLOAT (128-bit Full Float HDR)",
-                    "R11G11B10_UFLOAT (32-bit Packed Float HDR) [High-Speed mGPU]"
-                };
-                int currentFormat = (config.accum_format == AccumFormat::RGBA32_SFLOAT) ? 1 :
-                                    (config.accum_format == AccumFormat::R11G11B10_UFLOAT) ? 2 : 0;
-                if (ImGui::Combo("Accumulation Format##MgpuFormat", &currentFormat, accumFormats, IM_ARRAYSIZE(accumFormats))) {
-                    AccumFormat selectedFormat = (currentFormat == 1) ? AccumFormat::RGBA32_SFLOAT :
-                                                 (currentFormat == 2) ? AccumFormat::R11G11B10_UFLOAT : AccumFormat::RGBA16_SFLOAT;
-                    if (actions && selectedFormat != config.accum_format) {
-                        actions->accumFormatChanged = true;
-                        actions->newAccumFormat = selectedFormat;
-                    }
-                    config.accum_format = selectedFormat;
-                    settingsChanged = true;
-                }
-
-                if (ImGui::Checkbox("Double-Buffered Shared Memory", &config.double_buffered_shared_mem)) {
+                ImGui::SameLine();
+                if (ImGui::Button("Next Scene >", ImVec2(navBtnW, 26.0f * s))) {
+                    int newIdx = (currentSceneIndex + 1) % static_cast<int>(availableScenes.size());
                     if (actions) {
-                        actions->doubleBufferChanged = true;
-                        actions->newDoubleBuffer = config.double_buffered_shared_mem;
+                        actions->sceneChanged = true;
+                        actions->newScenePath = availableScenes[newIdx].filepath;
+                        actions->newSceneIndex = newIdx;
+                        settingsChanged = true;
                     }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cornell Box", ImVec2(navBtnW, 26.0f * s))) {
+                    if (actions) {
+                        actions->sceneChanged = true;
+                        actions->newScenePath = "";
+                        actions->newSceneIndex = 0;
+                        settingsChanged = true;
+                    }
+                }
+
+                ImGui::EndDisabled();
+
+                // Scene Authoring Reference Info & Quick Sync (Contextual to selected scene)
+                if (stats.has_scene_metadata && (stats.scene_default_spp > 0 || stats.scene_default_max_bounces > 0)) {
+                    ImGui::Spacing();
+                    std::string metaStr = std::format("Author Reference ({}): {} SPP, {} Bounces",
+                        stats.scene_source_format.empty() ? "Asset" : stats.scene_source_format.c_str(),
+                        stats.scene_default_spp, stats.scene_default_max_bounces);
+                    if (stats.scene_default_width > 0 && stats.scene_default_height > 0) {
+                        metaStr += std::format(" ({}x{})", stats.scene_default_width, stats.scene_default_height);
+                    }
+                    ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.0f, 1.0f), "%s", metaStr.c_str());
+
+                    uint32_t targetSpp = std::clamp(stats.scene_default_spp, 1u, 64u);
+                    uint32_t targetBnc = std::clamp(stats.scene_default_max_bounces, 1u, 16u);
+                    bool canApply = (stats.scene_default_spp > 0 && config.spp != targetSpp) ||
+                                    (stats.scene_default_max_bounces > 0 && config.max_bounces != targetBnc);
+
+                    ImGui::BeginDisabled(!canApply);
+                    std::string applyLabel = canApply
+                        ? std::format("Apply Reference Settings ({} SPP, {} Bounces)", targetSpp, targetBnc)
+                        : "Reference Settings Active (Matched)";
+                    if (ImGui::Button(applyLabel.c_str(), ImVec2(-1.0f, 26.0f * s))) {
+                        if (stats.scene_default_spp > 0) config.spp = targetSpp;
+                        if (stats.scene_default_max_bounces > 0) {
+                            config.max_bounces = targetBnc;
+                            config.custom_bounces = false;
+                        }
+                        settingsChanged = true;
+                        if (actions) actions->resetAccumulation = true;
+                    }
+                    if (canApply && ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Set ray budget and bounce depth to match author's reference scene settings (clamped to real-time limits).");
+                    }
+                    ImGui::EndDisabled();
+                }
+
+                // Scene Notices & Fallbacks (Contextual to active scene asset)
+                if (stats.has_fallback_sun || !stats.scene_warnings.empty()) {
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.82f, 0.30f, 1.0f));
+                    if (stats.has_fallback_sun) {
+                        ImGui::BulletText("Lighting: Fallback Synthetic Sun active (0 lights in asset)");
+                    }
+                    for (const auto& warn : stats.scene_warnings) {
+                        ImGui::BulletText("%s", warn.c_str());
+                    }
+                    ImGui::PopStyleColor();
+                }
+
+                // Prominent Activity Banner when Scene Loading is in Progress
+                if (stats.is_scene_loading) {
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.04f, 0.70f));
+                    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.78f, 0.25f, 0.90f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f * s);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * s, 6.0f * s));
+
+                    if (ImGui::BeginChild("##SceneLoadingBanner", ImVec2(0, 48.0f * s), true, ImGuiWindowFlags_NoScrollbar)) {
+                        int dotCount = static_cast<int>(ImGui::GetTime() * 4.0) % 4;
+                        std::string dots(dotCount, '.');
+                        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
+                            "LOADING SCENE%s  [%.1fs]", dots.c_str(), stats.loading_elapsed_sec);
+                        ImGui::TextColored(ImVec4(0.40f, 0.85f, 1.0f, 1.0f), "Target: %s", stats.loading_scene_name.c_str());
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar(2);
+                    ImGui::PopStyleColor(2);
+                }
+
+                // Scene Dynamic Animation Controls (placed right with the scene)
+                ImGui::Spacing();
+                if (ImGui::Checkbox("Animate Scene Objects", &config.animate_objects)) {
                     settingsChanged = true;
+                    if (actions) actions->resetAccumulation = true;
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Pipelined zero-copy DMA buffers to overlap Secondary GPU execution with Primary GPU present.");
+                    ImGui::SetTooltip("Enable or pause dynamic kinematic object animations (e.g. rotating reflective gold torus in mirror scene). Pausing enables progressive convergence.");
                 }
-                ImGui::TreePop();
+                if (config.animate_objects) {
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(140.0f * s);
+                    if (ImGui::SliderFloat("Speed##AnimSpeed", &config.animation_speed, 0.0f, 5.0f, "%.2fx")) {
+                        settingsChanged = true;
+                        if (actions) actions->resetAccumulation = true;
+                    }
+                }
+                ImGui::Spacing();
             }
-            ImGui::PopID();
             ImGui::Separator();
         }
 
-        // 0B. FIDELITYFX & RECONSTRUCTION QUICK BAR (TOP-LEVEL ZERO-SCROLL ACCESS)
+        // 2. FIDELITYFX & RECONSTRUCTION QUICK BAR
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.14f, 0.34f, 0.24f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.18f, 0.46f, 0.32f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.22f, 0.56f, 0.40f, 1.0f));
@@ -1494,7 +1610,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             ImGui::Separator();
         }
 
-        // 1. PRIMARY RAY BUDGET & PROGRESSIVE ACCUMULATION (ZERO-SCROLL PRIORITY)
+        // 3. PRIMARY RAY BUDGET & PROGRESSIVE ACCUMULATION
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.14f, 0.32f, 0.24f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.20f, 0.44f, 0.32f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.26f, 0.54f, 0.40f, 1.0f));
@@ -1773,246 +1889,132 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         }
         ImGui::Separator();
 
-        // 2. Active 3D Scene Selection & Asset Library
-        if (!availableScenes.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.12f, 0.28f, 0.48f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.18f, 0.38f, 0.62f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.24f, 0.48f, 0.75f, 1.0f));
-            bool sceneHeaderOpen = ImGui::CollapsingHeader("3D SCENE SELECTION & ASSET LIBRARY", ImGuiTreeNodeFlags_DefaultOpen);
-            ImGui::PopStyleColor(3);
+        // 4. MULTI-GPU & HARDWARE SCALING (collapsed by default; quick switcher also in Telemetry HUD)
+        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.10f, 0.30f, 0.44f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.16f, 0.42f, 0.60f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.22f, 0.52f, 0.72f, 1.0f));
+        bool mgpuHeaderOpen = ImGui::CollapsingHeader("MULTI-GPU & HARDWARE SCALING", ImGuiTreeNodeFlags_None);
+        ImGui::PopStyleColor(3);
 
-            if (sceneHeaderOpen) {
-                // Category Filter Tabs (default to 0 = All so all scenes are visible in the selector)
-                static int sceneCategoryFilter = 0; // 0: All, 1: Showcase, 2: Research, 3: USD, 4: Custom, 5: Procedural
+        if (mgpuHeaderOpen) {
+            ImGui::PushID("CtrlPanelMgpu");
+            float availW = ImGui::GetContentRegionAvail().x;
+            float spacingX = ImGui::GetStyle().ItemSpacing.x;
+            float modeBtnW = (availW - spacingX * 3.0f) * 0.25f;
 
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 3.0f * s));
-                auto drawFilterTab = [&](const char* name, int filterIdx) {
-                    bool active = (sceneCategoryFilter == filterIdx);
-                    if (active) {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.90f, 1.0f));
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-                    } else {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.18f, 0.24f, 1.0f));
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.75f, 0.80f, 1.0f));
-                    }
-                    if (ImGui::Button(name)) {
-                        sceneCategoryFilter = filterIdx;
-                    }
-                    ImGui::PopStyleColor(2);
-                };
-
-                char allBuf[32];
-                std::snprintf(allBuf, sizeof(allBuf), "All (%zu)", availableScenes.size());
-                drawFilterTab(allBuf, 0);
-                ImGui::SameLine();
-                drawFilterTab("Showcase", 1);
-                ImGui::SameLine();
-                drawFilterTab("Research", 2);
-                ImGui::SameLine();
-                drawFilterTab("USD", 3);
-                ImGui::SameLine();
-                drawFilterTab("Custom", 4);
-                ImGui::SameLine();
-                drawFilterTab("Procedural", 5);
-                ImGui::PopStyleVar();
-
-                ImGui::Spacing();
-
-                // Closed combo preview text with geometry stats
-                std::string previewText;
-                if (currentSceneIndex >= 0 && currentSceneIndex < static_cast<int>(availableScenes.size())) {
-                    const auto& cur = availableScenes[currentSceneIndex];
-                    previewText = cur.label + "  [" + cur.formatTriangles();
-                    if (cur.materialCount > 0) {
-                        previewText += ", " + std::to_string(cur.materialCount) + (cur.materialCount == 1 ? " mat" : " mats");
-                    }
-                    previewText += "]";
+            auto drawMgpuModeBtn = [&](MultiGpuMode mode, const char* label, const char* tooltip) {
+                bool isCurrent = (config.mgpu_mode == mode);
+                if (isCurrent) {
+                    ImVec4 activeBg = (mode == MultiGpuMode::Off)
+                        ? ImVec4(0.20f, 0.42f, 0.68f, 1.0f)
+                        : ImVec4(0.14f, 0.60f, 0.38f, 1.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Button, activeBg);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(activeBg.x + 0.08f, activeBg.y + 0.08f, activeBg.z + 0.08f, 1.0f));
                 } else {
-                    previewText = "Cornell Box  [2.0K tris, 7 mats]";
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.18f, 0.24f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.28f, 0.38f, 1.0f));
                 }
-
-                // If a scene load is currently in-flight, disable selection controls to prevent duplicate requests
-                ImGui::BeginDisabled(stats.is_scene_loading);
-
-                // Styled prominent dropdown combo
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s, 8.0f * s));
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.10f, 0.16f, 0.26f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.16f, 0.25f, 0.38f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.35f, 0.70f, 1.0f, 0.9f));
-                ImGui::SetNextItemWidth(-1);
-
-                if (ImGui::BeginCombo("##SceneSelector", previewText.c_str(), ImGuiComboFlags_HeightLarge)) {
-                    if (ImGui::BeginTable("##SceneSelectTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("Scene Asset", ImGuiTableColumnFlags_WidthStretch, 0.46f);
-                        ImGui::TableSetupColumn("Triangles", ImGuiTableColumnFlags_WidthFixed, 80.0f * s);
-                        ImGui::TableSetupColumn("Materials", ImGuiTableColumnFlags_WidthFixed, 65.0f * s);
-                        ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthFixed, 75.0f * s);
-                        ImGui::TableHeadersRow();
-
-                        for (int i = 0; i < static_cast<int>(availableScenes.size()); ++i) {
-                            const auto& sc = availableScenes[i];
-                            if (sceneCategoryFilter == 1 && sc.group != "Showcase") continue;
-                            if (sceneCategoryFilter == 2 && sc.group != "Research") continue;
-                            if (sceneCategoryFilter == 3 && sc.group != "USD Scenes") continue;
-                            if (sceneCategoryFilter == 4 && sc.group != "Custom") continue;
-                            if (sceneCategoryFilter == 5 && sc.group != "Procedural") continue;
-
-                            ImGui::TableNextRow();
-                            ImGui::TableNextColumn();
-                            ImGui::PushID(i);
-                            bool isSelected = (currentSceneIndex == i);
-                            if (ImGui::Selectable(sc.label.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns)) {
-                                if (i != currentSceneIndex && actions) {
-                                    actions->sceneChanged = true;
-                                    actions->newScenePath = sc.filepath;
-                                    actions->newSceneIndex = i;
-                                    settingsChanged = true;
-                                }
-                            }
-                            if (isSelected) {
-                                ImGui::SetItemDefaultFocus();
-                            }
-
-                            ImGui::TableNextColumn();
-                            ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "%s", sc.formatTriangles().c_str());
-
-                            ImGui::TableNextColumn();
-                            ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), "%u mats", sc.materialCount);
-
-                            ImGui::TableNextColumn();
-                            ImVec4 grpCol = (sc.group == "Showcase") ? ImVec4(1.0f, 0.82f, 0.28f, 1.0f) :
-                                            (sc.group == "Research") ? ImVec4(0.38f, 0.72f, 1.0f, 1.0f) :
-                                            (sc.group == "Procedural") ? ImVec4(0.85f, 0.55f, 1.0f, 1.0f) : ImVec4(0.6f, 0.6f, 0.6f, 1.0f);
-                            ImGui::TextColored(grpCol, "%s", sc.group.c_str());
-                            ImGui::PopID();
+                if (ImGui::Button(label, ImVec2(modeBtnW, 30.0f * s))) {
+                    if (mode != config.mgpu_mode) {
+                        if (actions) {
+                            actions->mgpuModeChanged = true;
+                            actions->newMgpuMode = mode;
+                            actions->resetAccumulation = true;
                         }
-                        ImGui::EndTable();
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::PopStyleColor(3);
-                ImGui::PopStyleVar();
-
-                // Quick Navigation Stepper Buttons
-                float navBtnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
-                if (ImGui::Button("< Prev Scene", ImVec2(navBtnW, 26.0f * s))) {
-                    int newIdx = (currentSceneIndex - 1 + static_cast<int>(availableScenes.size())) % static_cast<int>(availableScenes.size());
-                    if (actions) {
-                        actions->sceneChanged = true;
-                        actions->newScenePath = availableScenes[newIdx].filepath;
-                        actions->newSceneIndex = newIdx;
+                        config.mgpu_mode = mode;
                         settingsChanged = true;
                     }
                 }
-                ImGui::SameLine();
-                if (ImGui::Button("Next Scene >", ImVec2(navBtnW, 26.0f * s))) {
-                    int newIdx = (currentSceneIndex + 1) % static_cast<int>(availableScenes.size());
-                    if (actions) {
-                        actions->sceneChanged = true;
-                        actions->newScenePath = availableScenes[newIdx].filepath;
-                        actions->newSceneIndex = newIdx;
-                        settingsChanged = true;
-                    }
+                ImGui::PopStyleColor(2);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && tooltip) {
+                    ImGui::SetTooltip("%s", tooltip);
                 }
-                ImGui::SameLine();
-                if (ImGui::Button("Cornell Box", ImVec2(navBtnW, 26.0f * s))) {
-                    if (actions) {
-                        actions->sceneChanged = true;
-                        actions->newScenePath = "";
-                        actions->newSceneIndex = 0;
-                        settingsChanged = true;
-                    }
-                }
+            };
 
-                ImGui::EndDisabled();
+            drawMgpuModeBtn(MultiGpuMode::Off, "Single GPU", "Run solely on Primary GPU (GPU 0). Secondary GPU (GPU 1) remains in low-power standby.");
+            ImGui::SameLine();
+            drawMgpuModeBtn(MultiGpuMode::CheckerboardTile, "Checkerboard", "Dual-GPU spatial checkerboard tiling (even tiles on GPU 0, odd tiles on GPU 1). Optimal for 1 SPP real-time path tracing.");
+            ImGui::SameLine();
+            drawMgpuModeBtn(MultiGpuMode::SampleParallel, "Sample Split", "Dual-GPU temporal sample parallelism (each GPU traces half the SPP over the full frame). Best when SPP >= 2.");
+            ImGui::SameLine();
+            drawMgpuModeBtn(MultiGpuMode::Auto, "Auto (Adaptive)", "Automatically chooses Checkerboard Tiling at 1 SPP and Sample Parallelism when SPP >= 2.");
 
-                // Scene Authoring Reference Info & Quick Sync (Contextual to selected scene)
-                if (stats.has_scene_metadata && (stats.scene_default_spp > 0 || stats.scene_default_max_bounces > 0)) {
-                    ImGui::Spacing();
-                    std::string metaStr = std::format("Author Reference ({}): {} SPP, {} Bounces",
-                        stats.scene_source_format.empty() ? "Asset" : stats.scene_source_format.c_str(),
-                        stats.scene_default_spp, stats.scene_default_max_bounces);
-                    if (stats.scene_default_width > 0 && stats.scene_default_height > 0) {
-                        metaStr += std::format(" ({}x{})", stats.scene_default_width, stats.scene_default_height);
-                    }
-                    ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.0f, 1.0f), "%s", metaStr.c_str());
-
-                    uint32_t targetSpp = std::clamp(stats.scene_default_spp, 1u, 64u);
-                    uint32_t targetBnc = std::clamp(stats.scene_default_max_bounces, 1u, 16u);
-                    bool canApply = (stats.scene_default_spp > 0 && config.spp != targetSpp) ||
-                                    (stats.scene_default_max_bounces > 0 && config.max_bounces != targetBnc);
-
-                    ImGui::BeginDisabled(!canApply);
-                    std::string applyLabel = canApply
-                        ? std::format("Apply Reference Settings ({} SPP, {} Bounces)", targetSpp, targetBnc)
-                        : "Reference Settings Active (Matched)";
-                    if (ImGui::Button(applyLabel.c_str(), ImVec2(-1.0f, 26.0f * s))) {
-                        if (stats.scene_default_spp > 0) config.spp = targetSpp;
-                        if (stats.scene_default_max_bounces > 0) {
-                            config.max_bounces = targetBnc;
-                            config.custom_bounces = false;
-                        }
-                        settingsChanged = true;
-                        if (actions) actions->resetAccumulation = true;
-                    }
-                    if (canApply && ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Set ray budget and bounce depth to match author's reference scene settings (clamped to real-time limits).");
-                    }
-                    ImGui::EndDisabled();
-                }
-
-                // Scene Notices & Fallbacks (Contextual to active scene asset)
-                if (stats.has_fallback_sun || !stats.scene_warnings.empty()) {
-                    ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.82f, 0.30f, 1.0f));
-                    if (stats.has_fallback_sun) {
-                        ImGui::BulletText("Lighting: Fallback Synthetic Sun active (0 lights in asset)");
-                    }
-                    for (const auto& warn : stats.scene_warnings) {
-                        ImGui::BulletText("%s", warn.c_str());
-                    }
-                    ImGui::PopStyleColor();
-                }
-
-                // Prominent Activity Banner when Scene Loading is in Progress
-                if (stats.is_scene_loading) {
-                    ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.04f, 0.70f));
-                    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.78f, 0.25f, 0.90f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f * s);
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * s, 6.0f * s));
-
-                    if (ImGui::BeginChild("##SceneLoadingBanner", ImVec2(0, 48.0f * s), true, ImGuiWindowFlags_NoScrollbar)) {
-                        int dotCount = static_cast<int>(ImGui::GetTime() * 4.0) % 4;
-                        std::string dots(dotCount, '.');
-                        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
-                            "LOADING SCENE%s  [%.1fs]", dots.c_str(), stats.loading_elapsed_sec);
-                        ImGui::TextColored(ImVec4(0.40f, 0.85f, 1.0f, 1.0f), "Target: %s", stats.loading_scene_name.c_str());
-                    }
-                    ImGui::EndChild();
-                    ImGui::PopStyleVar(2);
-                    ImGui::PopStyleColor(2);
-                }
-
-                // Scene Dynamic Animation Controls (placed right with the scene)
+            if (config.mgpu_mode == MultiGpuMode::Off) {
+                ImGui::TextDisabled("Active: Single GPU (GPU 0)  |  Click 'Checkerboard' or 'Sample Split' to engage Dual GPU");
+            } else {
                 ImGui::Spacing();
-                if (ImGui::Checkbox("Animate Scene Objects", &config.animate_objects)) {
-                    settingsChanged = true;
-                    if (actions) actions->resetAccumulation = true;
+                if (config.mgpu_mode == MultiGpuMode::CheckerboardTile || config.mgpu_mode == MultiGpuMode::Auto) {
+                    ImGui::TextDisabled("Tile Size:");
+                    ImGui::SameLine();
+                    auto drawTilePreset = [&](uint32_t sz, const char* lbl) {
+                        bool isCur = (config.tile_size == sz);
+                        if (isCur) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.90f, 1.0f));
+                        if (ImGui::SmallButton(lbl)) {
+                            if (sz != config.tile_size) {
+                                if (actions) {
+                                    actions->tileSizeChanged = true;
+                                    actions->newTileSize = sz;
+                                    actions->resetAccumulation = true;
+                                }
+                                config.tile_size = sz;
+                                settingsChanged = true;
+                            }
+                        }
+                        if (isCur) ImGui::PopStyleColor();
+                        ImGui::SameLine();
+                    };
+                    drawTilePreset(16, "16x16");
+                    drawTilePreset(32, "32x32");
+                    drawTilePreset(64, "64x64 (Default)");
+                    drawTilePreset(128, "128x128");
+                    ImGui::NewLine();
+                } else if (config.mgpu_mode == MultiGpuMode::SampleParallel) {
+                    uint32_t currentTotalSpp = config.spp;
+                    uint32_t primSpp = std::max(1u, (currentTotalSpp + 1) / 2);
+                    uint32_t secSpp = std::max(1u, currentTotalSpp / 2);
+                    ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), "Sample Split: GPU 0 = %u SPP  |  GPU 1 = %u SPP", primSpp, secSpp);
+                }
+
+                if (ImGui::Checkbox("Visualize GPU Load Split (GPU 0 Cyan / GPU 1 Amber)", &config.visualize_mgpu_split)) {
+                    // Immediate push constant update
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Enable or pause dynamic kinematic object animations (e.g. rotating reflective gold torus in mirror scene). Pausing enables progressive convergence.");
+                    ImGui::SetTooltip("Overlays on-screen color tints (GPU 0 Cyan, GPU 1 Amber) to visually inspect multi-GPU work distribution.");
                 }
-                if (config.animate_objects) {
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(140.0f * s);
-                    if (ImGui::SliderFloat("Speed##AnimSpeed", &config.animation_speed, 0.0f, 5.0f, "%.2fx")) {
-                        settingsChanged = true;
-                        if (actions) actions->resetAccumulation = true;
-                    }
-                }
-                ImGui::Spacing();
             }
+
+            if (ImGui::TreeNode("Advanced Multi-GPU Memory & Transfer Settings")) {
+                const char* accumFormats[] = {
+                    "RGBA16_SFLOAT (64-bit Half Float HDR) [Default]",
+                    "RGBA32_SFLOAT (128-bit Full Float HDR)",
+                    "R11G11B10_UFLOAT (32-bit Packed Float HDR) [High-Speed mGPU]"
+                };
+                int currentFormat = (config.accum_format == AccumFormat::RGBA32_SFLOAT) ? 1 :
+                                    (config.accum_format == AccumFormat::R11G11B10_UFLOAT) ? 2 : 0;
+                if (ImGui::Combo("Accumulation Format##MgpuFormat", &currentFormat, accumFormats, IM_ARRAYSIZE(accumFormats))) {
+                    AccumFormat selectedFormat = (currentFormat == 1) ? AccumFormat::RGBA32_SFLOAT :
+                                                 (currentFormat == 2) ? AccumFormat::R11G11B10_UFLOAT : AccumFormat::RGBA16_SFLOAT;
+                    if (actions && selectedFormat != config.accum_format) {
+                        actions->accumFormatChanged = true;
+                        actions->newAccumFormat = selectedFormat;
+                    }
+                    config.accum_format = selectedFormat;
+                    settingsChanged = true;
+                }
+
+                if (ImGui::Checkbox("Double-Buffered Shared Memory", &config.double_buffered_shared_mem)) {
+                    if (actions) {
+                        actions->doubleBufferChanged = true;
+                        actions->newDoubleBuffer = config.double_buffered_shared_mem;
+                    }
+                    settingsChanged = true;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Pipelined zero-copy DMA buffers to overlap Secondary GPU execution with Primary GPU present.");
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
             ImGui::Separator();
         }
 
@@ -2161,6 +2163,164 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                                       "Light Index: winner hue per light. Coverage: R=Direct valid, G=Indirect valid, B=X1 context valid.");
                 }
                 ImGui::Unindent();
+            }
+        }
+
+        if (ImGui::CollapsingHeader("HDRI Environment & Grounding", config.custom_hdri ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
+            struct HdriChoice {
+                std::string label;
+                std::string path;
+            };
+            static bool hdriScanDone = false;
+            static std::vector<HdriChoice> discoveredHdris;
+            auto runHdriScan = [&]() {
+                discoveredHdris.clear();
+                std::error_code ec;
+                auto addIfHdri = [&](const std::filesystem::path& p, const char* sourceTag) {
+                    if (!std::filesystem::is_regular_file(p, ec)) return;
+                    std::string ext = p.extension().string();
+                    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (ext == ".exr" || ext == ".hdr") {
+                        discoveredHdris.push_back({ std::string("[") + sourceTag + "] " + p.filename().string(), p.string() });
+                    }
+                };
+                const char* home = std::getenv("HOME");
+                if (home && *home) {
+                    std::filesystem::path dlDir = std::filesystem::path(home) / "Downloads";
+                    if (std::filesystem::exists(dlDir, ec)) {
+                        for (const auto& entry : std::filesystem::directory_iterator(dlDir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                            addIfHdri(entry.path(), "Downloads");
+                        }
+                    }
+                }
+                if (std::filesystem::exists("scenes", ec)) {
+                    for (const auto& entry : std::filesystem::recursive_directory_iterator("scenes", std::filesystem::directory_options::skip_permission_denied, ec)) {
+                        addIfHdri(entry.path(), "Scenes");
+                    }
+                }
+                std::sort(discoveredHdris.begin(), discoveredHdris.end(), [](const HdriChoice& a, const HdriChoice& b) {
+                    return a.label < b.label;
+                });
+                hdriScanDone = true;
+            };
+            if (!hdriScanDone) {
+                runHdriScan();
+            }
+
+            std::string activeHdriLabel = config.hdri_path.empty()
+                ? "Procedural Sky"
+                : std::filesystem::path(config.hdri_path).filename().string();
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Active HDRI: %s", activeHdriLabel.c_str());
+            if (!config.hdri_path.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", config.hdri_path.c_str());
+            }
+
+            const float availW = ImGui::GetContentRegionAvail().x;
+            const float spacingX = ImGui::GetStyle().ItemSpacing.x;
+            const float actionBtnW = 86.0f * s;
+            ImGui::SetNextItemWidth(std::max(120.0f * s, availW - actionBtnW * 2.0f - spacingX * 2.0f));
+            if (ImGui::BeginCombo("##HdriSelector", activeHdriLabel.c_str(), ImGuiComboFlags_HeightLarge)) {
+                for (const auto& h : discoveredHdris) {
+                    bool isSel = (config.hdri_path == h.path);
+                    if (ImGui::Selectable(h.label.c_str(), isSel)) {
+                        if (actions) {
+                            actions->hdriReloadRequested = true;
+                            actions->newHdriCustom = true;
+                            actions->newHdriPath = h.path;
+                            actions->resetAccumulation = true;
+                        }
+                        settingsChanged = true;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", h.path.c_str());
+                    }
+                }
+                if (discoveredHdris.empty()) {
+                    ImGui::TextDisabled("No .exr / .hdr files found in ~/Downloads or scenes/");
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Rescan", ImVec2(actionBtnW, 0.0f))) {
+                runHdriScan();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Default", ImVec2(actionBtnW, 0.0f))) {
+                if (actions) {
+                    actions->hdriReloadRequested = true;
+                    actions->newHdriCustom = false;
+                    actions->newHdriPath = "";
+                    actions->resetAccumulation = true;
+                }
+                settingsChanged = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Restore the scene's default HDRI or procedural sky.");
+            }
+
+            if (ImGui::Checkbox("Grounded HDRI Dome (Floor + Shadows)", &config.hdri_ground_projection)) {
+                config.hdri_ground_explicit = true;
+                settingsChanged = true;
+                if (actions) {
+                    actions->envDomeUpdated = true;
+                    actions->resetAccumulation = true;
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Projects the lower hemisphere of the HDRI onto a finite ground disk below the focal object with contact/cast shadows.");
+            }
+
+            if (ImGui::Checkbox("Hide Studio Backdrop", &config.hdri_strip_backdrop)) {
+                config.hdri_keep_backdrop_explicit = !config.hdri_strip_backdrop;
+                settingsChanged = true;
+                if (actions) {
+                    actions->sceneChanged = true;
+                    actions->newScenePath = config.scene_path;
+                    actions->resetAccumulation = true;
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Reloads the current scene with authored studio cyclorama/backdrop meshes and softboxes hidden.");
+            }
+
+            if (ImGui::SliderFloat("HDRI Rotation", &config.hdri_rotation_deg, 0.0f, 360.0f, "%.1f deg")) {
+                settingsChanged = true;
+                if (actions) {
+                    actions->envDomeUpdated = true;
+                    actions->resetAccumulation = true;
+                }
+            }
+            if (ImGui::SliderFloat("HDRI Intensity", &config.hdri_intensity, 0.1f, 5.0f, "%.2fx")) {
+                settingsChanged = true;
+                if (actions) {
+                    actions->envDomeUpdated = true;
+                    actions->resetAccumulation = true;
+                }
+            }
+            if (config.hdri_ground_projection) {
+                const char* heightFmt = (config.hdri_dome_height <= 0.0f) ? "Auto" : "%.2f m";
+                if (ImGui::SliderFloat("Ground Camera Height", &config.hdri_dome_height, 0.0f, 10.0f, heightFmt)) {
+                    settingsChanged = true;
+                    if (actions) {
+                        actions->envDomeUpdated = true;
+                        actions->resetAccumulation = true;
+                    }
+                }
+                const char* radiusFmt = (config.hdri_dome_radius <= 0.0f) ? "Auto" : "%.1f m";
+                if (ImGui::SliderFloat("Dome Radius", &config.hdri_dome_radius, 0.0f, 150.0f, radiusFmt)) {
+                    settingsChanged = true;
+                    if (actions) {
+                        actions->envDomeUpdated = true;
+                        actions->resetAccumulation = true;
+                    }
+                }
+                if (ImGui::SliderFloat("Floor Shadow Strength", &config.hdri_shadow_strength, 0.0f, 1.0f, "%.2f")) {
+                    settingsChanged = true;
+                    if (actions) {
+                        actions->envDomeUpdated = true;
+                        actions->resetAccumulation = true;
+                    }
+                }
             }
         }
 

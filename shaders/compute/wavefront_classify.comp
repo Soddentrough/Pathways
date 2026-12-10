@@ -12,6 +12,7 @@
 #define WF_OUT_QUEUE_IDX 0u
 #include "wavefront_common.glsl"
 #include "wavefront_radiance_output.glsl"
+#include "env_importance.glsl"
 #include "restir_common.glsl"
 
 layout(std430, binding = 32) writeonly buffer ReSTIRCurrentReservoirsBuffer {
@@ -231,12 +232,50 @@ void main() {
         }
 
         if (expectEXT(closestTri < 0, false)) {
+            bool domeHitGround = false;
+            vec3 domeHitPos = origin + direction * 1000.0;
+            float domeHitT = PATHWAYS_SKY_DEPTH;
+            vec3 envSampleDir = direction;
+            if (pc.hasEnvMap == 1u && envGroundDomeEnabled()) {
+                envSampleDir = envProjectDirection(origin, direction, domeHitGround, domeHitPos, domeHitT);
+            }
+
             // Miss: Sky / ambient radiance (only store for local tiles)
             if (isLocalTile) {
                 vec3 skyColor;
                 if (pc.hasEnvMap == 1u) {
-                    vec2 envUv = directionToEquirectangular(direction);
+                    vec2 envUv = envDirToUv(envSampleDir);
                     skyColor = texture(environmentMap, envUv).rgb * pc.envMapIntensity;
+                    if (domeHitGround && envShadowCatcherEnabled() && envShadowStrength > 0.0) {
+                        bool transparentShadows = (ubo.flags & (1u << 26)) != 0u;
+                        bool hasNonOpaque = (ubo.flags & (1u << 5)) != 0u;
+                        uint baseShadowMask = (transparentShadows && hasNonOpaque) ? RAY_MASK_OPAQUE : RAY_MASK_ALL;
+                        uint shadowMask = computeStochasticLodRayMask(baseShadowMask, ubo.flags, seed);
+                        vec3 shadowOrigin = domeHitPos + vec3(0.0, max(0.001, 0.0005 * envDomeParams.x), 0.0);
+                        float shadowMaxDist = max(envDomeCenterRadius.w * 2.0, 1000.0);
+                        float unoccluded = 0.0;
+                        const int kShadowSamples = 4;
+                        for (int si = 0; si < kShadowSamples; ++si) {
+                            vec3 u = vec3((float(si) + randFloat(seed)) * 0.25, randFloat(seed), randFloat(seed));
+                            vec3 shadowDir;
+                            if (sampleEnvMapUpperCosine(u, shadowDir)) {
+                                rayQueryEXT sRq;
+                                rayQueryInitializeEXT(
+                                    sRq, topLevelAS,
+                                    gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                    shadowMask, shadowOrigin, EPSILON, shadowDir, shadowMaxDist
+                                );
+                                rayQueryProceedEXT(sRq);
+                                if (rayQueryGetIntersectionTypeEXT(sRq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+                                    unoccluded += 1.0;
+                                }
+                            } else {
+                                unoccluded += 1.0;
+                            }
+                        }
+                        float vis = mix(1.0, unoccluded * 0.25, clamp(envShadowStrength, 0.0, 1.0));
+                        skyColor *= vis;
+                    }
                 } else {
                     float t = 0.5 * (direction.y + 1.0);
                     skyColor = mix(vec3(0.02, 0.02, 0.04), vec3(0.05, 0.07, 0.1), t);
@@ -328,7 +367,7 @@ void main() {
 
                 vec3 horizonDir = normalize(vec3(direction.x, max(direction.y, 0.025), direction.z));
                 vec3 horizonSky = (pc.hasEnvMap == 1u)
-                    ? (textureLod(environmentMap, directionToEquirectangular(horizonDir), 0.0).rgb * pc.envMapIntensity)
+                    ? (textureLod(environmentMap, envDirToUv(horizonDir), 0.0).rgb * pc.envMapIntensity)
                     : vec3(0.45, 0.62, 0.88);
                 float horizonLum = dot(horizonSky, vec3(0.2126, 0.7152, 0.0722));
                 float cosSun = max(dot(direction, normalize(vec3(0.45, 0.72, 0.52))), 0.0);
@@ -583,8 +622,19 @@ void main() {
             bool isCenterSky = (pixelCoord.x == int(fw / 2u) && pixelCoord.y == int(fh / 2u));
             vec2 vSurface = vec2(0.0);
             if (needMvStore || compactFallback) {
-                vec4 currClip = ubo.unjitteredViewProj * vec4(direction, 0.0);
-                vec4 prevClip = ubo.prevViewProj * vec4(direction, 0.0);
+                vec4 currClip;
+                vec4 prevClip;
+                if (pc.hasEnvMap == 1u && envGroundDomeEnabled()) {
+                    bool mvHitGround = false;
+                    vec3 mvHitPos = origin + direction * 1000.0;
+                    float mvHitT = PATHWAYS_SKY_DEPTH;
+                    envProjectDirection(origin, direction, mvHitGround, mvHitPos, mvHitT);
+                    currClip = ubo.unjitteredViewProj * vec4(mvHitPos, 1.0);
+                    prevClip = ubo.prevViewProj * vec4(mvHitPos, 1.0);
+                } else {
+                    currClip = ubo.unjitteredViewProj * vec4(direction, 0.0);
+                    prevClip = ubo.prevViewProj * vec4(direction, 0.0);
+                }
                 if (currClip.w > 1e-4) {
                     if (prevClip.w > 1e-2) {
                         vSurface = clamp((currClip.xy / currClip.w - prevClip.xy / prevClip.w) * 0.5, vec2(-2.0), vec2(2.0));
@@ -595,6 +645,17 @@ void main() {
             }
             float primaryDepth = PATHWAYS_SKY_DEPTH;
             vec3 primaryNormal = vec3(0.0, 0.0, 1.0);
+            if (pc.hasEnvMap == 1u && envGroundDomeEnabled()) {
+                bool gHitGround = false;
+                vec3 gHitPos = origin + direction * 1000.0;
+                float gHitT = PATHWAYS_SKY_DEPTH;
+                envProjectDirection(origin, direction, gHitGround, gHitPos, gHitT);
+                if (gHitGround) {
+                    vec3 camForward = -ubo.viewInverse[2].xyz;
+                    primaryDepth = clamp(dot(gHitPos - ubo.position.xyz, camForward), 0.0, PATHWAYS_MAX_HIT_DEPTH);
+                    primaryNormal = vec3(0.0, 1.0, 0.0);
+                }
+            }
             if (needNdStore || isCenterSky) {
                 imageStore(uNormalDepthImage, storeCoord, vec4(primaryNormal, primaryDepth));
             }

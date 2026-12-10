@@ -13,6 +13,19 @@ namespace pathways {
 
 namespace {
 
+static inline std::string expandUserPath(const std::string& p) {
+    if (p.size() >= 2 && p[0] == '~' && (p[1] == '/' || p[1] == '\\')) {
+        const char* home = std::getenv("HOME");
+#if defined(_WIN32)
+        if (!home || !*home) home = std::getenv("USERPROFILE");
+#endif
+        if (home && *home) {
+            return std::string(home) + p.substr(1);
+        }
+    }
+    return p;
+}
+
 static inline void setEnvVar(const char* name, const char* value) {
 #if defined(_WIN32)
     _putenv_s(name, value);
@@ -312,7 +325,15 @@ void Config::printUsage(const char* progName) {
               << "  --no-early-bounce-cutoff Disable early bounce cutoff (force all bounces to completion)\n"
               << "  --early-bounce-threshold <val> Ray fraction threshold for early bounce cutoff (default: 0.5% / 0.005)\n"
               << "  --scene <path>          Path to glTF 2.0 scene (default: procedural Cornell box)\n"
-              << "  --hdri <path>           Path to HDR/EXR environment map\n"
+              << "  --hdri <path>           Path to HDR/EXR environment map (supports ~/ expansion; defaults to grounded dome)\n"
+              << "  --hdri-ground           Enable Ground-Projected HDRI dome floor + shadow catcher\n"
+              << "  --no-hdri-ground        Disable Ground-Projected HDRI dome (infinite sphere backdrop)\n"
+              << "  --keep-backdrop         Keep authored studio backdrop/cyclorama meshes when using --hdri-ground\n"
+              << "  --hdri-rotation <deg>   Rotate HDRI environment horizontally in degrees (default: 0.0)\n"
+              << "  --hdri-intensity <val>  HDRI environment intensity multiplier (default: 1.0)\n"
+              << "  --hdri-height <m>       Ground-projected HDRI camera/tripod height in meters (0 = auto)\n"
+              << "  --hdri-radius <m>       Ground-projected HDRI dome radius in meters (0 = auto)\n"
+              << "  --hdri-shadow <0..1>    Ground shadow catcher strength (default: 1.0)\n"
               << "  --no-accumulation, --realtime  Disable progressive static frame accumulation (evaluate real-time noise)\n"
               << "  --accum-cutoff <int>    Max progressive accumulation frames before freeze (default: 2048, alias: --max-accum-frames)\n"
               << "  --no-indirect           Disable indirect illumination (direct-only path tracing, alias: --direct-only)\n"
@@ -603,8 +624,43 @@ Config Config::parse(int argc, char* argv[]) {
             continue;
         }
         if (arg == "--hdri" && i + 1 < argc) {
-            cfg.hdri_path = argv[++i];
+            cfg.hdri_path = expandUserPath(argv[++i]);
             cfg.custom_hdri = true;
+            continue;
+        }
+        if (arg == "--hdri-ground") {
+            cfg.hdri_ground_projection = true;
+            cfg.hdri_ground_explicit = true;
+            continue;
+        }
+        if (arg == "--no-hdri-ground") {
+            cfg.hdri_ground_projection = false;
+            cfg.hdri_ground_explicit = true;
+            continue;
+        }
+        if (arg == "--keep-backdrop") {
+            cfg.hdri_strip_backdrop = false;
+            cfg.hdri_keep_backdrop_explicit = true;
+            continue;
+        }
+        if (arg == "--hdri-rotation" && i + 1 < argc) {
+            cfg.hdri_rotation_deg = std::stof(argv[++i]);
+            continue;
+        }
+        if (arg == "--hdri-intensity" && i + 1 < argc) {
+            cfg.hdri_intensity = std::max(0.0f, std::stof(argv[++i]));
+            continue;
+        }
+        if (arg == "--hdri-height" && i + 1 < argc) {
+            cfg.hdri_dome_height = std::max(0.0f, std::stof(argv[++i]));
+            continue;
+        }
+        if (arg == "--hdri-radius" && i + 1 < argc) {
+            cfg.hdri_dome_radius = std::max(0.0f, std::stof(argv[++i]));
+            continue;
+        }
+        if (arg == "--hdri-shadow" && i + 1 < argc) {
+            cfg.hdri_shadow_strength = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
             continue;
         }
         if (arg == "--dump-frame" && i + 1 < argc) {
@@ -2106,6 +2162,19 @@ Config Config::parse(int argc, char* argv[]) {
 
     // Multi-GPU accumulation format defaults to RGBA16_SFLOAT (FP16) for seamless precision across devices.
     // R11G11B10_UFLOAT can be explicitly selected via --accum-format r11g11b10 if maximum PCIe bandwidth efficiency is required.
+
+    // When the user explicitly passes an external --hdri map (not a built-in sky keyword),
+    // enable ground-projected HDRI dome + studio backdrop stripping by default unless overridden.
+    const bool isBuiltinHdriKeyword = (cfg.hdri_path == "night" || cfg.hdri_path == "night-sky" ||
+                                       cfg.hdri_path == "studio" || cfg.hdri_path == "dark");
+    if (cfg.custom_hdri && !cfg.hdri_path.empty() && !isBuiltinHdriKeyword) {
+        if (!cfg.hdri_ground_explicit) {
+            cfg.hdri_ground_projection = true;
+        }
+        if (!cfg.hdri_keep_backdrop_explicit) {
+            cfg.hdri_strip_backdrop = cfg.hdri_ground_projection;
+        }
+    }
 
     // Auto-detect co-located scene HDRI environment map if not explicitly specified
     if (cfg.hdri_path.empty() && !cfg.scene_path.empty()) {

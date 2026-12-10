@@ -37,6 +37,10 @@ struct GuiActions {
     int newSceneIndex = -1;
     bool cameraModeChanged = false;
     bool newCameraMode = false;
+    bool envDomeUpdated = false;
+    bool hdriReloadRequested = false;
+    std::string newHdriPath = "";
+    bool newHdriCustom = false;
     // Open-world interactive teleport actions: 0 = none, 1 = +5 km, 2 = +50 km, 3 = return to origin
     int openWorldTeleportAction = 0;
 };

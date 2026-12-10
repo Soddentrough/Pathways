@@ -157,7 +157,7 @@ static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config
     const bool useDomeAttrs = (!config.custom_hdri && scene.hasDomeLight);
     const glm::vec3 envTint = useDomeAttrs ? scene.domeLightColor : glm::vec3(1.0f);
     const bool solidColorDome = useDomeAttrs && scene.domeLightHdriPath.empty();
-    const float activeEnvIntensity = useDomeAttrs ? scene.domeLightIntensity : 1.0f;
+    const float activeEnvIntensity = (useDomeAttrs ? scene.domeLightIntensity : 1.0f) * std::max(0.0f, config.hdri_intensity);
 
     EnvImportanceTable envImpTable{};
     bool usedExplicitOrDome = false;
@@ -176,6 +176,17 @@ static void uploadSecondaryEnvAndImportance(GpuDeviceNode& secNode, const Config
         explicitIrr,
         usedExplicitOrDome,
         scene.hasFallbackSun
+    );
+    populateEnvDomeHeader(
+        envImpTable.header,
+        scene.focalBoundsMin,
+        scene.focalBoundsMax,
+        scene.focalRadius,
+        config.hdri_ground_projection,
+        config.hdri_rotation_deg,
+        config.hdri_dome_height,
+        config.hdri_dome_radius,
+        config.hdri_shadow_strength
     );
     secNode.envNeeEnabled = (envImpTable.header.width > 0u && envImpTable.header.envSelectProb > 0.0f);
 
@@ -2551,6 +2562,26 @@ void MultiGpuManager::updateSecondaryWavefrontDescriptors(GpuDeviceNode* secNode
             secNode->envImportanceBuffer ? secNode->envImportanceBuffer->getSize() : 0
         );
     }
+}
+
+void MultiGpuManager::updateEnvDomeHeader(const EnvImportanceHeader& hdr) {
+    if (m_devices.empty()) return;
+    waitWorkerIdle();
+    GpuDeviceNode* secNode = m_devices[0].get();
+    if (!secNode || !secNode->envImportanceBuffer || !secNode->context) return;
+    vkDeviceWaitIdle(secNode->context->getDevice());
+    uploadToDeviceBufferSec(*secNode, *secNode->envImportanceBuffer, &hdr, sizeof(EnvImportanceHeader));
+}
+
+void MultiGpuManager::reloadEnvironmentMap(const SceneData& scene, const Config& config) {
+    m_config = config;
+    if (m_devices.empty()) return;
+    waitWorkerIdle();
+    GpuDeviceNode* secNode = m_devices[0].get();
+    if (!secNode || !secNode->context) return;
+    vkDeviceWaitIdle(secNode->context->getDevice());
+    uploadSecondaryEnvAndImportance(*secNode, m_config, scene);
+    updateSecondaryWavefrontDescriptors(secNode);
 }
 
 void MultiGpuManager::workerLoop() {

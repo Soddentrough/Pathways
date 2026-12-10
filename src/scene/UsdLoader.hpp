@@ -15,6 +15,7 @@ struct UsdLoadOptions {
     std::optional<glm::vec3> cameraPosOverride;
     float viewportAspect = 16.0f / 9.0f; // Viewport aspect ratio for fallback camera frustum fitting
     bool suppressFallbackSun = false; // Skip synthetic fallback directional sun when an explicit/scene HDRI is active
+    bool stripStudioBackdrop = false; // Strip authored studio cyclorama/backdrop meshes and softbox lights for grounded HDRI
 };
 
 class UsdLoader {

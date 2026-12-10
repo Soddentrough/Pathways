@@ -72,7 +72,9 @@ public:
     void updateDynamicLights(SceneData& sceneData, bool immediateHostCopy = false);
     void recordDynamicLightUpload(VkCommandBuffer cmd, uint32_t frameSlot);
     void releasePositionBuffer() noexcept { m_positionBuffer.reset(); }
-    void loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri = false);
+    void loadTextures(const std::string& hdriPath, const std::string& scenePath, bool customHdri = false, const Config* config = nullptr);
+    void updateEnvDomeHeader(const Config& config);
+    bool reloadEnvironmentMap(const Config& config);
     void updateCamera(Camera* camera, const Config& config);
 
     // Accessors for Scene Data
@@ -175,6 +177,7 @@ private:
     std::unique_ptr<Buffer> m_envImportanceBuffer;
     EnvImportanceTable m_envImportanceTable{};
     bool m_envIsExplicitOrDome = false;
+    float m_baseEnvIntensity = 1.0f;
     float m_activeEnvIntensity = 1.0f;
     struct StagedBufferUpload {
         Buffer* dst = nullptr;
@@ -182,7 +185,7 @@ private:
         VkDeviceSize size = 0;
     };
     void uploadBuffersStaged(const std::vector<StagedBufferUpload>& uploads);
-    void uploadEnvImportanceBuffer();
+    void uploadEnvImportanceBuffer(const Config* config = nullptr);
     std::array<std::unique_ptr<Buffer>, 2> m_lightStaging;
     std::array<std::unique_ptr<Buffer>, 2> m_lightTreeStaging;
     std::vector<LightGPU> m_cpuDynamicLights;

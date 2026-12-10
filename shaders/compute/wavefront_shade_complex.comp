@@ -259,15 +259,15 @@ void main() {
                 giCurrentData[pixelIndex].y = 0u;
             }
 #endif
+            uint skyPdfCode = unpackRayPdfCode(state);
             vec3 skyColor;
             if (pc.hasEnvMap == 1u) {
-                vec2 envUv = directionToEquirectangular(rayDir);
+                vec2 envUv = envSampleMissUv(origin, rayDir, skyPdfCode);
                 skyColor = texture(environmentMap, envUv).rgb * pc.envMapIntensity;
             } else {
                 float t = 0.5 * (rayDir.y + 1.0);
                 skyColor = mix(vec3(0.02, 0.02, 0.04), vec3(0.05, 0.07, 0.1), t);
             }
-            uint skyPdfCode = unpackRayPdfCode(state);
             float skyMisW = 1.0;
             if (bounce > 0u && pc.hasEnvMap == 1u && envNeeActive() && pc.envMapIntensity > 0.0) {
                 float skyLightScale = (bounce >= 2u)
@@ -1780,7 +1780,7 @@ void main() {
                     if (rayQueryGetIntersectionTypeEXT(tRq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
                         vec3 skyColor;
                         if (pc.hasEnvMap == 1u) {
-                            vec2 envUv = directionToEquirectangular(nextDirection);
+                            vec2 envUv = envSampleMissUv(nextOrigin, nextDirection, 0u);
                             skyColor = texture(environmentMap, envUv).rgb * pc.envMapIntensity;
                         } else {
                             float t = 0.5 * (nextDirection.y + 1.0);

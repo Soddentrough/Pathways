@@ -213,11 +213,56 @@ int main() {
 
         EnvImportanceTable emptyTbl{};
         std::vector<uint8_t> packedEmpty = packEnvImportanceBufferBytes(emptyTbl);
-        checkTrue(packedEmpty.size() == 32, "Empty EnvImportanceBuffer packs to 32-byte dummy SSBO");
+        checkTrue(packedEmpty.size() == sizeof(EnvImportanceHeader) + sizeof(EnvAliasEntry),
+                  "Empty EnvImportanceBuffer packs to 80-byte dummy SSBO");
         EnvImportanceHeader hdrOut{};
         std::memcpy(&hdrOut, packedEmpty.data(), sizeof(EnvImportanceHeader));
         checkTrue(hdrOut.width == 0u && hdrOut.height == 0u && hdrOut.envSelectProb == 0.0f, "Empty header disabled");
-        std::cout << "[PASS] Env selection policy and SSBO packing verified." << std::endl;
+
+        // 6. Upper-hemisphere cosine-weighted alias table & dome header population
+        const uint32_t DW = 64, DH = 32;
+        std::vector<float> domePx = makeHighContrastEnv(DW, DH, glm::vec3(0.5f, 0.7f, 0.3f), 120.0f, 0.4f);
+        EnvImportanceTable domeTbl = buildEnvImportanceTable(domePx.data(), DW, DH, 1024, 512);
+        checkTrue(domeTbl.header.upperAliasOffset == DW * DH, "upperAliasOffset == W * H");
+        checkTrue(domeTbl.header.upperAliasCount == DW * (DH / 2u), "upperAliasCount == W * (H / 2)");
+        checkTrue(domeTbl.entries.size() == static_cast<size_t>(DW * DH + domeTbl.header.upperAliasCount),
+                  "entries.size() includes both full-sphere and upper-hemisphere alias tables");
+
+        double upperPdfSum = 0.0;
+        for (uint32_t i = 0; i < domeTbl.header.upperAliasCount; ++i) {
+            const EnvAliasEntry& ue = domeTbl.entries[domeTbl.header.upperAliasOffset + i];
+            checkTrue(ue.pdf > 0.0f && std::isfinite(ue.pdf), "Upper alias PDF finite and positive");
+            upperPdfSum += static_cast<double>(ue.pdf) / static_cast<double>(domeTbl.header.upperAliasCount);
+        }
+        assertNear(static_cast<float>(upperPdfSum), 1.0f, 1e-3f, "Upper-hemisphere alias PDF sums to 1.0");
+
+        populateEnvDomeHeader(
+            domeTbl.header,
+            glm::vec3(-2.0f, -1.43f, -1.0f),
+            glm::vec3(2.0f, 1.34f, 1.0f),
+            2.6f,
+            true,
+            90.0f,
+            0.0f,
+            0.0f,
+            0.85f
+        );
+        checkTrue(domeTbl.header.domeFlags == 3u, "Dome flags enable ground projection + shadow catcher");
+        assertNear(domeTbl.header.domeCenterRadius.y, -1.43f, 1e-5f, "Ground Y matches focalMin.y");
+        checkTrue(domeTbl.header.domeCenterRadius.w > 10.0f, "Auto dome radius scales above focal radius");
+        assertNear(domeTbl.header.domeParams.z, 0.0f, 1e-5f, "cos(90 deg) == 0");
+        assertNear(domeTbl.header.domeParams.w, 1.0f, 1e-5f, "sin(90 deg) == 1");
+        assertNear(domeTbl.header.shadowStrength, 0.85f, 1e-5f, "Shadow strength preserved");
+
+        populateEnvDomeHeader(
+            domeTbl.header,
+            glm::vec3(-1.0f), glm::vec3(1.0f), 1.5f,
+            false, 180.0f, 0.0f, 0.0f, 1.0f
+        );
+        checkTrue(domeTbl.header.domeFlags == 0u && domeTbl.header.domeCenterRadius.w == 0.0f,
+                  "Disabled ground projection clears domeFlags and radius while keeping yaw");
+        assertNear(domeTbl.header.domeParams.z, -1.0f, 1e-5f, "cos(180 deg) == -1");
+        std::cout << "[PASS] Env selection policy, upper-hemisphere table, and dome header verified." << std::endl;
     }
 
     std::cout << "==========================================================" << std::endl;

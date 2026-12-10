@@ -263,7 +263,7 @@ void nrcEmitSelfTrainingRecord(
     } else {
         vec3 tailSky;
         if (pc.hasEnvMap == 1u) {
-            tailSky = textureLod(environmentMap, directionToEquirectangular(nextDirection), 2.0).rgb * pc.envMapIntensity;
+            tailSky = textureLod(environmentMap, envDirToUv(nextDirection), 2.0).rgb * pc.envMapIntensity;
         } else {
             float st = 0.5 * (nextDirection.y + 1.0);
             tailSky = mix(vec3(0.02, 0.02, 0.04), vec3(0.05, 0.07, 0.1), st);
