@@ -42,7 +42,7 @@ jobs:
             gzip
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -74,7 +74,7 @@ jobs:
           cp *.rpm *.tar.gz ../dist/
 
       - name: Upload Linux RPM & Tarball Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pathways-linux-packages
           path: dist/*
@@ -88,7 +88,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -160,7 +160,7 @@ jobs:
           (cd package && 7z a -tzip ../pathways-windows-x64.zip *)
 
       - name: Upload Windows Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pathways-windows-x64
           path: pathways-windows-x64.zip
@@ -178,7 +178,7 @@ jobs:
       contents: write
     steps:
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 

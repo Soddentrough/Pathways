@@ -22,7 +22,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Vulkan SDK (1.4+)
         uses: jakoch/install-vulkan-sdk-action@v1
@@ -75,7 +75,7 @@ jobs:
           cpack -G ZIP
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pathways-windows-binaries
           path: |

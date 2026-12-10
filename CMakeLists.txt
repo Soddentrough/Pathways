@@ -334,6 +334,7 @@ set(APP_SHELL_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/InputController.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/TelemetryReporter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/Window.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/TrainingCaptureManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/GuiManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/PresentationManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/Swapchain.cpp"
