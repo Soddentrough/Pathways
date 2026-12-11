@@ -466,11 +466,10 @@ int main() {
         std::cout << "  -> 44-channel PTTD v5 header & payload verified." << std::endl;
     }
 
-    // -------------------------------------------------------------------------
-    // 6. Test 3-Stage DenoiserPipeline (ffx_rr_prep -> passthrough/SDK -> ffx_rr_compose)
-    // -------------------------------------------------------------------------
+    // Probe Vulkan 1.4 device capabilities once for live GPU tests
+    uint32_t hwGpuCount = 0;
+    bool hasVk14RtDevice = false;
     {
-        uint32_t hwGpuCount = 0;
         VkApplicationInfo appInfo{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
         appInfo.pApplicationName = "PathwaysDenoiserProbe";
         appInfo.apiVersion = VK_API_VERSION_1_4;
@@ -485,13 +484,37 @@ int main() {
             for (VkPhysicalDevice pd : devs) {
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(pd, &props);
-                if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && props.apiVersion >= VK_API_VERSION_1_4) {
+                if (props.apiVersion < VK_API_VERSION_1_4) {
+                    continue;
+                }
+                if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
                     ++hwGpuCount;
+                }
+                uint32_t extCount = 0;
+                vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, nullptr);
+                std::vector<VkExtensionProperties> exts(extCount);
+                vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, exts.data());
+                bool hasAccel = false;
+                bool hasRayQuery = false;
+                for (const auto& ext : exts) {
+                    if (std::strcmp(ext.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) {
+                        hasAccel = true;
+                    } else if (std::strcmp(ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) {
+                        hasRayQuery = true;
+                    }
+                }
+                if (hasAccel && hasRayQuery) {
+                    hasVk14RtDevice = true;
                 }
             }
             vkDestroyInstance(probeInst, nullptr);
         }
+    }
 
+    // -------------------------------------------------------------------------
+    // 6. Test 3-Stage DenoiserPipeline (ffx_rr_prep -> passthrough/SDK -> ffx_rr_compose)
+    // -------------------------------------------------------------------------
+    {
         if (hwGpuCount == 0) {
             std::cout << "[SKIP] No hardware Vulkan 1.4 GPU available for live DenoiserPipeline test." << std::endl;
         } else {
@@ -718,13 +741,16 @@ int main() {
     // -------------------------------------------------------------------------
     // Headless Static <-> Open-World Runtime Scene Switching Test
     // -------------------------------------------------------------------------
-    {
+    if (!hasVk14RtDevice) {
+        std::cout << "[SKIP] No Vulkan 1.4 ray-tracing device available for live Engine switching test." << std::endl;
+    } else {
         std::cout << "\n[Engine] Headless Static <-> Open-World Runtime Switching Test..." << std::endl;
         Config cfg{};
         cfg.headless = true;
         cfg.width = 320;
         cfg.height = 180;
         cfg.validation_layers = true;
+        cfg.gpu_index = (hwGpuCount >= 2) ? 1u : 0u;
         cfg.world_load_radius = 1;
         cfg.world_horizon_cascades = 1;
         cfg.scene_path = "cornell-box";
