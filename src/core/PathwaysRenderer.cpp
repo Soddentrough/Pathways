@@ -255,6 +255,7 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
         (m_width > 0u) ? (-2.0f * params.camera.jitterPx.x / static_cast<float>(m_width)) : 0.0f,
         (m_height > 0u) ? (2.0f * params.camera.jitterPx.y / static_cast<float>(m_height)) : 0.0f
     );
+    camUbo.prevJitterOffset = glm::vec4(params.camera.jitterPx.x, params.camera.jitterPx.y, 0.0f, 0.0f);
     uint32_t flags = 0u;
     if (params.enableDirectLighting)   flags |= (1u << 0);
     if (params.enableIndirectLighting) flags |= (1u << 1);

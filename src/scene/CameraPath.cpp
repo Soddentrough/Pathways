@@ -164,6 +164,20 @@ CameraSample CameraPath::evaluate(float timeSeconds, bool loopOverride) const {
     float segDt = kfB.time - kfA.time;
     float u = (segDt > 1e-6f) ? std::clamp((t - kfA.time) / segDt, 0.0f, 1.0f) : 0.0f;
 
+    // Identical consecutive keyframes form an exact stationary hold regardless of spline mode
+    if (glm::length(kfB.position - kfA.position) < 1e-5f &&
+        glm::length(kfB.target - kfA.target) < 1e-5f &&
+        std::abs(kfB.fov - kfA.fov) < 1e-4f) {
+        sample.position = kfA.position;
+        sample.target = kfA.target;
+        sample.up = glm::length(kfA.up) > 1e-4f ? glm::normalize(kfA.up) : glm::vec3(0.0f, 1.0f, 0.0f);
+        sample.fov = kfA.fov;
+        sample.velocity = glm::vec3(0.0f);
+        sample.speed = 0.0f;
+        sample.isStationary = true;
+        return sample;
+    }
+
     // Evaluate position, target, and velocity based on active interpolation mode
     if (m_interpolation == PathInterpolation::Linear) {
         sample.position = glm::mix(kfA.position, kfB.position, u);

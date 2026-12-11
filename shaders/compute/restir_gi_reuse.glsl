@@ -319,7 +319,7 @@ void restirGiRunReuse(
         vec2 giMvPx = mvData.xy * vec2(float(width), float(height));
         hasGiMotion = dot(giMvPx, giMvPx) > 0.25;
         expectedPrevDepth = max(selfDepth + mvData.z, 1e-4);
-        giPrev = ivec2(round(vec2(giPix) - giMvPx));
+        giPrev = ivec2(round(vec2(giPix) - giMvPx + ubo.prevJitterOffset.zw));
 
         bool allowTemporalGiHistory = isMlGi || hasGiMotion;
         bool allowSpatialGi = true;

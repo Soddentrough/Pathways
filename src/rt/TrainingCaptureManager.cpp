@@ -505,7 +505,7 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         wfSceneData.fullHeight = height;
         if (useCompactCapture) {
             wfSceneData.captureMlData = (1u | 4u | 16u) | (useCaptureRestir ? 32u : 0u);
-            wfSceneData.gbufferFlags = (1u << 31) | 1u | (useCaptureRestir ? 2u : 0u);
+            wfSceneData.gbufferFlags = (1u << 31) | 1u | (useCaptureRestir ? (2u | 4u) : 0u);
         } else {
             wfSceneData.captureMlData = (outChannels >= 44u) ? (1u | 4u | 8u)
                                       : ((outChannels >= 32u) ? (1u | 4u) : 1u);

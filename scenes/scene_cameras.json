@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "description": "Curated per-scene static and demonstration camera presets for Pathways. Sidecar <stem>_camera.json or *_flight.json files take precedence over this catalog.",
+  "scenes": {
+    "damaged_helmet": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 55.0, "hold_seconds": 4.0 }
+    },
+    "dragon_attenuation": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 55.0, "hold_seconds": 4.0 }
+    },
+    "dragon_dispersion": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 55.0, "hold_seconds": 4.0 }
+    },
+    "bmw_m6": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 45.0, "hold_seconds": 4.0 }
+    },
+    "buick_riviera": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 26.0, "hold_seconds": 4.0 }
+    },
+    "coffee_maker": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 12.0, "hold_seconds": 4.0 }
+    },
+    "glass_of_water": {
+      "demo": { "mode": "orbit", "duration": 20.0, "arc_degrees": 24.0, "hold_seconds": 4.0 }
+    },
+    "cornell_caustic": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "cornell_box": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "many_lights": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "infinity_mirror": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.0 }
+    },
+    "barbershop": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "bistro_interior": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "bistro_exterior": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "breakfast_room": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "modern_hall": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "veach_ajar": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "kitchen_set": {
+      "static": {
+        "position": [200.0, 170.0, 440.0],
+        "target": [45.0, 118.0, 20.0],
+        "up": [0.0, 1.0, 0.0],
+        "fov": 45.0
+      },
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.5 }
+    },
+    "point_instanced_med_city": {
+      "demo": { "mode": "slider", "duration": 20.0, "hold_seconds": 4.0 }
+    }
+  }
+}

@@ -415,6 +415,14 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
         << std::format("      \"secondary_gpu_time_ms\": {:.3f},\n", stats.secondary_gpu_time_ms)
         << std::format("      \"denoiser_and_upscale_time_ms\": {:.3f},\n", stats.upways_time_ms)
         << std::format("      \"tonemap_and_merge_time_ms\": {:.3f},\n", stats.tonemap_time_ms)
+        << std::format("      \"caustics_time_ms\": {:.3f},\n", stats.caustics_time_ms)
+        << std::format("      \"nrc_train_ms\": {:.3f},\n", stats.nrc_train_ms)
+        << std::format("      \"nrc_infer_ms\": {:.3f},\n", stats.nrc_infer_ms)
+        << std::format("      \"nrc_resolve_ms\": {:.3f},\n", stats.nrc_resolve_ms)
+        << std::format("      \"nrc_total_ms\": {:.3f},\n", stats.nrc_total_ms)
+        << std::format("      \"fsr_prep_ms\": {:.3f},\n", stats.fsr_prep_ms)
+        << std::format("      \"fsr_upscale_ms\": {:.3f},\n", stats.fsr_upscale_ms)
+        << std::format("      \"fsr_total_ms\": {:.3f},\n", stats.fsr_total_ms)
         << std::format("      \"pcie_transfer_time_ms\": {:.3f}\n", stats.pcie_transfer_time_ms)
         << "    },\n";
 
@@ -446,6 +454,10 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
             << std::format("      \"total_wavefront_time_ms\": {:.3f},\n", stats.wavefront_stats.total_ms)
             << std::format("      \"classify_time_ms\": {:.3f},\n", stats.wavefront_stats.classify_ms)
             << std::format("      \"resolve_time_ms\": {:.3f},\n", stats.wavefront_stats.resolve_ms)
+            << std::format("      \"di_reuse_ms\": {:.3f},\n", stats.wavefront_stats.di_reuse_ms)
+            << std::format("      \"di_reuse_shadow_ms\": {:.3f},\n", stats.wavefront_stats.di_reuse_shadow_ms)
+            << std::format("      \"gi_reuse_ms\": {:.3f},\n", stats.wavefront_stats.gi_reuse_ms)
+            << std::format("      \"gi_reuse_shadow_ms\": {:.3f},\n", stats.wavefront_stats.gi_reuse_shadow_ms)
             << std::format("      \"material_sort_mode\": \"{}\",\n", stats.wavefront_stats.sort_mode_str)
             << std::format("      \"secondary_sort_mode\": \"{}\",\n", stats.wavefront_stats.secondary_sort_mode_str)
             << std::format("      \"queue_memory_footprint_mb\": {:.2f},\n", stats.wavefront_stats.queue_memory_footprint_mb)
@@ -600,7 +612,9 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
              << "        },\n"
              << "        \"pipeline_stages_ms\": {\n";
         if (c.pipeline_stages.is_wavefront) {
-            out << std::format("          \"classify_ms\": {:.3f},\n", c.pipeline_stages.classify_ms);
+            out << std::format("          \"classify_ms\": {:.3f},\n", c.pipeline_stages.classify_ms)
+                << std::format("          \"di_reuse_ms\": {:.3f},\n", c.pipeline_stages.di_reuse_ms)
+                << std::format("          \"gi_reuse_ms\": {:.3f},\n", c.pipeline_stages.gi_reuse_ms);
             if (c.pipeline_stages.primary_rays > 0) {
                 out << std::format("          \"primary_rays\": {},\n", c.pipeline_stages.primary_rays);
             }
@@ -626,10 +640,10 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
             out << std::format("          \"denoiser_upscale_ms\": {:.3f},\n", c.pipeline_stages.denoiser_upscale_ms)
                 << std::format("          \"denoiser_mode\": \"{}\",\n", c.pipeline_stages.denoiser_mode);
             if (c.pipeline_stages.denoiser_mode == "upways") {
-                out << std::format("          \"upways_denoise_prep_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[0])
-                    << std::format("          \"upways_denoiser_wmma_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[1])
-                    << std::format("          \"upways_upscaler_wmma_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[2])
-                    << std::format("          \"upways_upscale_resolve_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[3]);
+                out << std::format("          \"upways_v6_prep_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[0])
+                    << std::format("          \"upways_v6_illum_enc_flow_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[1])
+                    << std::format("          \"upways_v6_dec_head_l0_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[2])
+                    << std::format("          \"upways_v6_hr_resolve_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[3]);
             }
         }
         out << std::format("          \"tonemap_ms\": {:.3f}\n", c.pipeline_stages.tonemap_ms);

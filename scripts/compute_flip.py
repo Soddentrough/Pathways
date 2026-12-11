@@ -186,12 +186,16 @@ def load_image(path):
     if Image is None:
         sys.exit("Pillow is required: pip install pillow")
     im = Image.open(path)
-    arr = np.asarray(im).astype(np.float64)
+    raw = np.asarray(im)
+    if raw.dtype == np.uint16 or (np.issubdtype(raw.dtype, np.integer) and int(raw.max()) > 255):
+        arr = raw.astype(np.float64) / 65535.0
+    elif np.issubdtype(raw.dtype, np.uint8) or float(raw.max()) > 1.0001:
+        arr = raw.astype(np.float64) / 255.0
+    else:
+        arr = raw.astype(np.float64)
     if arr.ndim == 2:
         arr = arr[..., None].repeat(3, axis=2)
     arr = arr[..., :3]
-    if arr.max() > 1.0001:
-        arr = arr / 255.0
     return arr
 
 
@@ -215,7 +219,20 @@ def self_test():
     e_bw = compute_flip_map(black, white).mean()
     assert e_bw > 0.5, f"black vs white FLIP should be large, got {e_bw}"
 
-    print(f"[self-test] OK (monotonic in noise; black-vs-white mean FLIP = {e_bw:.3f})")
+    if Image is not None:
+        import io
+        # Verify uint16 PNG scaling (/ 65535.0 instead of / 255.0)
+        u16_val = np.full((8, 8), 32768, dtype=np.uint16)
+        buf = io.BytesIO()
+        Image.frombytes("I;16", (8, 8), u16_val.tobytes()).save(buf, format="PNG")
+        buf.seek(0)
+        loaded_u16 = load_image(buf)
+        assert loaded_u16.shape == (8, 8, 3), f"unexpected shape {loaded_u16.shape}"
+        assert np.allclose(loaded_u16, 32768.0 / 65535.0, atol=1e-4), (
+            f"uint16 PNG scaling mismatch: got {loaded_u16.mean():.6f}"
+        )
+
+    print(f"[self-test] OK (monotonic in noise; black-vs-white mean FLIP = {e_bw:.3f}; uint16 PNG OK)")
     return 0
 
 

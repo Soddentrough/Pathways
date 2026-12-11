@@ -10,6 +10,16 @@
 
 namespace pathways {
 
+namespace {
+float applyDeadzone(Sint16 rawAxis, float deadzone) {
+    float rawVal = static_cast<float>(rawAxis) / 32767.0f;
+    if (std::abs(rawVal) < deadzone) {
+        return 0.0f;
+    }
+    return std::clamp(std::copysign((std::abs(rawVal) - deadzone) / (1.0f - deadzone), rawVal), -1.0f, 1.0f);
+}
+} // namespace
+
 InputController::InputController(Window* window, GuiManager* gui, const Config& config)
     : m_window(window), m_gui(gui), m_config(config)
 {
@@ -24,6 +34,9 @@ InputController::~InputController() {
 
 void InputController::init() {
     initGamepad();
+    if (m_gui) {
+        m_gui->setInputSuppressed(m_cameraMode);
+    }
 }
 
 void InputController::initGamepad() {
@@ -73,6 +86,24 @@ void InputController::handleGamepadRemoved(SDL_JoystickID which) {
         m_gamepadBtnOrbit = false;
         m_gamepadBtnBumperUp = false;
         m_gamepadBtnBumperDown = false;
+
+        int count = 0;
+        SDL_JoystickID* gamepads = SDL_GetGamepads(&count);
+        if (gamepads && count > 0) {
+            for (int i = 0; i < count; ++i) {
+                if (gamepads[i] == which) continue;
+                m_gamepad = SDL_OpenGamepad(gamepads[i]);
+                if (m_gamepad) {
+                    m_gamepadIsPs5 = (SDL_GetGamepadType(m_gamepad) == SDL_GAMEPAD_TYPE_PS5);
+                    Logger::info("Fallback gamepad selected: {} ({})",
+                                 SDL_GetGamepadName(m_gamepad),
+                                 m_gamepadIsPs5 ? "PS5 DualSense" : "Standard Gamepad");
+                    updateLed();
+                    break;
+                }
+            }
+        }
+        SDL_free(gamepads);
     }
 }
 
@@ -101,18 +132,22 @@ void InputController::rumble(uint16_t lowFreq, uint16_t highFreq, uint32_t durat
 void InputController::setCameraMode(bool active) {
     if (m_cameraMode == active) return;
     m_cameraMode = active;
-    if (!m_cameraMode) {
-        m_gamepadLeftX = 0.0f;
-        m_gamepadLeftY = 0.0f;
-        m_gamepadRightX = 0.0f;
-        m_gamepadRightY = 0.0f;
-        m_gamepadLeftTrigger = 0.0f;
-        m_gamepadRightTrigger = 0.0f;
-        m_gamepadBtnA = false;
-        m_gamepadBtnB = false;
-        m_gamepadBtnOrbit = false;
-        m_gamepadBtnBumperUp = false;
-        m_gamepadBtnBumperDown = false;
+    m_gamepadLeftX = 0.0f;
+    m_gamepadLeftY = 0.0f;
+    m_gamepadRightX = 0.0f;
+    m_gamepadRightY = 0.0f;
+    m_gamepadLeftTrigger = 0.0f;
+    m_gamepadRightTrigger = 0.0f;
+    m_gamepadBtnA = false;
+    m_gamepadBtnB = false;
+    m_gamepadBtnOrbit = false;
+    m_gamepadBtnBumperUp = false;
+    m_gamepadBtnBumperDown = false;
+    if (!m_cameraMode && m_camera && m_camera->isOrbiting()) {
+        m_camera->endOrbit();
+    }
+    if (m_gui) {
+        m_gui->setInputSuppressed(m_cameraMode);
     }
     if (m_window) {
         m_window->setRelativeMouseMode(m_cameraMode);
@@ -124,6 +159,34 @@ void InputController::setCameraMode(bool active) {
         rumble(0x2000, 0x2000, 70); // Gentle confirmation pulse on returning to UI
     }
     Logger::info("Interaction Mode: {}", m_cameraMode ? "FPS Scene Navigation (Mouse grabbed, WASD active)" : "UI Control Panel (Mouse released)");
+}
+
+void InputController::setRailCameraActive(bool active) {
+    if (m_railCameraActive == active) {
+        if (active) {
+            setCameraMode(false);
+        }
+        return;
+    }
+    m_railCameraActive = active;
+    if (active) {
+        m_resumeCameraModeAfterRail = m_cameraMode || !m_config.enable_gui;
+        setCameraMode(false);
+    } else {
+        const bool shouldRestore = m_resumeCameraModeAfterRail || (!m_config.headless && !m_config.enable_gui);
+        m_resumeCameraModeAfterRail = false;
+        if (!m_config.headless && shouldRestore) {
+            setCameraMode(true);
+        }
+    }
+}
+
+void InputController::syncGuiVisibility(bool guiEnabled) {
+    if (m_railCameraActive) {
+        m_resumeCameraModeAfterRail = !guiEnabled;
+    } else if (!m_config.headless) {
+        setCameraMode(!guiEnabled);
+    }
 }
 
 bool InputController::handleEvent(const SDL_Event& e) {
@@ -165,6 +228,22 @@ bool InputController::handleEvent(const SDL_Event& e) {
     }
     if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_F12 || e.key.key == SDLK_PRINTSCREEN)) {
         return true;
+    }
+
+    // 2b. Shift+F6 / Shift+F7 / Shift+F8: Author per-scene static & demo camera presets interactively
+    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.mod & SDL_KMOD_SHIFT)) {
+        if (e.key.key == SDLK_F6 && m_onSaveStaticCamera) {
+            m_onSaveStaticCamera();
+            return true;
+        }
+        if (e.key.key == SDLK_F7 && m_onAddDemoKeyframe) {
+            m_onAddDemoKeyframe();
+            return true;
+        }
+        if (e.key.key == SDLK_F8 && m_onWriteCameraPreset) {
+            m_onWriteCameraPreset();
+            return true;
+        }
     }
 
     // 2. Window-level events
@@ -226,19 +305,47 @@ bool InputController::handleEvent(const SDL_Event& e) {
         return true;
     }
 
-    // 7. Universal Mode & Overlay Gamepad Buttons
+    // 7. Universal Mode, Scene, Quit & Overlay Gamepad Buttons (RustTracker-aligned)
     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-        // Start / Options: Toggle Interaction Mode (Camera navigation vs UI cursor)
+        // Start / Menu: Toggle UI overlay visibility (hiding UI enters full-screen flight; pressing again shows UI)
         if (e.gbutton.button == SDL_GAMEPAD_BUTTON_START) {
-            setCameraMode(!m_cameraMode);
+            if (m_onToggleGui) {
+                m_onToggleGui();
+                rumble(0x2500, 0x4000, 70);
+            } else {
+                setCameraMode(!m_cameraMode);
+            }
             return true;
         }
-        // Back / Select / View / Touchpad: Toggle GUI Overlay visibility on / off
-        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK ||
+        // Back / Select / View: Quit application cleanly (matches RustTracker Select/View -> Quit)
+        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
+            Logger::info("Gamepad Select/View pressed -> exiting application.");
+            if (m_window) {
+                m_window->close();
+            }
+            return true;
+        }
+        // L3 (Left Stick Click) or Touchpad: Toggle GUI Overlay visibility on / off (matches RustTracker L3 -> Toggle HUD)
+        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK ||
             e.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
             if (m_onToggleGui) {
                 m_onToggleGui();
                 rumble(0x2500, 0x4000, 70);
+            }
+            return true;
+        }
+        // L1 / R1 (Left / Right Bumpers): Universal Previous / Next Scene (matches RustTracker L1/R1)
+        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) {
+            if (m_onPrevScene) {
+                m_onPrevScene();
+                rumble(0x2000, 0x3000, 60);
+            }
+            return true;
+        }
+        if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
+            if (m_onNextScene) {
+                m_onNextScene();
+                rumble(0x2000, 0x3000, 60);
             }
             return true;
         }
@@ -259,7 +366,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 }
                 return true;
             }
-            if (e.key.key == SDLK_G) {
+            if (e.key.key == SDLK_G || e.key.key == SDLK_H) {
                 if (m_onToggleGui) {
                     m_onToggleGui();
                 }
@@ -278,7 +385,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 return true;
             }
         }
-        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G)) {
+        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H)) {
             return true;
         }
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
@@ -306,18 +413,14 @@ bool InputController::handleEvent(const SDL_Event& e) {
         // Gamepad Axis Motion (Analog Sticks & Triggers)
         if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
             float deadzone = std::clamp(m_config.gamepad_deadzone, 0.01f, 0.50f);
-            float rawVal = static_cast<float>(e.gaxis.value) / 32767.0f;
-            float val = 0.0f;
-            if (std::abs(rawVal) >= deadzone) {
-                val = std::copysign((std::abs(rawVal) - deadzone) / (1.0f - deadzone), rawVal);
-            }
+            float trigDeadzone = std::min(deadzone, 0.08f);
 
-            if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) m_gamepadLeftX = val;
-            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) m_gamepadLeftY = -val;
-            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX) m_gamepadRightX = val;
-            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) m_gamepadRightY = val;
-            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) m_gamepadLeftTrigger = std::max(0.0f, val);
-            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) m_gamepadRightTrigger = std::max(0.0f, val);
+            if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) m_gamepadLeftX = applyDeadzone(e.gaxis.value, deadzone);
+            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) m_gamepadLeftY = -applyDeadzone(e.gaxis.value, deadzone);
+            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX) m_gamepadRightX = applyDeadzone(e.gaxis.value, deadzone);
+            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) m_gamepadRightY = applyDeadzone(e.gaxis.value, deadzone);
+            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) m_gamepadLeftTrigger = std::max(0.0f, applyDeadzone(e.gaxis.value, trigDeadzone));
+            else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) m_gamepadRightTrigger = std::max(0.0f, applyDeadzone(e.gaxis.value, trigDeadzone));
             return true;
         }
 
@@ -326,14 +429,16 @@ bool InputController::handleEvent(const SDL_Event& e) {
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) {
                 m_gamepadBtnA = true;
             } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
-                // Circle / B: Exit Camera Navigation Mode and return to UI Mode (gamepad equivalent of ESC)
-                setCameraMode(false);
+                // Circle / B: If UI is hidden, bring UI back cleanly; otherwise return to UI Mode
+                if (!m_config.enable_gui && m_onToggleGui) {
+                    m_onToggleGui();
+                    rumble(0x2000, 0x2000, 70);
+                } else {
+                    setCameraMode(false);
+                }
                 return true;
             } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_WEST) {
                 m_gamepadBtnOrbit = true;
-            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
-                m_gamepadBtnOrbit = !m_gamepadBtnOrbit;
-                rumble(0x3000, 0x4000, 80);
             } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
                 if (m_camera) {
                     if (m_hasGpuCenterDepth && m_lastGpuCenterDepth > 0.05f) {
@@ -345,12 +450,10 @@ bool InputController::handleEvent(const SDL_Event& e) {
                     }
                     rumble(0x4000, 0x6000, 100);
                 }
-            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER ||
-                       e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1 ||
+            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1 ||
                        e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) {
                 m_gamepadBtnBumperUp = true;
-            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ||
-                       e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_PADDLE1 ||
+            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_PADDLE1 ||
                        e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) {
                 m_gamepadBtnBumperDown = true;
             } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP) {
@@ -387,12 +490,10 @@ bool InputController::handleEvent(const SDL_Event& e) {
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) m_gamepadBtnA = false;
             else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) m_gamepadBtnB = false;
             else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_WEST) m_gamepadBtnOrbit = false;
-            else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER ||
-                     e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1 ||
+            else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1 ||
                      e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) {
                 m_gamepadBtnBumperUp = false;
-            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ||
-                       e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_PADDLE1 ||
+            } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_PADDLE1 ||
                        e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) {
                 m_gamepadBtnBumperDown = false;
             }
@@ -455,9 +556,9 @@ bool InputController::handleEvent(const SDL_Event& e) {
             }
         }
 
-        // G key toggles GUI overlay, N / P key scene navigation when not actively typing into an ImGui text input field
+        // G / H keys toggle GUI overlay, N / P keys cycle scenes when not typing in ImGui text fields
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !m_gui->wantTextInput()) {
-            if (e.key.key == SDLK_G) {
+            if (e.key.key == SDLK_G || e.key.key == SDLK_H) {
                 if (m_onToggleGui) {
                     m_onToggleGui();
                 }
@@ -476,7 +577,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 return true;
             }
         }
-        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G) && !m_gui->wantTextInput()) {
+        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H) && !m_gui->wantTextInput()) {
             return true;
         }
 
@@ -503,6 +604,74 @@ bool InputController::handleEvent(const SDL_Event& e) {
             setCameraMode(true);
             return true;
         }
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+            if (m_onToggleGui) {
+                m_onToggleGui();
+                rumble(0x2000, 0x2000, 70);
+            }
+            return true;
+        }
+        if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && !m_railCameraActive && !m_config.headless && !m_config.enable_gui) {
+            float deadzone = std::clamp(m_config.gamepad_deadzone, 0.01f, 0.50f);
+            float trigDeadzone = std::min(deadzone, 0.08f);
+            float val = 0.0f;
+            bool wake = false;
+            switch (e.gaxis.axis) {
+                case SDL_GAMEPAD_AXIS_LEFTX:
+                    val = applyDeadzone(e.gaxis.value, deadzone);
+                    wake = (std::abs(val) > 0.0f);
+                    if (wake) {
+                        setCameraMode(true);
+                        m_gamepadLeftX = val;
+                    }
+                    break;
+                case SDL_GAMEPAD_AXIS_LEFTY:
+                    val = -applyDeadzone(e.gaxis.value, deadzone);
+                    wake = (std::abs(val) > 0.0f);
+                    if (wake) {
+                        setCameraMode(true);
+                        m_gamepadLeftY = val;
+                    }
+                    break;
+                case SDL_GAMEPAD_AXIS_RIGHTX:
+                    val = applyDeadzone(e.gaxis.value, deadzone);
+                    wake = (std::abs(val) > 0.0f);
+                    if (wake) {
+                        setCameraMode(true);
+                        m_gamepadRightX = val;
+                    }
+                    break;
+                case SDL_GAMEPAD_AXIS_RIGHTY:
+                    val = applyDeadzone(e.gaxis.value, deadzone);
+                    wake = (std::abs(val) > 0.0f);
+                    if (wake) {
+                        setCameraMode(true);
+                        m_gamepadRightY = val;
+                    }
+                    break;
+                case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+                    val = std::max(0.0f, applyDeadzone(e.gaxis.value, trigDeadzone));
+                    wake = (val > 0.0f);
+                    if (wake) {
+                        setCameraMode(true);
+                        m_gamepadLeftTrigger = val;
+                    }
+                    break;
+                case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+                    val = std::max(0.0f, applyDeadzone(e.gaxis.value, trigDeadzone));
+                    wake = (val > 0.0f);
+                    if (wake) {
+                        setCameraMode(true);
+                        m_gamepadRightTrigger = val;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            if (wake) {
+                return true;
+            }
+        }
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
                 if (m_onNextScene) {
@@ -520,7 +689,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
             }
         }
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
-            if (e.key.key == SDLK_G) {
+            if (e.key.key == SDLK_G || e.key.key == SDLK_H) {
                 if (m_onToggleGui) {
                     m_onToggleGui();
                 }
@@ -539,7 +708,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 return true;
             }
         }
-        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G)) {
+        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H)) {
             return true;
         }
     }
@@ -582,8 +751,19 @@ void InputController::update(float dt, float gpuCenterDepth, bool hasGpuCenterDe
     if (keyState[SDL_SCANCODE_SPACE] || keyState[SDL_SCANCODE_E]) kbdVertical += 1.0f;
     if (keyState[SDL_SCANCODE_C] || keyState[SDL_SCANCODE_Q]) kbdVertical -= 1.0f;
 
+    if (m_gamepad) {
+        float deadzone = std::clamp(m_config.gamepad_deadzone, 0.01f, 0.50f);
+        float trigDeadzone = std::min(deadzone, 0.08f);
+        m_gamepadLeftX = applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_LEFTX), deadzone);
+        m_gamepadLeftY = -applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_LEFTY), deadzone);
+        m_gamepadRightX = applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_RIGHTX), deadzone);
+        m_gamepadRightY = applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_RIGHTY), deadzone);
+        m_gamepadLeftTrigger = std::max(0.0f, applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), trigDeadzone));
+        m_gamepadRightTrigger = std::max(0.0f, applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), trigDeadzone));
+    }
+
     bool kbdMoving = (std::abs(kbdForward) > 0.001f || std::abs(kbdStrafe) > 0.001f || std::abs(kbdVertical) > 0.001f);
-    bool sprint = keyState[SDL_SCANCODE_LSHIFT] || keyState[SDL_SCANCODE_RSHIFT];
+    bool sprint = keyState[SDL_SCANCODE_LSHIFT] || keyState[SDL_SCANCODE_RSHIFT] || m_gamepadBtnA;
     bool crawl = keyState[SDL_SCANCODE_LALT] || keyState[SDL_SCANCODE_RALT];
     bool ctrl = keyState[SDL_SCANCODE_LCTRL] || keyState[SDL_SCANCODE_RCTRL] || m_gamepadBtnOrbit;
 
@@ -607,23 +787,18 @@ void InputController::update(float dt, float gpuCenterDepth, bool hasGpuCenterDe
         }
     }
 
-    // Incorporate analog gamepad sticks & buttons (FEAT-01)
+    // Incorporate analog gamepad sticks & triggers:
+    // RT/R2 = Fly Up (world +Y), LT/L2 = Fly Down (world -Y), A/Cross = Sprint boost, L4/R4 paddles = backup Fly Down/Up
     float forward = kbdForward + m_gamepadLeftY;
     float strafe = kbdStrafe + m_gamepadLeftX;
-    float vertical = kbdVertical;
-    if (m_gamepadBtnA || m_gamepadBtnBumperUp) vertical += 1.0f;
+    float trigUp = (m_gamepadRightTrigger > 0.001f) ? std::pow(m_gamepadRightTrigger, 1.25f) : 0.0f;
+    float trigDown = (m_gamepadLeftTrigger > 0.001f) ? std::pow(m_gamepadLeftTrigger, 1.25f) : 0.0f;
+    float vertical = kbdVertical + (trigUp - trigDown);
+    if (m_gamepadBtnBumperUp) vertical += 1.0f;
     if (m_gamepadBtnBumperDown) vertical -= 1.0f;
+    vertical = std::clamp(vertical, -1.0f, 1.0f);
 
-    // Analog trigger progressive gear multiplier:
-    // Right trigger (RT / R2) progressively sprints from 1.0x up to 3.0x speed
-    // Left trigger (LT / L2) progressively crawls from 1.0x down to 0.25x precision speed
     float analogSpeedScale = 1.0f;
-    if (m_gamepadRightTrigger > 0.01f) {
-        analogSpeedScale *= (1.0f + 2.0f * m_gamepadRightTrigger);
-    }
-    if (m_gamepadLeftTrigger > 0.01f) {
-        analogSpeedScale *= (1.0f - 0.75f * m_gamepadLeftTrigger);
-    }
 
     // Dynamic distance-adaptive speed is reserved for binary keyboard inputs.
     // For gamepad analog inputs, speed maps strictly and proportionally to stick deflection and trigger depth.

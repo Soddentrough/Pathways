@@ -41,6 +41,9 @@ public:
     void setGuiToggleCallback(std::function<void()> cb) { m_onToggleGui = std::move(cb); }
     void setNextSceneCallback(std::function<void()> cb) { m_onNextScene = std::move(cb); }
     void setPrevSceneCallback(std::function<void()> cb) { m_onPrevScene = std::move(cb); }
+    void setSaveStaticCameraCallback(std::function<void()> cb) { m_onSaveStaticCamera = std::move(cb); }
+    void setAddDemoKeyframeCallback(std::function<void()> cb) { m_onAddDemoKeyframe = std::move(cb); }
+    void setWriteCameraPresetCallback(std::function<void()> cb) { m_onWriteCameraPreset = std::move(cb); }
 
     /**
      * @brief Process an incoming SDL event.
@@ -55,6 +58,18 @@ public:
 
     void setCameraMode(bool active);
     [[nodiscard]] bool isCameraMode() const noexcept { return m_cameraMode; }
+
+    /**
+     * @brief Suspend FPS camera mode while an on-rails scene camera is active,
+     *        restoring flight controls once the rail camera finishes.
+     */
+    void setRailCameraActive(bool active);
+    [[nodiscard]] bool isRailCameraActive() const noexcept { return m_railCameraActive; }
+
+    /**
+     * @brief Synchronize FPS camera mode with UI overlay visibility changes.
+     */
+    void syncGuiVisibility(bool guiEnabled);
 
     void rumble(uint16_t lowFreq, uint16_t highFreq, uint32_t durationMs);
     void updateLed();
@@ -81,8 +96,13 @@ private:
     std::function<void()> m_onToggleGui;
     std::function<void()> m_onNextScene;
     std::function<void()> m_onPrevScene;
+    std::function<void()> m_onSaveStaticCamera;
+    std::function<void()> m_onAddDemoKeyframe;
+    std::function<void()> m_onWriteCameraPreset;
 
     bool m_cameraMode = false;
+    bool m_railCameraActive = false;
+    bool m_resumeCameraModeAfterRail = false;
 
     // Gamepad controller state (SDL3 Gamepad API)
     SDL_Gamepad* m_gamepad = nullptr;

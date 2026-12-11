@@ -1,5 +1,6 @@
 #include "rt/FsrUpscaler.hpp"
 #include "rt/FfxSdkRuntime.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "core/Logger.hpp"
 
 #include <algorithm>
@@ -42,6 +43,17 @@ FsrUpscaler::FsrUpscaler(
     createDescriptorSetLayouts();
     allocateDescriptorSets();
     createPipelines(sdkPrepSpv);
+    if (m_physDevice != VK_NULL_HANDLE) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(m_physDevice, &props);
+        m_timestampPeriodNs = (props.limits.timestampPeriod > 0.0f) ? static_cast<double>(props.limits.timestampPeriod) : 1.0;
+        VkQueryPoolCreateInfo qpInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpInfo.queryCount = MAX_QUERY_SLOTS * QUERIES_PER_SLOT;
+        if (vkCreateQueryPool(m_device, &qpInfo, nullptr, &m_queryPool) != VK_SUCCESS) {
+            m_queryPool = VK_NULL_HANDLE;
+        }
+    }
     initFfxSdkContext();
 
     Logger::info("FsrUpscaler [{}] initialized: Render {}x{}, Display {}x{}, Active: {} (VRAM: {:.2f} MB)",
@@ -68,7 +80,48 @@ FsrUpscaler::~FsrUpscaler() {
             vkDestroyDescriptorPool(m_device, m_descPool, nullptr);
             m_descPool = VK_NULL_HANDLE;
         }
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(m_device, m_queryPool, nullptr);
+            m_queryPool = VK_NULL_HANDLE;
+        }
     }
+}
+
+void FsrUpscaler::collectQueryResultsForSlot(uint32_t slot, bool /*waitForResult*/) {
+    slot %= MAX_QUERY_SLOTS;
+    const uint32_t mask = m_querySlotMask[slot];
+    if (m_queryPool == VK_NULL_HANDLE || mask == 0u) {
+        return;
+    }
+    std::array<uint64_t, QUERIES_PER_SLOT * 2u> results{};
+    const uint32_t qBase = slot * QUERIES_PER_SLOT;
+    const VkResult res = vkGetQueryPoolResults(
+        m_device, m_queryPool, qBase, QUERIES_PER_SLOT,
+        sizeof(results), results.data(), sizeof(uint64_t) * 2u,
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (res != VK_SUCCESS && res != VK_NOT_READY) {
+        return;
+    }
+    auto pairReady = [&](uint32_t bit, uint32_t i0, uint32_t i1) {
+        if ((mask & bit) == 0u) return true;
+        return results[i0 * 2u + 1u] != 0ull && results[i1 * 2u + 1u] != 0ull;
+    };
+    if (!pairReady(1u, 0u, 1u) || !pairReady(2u, 2u, 3u)) {
+        return;
+    }
+    m_querySlotMask[slot] = 0u;
+    const double toMs = m_timestampPeriodNs * 1e-6;
+    auto deltaMs = [&](uint32_t bit, uint32_t i0, uint32_t i1) {
+        const uint64_t t0 = results[i0 * 2u];
+        const uint64_t t1 = results[i1 * 2u];
+        if ((mask & bit) == 0u || t1 <= t0) return 0.0;
+        double d = static_cast<double>(t1 - t0) * toMs;
+        return (d < 10000.0) ? d : 0.0;
+    };
+    m_lastTimings.prepMs    = deltaMs(1u, 0u, 1u);
+    m_lastTimings.upscaleMs = deltaMs(2u, 2u, 3u);
+    m_lastTimings.totalMs   = m_lastTimings.prepMs + m_lastTimings.upscaleMs;
+    m_lastTimings.valid     = true;
 }
 
 void FsrUpscaler::probeHardwareCapabilities() {
@@ -173,7 +226,8 @@ void FsrUpscaler::initFfxSdkContext() {
     ffx::CreateContextDescUpscale createUpscale{};
     createUpscale.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
                           FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
-                          FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+                          FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
+                          FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     createUpscale.maxRenderSize = { m_renderWidth, m_renderHeight };
     createUpscale.maxUpscaleSize = { m_displayWidth, m_displayHeight };
     createUpscale.fpMessage = nullptr;
@@ -273,6 +327,30 @@ void FsrUpscaler::initImages() {
         usage
     );
 
+    m_sdkTransparencyInput = std::make_unique<Image>(
+        m_device, m_allocator,
+        m_renderWidth, m_renderHeight,
+        VK_FORMAT_R8_UNORM,
+        usage
+    );
+
+    if (!m_dummyMlPrimaryGuide) {
+        m_dummyMlPrimaryGuide = std::make_unique<Image>(
+            m_device, m_allocator,
+            1u, 1u,
+            VK_FORMAT_R32G32B32A32_UINT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        );
+    }
+    if (!m_dummyMlSpecVmv) {
+        m_dummyMlSpecVmv = std::make_unique<Image>(
+            m_device, m_allocator,
+            1u, 1u,
+            VK_FORMAT_R32G32_UINT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        );
+    }
+
     for (int i = 0; i < 2; ++i) {
         m_linearColorHistory[i] = std::make_unique<Image>(
             m_device, m_allocator,
@@ -290,6 +368,8 @@ void FsrUpscaler::initImages() {
         m_lastBoundRawViews[i] = VK_NULL_HANDLE;
         m_lastBoundMvViews[i] = VK_NULL_HANDLE;
         m_lastBoundDepthViews[i] = VK_NULL_HANDLE;
+        m_lastBoundMlPrimaryViews[i] = VK_NULL_HANDLE;
+        m_lastBoundMlSpecVmvViews[i] = VK_NULL_HANDLE;
     }
 
     m_historyValid = false;
@@ -298,8 +378,8 @@ void FsrUpscaler::initImages() {
 }
 
 void FsrUpscaler::createDescriptorSetLayouts() {
-    VkDescriptorSetLayoutBinding bindings[12]{};
-    for (uint32_t b = 0; b < 12; ++b) {
+    VkDescriptorSetLayoutBinding bindings[15]{};
+    for (uint32_t b = 0; b < 15; ++b) {
         bindings[b].binding = b;
         bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         bindings[b].descriptorCount = 1;
@@ -307,7 +387,7 @@ void FsrUpscaler::createDescriptorSetLayouts() {
     }
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    layoutInfo.bindingCount = 12;
+    layoutInfo.bindingCount = 15;
     layoutInfo.pBindings = bindings;
 
     if (vkCreateDescriptorSetLayout(m_device, &layoutInfo, nullptr, &m_sdkPrepDescLayout) != VK_SUCCESS) {
@@ -339,12 +419,14 @@ void FsrUpscaler::allocateDescriptorSets() {
     }
 }
 
-void FsrUpscaler::updateDescriptorSets(uint32_t slot, VkImageView inputColorView, VkImageView rawColorView, VkImageView motionVectorsView, VkImageView depthView) {
+void FsrUpscaler::updateDescriptorSets(uint32_t slot, VkImageView inputColorView, VkImageView rawColorView, VkImageView motionVectorsView, VkImageView depthView,
+                                       VkImageView mlPrimaryGuideView, VkImageView mlSpecVmvView) {
     slot &= 1u;
     const uint32_t currIdx = slot;
     const uint32_t prevIdx = slot ^ 1u;
     if (inputColorView == VK_NULL_HANDLE || !m_sharpenedImage ||
-        !m_sdkColorInput || !m_sdkDepthInput || !m_sdkMotionVectorsInput || !m_sdkReactiveInput ||
+        !m_sdkColorInput || !m_sdkDepthInput || !m_sdkMotionVectorsInput || !m_sdkReactiveInput || !m_sdkTransparencyInput ||
+        !m_dummyMlPrimaryGuide || !m_dummyMlSpecVmv ||
         !m_linearColorHistory[0] || !m_linearColorHistory[1] ||
         !m_linearGuideHistory[0] || !m_linearGuideHistory[1]) {
         return;
@@ -353,6 +435,8 @@ void FsrUpscaler::updateDescriptorSets(uint32_t slot, VkImageView inputColorView
     VkImageView rawView = (rawColorView != VK_NULL_HANDLE) ? rawColorView : inputColorView;
     VkImageView mvView = (motionVectorsView != VK_NULL_HANDLE) ? motionVectorsView : inputColorView;
     VkImageView dView = (depthView != VK_NULL_HANDLE) ? depthView : inputColorView;
+    VkImageView pgView = (mlPrimaryGuideView != VK_NULL_HANDLE) ? mlPrimaryGuideView : m_dummyMlPrimaryGuide->getImageView();
+    VkImageView vmvView = (mlSpecVmvView != VK_NULL_HANDLE) ? mlSpecVmvView : m_dummyMlSpecVmv->getImageView();
 
     VkDescriptorImageInfo inInfo{ VK_NULL_HANDLE, inputColorView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo mvInfo{ VK_NULL_HANDLE, mvView, VK_IMAGE_LAYOUT_GENERAL };
@@ -366,8 +450,11 @@ void FsrUpscaler::updateDescriptorSets(uint32_t slot, VkImageView inputColorView
     VkDescriptorImageInfo currColInfo{ VK_NULL_HANDLE, m_linearColorHistory[currIdx]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo currGuideInfo{ VK_NULL_HANDLE, m_linearGuideHistory[currIdx]->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo sdkReactInfo{ VK_NULL_HANDLE, m_sdkReactiveInput->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo sdkTranspInfo{ VK_NULL_HANDLE, m_sdkTransparencyInput->getImageView(), VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo pgInfo{ VK_NULL_HANDLE, pgView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo vmvInfo{ VK_NULL_HANDLE, vmvView, VK_IMAGE_LAYOUT_GENERAL };
 
-    VkWriteDescriptorSet writes[12]{};
+    VkWriteDescriptorSet writes[15]{};
     writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inInfo, nullptr, nullptr };
     writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mvInfo, nullptr, nullptr };
     writes[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dInfo, nullptr, nullptr };
@@ -380,12 +467,17 @@ void FsrUpscaler::updateDescriptorSets(uint32_t slot, VkImageView inputColorView
     writes[9] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currColInfo, nullptr, nullptr };
     writes[10] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currGuideInfo, nullptr, nullptr };
     writes[11] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdkReactInfo, nullptr, nullptr };
+    writes[12] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdkTranspInfo, nullptr, nullptr };
+    writes[13] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &pgInfo, nullptr, nullptr };
+    writes[14] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_sdkPrepDescSets[slot], 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &vmvInfo, nullptr, nullptr };
 
-    vkUpdateDescriptorSets(m_device, 12, writes, 0, nullptr);
+    vkUpdateDescriptorSets(m_device, 15, writes, 0, nullptr);
     m_lastBoundInputViews[slot] = inputColorView;
     m_lastBoundRawViews[slot] = rawView;
     m_lastBoundMvViews[slot] = mvView;
     m_lastBoundDepthViews[slot] = dView;
+    m_lastBoundMlPrimaryViews[slot] = pgView;
+    m_lastBoundMlSpecVmvViews[slot] = vmvView;
 }
 
 VkShaderModule FsrUpscaler::createShaderModule(const std::vector<char>& code) {
@@ -458,13 +550,22 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
     VkImageView effMvView = (desc.motionVectorsIn != VK_NULL_HANDLE) ? desc.motionVectorsIn : desc.colorIn;
     VkImageView effDepthView = (desc.depthIn != VK_NULL_HANDLE) ? desc.depthIn : desc.colorIn;
 
+    const VkImageView effMlPgView = (desc.mlPrimaryGuideIn != VK_NULL_HANDLE)
+        ? desc.mlPrimaryGuideIn
+        : (m_dummyMlPrimaryGuide ? m_dummyMlPrimaryGuide->getImageView() : VK_NULL_HANDLE);
+    const VkImageView effMlVmvView = (desc.mlSpecVmvIn != VK_NULL_HANDLE)
+        ? desc.mlSpecVmvIn
+        : (m_dummyMlSpecVmv ? m_dummyMlSpecVmv->getImageView() : VK_NULL_HANDLE);
+
     const uint32_t prepSlot = m_historyParity & 1u;
     m_historyParity ^= 1u;
     if (desc.colorIn != m_lastBoundInputViews[prepSlot] ||
         effRawView != m_lastBoundRawViews[prepSlot] ||
         effMvView != m_lastBoundMvViews[prepSlot] ||
-        effDepthView != m_lastBoundDepthViews[prepSlot]) {
-        updateDescriptorSets(prepSlot, desc.colorIn, effRawView, desc.motionVectorsIn, desc.depthIn);
+        effDepthView != m_lastBoundDepthViews[prepSlot] ||
+        effMlPgView != m_lastBoundMlPrimaryViews[prepSlot] ||
+        effMlVmvView != m_lastBoundMlSpecVmvViews[prepSlot]) {
+        updateDescriptorSets(prepSlot, desc.colorIn, effRawView, desc.motionVectorsIn, desc.depthIn, desc.mlPrimaryGuideIn, desc.mlSpecVmvIn);
     }
 
     if (m_sharpenedImage->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
@@ -476,7 +577,21 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
     }
 
 #if defined(PATHWAYS_HAS_FFX_SDK)
-    if (m_ffxContext != nullptr && m_sdkColorInput && m_sdkDepthInput && m_sdkMotionVectorsInput && m_sdkReactiveInput && m_sdkPrepDescSets[prepSlot] != VK_NULL_HANDLE) {
+    if (m_ffxContext != nullptr && m_sdkColorInput && m_sdkDepthInput && m_sdkMotionVectorsInput && m_sdkReactiveInput && m_sdkTransparencyInput && m_sdkPrepDescSets[prepSlot] != VK_NULL_HANDLE) {
+        if (m_dummyMlPrimaryGuide && m_dummyMlPrimaryGuide->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
+            m_dummyMlPrimaryGuide->transitionLayout(
+                desc.cmd, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            );
+        }
+        if (m_dummyMlSpecVmv && m_dummyMlSpecVmv->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
+            m_dummyMlSpecVmv->transitionLayout(
+                desc.cmd, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+            );
+        }
         if (m_sdkColorInput->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
             m_sdkColorInput->transitionLayout(
                 desc.cmd, VK_IMAGE_LAYOUT_GENERAL,
@@ -504,6 +619,15 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
                 desc.cmd, VK_IMAGE_LAYOUT_GENERAL,
                 firstReact ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 firstReact ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+        }
+        if (m_sdkTransparencyInput->getLayout() != VK_IMAGE_LAYOUT_GENERAL) {
+            const bool firstTransp = (m_sdkTransparencyInput->getLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+            m_sdkTransparencyInput->transitionLayout(
+                desc.cmd, VK_IMAGE_LAYOUT_GENERAL,
+                firstTransp ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                firstTransp ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
             );
         }
@@ -545,31 +669,55 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
             vkCmdPipelineBarrier2(desc.cmd, &histDep);
         }
 
-        vkCmdBindPipeline(desc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_sdkPrepPipeline);
-        vkCmdBindDescriptorSets(desc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_sdkPrepPipelineLayout, 0, 1, &m_sdkPrepDescSets[prepSlot], 0, nullptr);
+        const uint32_t qSlot = desc.frameSlot % MAX_QUERY_SLOTS;
+        const uint32_t qBase = qSlot * QUERIES_PER_SLOT;
+        uint32_t qMask = 0u;
+        if (m_queryPool != VK_NULL_HANDLE) {
+            collectQueryResultsForSlot(qSlot, false);
+            vkCmdResetQueryPool(desc.cmd, m_queryPool, qBase, QUERIES_PER_SLOT);
+        }
 
-        const bool effectiveReset = desc.resetHistory || !m_historyValid || !m_historyImagesInitialized;
-        FfxSdkPrepPushConstants prepPC{};
-        prepPC.renderWidth = m_renderWidth;
-        prepPC.renderHeight = m_renderHeight;
-        prepPC.sampleScale = desc.inputIsNormalized ? 1.0f : (1.0f / static_cast<float>(std::max(1u, desc.totalSamples)));
-        prepPC.rawSampleScale = (desc.rawColorIn != VK_NULL_HANDLE) ? desc.rawSampleScale : prepPC.sampleScale;
-        prepPC.nearZ = std::max(desc.cameraNear, 0.001f);
-        prepPC.jitterDeltaX = effectiveReset ? 0.0f : (desc.jitterX - desc.prevJitterX);
-        prepPC.jitterDeltaY = effectiveReset ? 0.0f : (desc.jitterY - desc.prevJitterY);
-        prepPC.totalSamples = std::max(1u, desc.totalSamples);
-        const bool isUpscaling = (m_renderWidth < m_displayWidth || m_renderHeight < m_displayHeight);
-        prepPC.flags = (effectiveReset ? 1u : 0u)
-                     | (desc.cameraMoved ? 2u : 0u)
-                     | (desc.inputIsDenoised ? 4u : 0u)
-                     | ((desc.rawColorIn != VK_NULL_HANDLE) ? 8u : 0u)
-                     | (isUpscaling ? 16u : 0u);
+        {
+            ScopedGpuDebugLabel lblPrep(desc.cmd, "FSR::Prep", 0.90f, 0.35f, 0.55f);
+            if (m_queryPool != VK_NULL_HANDLE) {
+                vkCmdWriteTimestamp2(desc.cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 0u);
+            }
+            vkCmdBindPipeline(desc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_sdkPrepPipeline);
+            vkCmdBindDescriptorSets(desc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_sdkPrepPipelineLayout, 0, 1, &m_sdkPrepDescSets[prepSlot], 0, nullptr);
 
-        vkCmdPushConstants(desc.cmd, m_sdkPrepPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prepPC), &prepPC);
-        uint32_t renderGroupsX = (m_renderWidth + 15) / 16;
-        uint32_t renderGroupsY = (m_renderHeight + 15) / 16;
-        vkCmdDispatch(desc.cmd, renderGroupsX, renderGroupsY, 1);
-        m_historyImagesInitialized = true;
+            const bool effectiveReset = desc.resetHistory || !m_historyValid || !m_historyImagesInitialized;
+            FfxSdkPrepPushConstants prepPC{};
+            prepPC.renderWidth = m_renderWidth;
+            prepPC.renderHeight = m_renderHeight;
+            prepPC.sampleScale = desc.inputIsNormalized ? 1.0f : (1.0f / static_cast<float>(std::max(1u, desc.totalSamples)));
+            prepPC.rawSampleScale = (desc.rawColorIn != VK_NULL_HANDLE) ? desc.rawSampleScale : prepPC.sampleScale;
+            prepPC.nearZ = std::max(desc.cameraNear, 0.001f);
+            prepPC.jitterDeltaX = effectiveReset ? 0.0f : (desc.jitterX - desc.prevJitterX);
+            prepPC.jitterDeltaY = effectiveReset ? 0.0f : (desc.jitterY - desc.prevJitterY);
+            prepPC.totalSamples = std::max(1u, desc.totalSamples);
+            const bool isUpscaling = (m_renderWidth < m_displayWidth || m_renderHeight < m_displayHeight);
+            const bool hasCompactMl = (desc.mlPrimaryGuideIn != VK_NULL_HANDLE);
+            prepPC.flags = (effectiveReset ? 1u : 0u)
+                         | (desc.cameraMoved ? 2u : 0u)
+                         | (desc.inputIsDenoised ? 4u : 0u)
+                         | ((desc.rawColorIn != VK_NULL_HANDLE) ? 8u : 0u)
+                         | (isUpscaling ? 16u : 0u)
+                         | (hasCompactMl ? 32u : 0u);
+            prepPC.currToPrevQuatX = desc.currToPrevViewQuat.x;
+            prepPC.currToPrevQuatY = desc.currToPrevViewQuat.y;
+            prepPC.currToPrevQuatZ = desc.currToPrevViewQuat.z;
+            prepPC.currToPrevQuatW = desc.currToPrevViewQuat.w;
+
+            vkCmdPushConstants(desc.cmd, m_sdkPrepPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prepPC), &prepPC);
+            uint32_t renderGroupsX = (m_renderWidth + 15) / 16;
+            uint32_t renderGroupsY = (m_renderHeight + 15) / 16;
+            vkCmdDispatch(desc.cmd, renderGroupsX, renderGroupsY, 1);
+            if (m_queryPool != VK_NULL_HANDLE) {
+                vkCmdWriteTimestamp2(desc.cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 1u);
+                qMask |= 1u;
+            }
+            m_historyImagesInitialized = true;
+        }
 
         m_sdkColorInput->transitionLayout(
             desc.cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -591,6 +739,11 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT
         );
+        m_sdkTransparencyInput->transitionLayout(
+            desc.cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT
+        );
 
         ffx::DispatchDescUpscale dispatchUpscale{};
         dispatchUpscale.commandList = reinterpret_cast<void*>(desc.cmd);
@@ -599,7 +752,7 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
         dispatchUpscale.motionVectors = FfxSdkRuntime::toFfxResource(m_sdkMotionVectorsInput.get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
         dispatchUpscale.exposure = FfxApiResource{};
         dispatchUpscale.reactive = FfxSdkRuntime::toFfxResource(m_sdkReactiveInput.get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        dispatchUpscale.transparencyAndComposition = FfxApiResource{};
+        dispatchUpscale.transparencyAndComposition = FfxSdkRuntime::toFfxResource(m_sdkTransparencyInput.get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
         dispatchUpscale.output = FfxSdkRuntime::toFfxResource(m_sharpenedImage.get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
         dispatchUpscale.jitterOffset = { -desc.jitterX, -desc.jitterY };
         dispatchUpscale.motionVectorScale = { -static_cast<float>(m_renderWidth), -static_cast<float>(m_renderHeight) };
@@ -616,7 +769,20 @@ void FsrUpscaler::recordUpscale(const UpscalerDispatchDesc& desc) {
         dispatchUpscale.viewSpaceToMetersFactor = 1.0f;
         dispatchUpscale.flags = 0;
 
-        if (ffx::Dispatch(m_ffxContext, dispatchUpscale) == ffx::ReturnCode::Ok) {
+        ffx::ReturnCode ffxRet = ffx::ReturnCode::Ok;
+        {
+            ScopedGpuDebugLabel lblUpscale(desc.cmd, "FSR::Upscale", 0.95f, 0.25f, 0.45f);
+            if (m_queryPool != VK_NULL_HANDLE) {
+                vkCmdWriteTimestamp2(desc.cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 2u);
+            }
+            ffxRet = ffx::Dispatch(m_ffxContext, dispatchUpscale);
+            if (m_queryPool != VK_NULL_HANDLE) {
+                vkCmdWriteTimestamp2(desc.cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 3u);
+                qMask |= 2u;
+                m_querySlotMask[qSlot] = qMask;
+            }
+        }
+        if (ffxRet == ffx::ReturnCode::Ok) {
             m_historyValid = true;
 
             VkImageMemoryBarrier2 sdkPostBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };

@@ -82,7 +82,7 @@ void restirDiRunInlineReuse(
             float currViewZ = max(dot(hitPoint - ubo.position.xyz, -ubo.viewInverse[2].xyz), 1e-4);
             float expectedPrevDepth = max(currViewZ + mvFull.z, 1e-4);
             float expectedPrevHitT = hitT * (expectedPrevDepth / currViewZ);
-            ivec2 prevCoord = ivec2(round(vec2(px) - mvPx));
+            ivec2 prevCoord = ivec2(round(vec2(px) - mvPx + ubo.prevJitterOffset.zw));
 
             uint restirSeed = seed ^ 0x9E3779B9u;
             pcg_hash(restirSeed);

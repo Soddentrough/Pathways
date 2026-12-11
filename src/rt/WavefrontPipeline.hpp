@@ -183,7 +183,11 @@ public:
         const std::vector<char>& shadeComplexNrcCode,
         const std::vector<char>& shadeComplexSecNrcCode,
         const std::vector<char>& shadeDielectricNrcCode,
-        const std::vector<char>& shadeDielectricSecNrcCode);
+        const std::vector<char>& shadeDielectricSecNrcCode,
+        const std::vector<char>& shadeDiffuseSecRestirNrcCode = {},
+        const std::vector<char>& shadeComplexSecRestirNrcCode = {},
+        const std::vector<char>& shadeDielectricRestirNrcCode = {},
+        const std::vector<char>& shadeDielectricSecRestirNrcCode = {});
 
     void ensureSecondaryIndexQueue();
     [[nodiscard]] bool hasSecondaryIndexQueue() const noexcept {
@@ -294,6 +298,8 @@ private:
         const std::vector<char>* code = nullptr;
         const char* name = "";
         VkPipeline* outPipeline = nullptr;
+        std::array<uint32_t, 4> specConstants = { 0u, 0u, 0u, 0u };
+        bool useSpecConstants = false;
     };
     void buildComputePipelinesBatch(const std::vector<ComputePipelineSpec>& specs);
     void logPipelineExecutableStats(VkPipeline pipeline, const char* name) const;
@@ -369,6 +375,18 @@ private:
     VkPipeline m_shadeComplexSecNrcPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricNrcPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricSecNrcPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDiffuseSecRestirNrcPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeComplexSecRestirNrcPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDielectricRestirNrcPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDielectricSecRestirNrcPipeline = VK_NULL_HANDLE;
+    VkPipeline m_classifyFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDiffuseFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeComplexFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDielectricFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeEmissiveFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDiffuseSecFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeComplexSecFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDielectricSecFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_restirDiReusePipeline = VK_NULL_HANDLE;
     VkPipeline m_restirGiReusePipeline = VK_NULL_HANDLE;
     VkPipeline m_cohSortPrepPipeline = VK_NULL_HANDLE;
@@ -378,10 +396,14 @@ private:
 
     std::vector<VkPipeline> m_primaryMatPipelines;
     std::vector<VkPipeline> m_secondaryMatPipelines;
+    std::vector<VkPipeline> m_primaryFastMatPipelines;
+    std::vector<VkPipeline> m_secondaryFastMatPipelines;
     std::vector<VkPipeline> m_restirPrimaryMatPipelines;
     std::vector<VkPipeline> m_restirBounce1MatPipelines;
     std::vector<VkPipeline> m_nrcPrimaryMatPipelines;
     std::vector<VkPipeline> m_nrcSecondaryMatPipelines;
+    std::vector<VkPipeline> m_restirPrimaryNrcMatPipelines;
+    std::vector<VkPipeline> m_restirBounce1NrcMatPipelines;
 
     struct BatchBounceTimestamps {
         uint64_t shadeStart = 0;

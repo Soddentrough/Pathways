@@ -94,6 +94,7 @@ const float PATHWAYS_MAX_HIT_DEPTH = 60000.0;
 const float PATHWAYS_SKY_DEPTH     = 65504.0;
 
 void main() {
+    uint captureMlData = WF_EFFECTIVE_CAPTURE_ML(pc.captureMlData);
     uint fw = (pc.fullWidth > 0u) ? pc.fullWidth : pc.width;
     uint fh = (pc.fullHeight > 0u) ? pc.fullHeight : pc.height;
     ivec2 globalID = ivec2(gl_GlobalInvocationID.xy);
@@ -192,7 +193,7 @@ void main() {
     if (expectEXT(inBounds, true)) {
         uint seed = uint(pixelCoord.x * 1973 + pixelCoord.y * 9277 + (ubo.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex) * 26699) | 1u;
         bool enableTaa = (ubo.flags & (1u << 21)) != 0u;
-        vec2 jitter = (enableTaa || pc.captureMlData != 0u) ? vec2(0.0) : (randVec2(seed) - vec2(0.5));
+        vec2 jitter = (enableTaa || captureMlData != 0u) ? vec2(0.0) : (randVec2(seed) - vec2(0.5));
         vec2 uv = (vec2(pixelCoord) + vec2(0.5) + jitter) / vec2(float(fw), float(fh));
         vec2 d = uv * 2.0 - 1.0;
 
@@ -254,9 +255,10 @@ void main() {
                         vec3 shadowOrigin = domeHitPos + vec3(0.0, max(0.001, 0.0005 * envDomeParams.x), 0.0);
                         float shadowMaxDist = max(envDomeCenterRadius.w * 2.0, 1000.0);
                         float unoccluded = 0.0;
-                        const int kShadowSamples = 4;
+                        const int kShadowSamples = ((ubo.flags & UBO_FLAG_GROUND_SHADOW_1SPP) != 0u) ? 1 : 4;
+                        const float invShadowSamples = (kShadowSamples == 1) ? 1.0 : 0.25;
                         for (int si = 0; si < kShadowSamples; ++si) {
-                            vec3 u = vec3((float(si) + randFloat(seed)) * 0.25, randFloat(seed), randFloat(seed));
+                            vec3 u = vec3((float(si) + randFloat(seed)) * invShadowSamples, randFloat(seed), randFloat(seed));
                             vec3 shadowDir;
                             if (sampleEnvMapUpperCosine(u, shadowDir)) {
                                 rayQueryEXT sRq;
@@ -273,7 +275,7 @@ void main() {
                                 unoccluded += 1.0;
                             }
                         }
-                        float vis = mix(1.0, unoccluded * 0.25, clamp(envShadowStrength, 0.0, 1.0));
+                        float vis = mix(1.0, unoccluded * invShadowSamples, clamp(envShadowStrength, 0.0, 1.0));
                         skyColor *= vis;
                     }
                 } else {
@@ -282,19 +284,19 @@ void main() {
                 }
                 skyColor *= invSpp;
 
-                if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+                if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                     vec4 prev = imageLoad(uAccumImage, storeCoord);
                     float outAlpha = ((pc.pad0 & 8u) != 0u && pc.sppSampleIndex == 0u) ? PATHWAYS_SKY_DEPTH : prev.a;
                     imageStore(uAccumImage, storeCoord, vec4(addFp16Stochastic(prev.rgb, skyColor, seed), outAlpha));
                 }
-                if (pc.captureMlData != 0u) {
-                    if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                if (captureMlData != 0u) {
+                    if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                         if (pc.sppSampleIndex == 0u) {
                             wfStoreCompactMlSkip(storeCoord, skyColor);
                         } else {
                             wfAddCompactMlSkip(storeCoord, skyColor);
                         }
-                    } else if ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
+                    } else if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
                         if (pc.sppSampleIndex == 0u) {
                             imageStore(uMlSkipImage, storeCoord, vec4(skyColor, 0.0));
                         } else {
@@ -379,13 +381,13 @@ void main() {
             state = packRayState(f16vec3(aerialTransmittance), seed, pixelIndex, isSpecular, false, 0u, 0u, isSpecular, isPrimaryTrans);
 
             if (pc.sppSampleIndex == 0u) {
-                const bool compactMlOnly = ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
-                bool needNormals = (pc.pad0 == 0u) || ((pc.pad0 & 1u) != 0u) || (pc.captureMlData != 0u);
-                bool needNdStore = (pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((pc.captureMlData != 0u) && !compactMlOnly);
-                bool needMvStore = (pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((pc.captureMlData != 0u) && !compactMlOnly);
+                const bool compactMlOnly = ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
+                bool needNormals = (pc.pad0 == 0u) || ((pc.pad0 & 1u) != 0u) || (captureMlData != 0u);
+                bool needNdStore = (pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((captureMlData != 0u) && !compactMlOnly);
+                bool needMvStore = (pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((captureMlData != 0u) && !compactMlOnly);
                 bool packDepthInAlpha = ((pc.pad0 & 8u) != 0u);
                 bool isCenterPixel = (pixelCoord.x == int(fw / 2u) && pixelCoord.y == int(fh / 2u));
-                bool needDepth = needNdStore || needMvStore || packDepthInAlpha || (pc.captureMlData != 0u) || isCenterPixel;
+                bool needDepth = needNdStore || needMvStore || packDepthInAlpha || (captureMlData != 0u) || isCenterPixel;
 
                 vec2 vSurface = vec2(0.0);
                 float vLinearDepthDelta = 0.0;
@@ -398,7 +400,7 @@ void main() {
                 float transmissionVal = 0.0;
 
                 vec3 primaryHitPoint = origin + direction * closestT;
-                if (needMvStore || pc.captureMlData != 0u) {
+                if (needMvStore || captureMlData != 0u) {
                     vec3 localHitPos = hitW2o * vec4(primaryHitPoint, 1.0);
                     vec3 prevHitPoint = (instances[hitInstIdx].invTransform * vec4(localHitPos, 1.0)).xyz;
                     vec4 currClip = ubo.unjitteredViewProj * vec4(primaryHitPoint, 1.0);
@@ -416,17 +418,17 @@ void main() {
                     vec3 camForward = -ubo.viewInverse[2].xyz;
                     primaryDepth = clamp(dot(primaryHitPoint - ubo.position.xyz, camForward), 0.0, PATHWAYS_MAX_HIT_DEPTH);
                 }
-                if (packDepthInAlpha && isLocalTile && (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u)) {
+                if (packDepthInAlpha && isLocalTile && (captureMlData == 0u || (captureMlData & 2u) != 0u)) {
                     imageStore(uAccumImage, storeCoord, vec4(aerialInscatter * invSpp, -min(primaryDepth, 65000.0)));
                     wroteAerialToAccum = true;
                 }
 
-                if (needNormals || needNdStore || isCenterPixel || pc.captureMlData != 0u) {
+                if (needNormals || needNdStore || isCenterPixel || captureMlData != 0u) {
                     hitNormal = normalize(transpose(mat3(hitW2o)) * getTriangleNormal(tri, closestBary));
                 }
                 vec2 quantUv = vec2(0.0);
                 float rayConeBaseLod = -16.0;
-                if (needNormals || pc.captureMlData != 0u) {
+                if (needNormals || captureMlData != 0u) {
                     hitUv = getTriangleUV(tri, closestBary);
                     quantUv = hitUv;
                     if (closestTri >= 0) {
@@ -463,14 +465,14 @@ void main() {
                     imageStore(uMotionVectorImage, storeCoord, vec4(vSurface, vLinearDepthDelta, primaryDepth));
                 }
 
-                if (pc.captureMlData != 0u) {
+                if (captureMlData != 0u) {
                     float clearcoatVal = 0.0;
                     float clearcoatRoughnessVal = 0.0;
                     float reactiveInit = ((instances[hitInstIdx].flags & 1u) != 0u) ? 0.85 : 0.0;
                     if (matId < pc.numMaterials) {
                         Material mat = materials[matId];
                         reactiveInit = max(reactiveInit, computeDynamicReactiveMask(mat, ubo.flags));
-                        bool needPrimaryGuidesForEmissive = ((pc.captureMlData & (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u) ||
+                        bool needPrimaryGuidesForEmissive = ((captureMlData & (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u) ||
                                                             (archetype != MATERIAL_ARCHETYPE_EMISSIVE);
                         vec4 baseColor = mat.albedo;
                         if (mat.albedoTex > 0u && mat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES &&
@@ -484,7 +486,7 @@ void main() {
                         } else {
                             albedoVal = baseColor.rgb;
                         }
-                        if ((pc.captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u &&
+                        if ((captureMlData & (ML_CAPTURE_ML_DENOISER_MASK | ML_CAPTURE_COMPACT_LIVE_BIT)) == 0u &&
                             archetype != MATERIAL_ARCHETYPE_EMISSIVE) {
                             emissiveVal = mat.emissive.rgb;
                             if (mat.emissiveTex > 0u && mat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
@@ -528,8 +530,8 @@ void main() {
                     if (dot(direction, hitNormal) > 0.0) kappaWorld = -kappaWorld;
                     float curvTerm = clamp(2.0 * kappaWorld / max(dot(shadingNormal, -direction), 0.1), -100.0, 100.0);
                     imageStore(uMlSpecVmvImage, storeCoord, uvec4(packHalf2x16(vec2(curvTerm, 0.0)), 0u, 0u, 0u));
-                    const bool isV4Capture = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
-                    const bool isCompactLive = (pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
+                    const bool isV4Capture = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+                    const bool isCompactLive = (captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
                     if (isV4Capture || isCompactLive) {
                         vec3 demodDiff = vec3(0.0);
                         vec3 demodSpec = vec3(0.0);
@@ -574,7 +576,7 @@ void main() {
                                 imageStore(uMlSpecularImage, storeCoord, vec4(0.0, 0.0, 0.0, reactiveInit));
                             }
                         }
-                    } else if ((pc.captureMlData & ML_CAPTURE_SPLIT_4SIG_BIT) != 0u) {
+                    } else if ((captureMlData & ML_CAPTURE_SPLIT_4SIG_BIT) != 0u) {
                         float rawDiffFactor = 1.0 - clampedMet;
                         vec3 diffAlbedo = (isPrimaryEmissive > 0.0) ? vec3(0.0) : clamp(albedoVal, vec3(0.0), vec3(1.0)) * rawDiffFactor;
                         vec3 rawF0 = mix(vec3(0.04), clamp(albedoVal, vec3(0.0), vec3(1.0)), clampedMet);
@@ -598,14 +600,14 @@ void main() {
 
             if (isLocalTile && (ubo.flags & UBO_FLAG_AERIAL_PERSPECTIVE) != 0u && any(greaterThan(aerialInscatter, vec3(1e-6)))) {
                 vec3 inscatterScaled = aerialInscatter * invSpp;
-                if (!wroteAerialToAccum && (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u)) {
+                if (!wroteAerialToAccum && (captureMlData == 0u || (captureMlData & 2u) != 0u)) {
                     vec4 prev = imageLoad(uAccumImage, storeCoord);
                     imageStore(uAccumImage, storeCoord, vec4(addFp16Stochastic(prev.rgb, inscatterScaled, seed), prev.a));
                 }
-                if (pc.captureMlData != 0u) {
-                    if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                if (captureMlData != 0u) {
+                    if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                         wfAddCompactMlSkip(storeCoord, inscatterScaled);
-                    } else if ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
+                    } else if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
                         vec4 prevSkip = imageLoad(uMlSkipImage, storeCoord);
                         imageStore(uMlSkipImage, storeCoord, vec4(addFp16Stochastic(prevSkip.rgb, inscatterScaled, seed), prevSkip.a));
                     } else {
@@ -616,9 +618,9 @@ void main() {
             }
         }
         if (pc.sppSampleIndex == 0u && closestTri < 0) {
-            const bool compactFallback = ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
-            bool needNdStore = (pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((pc.captureMlData != 0u) && !compactFallback);
-            bool needMvStore = (pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((pc.captureMlData != 0u) && !compactFallback);
+            const bool compactFallback = ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
+            bool needNdStore = (pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((captureMlData != 0u) && !compactFallback);
+            bool needMvStore = (pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((captureMlData != 0u) && !compactFallback);
             bool isCenterSky = (pixelCoord.x == int(fw / 2u) && pixelCoord.y == int(fh / 2u));
             vec2 vSurface = vec2(0.0);
             if (needMvStore || compactFallback) {
@@ -662,9 +664,9 @@ void main() {
             if (needMvStore) {
                 imageStore(uMotionVectorImage, storeCoord, vec4(vSurface, 0.0, primaryDepth));
             }
-            if (pc.captureMlData != 0u) {
+            if (captureMlData != 0u) {
                 if (compactFallback) {
-                    uint skyZeroDiffBit = ((pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
+                    uint skyZeroDiffBit = ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
                     imageStore(uMlPrimaryGuideImage, storeCoord, uvec4(
                         packOct32(primaryNormal),
                         (packHalf2x16(vec2(PATHWAYS_SKY_DEPTH, 0.0)) & 0xFFFFu) | skyZeroDiffBit,
@@ -675,7 +677,7 @@ void main() {
                 } else {
                     imageStore(uMlAlbedoRoughnessImage, storeCoord, vec4(0.0, 0.0, 0.0, 1.0));
                     imageStore(uMlSpecularMotionImage, storeCoord, vec4(vSurface, 0.0, 0.0));
-                    if ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
+                    if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
                         imageStore(uMlSpecAlbedoImage, storeCoord, vec4(0.0));
                     }
                 }

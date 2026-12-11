@@ -23,7 +23,7 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
 #else
     bool enableCaustics = (ubo.flags & (1u << 8)) != 0u && (ubo.flags & (1u << 6)) != 0u;
     bool hasAlphaShadow = (ubo.flags & (1u << 27)) != 0u;
-    bool simpleOpaque = !hasAlphaShadow && (!transparentShadows || !enableCaustics);
+    bool simpleOpaque = (WF_SPEC_SIMPLE_OPAQUE_SHADOW != 0u) || (!hasAlphaShadow && (!transparentShadows || !enableCaustics));
     uint baseMask = (simpleOpaque && transparentShadows && hasNonOpaque) ? RAY_MASK_OPAQUE : RAY_MASK_ALL;
 #endif
     uint rayMask = computeStochasticLodRayMask(baseMask, ubo.flags, shadowLodHash);
@@ -33,7 +33,7 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
         uint rqFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
         bool occluded = false;
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
-        if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+        if (WF_SPEC_NO_PROXY_BVH == 0u && (ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
             vec3 camDelta = origin - ubo.position.xyz;
             if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
                 rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);

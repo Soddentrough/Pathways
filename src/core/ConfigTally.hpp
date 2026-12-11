@@ -93,6 +93,8 @@ struct ConfigKey {
 
 struct WavefrontStageSample {
     double classifyMs = 0.0;
+    double diReuseMs = 0.0;
+    double giReuseMs = 0.0;
     uint64_t primaryRays = 0;
     struct Bounce {
         double shadeMs = 0.0;
@@ -166,6 +168,8 @@ struct ConfigStatsTally {
     bool hasWavefrontStages = false;
     uint32_t wavefrontSampleCount = 0;
     double sumClassifyMs = 0.0;
+    double sumDiReuseMs = 0.0;
+    double sumGiReuseMs = 0.0;
     uint64_t sumPrimaryRays = 0;
 
     struct BounceTally {
@@ -218,6 +222,8 @@ struct ConfigStatsTally {
             hasWavefrontStages = true;
             wavefrontSampleCount++;
             sumClassifyMs += wfSample->classifyMs;
+            sumDiReuseMs += wfSample->diReuseMs;
+            sumGiReuseMs += wfSample->giReuseMs;
             sumPrimaryRays += wfSample->primaryRays;
 
             if (bounceTallies.size() < wfSample->bounces.size()) {
@@ -281,6 +287,14 @@ struct ConfigStatsTally {
 
     double getAvgClassifyMs() const {
         return wavefrontSampleCount > 0 ? (sumClassifyMs / wavefrontSampleCount) : 0.0;
+    }
+
+    double getAvgDiReuseMs() const {
+        return wavefrontSampleCount > 0 ? (sumDiReuseMs / wavefrontSampleCount) : 0.0;
+    }
+
+    double getAvgGiReuseMs() const {
+        return wavefrontSampleCount > 0 ? (sumGiReuseMs / wavefrontSampleCount) : 0.0;
     }
 
     uint64_t getAvgPrimaryRays() const {

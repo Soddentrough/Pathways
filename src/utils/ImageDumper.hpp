@@ -187,6 +187,14 @@ struct FrameStats {
     double secondary_gpu_time_ms = 0.0;
     double tonemap_time_ms = 0.0;
     double upways_time_ms = 0.0;
+    double caustics_time_ms = 0.0;
+    double nrc_train_ms = 0.0;
+    double nrc_infer_ms = 0.0;
+    double nrc_resolve_ms = 0.0;
+    double nrc_total_ms = 0.0;
+    double fsr_prep_ms = 0.0;
+    double fsr_upscale_ms = 0.0;
+    double fsr_total_ms = 0.0;
     // Per-dispatch denoiser GPU timings (ms):
     double denoise_pass_ms[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
     std::array<std::string, 5> denoise_pass_names = {
@@ -240,6 +248,10 @@ struct FrameStats {
         double total_ms = 0.0;
         double classify_ms = 0.0;
         double resolve_ms = 0.0;
+        double di_reuse_ms = 0.0;
+        double di_reuse_shadow_ms = 0.0;
+        double gi_reuse_ms = 0.0;
+        double gi_reuse_shadow_ms = 0.0;
         std::vector<BounceProfile> bounces;
         double queue_memory_footprint_mb = 0.0;
         double estimated_vram_traffic_mb = 0.0;
@@ -264,6 +276,8 @@ struct FrameStats {
         bool is_wavefront = false;
         double ray_tracing_pass_ms = 0.0;
         double classify_ms = 0.0;
+        double di_reuse_ms = 0.0;
+        double gi_reuse_ms = 0.0;
         uint64_t primary_rays = 0;
         std::vector<StageBounceSummary> bounces;
         double denoiser_upscale_ms = 0.0;

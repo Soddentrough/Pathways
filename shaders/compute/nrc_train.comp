@@ -23,8 +23,9 @@ shared uint s_recIdx[32];             //  128 B: sampled training record indices
 shared uint s_htKey[256];             // 1024 B: lock-free per-level LDS hash table keys (0xFFFFFFFFu = empty)
 shared int s_htGradX[256];            // 1024 B: fixed-point Q16.15 accumulated hash feature grad X
 shared int s_htGradY[256];            // 1024 B: fixed-point Q16.15 accumulated hash feature grad Y
-shared uint s_htActive[128];          //  512 B: compacted occupied hash-table slot indices (<= 128 per level)
-shared uint s_htActiveCount;          //    4 B: count of occupied slots in s_htActive (<= 128)
+shared uint s_htActive[256];          // 1024 B: compacted occupied hash-table slot indices (<= 256 per level)
+shared uint s_htActiveCount;          //    4 B: count of occupied slots in s_htActive
+shared bool s_isLastWg;               //    4 B: last-WG atomic retirement flag
 
 layout(std430, set = 0, binding = 0) readonly buffer InTrainQueue {
     NRCTrainingRecord records[];
@@ -53,6 +54,24 @@ layout(std430, set = 0, binding = 5) buffer InOutHashGridState {
     vec2 hashV[NRC_HASH_TABLE_SIZE];
     vec2 hashMaster[NRC_HASH_TABLE_SIZE];
 };
+
+layout(std430, set = 0, binding = 6) buffer TrainGradAccum {
+    uint retiredWgs;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    int  dWFixed[NRC_TOTAL_WEIGHTS];
+    uint wgHashCount[4u * NRC_ACTIVE_HASH_LEVELS];
+    uint wgHashKey[4u * NRC_ACTIVE_HASH_LEVELS * 128u];
+    vec2 wgHashGrad[4u * NRC_ACTIVE_HASH_LEVELS * 128u];
+} gradAccum;
+
+void accumWeightGrad(uint idx, float grad) {
+    int q = int(round(clamp(grad, -32.0, 32.0) * 16384.0));
+    if (q != 0) {
+        atomicAdd(gradAccum.dWFixed[idx], q);
+    }
+}
 
 layout(push_constant) uniform PushConstants {
     uint trainCount;
@@ -372,10 +391,12 @@ void main() {
     float invBatch = 1.0 / float(numSamples);
     const float GRAD_SCALE = 4.0;
     const float INV_GRAD_SCALE = 0.25;
+    uint stepIdx = pc.pad0;
+    uint wgId = gl_WorkGroupID.x;
 
-    for (uint step = 0u; step < pc.numSteps; ++step) {
+    {
         if (flatTid < 32u) {
-            uint jitter = nrcTrainHash((pc.frameIndex + 1u) * 747796405u + (step * 32u + flatTid) * 2891336453u + 1u);
+            uint jitter = nrcTrainHash((pc.frameIndex + 1u) * 747796405u + ((stepIdx * 4u + wgId) * 32u + flatTid) * 2891336453u + 1u);
             uint q = availTrain >> 5u;
             uint r = availTrain & 31u;
             uint base = flatTid * q + min(flatTid, r);
@@ -456,18 +477,18 @@ void main() {
         barrier();
 
         // Bias-corrected Adam learning rate for this step
-        uint stepT = pc.adamStepBase + step + 1u;
+        uint stepT = pc.adamStepBase + 1u;
         float bc1 = max(1.0 - pow(BETA1, float(min(stepT, 10000u))), 1e-4);
         float bc2 = max(1.0 - pow(BETA2, float(min(stepT, 10000u))), 1e-4);
         float lrStep = pc.learningRate * (sqrt(bc2) / bc1);
 
-        // --- LAYER 2 Weight Update (parallel across 128 threads; batch-summed gradient clipped to [-32, 32]) ---
+        // --- LAYER 2 Gradient Accumulation across K parallel workgroups ---
         if (flatTid < 3u) {
             float g_b = 0.0;
             for (uint s = 0u; s < numSamples; ++s) {
                 g_b += float(s_delta2[s * 3u + flatTid]);
             }
-            adamUpdateParam(NRC_B2_OFFSET + flatTid, clamp(g_b * INV_GRAD_SCALE, -32.0, 32.0), lrStep);
+            accumWeightGrad(NRC_B2_OFFSET + flatTid, g_b * INV_GRAD_SCALE);
         }
         for (uint idx = flatTid; idx < 192u; idx += 128u) {
             uint i = idx / 3u;
@@ -476,7 +497,7 @@ void main() {
             for (uint s = 0u; s < numSamples; ++s) {
                 g_w += float(s_delta2[s * 3u + j]) * float(s_act2[s * 64u + i]);
             }
-            adamUpdateParam(NRC_W2_OFFSET + i * 16u + j, clamp(g_w * INV_GRAD_SCALE, -32.0, 32.0), lrStep);
+            accumWeightGrad(NRC_W2_OFFSET + i * 16u + j, g_w * INV_GRAD_SCALE);
         }
         barrier();
 
@@ -536,13 +557,13 @@ void main() {
         }
         barrier();
 
-        // --- LAYER 1 Weight Update via 4-Subgroup Parallel WMMA dW1 = s_act1^T * s_delta (rowTile = sg) ---
+        // --- LAYER 1 Gradient Accumulation via 4-Subgroup Parallel WMMA dW1 = s_act1^T * s_delta (rowTile = sg) ---
         if (flatTid < 64u) {
             float g_b = 0.0;
             for (uint s = 0u; s < numSamples; ++s) {
                 g_b += float(s_delta[s * 64u + flatTid]);
             }
-            adamUpdateParam(NRC_B1_OFFSET + flatTid, clamp(g_b * INV_GRAD_SCALE, -32.0, 32.0), lrStep);
+            accumWeightGrad(NRC_B1_OFFSET + flatTid, g_b * INV_GRAD_SCALE);
         }
         for (uint colTile = 0u; colTile < 4u; ++colTile) {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dw =
@@ -580,7 +601,7 @@ void main() {
                 uint r = idx >> 4u;
                 uint c = idx & 15u;
                 uint wIdx = NRC_W1_OFFSET + (sg * 16u + r) * 64u + (colTile * 16u + c);
-                adamUpdateParam(wIdx, clamp(s_fAcc[sgAccOff + idx] * INV_GRAD_SCALE, -32.0, 32.0), lrStep);
+                accumWeightGrad(wIdx, s_fAcc[sgAccOff + idx] * INV_GRAD_SCALE);
             }
             subgroupMemoryBarrierShared();
             subgroupBarrier();
@@ -630,13 +651,13 @@ void main() {
         }
         barrier();
 
-        // --- LAYER 0 Weight Update via 4-Subgroup Parallel WMMA dW0 = s_act0^T * s_act2 (rowTile = sg) ---
+        // --- LAYER 0 Gradient Accumulation via 4-Subgroup Parallel WMMA dW0 = s_act0^T * s_act2 (rowTile = sg) ---
         if (flatTid < 64u) {
             float g_b = 0.0;
             for (uint s = 0u; s < numSamples; ++s) {
                 g_b += float(s_act2[s * 64u + flatTid]);
             }
-            adamUpdateParam(NRC_B0_OFFSET + flatTid, clamp(g_b * INV_GRAD_SCALE, -32.0, 32.0), lrStep);
+            accumWeightGrad(NRC_B0_OFFSET + flatTid, g_b * INV_GRAD_SCALE);
         }
         for (uint colTile = 0u; colTile < 4u; ++colTile) {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dw =
@@ -674,19 +695,18 @@ void main() {
                 uint r = idx >> 4u;
                 uint c = idx & 15u;
                 uint wIdx = NRC_W0_OFFSET + (sg * 16u + r) * 64u + (colTile * 16u + c);
-                adamUpdateParam(wIdx, clamp(s_fAcc[sgAccOff + idx] * INV_GRAD_SCALE, -32.0, 32.0), lrStep);
+                accumWeightGrad(wIdx, s_fAcc[sgAccOff + idx] * INV_GRAD_SCALE);
             }
             subgroupMemoryBarrierShared();
             subgroupBarrier();
         }
         barrier();
 
-        // Lock-Free Per-Level 256-Slot LDS Hash Accumulator (1 simplex corner per subLane)
+        // Lock-Free Per-Level 256-Slot LDS Hash Accumulator -> per-WG disjoint staging slice
         vec3 queryNormPos = sampleValidS
             ? clamp((recS.pos_roughness.xyz - pc.worldMin.xyz) * pc.invWorldExtent.xyz, vec3(0.0), vec3(1.0))
             : vec3(0.0);
         float hashGradScale = INV_GRAD_SCALE * float(numSamples);
-        float lrHash = lrStep * 8.0;
 
         for (uint l = 0u; l < NRC_ACTIVE_HASH_LEVELS; ++l) {
             for (uint idx = flatTid; idx < 256u; idx += 128u) {
@@ -734,16 +754,106 @@ void main() {
             barrier();
 
             uint activeCount = min(s_htActiveCount, 128u);
+            uint sliceIdx = wgId * NRC_ACTIVE_HASH_LEVELS + l;
+            if (flatTid == 0u) {
+                gradAccum.wgHashCount[sliceIdx] = activeCount;
+            }
             if (flatTid < activeCount) {
                 uint slot = s_htActive[flatTid];
                 uint key = s_htKey[slot];
-                if (key != 0xFFFFFFFFu) {
-                    vec2 gSum = vec2(float(s_htGradX[slot]), float(s_htGradY[slot])) * (1.0 / 32768.0);
-                    adamUpdateHash(key, clamp(gSum, vec2(-32.0), vec2(32.0)), lrHash);
+                vec2 gSum = (key != 0xFFFFFFFFu)
+                    ? (vec2(float(s_htGradX[slot]), float(s_htGradY[slot])) * (1.0 / 32768.0))
+                    : vec2(0.0);
+                uint outOff = sliceIdx * 128u + flatTid;
+                gradAccum.wgHashKey[outOff] = key;
+                gradAccum.wgHashGrad[outOff] = clamp(gSum, vec2(-32.0), vec2(32.0));
+            }
+            barrier();
+        }
+
+        // Last-WG atomic retirement across K parallel workgroups:
+        // guarantees zero WAW hazard on Adam state, weights, or hashGrid.
+        memoryBarrierBuffer();
+        barrier();
+        if (flatTid == 0u) {
+            uint retired = atomicAdd(gradAccum.retiredWgs, 1u);
+            s_isLastWg = (retired == gl_NumWorkGroups.x - 1u);
+        }
+        barrier();
+
+        if (s_isLastWg) {
+            memoryBarrierBuffer();
+            float invNumWgs = 1.0 / float(max(gl_NumWorkGroups.x, 1u));
+
+            for (uint wIdx = flatTid; wIdx < NRC_TOTAL_WEIGHTS; wIdx += 128u) {
+                int rawQ = gradAccum.dWFixed[wIdx];
+                if (rawQ != 0) {
+                    gradAccum.dWFixed[wIdx] = 0;
+                    float avgG = float(rawQ) * (1.0 / 16384.0) * invNumWgs;
+                    adamUpdateParam(wIdx, clamp(avgG, -32.0, 32.0), lrStep);
                 }
             }
-            memoryBarrierBuffer();
-            barrier();
+
+            float lrHash = lrStep * 8.0;
+            uint numWgs = min(gl_NumWorkGroups.x, 4u);
+            for (uint l = 0u; l < NRC_ACTIVE_HASH_LEVELS; ++l) {
+                for (uint idx = flatTid; idx < 256u; idx += 128u) {
+                    s_htKey[idx] = 0xFFFFFFFFu;
+                    s_htGradX[idx] = 0;
+                    s_htGradY[idx] = 0;
+                }
+                if (flatTid == 0u) {
+                    s_htActiveCount = 0u;
+                }
+                barrier();
+
+                for (uint w = 0u; w < numWgs; ++w) {
+                    uint sliceIdx = w * NRC_ACTIVE_HASH_LEVELS + l;
+                    uint cnt = min(gradAccum.wgHashCount[sliceIdx], 128u);
+                    if (flatTid < cnt) {
+                        uint inOff = sliceIdx * 128u + flatTid;
+                        uint hIdx = gradAccum.wgHashKey[inOff];
+                        vec2 gWg = gradAccum.wgHashGrad[inOff];
+                        if (hIdx != 0xFFFFFFFFu) {
+                            ivec2 qGrad = ivec2(round(clamp(gWg * invNumWgs, vec2(-32.0), vec2(32.0)) * 32768.0));
+                            if (qGrad.x != 0 || qGrad.y != 0) {
+                                uint slot = (hIdx * 2654435761u) & 255u;
+                                for (uint probe = 0u; probe < 256u; ++probe) {
+                                    uint prev = atomicCompSwap(s_htKey[slot], 0xFFFFFFFFu, hIdx);
+                                    if (prev == 0xFFFFFFFFu) {
+                                        uint aIdx = atomicAdd(s_htActiveCount, 1u);
+                                        if (aIdx < 256u) {
+                                            s_htActive[aIdx] = slot;
+                                        }
+                                    }
+                                    if (prev == 0xFFFFFFFFu || prev == hIdx) {
+                                        if (qGrad.x != 0) atomicAdd(s_htGradX[slot], qGrad.x);
+                                        if (qGrad.y != 0) atomicAdd(s_htGradY[slot], qGrad.y);
+                                        break;
+                                    }
+                                    slot = (slot + 1u) & 255u;
+                                }
+                            }
+                        }
+                    }
+                    barrier();
+                }
+
+                uint mergedCnt = min(s_htActiveCount, 256u);
+                for (uint i = flatTid; i < mergedCnt; i += 128u) {
+                    uint slot = s_htActive[i];
+                    uint key = s_htKey[slot];
+                    if (key != 0xFFFFFFFFu) {
+                        vec2 gSum = vec2(float(s_htGradX[slot]), float(s_htGradY[slot])) * (1.0 / 32768.0);
+                        adamUpdateHash(key, clamp(gSum, vec2(-32.0), vec2(32.0)), lrHash);
+                    }
+                }
+                barrier();
+            }
+
+            if (flatTid == 0u) {
+                gradAccum.retiredWgs = 0u;
+            }
         }
     }
 }

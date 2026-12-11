@@ -42,7 +42,7 @@ void traceClosestSceneHitMasked(
 
     rayQueryEXT rq;
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
-    const bool useProxyBvh = (ubo.flags & UBO_FLAG_PROXY_BVH) != 0u;
+    const bool useProxyBvh = (WF_SPEC_NO_PROXY_BVH == 0u) && ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u);
 #endif
 #if ENABLE_ALPHA_MASK
     bool hasAlphaMask = (ubo.flags & (1u << 10)) != 0u;

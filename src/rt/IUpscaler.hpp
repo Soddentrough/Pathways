@@ -39,6 +39,10 @@ struct UpscalerDispatchDesc {
     float prevJitterY = 0.0f;                     // Previous frame Halton jitter Y in render pixels [-0.5, 0.5]
     float preExposure = 1.0f;                     // Camera scene exposure hint for FidelityFX SDK tonemapping
     bool inputIsDenoised = false;                 // True when colorIn comes from ReBLUR v2 / RayRegen / Upways denoiser
+    glm::vec4 currToPrevViewQuat{ 0.0f, 0.0f, 0.0f, 1.0f }; // Unit quat rotating current view-space normals -> previous view space
+    VkImageView mlPrimaryGuideIn = VK_NULL_HANDLE; // Optional compact RGBA32UI primary guide (transBit, reactive8, roughness)
+    VkImageView mlSpecVmvIn = VK_NULL_HANDLE;      // Optional compact RG32UI specular virtual motion vector
+    uint32_t frameSlot = 0;                        // Command buffer frame-in-flight slot [0..1] for GPU timestamp queries
 };
 
 class IUpscaler {

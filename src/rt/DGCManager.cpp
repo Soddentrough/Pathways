@@ -365,10 +365,12 @@ void DGCManager::initMaterialExecutionSets(const std::vector<std::vector<VkPipel
         }
     }
 
-    static constexpr const char* kSetNames[6] = {
+    static constexpr const char* kSetNames[10] = {
         "primary material", "secondary material",
         "ReSTIR primary material", "ReSTIR bounce-1 material",
-        "NRC primary material", "NRC secondary material"
+        "NRC primary material", "NRC secondary material",
+        "primary fast material", "secondary fast material",
+        "ReSTIR+NRC primary material", "ReSTIR+NRC bounce-1 material"
     };
     uint32_t createdSets = 0;
     for (size_t s = 0; s < pipelineSets.size() && s < m_materialExecutionSets.size(); ++s) {

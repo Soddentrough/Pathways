@@ -23,6 +23,12 @@ namespace pathways {
 class SceneGeometryPipeline;
 class Buffer;
 
+struct SceneEnvDefaults {
+    std::string hdriPath;
+    bool groundProjection = false;
+    bool stripBackdrop = false;
+};
+
 struct PreparedScenePayload {
     SceneData scene;
     std::vector<glm::vec4> positions;
@@ -60,6 +66,7 @@ public:
     static bool isStreamingWorldPath(const std::string& path);
     ResolvedSceneSpec resolveSceneSpec(const std::string& inputPath) const;
     std::string resolveScenePath(const std::string& inputPath) const;
+    SceneEnvDefaults resolveSceneEnvDefaults(const std::string& scenePath) const;
     std::string detectSceneHdri(const std::string& scenePath) const;
     std::string getActiveSceneName(const std::string& fallbackPath = "") const;
 
@@ -67,6 +74,8 @@ public:
     [[nodiscard]] const std::vector<SceneEntry>& getAvailableScenes() const noexcept { return m_availableScenes; }
     [[nodiscard]] int getCurrentSceneIndex() const noexcept { return m_currentSceneIndex; }
     void setCurrentSceneIndex(int idx) noexcept { m_currentSceneIndex = idx; }
+    [[nodiscard]] const std::string& getCurrentScenePath() const noexcept { return m_currentScenePath; }
+    [[nodiscard]] const std::filesystem::path& getScenesDir() const noexcept { return m_scenesDir; }
 
     // Scene loading (synchronous)
     static SceneData loadRawSceneData(const std::string& filepath, const UsdLoadOptions& usdOptions);
@@ -130,6 +139,7 @@ private:
     std::filesystem::path m_scenesDir;
     std::vector<SceneEntry> m_availableScenes;
     int m_currentSceneIndex = -1;
+    std::string m_currentScenePath;
 
     // Asynchronous loading state
     std::future<PreparedScenePayload> m_sceneLoadingFuture;

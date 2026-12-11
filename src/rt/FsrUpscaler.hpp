@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <array>
 
 #include "rt/IUpscaler.hpp"
 #include "vulkan/Image.hpp"
@@ -22,7 +23,11 @@ struct FfxSdkPrepPushConstants {
     float jitterDeltaX;   // currJitterX - prevJitterX in render pixels
     float jitterDeltaY;   // currJitterY - prevJitterY in render pixels
     uint32_t totalSamples;
-    uint32_t flags;       // bit 0: resetHistory, bit 1: cameraMoved, bit 2: inputIsDenoised, bit 3: hasSeparateRaw
+    uint32_t flags;       // bit 0: resetHistory, bit 1: cameraMoved, bit 2: inputIsDenoised, bit 3: hasSeparateRaw, bit 4: isUpscaling, bit 5: hasCompactMl
+    float currToPrevQuatX;
+    float currToPrevQuatY;
+    float currToPrevQuatZ;
+    float currToPrevQuatW;
 };
 
 class FsrUpscaler : public IUpscaler {
@@ -63,6 +68,15 @@ public:
     const char* getActiveVersionName() const;
     uint64_t getVramUsageBytes() const { return m_vramUsageBytes; }
 
+    struct FsrPassTimings {
+        double prepMs = 0.0;
+        double upscaleMs = 0.0;
+        double totalMs = 0.0;
+        bool valid = false;
+    };
+    void collectQueryResultsForSlot(uint32_t slot, bool waitForResult = false);
+    [[nodiscard]] const FsrPassTimings& getLastPassTimings() const { return m_lastTimings; }
+
     Image* getOutputImage() const { return m_sharpenedImage.get(); }
     uint32_t getRenderWidth() const { return m_renderWidth; }
     uint32_t getRenderHeight() const { return m_renderHeight; }
@@ -77,7 +91,8 @@ private:
     void initImages();
     void createDescriptorSetLayouts();
     void allocateDescriptorSets();
-    void updateDescriptorSets(uint32_t slot, VkImageView inputColorView, VkImageView rawColorView, VkImageView motionVectorsView, VkImageView depthView);
+    void updateDescriptorSets(uint32_t slot, VkImageView inputColorView, VkImageView rawColorView, VkImageView motionVectorsView, VkImageView depthView,
+                              VkImageView mlPrimaryGuideView = VK_NULL_HANDLE, VkImageView mlSpecVmvView = VK_NULL_HANDLE);
     void createPipelines(const std::vector<char>& sdkPrepSpv);
     VkShaderModule createShaderModule(const std::vector<char>& code);
 
@@ -107,6 +122,9 @@ private:
     std::unique_ptr<Image> m_sdkDepthInput;
     std::unique_ptr<Image> m_sdkMotionVectorsInput;
     std::unique_ptr<Image> m_sdkReactiveInput;
+    std::unique_ptr<Image> m_sdkTransparencyInput;
+    std::unique_ptr<Image> m_dummyMlPrimaryGuide;
+    std::unique_ptr<Image> m_dummyMlSpecVmv;
     std::unique_ptr<Image> m_linearColorHistory[2];
     std::unique_ptr<Image> m_linearGuideHistory[2];
     bool m_historyValid = false;
@@ -123,7 +141,16 @@ private:
     VkImageView m_lastBoundRawViews[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
     VkImageView m_lastBoundMvViews[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
     VkImageView m_lastBoundDepthViews[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkImageView m_lastBoundMlPrimaryViews[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkImageView m_lastBoundMlSpecVmvViews[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
     std::string m_instanceName = "GPU 0 Primary Viewport";
+
+    static constexpr uint32_t MAX_QUERY_SLOTS = 2u;
+    static constexpr uint32_t QUERIES_PER_SLOT = 4u;
+    VkQueryPool m_queryPool = VK_NULL_HANDLE;
+    double m_timestampPeriodNs = 1.0;
+    std::array<uint32_t, MAX_QUERY_SLOTS> m_querySlotMask{ 0u, 0u };
+    FsrPassTimings m_lastTimings{};
 };
 
 using Fsr3Upscaler = FsrUpscaler;

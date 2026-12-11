@@ -17,6 +17,8 @@ struct GuiActions {
     bool resetAccumulation = false;
     bool toggleFullscreen = false;
     bool takeScreenshot = false;
+    bool toggleGui = false;
+    bool quitRequested = false;
     uint32_t requestedWidth = 0;
     uint32_t requestedHeight = 0;
     bool exportTelemetry = false;
@@ -56,6 +58,8 @@ public:
     ~GuiManager();
 
     bool processEvent(const SDL_Event& event);
+    void setInputSuppressed(bool suppressed);
+    [[nodiscard]] bool isInputSuppressed() const noexcept { return m_inputSuppressed; }
     void newFrame();
     bool render(VkCommandBuffer cmd, VkImageView targetView, uint32_t width, uint32_t height,
                 Config& config, const FrameStats& stats, bool& cameraMode, Camera* camera = nullptr,
@@ -107,6 +111,7 @@ private:
 
     // Tracks explicit UI selection of the FSR 4 stub pass-through when native Vulkan FSR 4 is unavailable
     bool m_fsr4StubSelected = false;
+    bool m_inputSuppressed = false;
 };
 
 } // namespace pathways

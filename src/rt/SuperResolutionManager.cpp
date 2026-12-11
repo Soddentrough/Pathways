@@ -1,5 +1,6 @@
 #include "rt/SuperResolutionManager.hpp"
 #include "core/Logger.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "rt/PostProcessPipeline.hpp"
 #include "mgpu/MultiGpuManager.hpp"
 
@@ -125,7 +126,8 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         uint32_t inH = config.getRenderHeight();
         uint32_t outW = (config.upscaler_mode == UpscalerMode::FSR) ? inW : config.width;
         uint32_t outH = (config.upscaler_mode == UpscalerMode::FSR) ? inH : config.height;
-        bool isSuperRes = (inW < outW || inH < outH);
+        bool isSuperRes = (inW < outW || inH < outH) ||
+                          (config.upscaler_mode == UpscalerMode::Upways && config.upways_superres);
 
         const std::string ext = (prec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
         auto prepCode      = m_shaderLoader("upways_v6_prep" + ext);
@@ -421,7 +423,8 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
     const uint32_t inH = cfgStub.getRenderHeight();
     const uint32_t outW = (upscalerMode == UpscalerMode::FSR) ? inW : width;
     const uint32_t outH = (upscalerMode == UpscalerMode::FSR) ? inH : height;
-    const bool isSuperRes = (inW < outW || inH < outH);
+    const bool isSuperRes = (inW < outW || inH < outH) ||
+                            (upscalerMode == UpscalerMode::Upways && upwaysSuperres);
 
     destroyUpwaysResources();
     if (isUpwaysRequested(cfgStub)) {
@@ -643,6 +646,7 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
         bandParams.keepHrYEnd = bandSplit->splitHrY;
     }
 
+    ScopedGpuDebugLabel lblUpways(cmd, "UpwaysV6::Execute", 0.40f, 0.85f, 0.45f);
     m_upwaysPipeline->recordFrame(
         cmd, frameIndex, resetHistory, jitter,
         coupledWithExternalUpscaler, config.upways_heuristic_fallback, 1.0f, bandParams, cameraMotion
@@ -824,6 +828,17 @@ bool SuperResolutionManager::dispatchFsr(VkCommandBuffer cmd, bool resetHistory,
     const float camFovY = camera ? glm::radians(std::clamp(camera->getFov(), 5.0f, 170.0f)) : 0.785398f;
     const float effDtMs = (frameTimeDeltaMs > 0.1f && frameTimeDeltaMs < 1000.0f) ? frameTimeDeltaMs : 16.667f;
     const glm::vec2 prevJit = (!resetHistory && m_hasPrevFsrJitter) ? m_prevFsrJitter : glm::vec2(0.0f);
+    glm::vec4 currToPrevQuat(0.0f, 0.0f, 0.0f, 1.0f);
+    if (camera && !resetHistory) {
+        const glm::mat3 currToPrevRot = glm::mat3(camera->getPrevViewMatrix()) * glm::transpose(glm::mat3(camera->getViewMatrix()));
+        const glm::quat q = glm::normalize(glm::quat_cast(currToPrevRot));
+        if (std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w)) {
+            currToPrevQuat = glm::vec4(q.x, q.y, q.z, q.w);
+        }
+    }
+    const bool compactMlActive = (config.denoiser_mode == DenoiserMode::Upways || config.denoiser_mode == DenoiserMode::Reblur);
+    const VkImageView fsrMlPrimaryGuideView = (compactMlActive && m_cachedMlPrimaryGuideImage) ? m_cachedMlPrimaryGuideImage->getImageView() : VK_NULL_HANDLE;
+    const VkImageView fsrMlSpecVmvView = (compactMlActive && m_cachedMlSpecVmvImage) ? m_cachedMlSpecVmvImage->getImageView() : VK_NULL_HANDLE;
 
     if (isSampleBlend && m_secAccumImage) {
         UpscalerDispatchDesc descPrim{};
@@ -866,6 +881,10 @@ bool SuperResolutionManager::dispatchFsr(VkCommandBuffer cmd, bool resetHistory,
         descPrim.rawColorIn = (!inputIsDenoised && rawFrameImage) ? rawFrameImage->getImageView() : VK_NULL_HANDLE;
         descPrim.rawSampleScale = 1.0f;
         descPrim.inputIsDenoised = inputIsDenoised;
+        descPrim.currToPrevViewQuat = currToPrevQuat;
+        descPrim.mlPrimaryGuideIn = fsrMlPrimaryGuideView;
+        descPrim.mlSpecVmvIn = fsrMlSpecVmvView;
+        descPrim.frameSlot = currentFrame % 2u;
         m_fsrUpscaler->recordUpscale(descPrim);
         m_prevFsrJitter = jitter;
         m_hasPrevFsrJitter = true;
@@ -962,6 +981,10 @@ bool SuperResolutionManager::dispatchFsr(VkCommandBuffer cmd, bool resetHistory,
         desc.rawColorIn = (!inputIsDenoised && rawFrameImage) ? rawFrameImage->getImageView() : VK_NULL_HANDLE;
         desc.rawSampleScale = 1.0f;
         desc.inputIsDenoised = inputIsDenoised;
+        desc.currToPrevViewQuat = currToPrevQuat;
+        desc.mlPrimaryGuideIn = fsrMlPrimaryGuideView;
+        desc.mlSpecVmvIn = fsrMlSpecVmvView;
+        desc.frameSlot = currentFrame % 2u;
 
         m_fsrUpscaler->recordUpscale(desc);
         m_prevFsrJitter = jitter;

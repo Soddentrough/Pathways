@@ -46,6 +46,10 @@ bool parseResolutionString(std::string_view str, uint32_t& outW, uint32_t& outH)
         outW = 1280; outH = 720;
         return true;
     }
+    if (s == "800" || s == "800p" || s == "deck" || s == "steamdeck") {
+        outW = 1280; outH = 800;
+        return true;
+    }
     if (s == "1080" || s == "1080p" || s == "fhd") {
         outW = 1920; outH = 1080;
         return true;
@@ -225,9 +229,11 @@ bool applyScaler(Config& cfg, std::string_view algo, std::string_view param = {}
                 cfg.render_width = 0;
                 cfg.render_height = 0;
                 if (scale >= 0.999f) {
-                    cfg.upways_superres = false;
                     if (cfg.upscaler_mode == UpscalerMode::Upways) {
-                        cfg.upscaler_mode = UpscalerMode::None;
+                        cfg.upways_superres = true;
+                        cfg.render_scale = 1.0f;
+                    } else {
+                        cfg.upways_superres = false;
                     }
                 } else if (cfg.upscaler_mode == UpscalerMode::Upways) {
                     cfg.upways_superres = true;
@@ -303,7 +309,12 @@ void Config::printUsage(const char* progName) {
               << "  --windowed              Run in windowed / non-fullscreen mode\n"
               << "  --exclusive-fullscreen  Acquire hardware exclusive display scanout (bypasses DWM; may interrupt HDMI/DP audio)\n"
               << "  --no-gui                Disable Dear ImGui HUD and control panel overlay\n"
-              << "  -r, --res <preset>      Resolution preset: 1080, 1440, 4k, 5k, 8k, dualup, square, or <W>x<H>\n"
+              << "  --demo-cycle <sec>      Auto-cycle through all discovered scenes every N seconds (default: 0 = off)\n"
+              << "  --demo-camera           Enable per-scene curated or geometry-aware demo camera (auto-discovers *_camera/*_flight.json)\n"
+              << "  --demo-motion <mode>    Demo camera pacing: 'hold-glide' (Pure MC friendly [default]) or 'continuous'\n"
+              << "  --demo-orbit [deg]      Override subject orbit arc in degrees (default: 45 deg; enables --demo-camera)\n"
+              << "  --mini-hud              Show compact top-left FPS counter and frame-time graph (works with --no-gui)\n"
+              << "  -r, --res <preset>      Resolution preset: 720p, deck (800p), 1080, 1440, 4k, 5k, 8k, dualup, square, or <W>x<H>\n"
               << "  --width <int>           Viewport width in pixels (default: native display, or 3840 in headless)\n"
               << "  --height <int>          Viewport height in pixels (default: native display, or 2160 in headless)\n"
               << "  --exposure <float>      Display exposure scale factor (default: 1.0)\n"
@@ -452,7 +463,13 @@ void Config::printUsage(const char* progName) {
               << "  --camera-pos <x,y,z>    Set camera position (or --cam-pos, space or comma separated)\n"
               << "  --camera-target <x,y,z> Set camera target look-at point (or --cam-target)\n"
               << "  --camera-up <x,y,z>     Set camera world up vector (default: 0,1,0)\n"
-              << "  --camera-fov <degrees>  Set camera vertical field of view in degrees (or --fov)\n\n"
+              << "  --camera-fov <degrees>  Set camera vertical field of view in degrees (or --fov)\n"
+              << "  --demo [sec]            Shorthand for --fullscreen --no-gui --mini-hud --demo-cycle <sec> --demo-camera (default: 20s)\n"
+              << "  --demo-camera           Use per-scene authored or geometry-aware animated demo camera\n"
+              << "  --demo-motion <mode>    Demo camera pacing: continuous (default) | hold-glide\n"
+              << "  --demo-orbit [deg]      Override standalone object orbit arc angle in degrees (enables --demo-camera)\n"
+              << "  --demo-cycle <sec>      Automatically cycle through all discovered scenes every N seconds\n"
+              << "  --mini-hud              Show compact top-left FPS counter and frame time graph even with --no-gui\n\n"
               << "Benchmarking & Diagnostics:\n"
               << "  --benchmark             Enable per-frame latency logging and verification\n"
               << "  --frames <int>          Number of frames to execute (default: 0 = infinite, 1 in headless)\n"
@@ -472,6 +489,12 @@ Config Config::parse(int argc, char* argv[]) {
 
     bool fullscreen_explicit = false;
     bool frame_time_explicit = false;
+    bool gui_explicit = false;
+    bool mini_hud_explicit = false;
+    bool demo_cycle_explicit = false;
+    bool demo_camera_explicit = false;
+    bool demo_preset = false;
+    float demo_preset_cycle = 20.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -498,10 +521,12 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--no-gui" || arg == "--disable-gui" || arg == "--no-ui" || arg == "--no-overlay") {
             cfg.enable_gui = false;
+            gui_explicit = true;
             continue;
         }
         if (arg == "--gui" || arg == "--enable-gui") {
             cfg.enable_gui = true;
+            gui_explicit = true;
             continue;
         }
         if ((arg == "-r" || arg == "--res" || arg == "--resolution") && i + 1 < argc) {
@@ -1230,6 +1255,12 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--caustics") {
             cfg.enable_caustics = true;
+            cfg.caustics_explicit = true;
+            continue;
+        }
+        if (arg == "--no-caustics") {
+            cfg.enable_caustics = false;
+            cfg.caustics_explicit = true;
             continue;
         }
         if (arg == "--caustic-photons" && i + 1 < argc) {
@@ -1765,6 +1796,95 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.headless = true;
             continue;
         }
+        if (arg == "--demo") {
+            demo_preset = true;
+            if (i + 1 < argc && (std::isdigit(static_cast<unsigned char>(argv[i + 1][0])) || argv[i + 1][0] == '.')) {
+                try {
+                    demo_preset_cycle = std::max(0.1f, std::stof(argv[++i]));
+                } catch (...) {
+                    Logger::warn("Invalid --demo cycle duration '{}'; using default {:.1f}s", argv[i], demo_preset_cycle);
+                }
+            }
+            continue;
+        }
+        if (arg.starts_with("--demo=")) {
+            demo_preset = true;
+            std::string val = arg.substr(arg.find('=') + 1);
+            try {
+                demo_preset_cycle = std::max(0.1f, std::stof(val));
+            } catch (...) {
+                Logger::warn("Invalid --demo= cycle duration '{}'; using default {:.1f}s", val, demo_preset_cycle);
+            }
+            continue;
+        }
+        if (arg == "--demo-cycle" || arg == "--cycle-scenes" || arg == "--demo-loop") {
+            demo_cycle_explicit = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.demo_cycle_seconds = std::max(0.1f, std::stof(argv[++i]));
+            } else {
+                cfg.demo_cycle_seconds = 20.0f;
+            }
+            continue;
+        }
+        if (arg.starts_with("--demo-cycle=")) {
+            demo_cycle_explicit = true;
+            cfg.demo_cycle_seconds = std::max(0.1f, std::stof(arg.substr(arg.find('=') + 1)));
+            continue;
+        }
+        if (arg == "--demo-camera") {
+            cfg.demo_camera = true;
+            demo_camera_explicit = true;
+            continue;
+        }
+        if (arg == "--no-demo-camera") {
+            cfg.demo_camera = false;
+            demo_camera_explicit = true;
+            continue;
+        }
+        if (arg == "--demo-motion" && i + 1 < argc) {
+            std::string m = argv[++i];
+            std::transform(m.begin(), m.end(), m.begin(), ::tolower);
+            if (m == "continuous" || m == "cont" || m == "smooth") {
+                cfg.demo_motion_continuous = true;
+            } else if (m == "hold-glide" || m == "hold" || m == "stop-go") {
+                cfg.demo_motion_continuous = false;
+            } else {
+                Logger::warn("Unknown --demo-motion value '{}'. Expected 'continuous' or 'hold-glide'.", m);
+            }
+            continue;
+        }
+        if (arg.starts_with("--demo-motion=")) {
+            std::string m = arg.substr(arg.find('=') + 1);
+            std::transform(m.begin(), m.end(), m.begin(), ::tolower);
+            if (m == "continuous" || m == "cont" || m == "smooth") {
+                cfg.demo_motion_continuous = true;
+            } else if (m == "hold-glide" || m == "hold" || m == "stop-go") {
+                cfg.demo_motion_continuous = false;
+            } else {
+                Logger::warn("Unknown --demo-motion value '{}'. Expected 'continuous' or 'hold-glide'.", m);
+            }
+            continue;
+        }
+        if (arg == "--demo-orbit") {
+            cfg.demo_camera = true;
+            demo_camera_explicit = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.demo_orbit_degrees = std::clamp(std::stof(argv[++i]), 1.0f, 360.0f);
+            } else {
+                cfg.demo_orbit_degrees = 45.0f;
+            }
+            continue;
+        }
+        if (arg == "--mini-hud" || arg == "--fps-hud" || arg == "--fps-overlay") {
+            cfg.mini_hud = true;
+            mini_hud_explicit = true;
+            continue;
+        }
+        if (arg == "--no-mini-hud") {
+            cfg.mini_hud = false;
+            mini_hud_explicit = true;
+            continue;
+        }
         if (arg == "--target-fps" && i + 1 < argc) {
             cfg.target_fps = static_cast<uint32_t>(std::stoul(argv[++i]));
             cfg.adaptive_spp = (cfg.target_fps > 0);
@@ -2068,6 +2188,24 @@ Config Config::parse(int argc, char* argv[]) {
         Logger::warn("Unknown command-line argument: {}", arg);
     }
 
+    if (demo_preset) {
+        if (!fullscreen_explicit && !cfg.custom_resolution) {
+            cfg.fullscreen = true;
+        }
+        if (!gui_explicit) {
+            cfg.enable_gui = false;
+        }
+        if (!mini_hud_explicit) {
+            cfg.mini_hud = true;
+        }
+        if (!demo_camera_explicit) {
+            cfg.demo_camera = true;
+        }
+        if (!demo_cycle_explicit) {
+            cfg.demo_cycle_seconds = demo_preset_cycle;
+        }
+    }
+
     if (cfg.custom_resolution && !fullscreen_explicit) {
         cfg.fullscreen = false;
     }
@@ -2105,8 +2243,7 @@ Config Config::parse(int argc, char* argv[]) {
         } else {
             cfg.render_scale = 1.0f;
             if (cfg.upscaler_mode == UpscalerMode::Upways) {
-                cfg.upways_superres = false;
-                cfg.upscaler_mode = UpscalerMode::None;
+                cfg.upways_superres = true;
             }
         }
     }

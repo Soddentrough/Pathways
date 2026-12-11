@@ -106,6 +106,16 @@ public:
     bool isUsingSdkProvider() const { return m_ffxRcContext != nullptr; }
     const char* getActiveBackendName() const;
 
+    struct NrcPassTimings {
+        double trainMs = 0.0;
+        double inferMs = 0.0;
+        double resolveMs = 0.0;
+        double totalMs = 0.0;
+        bool valid = false;
+    };
+    void collectQueryResultsForSlot(uint32_t slot, bool waitForResult = false);
+    [[nodiscard]] const NrcPassTimings& getLastPassTimings() const { return m_lastTimings; }
+
 private:
     void initFfxRadianceCacheContext();
     void destroyFfxRadianceCacheContext();
@@ -142,6 +152,7 @@ private:
     std::unique_ptr<Buffer> m_hashGrid;
     std::unique_ptr<Buffer> m_inferHashGrid;
     std::unique_ptr<Buffer> m_hashGridState;
+    std::unique_ptr<Buffer> m_trainGradAccum;
     std::unique_ptr<Buffer> m_queryQueue;
     std::unique_ptr<Buffer> m_trainQueue;
     std::unique_ptr<Buffer> m_counters;
@@ -166,6 +177,13 @@ private:
     std::array<VkDescriptorSet, 2> m_resolveDescSets{ VK_NULL_HANDLE, VK_NULL_HANDLE };
     VkPipelineLayout m_resolvePipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_resolvePipeline = VK_NULL_HANDLE;
+
+    static constexpr uint32_t MAX_QUERY_SLOTS = 2u;
+    static constexpr uint32_t QUERIES_PER_SLOT = 6u;
+    VkQueryPool m_queryPool = VK_NULL_HANDLE;
+    double m_timestampPeriodNs = 1.0;
+    std::array<uint32_t, MAX_QUERY_SLOTS> m_querySlotMask{ 0u, 0u };
+    NrcPassTimings m_lastTimings{};
 };
 
 } // namespace pathways

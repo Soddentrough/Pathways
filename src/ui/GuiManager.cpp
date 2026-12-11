@@ -250,8 +250,22 @@ bool GuiManager::processEvent(const SDL_Event& event) {
     return false;
 }
 
+void GuiManager::setInputSuppressed(bool suppressed) {
+    m_inputSuppressed = suppressed;
+    if (!m_initialized) return;
+    ImGuiIO& io = ImGui::GetIO();
+    if (suppressed) {
+        io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard);
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+    } else {
+        io.ConfigFlags |= (ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+    }
+}
+
 void GuiManager::newFrame() {
     if (!m_initialized) return;
+    setInputSuppressed(m_inputSuppressed);
     float currentScale = computeUiScale();
     if (std::abs(currentScale - m_uiScale) > 0.005f) {
         Logger::info("ImGui DPI UI scale synchronized on frame start: {:.2f}x -> {:.2f}x", m_uiScale, currentScale);
@@ -434,6 +448,48 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
     bool isPortrait = (aspect < 1.05f);
     const float s = m_uiScale;
 
+    if (!config.enable_gui && config.mini_hud) {
+        float fps = (m_smoothedFrameTime > 0.0001f) ? (1000.0f / m_smoothedFrameTime) : 0.0f;
+        float presFps = (m_smoothedPresTime > 0.0001f) ? (1000.0f / m_smoothedPresTime) : fps;
+        ImGui::SetNextWindowPos(ImVec2(16.0f * s, 16.0f * s), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.66f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * s, 8.0f * s));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.42f, 0.54f, 0.65f));
+        ImGuiWindowFlags miniFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+        if (ImGui::Begin("##MiniPerfHud", nullptr, miniFlags)) {
+            if (currentSceneIndex >= 0 && static_cast<size_t>(currentSceneIndex) < availableScenes.size()) {
+                if (stats.is_scene_loading) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s  [Loading...]",
+                                       availableScenes[currentSceneIndex].label.c_str());
+                } else {
+                    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s",
+                                       availableScenes[currentSceneIndex].label.c_str());
+                }
+            }
+            ImVec4 fpsColor = (m_smoothedFrameTime <= 16.67f) ? ImVec4(0.25f, 1.0f, 0.48f, 1.0f)
+                            : ((m_smoothedFrameTime <= 33.33f) ? ImVec4(1.0f, 0.82f, 0.25f, 1.0f)
+                                                               : ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
+            ImGui::SetWindowFontScale(1.45f);
+            ImGui::TextColored(fpsColor, "%.0f FPS", presFps);
+            ImGui::SetWindowFontScale(1.0f);
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.96f, 1.0f), " (%.2f ms)", m_smoothedFrameTime);
+
+            char overlayBuf[48];
+            std::snprintf(overlayBuf, sizeof(overlayBuf), "%.2f ms", currentFrameTime);
+            float graphMax = std::max(16.0f, historyMax * 1.25f);
+            ImGui::PlotLines("##MiniFrameTime", m_frameTimeHistory, static_cast<int>(HISTORY_SIZE), m_historyOffset,
+                             overlayBuf, 0.0f, graphMax, ImVec2(236.0f * s, 46.0f * s));
+            ImGui::TextDisabled("Min %.1f | Avg %.1f | Max %.1f ms", historyMin, historyAvg, historyMax);
+        }
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+    } else {
+
     ImGuiCond layoutCond = ImGuiCond_FirstUseEver;
     if (!m_layoutInitialized || m_lastWasPortrait != isPortrait ||
         m_lastWidth != width || m_lastHeight != height ||
@@ -458,6 +514,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
     float ctrlY = 20.0f * s;
     float ctrlH = std::min(dispH - 40.0f * s, 1550.0f * s);
 
+    const bool isCompactLandscape = !isPortrait && (dispW <= 1360.0f * s);
     if (isPortrait) {
         // Vertical stacked layout on the left: leaves the right side unobstructed for the 3D scene
         float sidebarW = std::min(440.0f * s, dispW * 0.45f);
@@ -472,6 +529,17 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         ctrlY = hudY + hudH + 12.0f * s;
         ctrlW = sidebarW;
         ctrlH = std::max(200.0f * s, dispH - ctrlY - 12.0f * s);
+    } else if (isCompactLandscape) {
+        // Handheld / compact landscape (e.g. Steam Deck 1280x800): narrow sidebar + collapsed telemetry bar
+        hudX = 10.0f * s;
+        hudY = 10.0f * s;
+        hudW = std::min(340.0f * s, dispW * 0.30f);
+        hudH = std::min(dispH - 20.0f * s, 740.0f * s);
+
+        ctrlW = std::min(360.0f * s, dispW * 0.32f);
+        ctrlX = std::max(hudX + hudW + 10.0f * s, dispW - ctrlW - 10.0f * s);
+        ctrlY = 10.0f * s;
+        ctrlH = dispH - 20.0f * s;
     } else {
         // Landscape layout: HUD on left, Control panel docked safely on right edge
         hudX = 20.0f * s;
@@ -502,6 +570,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
     ImGui::SetNextWindowPos(ImVec2(hudX, hudY), layoutCond);
     ImGui::SetNextWindowSize(ImVec2(hudW, hudH), layoutCond);
+    if (isCompactLandscape) {
+        ImGui::SetNextWindowCollapsed(true, layoutCond);
+    }
 
     ImGuiWindowFlags hudFlags = ImGuiWindowFlags_NoScrollbar;
     ImGui::SetNextWindowBgAlpha(0.76f);
@@ -517,10 +588,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (camera && camera->isOrbiting()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "[MODE] CTRL ARC ORBIT (Radius: %.2f m | A/D: Arc | W/S: Dolly | Q/E/Space/C: Elev)", camera->getOrbitRadius());
             } else {
-                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "[MODE] FPS Navigation (Speed: %.2f m/s | Target Dist: %.2f m | Ctrl: Orbit | Alt: Crawl | Shift: Sprint)", camSpeed, targetDist);
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "[MODE] FPS Navigation (Speed: %.2f m/s | Target Dist: %.2f m | LT/RT: Down/Up | A/Shift: Sprint | Start/H/F1: Toggle UI)", camSpeed, targetDist);
             }
         } else {
-            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "[MODE] UI Control Panel Active (Click Viewport, TAB, or Controller Start for FPS)");
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "[MODE] UI Control Panel Active (Start/H/F1: Hide UI & Fly | TAB/Click: Fly w/ HUD)");
         }
         ImGui::Separator();
 
@@ -1066,29 +1137,43 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
         ImGui::Separator();
 
-        // Mode Toggle Banner & Quick Action Bar
-        float topBtnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        // Mode Toggle Banner & Quick Action Bar (2x2 grid)
+        float halfBtnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
         if (cameraMode) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.22f, 0.22f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.3f, 0.3f, 1.0f));
-            if (ImGui::Button("SCENE NAVIGATION\nClick or TAB", ImVec2(topBtnW, 38.0f * s))) {
+            if (ImGui::Button("SCENE NAV [TAB]", ImVec2(halfBtnW, 32.0f * s))) {
                 cameraMode = false;
             }
             ImGui::PopStyleColor(2);
         } else {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.55f, 0.28f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.68f, 0.35f, 1.0f));
-            if (ImGui::Button("SCENE NAVIGATION\nClick or TAB", ImVec2(topBtnW, 38.0f * s))) {
+            if (ImGui::Button("SCENE NAV [TAB]", ImVec2(halfBtnW, 32.0f * s))) {
                 cameraMode = true;
             }
             ImGui::PopStyleColor(2);
         }
         ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.28f, 0.38f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.40f, 0.54f, 1.0f));
+        if (ImGui::Button("HIDE UI [Start / H / F1]", ImVec2(halfBtnW, 32.0f * s))) {
+            if (actions) actions->toggleGui = true;
+        }
+        ImGui::PopStyleColor(2);
+
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.30f, 0.50f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.42f, 0.68f, 1.0f));
-        if (ImGui::Button("RESET ACCUMULATION\n[Purge temporal frames]", ImVec2(topBtnW, 38.0f * s))) {
+        if (ImGui::Button("RESET ACCUM", ImVec2(halfBtnW, 32.0f * s))) {
             settingsChanged = true;
             if (actions) actions->resetAccumulation = true;
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.16f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.24f, 0.26f, 1.0f));
+        if (ImGui::Button("QUIT [View / ESC]", ImVec2(halfBtnW, 32.0f * s))) {
+            if (actions) actions->quitRequested = true;
         }
         ImGui::PopStyleColor(2);
 
@@ -1168,7 +1253,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
                 // Quick Navigation Stepper Buttons
                 float navBtnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
-                if (ImGui::Button("< Prev Scene", ImVec2(navBtnW, 26.0f * s))) {
+                if (ImGui::Button("< Prev (L1)", ImVec2(navBtnW, 26.0f * s))) {
                     int newIdx = (currentSceneIndex - 1 + static_cast<int>(availableScenes.size())) % static_cast<int>(availableScenes.size());
                     if (actions) {
                         actions->sceneChanged = true;
@@ -1178,7 +1263,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     }
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Next Scene >", ImVec2(navBtnW, 26.0f * s))) {
+                if (ImGui::Button("Next (R1) >", ImVec2(navBtnW, 26.0f * s))) {
                     int newIdx = (currentSceneIndex + 1) % static_cast<int>(availableScenes.size());
                     if (actions) {
                         actions->sceneChanged = true;
@@ -1565,6 +1650,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 }
                 if (ImGui::Button((flag && isSupported) ? labelOn : labelOff, ImVec2(giBtnW, 28.0f * s)) && isSupported) {
                     flag = !flag;
+                    if (&flag == &config.enable_caustics) {
+                        config.caustics_explicit = true;
+                    }
                     settingsChanged = true;
                     if (actions) actions->resetAccumulation = true;
                 }
@@ -2015,6 +2103,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 settingsChanged = true;
             }
             if (ImGui::Checkbox("Real-Time Caustics (Photon Splatting)", &config.enable_caustics)) {
+                config.caustics_explicit = true;
                 settingsChanged = true;
                 if (actions) actions->resetAccumulation = true;
             }
@@ -2687,7 +2776,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             }
             ImGui::Spacing();
             if (ImGui::TreeNode("Navigation Keybindings Reference")) {
-                ImGui::BulletText("F1 or G: Toggle UI Overlay On / Off");
+                ImGui::BulletText("H, F1, or G: Hide / Show UI Overlay");
                 ImGui::BulletText("TAB: Toggle UI Options / FPS Navigation");
                 ImGui::BulletText("W / A / S / D: Forward / Left / Back / Right");
                 ImGui::BulletText("Space / C (or E / Q): Move Up / Down");
@@ -2706,21 +2795,20 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::TreePop();
             }
             if (ImGui::TreeNode("Gamepad Controls Reference")) {
-                ImGui::BulletText("Start / Options: Toggle UI / Scene Navigation");
-                ImGui::BulletText("Back / Select / Touchpad: Toggle UI Overlay On / Off");
+                ImGui::BulletText("Start / Menu (or L3 / Touchpad): Hide / Show UI Overlay & Toggle Flight");
+                ImGui::BulletText("Select / View: Quit Pathways");
+                ImGui::BulletText("L1 / R1 (Bumpers): Previous / Next Scene (All Modes)");
                 ImGui::BulletText("Left Stick: Fly Forward / Backward, Strafe Left / Right");
                 ImGui::BulletText("Right Stick: Look / Turn Freelook Camera (3x Yaw Speed)");
-                ImGui::BulletText("Right Trigger (RT / R2): Sprint Boost (3.0x speed)");
-                ImGui::BulletText("Left Trigger (LT / L2): Precision Crawl (0.25x speed)");
-                ImGui::BulletText("Cross / A: Fly Up (or Enter Flight Mode from UI)");
-                ImGui::BulletText("Circle / B: Release Camera to UI Mode (or Cancel in UI)");
-                ImGui::BulletText("Right Bumper (RB / R1 / R4): Fly Up");
-                ImGui::BulletText("Left Bumper (LB / L1 / L4): Fly Down");
+                ImGui::BulletText("RT / R2: Fly Up (Analog Z-Axis Elevation)");
+                ImGui::BulletText("LT / L2: Fly Down (Analog Z-Axis Elevation)");
+                ImGui::BulletText("Cross / A: Sprint Boost (3.0x speed in Flight) / Enter Flight from UI");
+                ImGui::BulletText("R4/R5 & L4/L5 Paddles: Backup Fly Up / Down");
+                ImGui::BulletText("Circle / B: Return to UI Mode (Shows UI if Hidden)");
                 ImGui::BulletText("Right Stick Click (R3): Focus on Targeted Object");
-                ImGui::BulletText("Left Stick Click (L3) / Square / X: Hold to Orbit around Target");
-                ImGui::BulletText("D-Pad Up: Increase Camera Fly Speed");
-                ImGui::BulletText("D-Pad Down: Decrease Camera Fly Speed");
-                ImGui::BulletText("D-Pad Left / Right: Previous / Next Scene");
+                ImGui::BulletText("Square / X: Hold to Orbit around Target");
+                ImGui::BulletText("D-Pad Up / Down: Increase / Decrease Camera Fly Speed");
+                ImGui::BulletText("D-Pad Left / Right (Flight / HUD Off): Previous / Next Scene");
                 ImGui::BulletText("Triangle / Y: Level Horizon / Camera Pitch");
                 ImGui::BulletText("D-Pad / Left Stick (in UI): Navigate Controls & Menus");
                 ImGui::TreePop();
@@ -3087,6 +3175,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
         ImGui::SetMouseCursor(ImGuiMouseCursor_Wait);
     }
+    } // end full UI vs mini HUD
 
     ImGui::Render();
 

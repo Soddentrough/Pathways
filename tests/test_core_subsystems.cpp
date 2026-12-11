@@ -291,6 +291,7 @@ int main() {
         check_true(sendKey(SDLK_N, true, false) && nextSc == 1, "N fires next scene");
         check_true(sendKey(SDLK_P, true, false) && prevSc == 1, "P fires prev scene");
         check_true(sendKey(SDLK_G, true, false) && guiToggles == 2, "G fires GUI toggle");
+        check_true(sendKey(SDLK_H, true, false) && guiToggles == 3, "H fires GUI toggle");
 
         // Mode toggling via TAB, ESC, and WINDOW_FOCUS_LOST
         check_true(!ic.isCameraMode(), "Starts in UI mode");
@@ -363,16 +364,29 @@ int main() {
         float baseMoveDist = glm::length(cam.getPosition() - posPreDead);
         check_true(baseMoveDist > 0.05f, "Full forward stick moves camera");
 
-        // Right trigger sprint boost increases displacement vs baseline
-        glm::vec3 posPreRt = cam.getPosition();
+        // Cross / A sprint boost increases forward displacement vs baseline
+        glm::vec3 posPreSprint = cam.getPosition();
+        sendBtn(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        ic.update(0.1f, 0.0f, false);
+        float sprintMoveDist = glm::length(cam.getPosition() - posPreSprint);
+        check_true(sprintMoveDist > baseMoveDist * 1.8f, "Gamepad SOUTH (A/Cross) boosts camera speed");
+        sendBtn(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        sendAxis(SDL_GAMEPAD_AXIS_LEFTY, 0);
+
+        // Triggers elevate (RT) and descend (LT) along world Z/Y vertical axis
+        float yPreRt = cam.getPosition().y;
         sendAxis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
         ic.update(0.1f, 0.0f, false);
-        float rtMoveDist = glm::length(cam.getPosition() - posPreRt);
-        check_true(rtMoveDist > baseMoveDist * 1.8f, "Right trigger progressively boosts gamepad speed");
-
-        // Reset stick & trigger; test right stick look & NORTH pitch reset
-        sendAxis(SDL_GAMEPAD_AXIS_LEFTY, 0);
+        check_true(cam.getPosition().y > yPreRt, "Right trigger elevates camera");
         sendAxis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+
+        float yPreLt = cam.getPosition().y;
+        sendAxis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767);
+        ic.update(0.1f, 0.0f, false);
+        check_true(cam.getPosition().y < yPreLt, "Left trigger descends camera");
+        sendAxis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0);
+
+        // Test right stick look & NORTH pitch reset
         float pitchPre = cam.getPitch();
         sendAxis(SDL_GAMEPAD_AXIS_RIGHTY, +32767);
         ic.update(0.05f, 0.0f, false);
@@ -381,12 +395,25 @@ int main() {
         sendBtn(SDL_GAMEPAD_BUTTON_NORTH, true);
         assert_near(cam.getPitch(), 0.0f, 1e-4f, "Gamepad NORTH levels camera pitch to 0");
 
-        // Bumpers elevate/descend; WEST enters/exits orbit; EAST exits camera mode; START toggles
-        float yPreBump = cam.getPosition().y;
-        sendBtn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, true);
+        // Paddles elevate/descend; L1/R1 cycle scenes; WEST enters/exits orbit; EAST exits/restores UI; START toggles GUI / falls back
+        float yPrePaddle = cam.getPosition().y;
+        sendBtn(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, true);
         ic.update(0.1f, 0.0f, false);
-        check_true(cam.getPosition().y > yPreBump, "Right shoulder elevates camera");
-        sendBtn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, false);
+        check_true(cam.getPosition().y > yPrePaddle, "Right paddle elevates camera");
+        sendBtn(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, false);
+
+        yPrePaddle = cam.getPosition().y;
+        sendBtn(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, true);
+        ic.update(0.1f, 0.0f, false);
+        check_true(cam.getPosition().y < yPrePaddle, "Left paddle descends camera");
+        sendBtn(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, false);
+
+        int nextPre = nextSc;
+        int prevPre = prevSc;
+        sendBtn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, true);
+        check_true(nextSc == nextPre + 1, "Right shoulder switches to next scene");
+        sendBtn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        check_true(prevSc == prevPre + 1, "Left shoulder switches to previous scene");
 
         sendBtn(SDL_GAMEPAD_BUTTON_WEST, true);
         ic.update(0.016f, 4.0f, true);
@@ -395,10 +422,122 @@ int main() {
         ic.update(0.016f, 4.0f, true);
         check_true(!cam.isOrbiting(), "Releasing WEST exits orbit");
 
+        // EAST when enable_gui == false brings UI back via guiToggle callback
+        icCfg.enable_gui = false;
+        int togglesPreEast = guiToggles;
         sendBtn(SDL_GAMEPAD_BUTTON_EAST, true);
-        check_true(!ic.isCameraMode(), "Gamepad EAST exits camera mode");
+        check_true(guiToggles == togglesPreEast + 1, "Gamepad EAST invokes GUI toggle when UI is hidden");
+
+        // EAST when enable_gui == true exits camera mode without toggling GUI
+        icCfg.enable_gui = true;
+        int togglesPreEastUi = guiToggles;
+        sendBtn(SDL_GAMEPAD_BUTTON_EAST, true);
+        check_true(!ic.isCameraMode() && guiToggles == togglesPreEastUi, "Gamepad EAST exits camera mode cleanly when UI is enabled");
+
+        // START invokes GUI toggle callback when registered, or toggles camera mode when cleared
+        int togglesPreStart = guiToggles;
         sendBtn(SDL_GAMEPAD_BUTTON_START, true);
-        check_true(ic.isCameraMode(), "Gamepad START toggles camera mode back on");
+        check_true(guiToggles == togglesPreStart + 1, "Gamepad START fires GUI toggle when callback is set");
+        ic.setGuiToggleCallback(nullptr);
+        bool camBeforeStartFallback = ic.isCameraMode();
+        sendBtn(SDL_GAMEPAD_BUTTON_START, true);
+        check_true(ic.isCameraMode() != camBeforeStartFallback, "Gamepad START falls back to toggling camera mode without GUI callback");
+
+        // Rail-camera (Mineshaft Coaster) transition & Steam Deck / hidden-HUD gamepad recovery tests
+        ic.setGuiToggleCallback([&]() { guiToggles++; });
+
+        // 1. Flying with HUD hidden -> entering rail camera suspends camera mode -> leaving restores flight & stick movement
+        icCfg.enable_gui = false;
+        ic.setCameraMode(true);
+        check_true(ic.isCameraMode(), "Entered camera mode with HUD hidden");
+        ic.setRailCameraActive(true);
+        check_true(ic.isRailCameraActive() && !ic.isCameraMode(), "Rail camera suspends FPS camera mode");
+        // Reloading rail camera while already active preserves saved resume state
+        ic.setRailCameraActive(true);
+        check_true(ic.isRailCameraActive() && !ic.isCameraMode(), "Re-entering rail camera keeps FPS camera suspended");
+        ic.setRailCameraActive(false);
+        check_true(!ic.isRailCameraActive() && ic.isCameraMode(), "Leaving rail camera restores FPS camera mode when HUD hidden");
+        {
+            glm::vec3 posBeforeStick = cam.getPosition();
+            sendAxis(SDL_GAMEPAD_AXIS_LEFTY, -32767);
+            ic.update(0.1f, 0.0f, false);
+            check_true(glm::length(cam.getPosition() - posBeforeStick) > 0.05f,
+                       "Left stick moves camera immediately after leaving rail camera");
+            sendAxis(SDL_GAMEPAD_AXIS_LEFTY, 0);
+        }
+
+        // 2. Flying with HUD visible -> rail camera -> leaving restores camera mode
+        icCfg.enable_gui = true;
+        ic.setCameraMode(true);
+        ic.setRailCameraActive(true);
+        check_true(!ic.isCameraMode(), "Rail camera suspends FPS camera mode when HUD visible");
+        ic.setRailCameraActive(false);
+        check_true(ic.isCameraMode(), "Leaving rail camera restores FPS camera mode when originally flying with HUD");
+
+        // 3. UI mode -> rail camera -> leaving stays in UI mode
+        icCfg.enable_gui = true;
+        ic.setCameraMode(false);
+        ic.setRailCameraActive(true);
+        check_true(!ic.isCameraMode(), "Rail camera keeps FPS camera mode off when starting in UI mode");
+        ic.setRailCameraActive(false);
+        check_true(!ic.isCameraMode(), "Leaving rail camera stays in UI mode when originally in UI mode");
+
+        // 4. Toggling GUI visibility while rail camera is active updates post-rail restore target
+        ic.setRailCameraActive(true);
+        icCfg.enable_gui = false;
+        ic.syncGuiVisibility(false);
+        check_true(!ic.isCameraMode(), "Hiding GUI during rail camera does not break rail camera suspension");
+        ic.setRailCameraActive(false);
+        check_true(ic.isCameraMode(), "Leaving rail camera after hiding GUI enters flight mode");
+
+        ic.setRailCameraActive(true);
+        icCfg.enable_gui = true;
+        ic.syncGuiVisibility(true);
+        ic.setRailCameraActive(false);
+        check_true(!ic.isCameraMode(), "Leaving rail camera after showing GUI stays in UI mode");
+
+        // 5. EAST (B/Circle) while !isCameraMode() && !enable_gui (e.g. Mineshaft with HUD hidden) toggles GUI back on
+        icCfg.enable_gui = false;
+        ic.setRailCameraActive(true);
+        check_true(!ic.isCameraMode(), "Rail camera active with HUD hidden");
+        int togglesPreRailEast = guiToggles;
+        check_true(sendBtn(SDL_GAMEPAD_BUTTON_EAST, true), "EAST handled while HUD hidden in rail camera");
+        check_true(guiToggles == togglesPreRailEast + 1, "EAST toggles GUI back on when HUD hidden during rail camera");
+        ic.setRailCameraActive(false);
+
+        // 6. Stick deflection past deadzone recovers camera mode after focus loss when HUD hidden & not on rails
+        icCfg.enable_gui = false;
+        ic.setCameraMode(true);
+        {
+            SDL_Event focusEv{};
+            focusEv.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            ic.handleEvent(focusEv);
+            check_true(!ic.isCameraMode(), "Focus loss exits camera mode");
+        }
+        // During rail camera, stick motion must NOT wake camera mode
+        ic.setRailCameraActive(true);
+        sendAxis(SDL_GAMEPAD_AXIS_LEFTY, -32767);
+        check_true(!ic.isCameraMode(), "Stick motion during rail camera does not force FPS camera mode");
+        ic.setRailCameraActive(false);
+        // After rail camera ends, if camera mode were dropped (e.g. focus loss), stick wake-up restores flight
+        ic.setCameraMode(false);
+        {
+            glm::vec3 posPreWake = cam.getPosition();
+            check_true(sendAxis(SDL_GAMEPAD_AXIS_LEFTY, -32767), "Stick wake-up event consumed when HUD hidden");
+            check_true(ic.isCameraMode(), "Stick deflection past deadzone wakes camera mode when HUD hidden");
+            ic.update(0.1f, 0.0f, false);
+            check_true(glm::length(cam.getPosition() - posPreWake) > 0.05f,
+                       "Woken camera moves immediately on stick deflection");
+            sendAxis(SDL_GAMEPAD_AXIS_LEFTY, 0);
+        }
+
+        // 7. Exiting camera mode while orbiting cleanly ends orbit state
+        ic.setCameraMode(true);
+        sendBtn(SDL_GAMEPAD_BUTTON_WEST, true);
+        ic.update(0.016f, 4.0f, true);
+        check_true(cam.isOrbiting(), "Orbit active before setCameraMode(false)");
+        ic.setCameraMode(false);
+        check_true(!cam.isOrbiting(), "setCameraMode(false) clears active orbit state");
 
         SDL_Quit();
     }

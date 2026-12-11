@@ -1,10 +1,14 @@
 #include "scene/CameraPath.hpp"
 #include "scene/Camera.hpp"
+#include "scene/SceneCameraPresets.hpp"
+#include "scene/ProceduralScene.hpp"
 #include "core/Logger.hpp"
 
 #include <iostream>
 #include <cassert>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 
 using namespace pathways;
 
@@ -271,8 +275,169 @@ int main() {
         std::cout << "  -> JSON serialization round-trip verified with 100% numerical parity." << std::endl;
     }
 
+    // -------------------------------------------------------------------------
+    // TEST 9: Catmull-Rom Stationary Hold Invariant & Standalone Object Orbit
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "[TEST 9] Stationary Hold in Catmull-Rom + Standalone Object Orbit..." << std::endl;
+        SceneData subjectScene;
+        subjectScene.focalBoundsMin = glm::vec3(-0.5f, -0.5f, -0.5f);
+        subjectScene.focalBoundsMax = glm::vec3(0.5f, 0.5f, 0.5f);
+        subjectScene.focalRadius = 0.866f;
+        subjectScene.centralTarget = glm::vec3(0.0f);
+        subjectScene.focalDistance = 3.0f;
+
+        SceneCameraPreset preset;
+        preset.sceneKey = "test_subject";
+        std::string mode;
+        auto demoPath = SceneCameraPresets::buildDemoPath(
+            subjectScene, preset,
+            glm::vec3(0.0f, 0.2f, 3.0f), glm::vec3(0.0f, 0.0f, 0.0f), 45.0f,
+            20.0f, 45.0f, DemoMotionStyle::HoldGlide, &mode
+        );
+        check_true(mode == "auto-object-orbit", "Expected auto-object-orbit for standalone subject");
+        check_true(demoPath != nullptr && demoPath->isValid(), "Object orbit path must be valid");
+
+        CameraSample hold0 = demoPath->evaluate(1.5f, true);
+        check_true(hold0.isStationary, "Initial hold phase must be stationary for Pure MC convergence");
+        CameraSample glide = demoPath->evaluate(10.0f, true);
+        check_true(!glide.isStationary, "Mid-path must be moving during glide phase");
+        // Verify radius around subject center stays constant (~3.0066m)
+        float rBase = glm::length(glm::vec3(0.0f, 0.2f, 3.0f));
+        float rGlide = glm::length(glide.position);
+        assert_near(rGlide, rBase, 0.15f, "Orbit radius must stay centered around subject");
+
+        CameraSample hold1 = demoPath->evaluate(18.0f, true);
+        check_true(hold1.isStationary, "Final hold phase must be stationary");
+
+        std::string contMode;
+        const glm::vec3 baseOrbitPos(0.0f, 0.2f, 3.0f);
+        auto contOrbitPath = SceneCameraPresets::buildDemoPath(
+            subjectScene, preset,
+            baseOrbitPos, glm::vec3(0.0f, 0.0f, 0.0f), 45.0f,
+            20.0f, 45.0f, DemoMotionStyle::Continuous, &contMode
+        );
+        check_true(contMode == "auto-object-orbit", "Expected auto-object-orbit in continuous mode");
+        check_true(contOrbitPath != nullptr && contOrbitPath->isValid(), "Continuous object orbit path must be valid");
+        CameraSample contStart = contOrbitPath->evaluate(0.0f, true);
+        assert_vec3_near(contStart.position, baseOrbitPos, 1e-3f, "Continuous orbit must start on exact hero pose");
+        CameraSample contMove = contOrbitPath->evaluate(2.5f, true);
+        check_true(!contMove.isStationary, "Continuous orbit must be moving at t=2.5s");
+        assert_near(glm::length(contMove.position), rBase, 0.15f, "Continuous orbit radius must stay centered around subject");
+
+        // Authored-target priority: when focalCenter sits high above authored baseTarget (e.g. tall backdrop),
+        // auto-object-orbit must pivot around baseTarget rather than aiming above the subject.
+        SceneData studioSubject = subjectScene;
+        studioSubject.hasCamera = true;
+        studioSubject.focalBoundsMax = glm::vec3(4.0f, 12.0f, 4.0f);
+        studioSubject.focalRadius = 8.0f;
+        const glm::vec3 camPosAuthored(0.0f, 1.5f, 10.0f);
+        const glm::vec3 camTargetAuthored(0.0f, 1.2f, 0.0f);
+        auto authoredOrbit = SceneCameraPresets::buildDemoPath(
+            studioSubject, preset,
+            camPosAuthored, camTargetAuthored, 20.0f,
+            20.0f, 45.0f, DemoMotionStyle::Continuous, &contMode
+        );
+        CameraSample sMid = authoredOrbit->evaluate(5.0f, true);
+        assert_vec3_near(sMid.target, camTargetAuthored, 1e-3f, "Authored target must override tall focalCenter on orbit");
+        std::cout << "  -> Hold->Glide->Hold + Continuous object-center orbit + authored target pivot verified." << std::endl;
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 10: Ray-Probed Interior Clearance Clamping
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "[TEST 10] Ray-Probed Interior Clearance Clamping..." << std::endl;
+        SceneData boxRoom = ProceduralScene::createCornellBox();
+        const glm::vec3 interiorCamPos(0.0f, 1.0f, 0.75f);
+        const glm::vec3 interiorCamTarget(0.0f, 1.0f, 0.0f);
+        SceneCameraPreset preset;
+        preset.sceneKey = "test_room";
+        std::string mode;
+        auto roomPath = SceneCameraPresets::buildDemoPath(
+            boxRoom, preset,
+            interiorCamPos, interiorCamTarget, boxRoom.cameraFov,
+            20.0f, 0.0f, DemoMotionStyle::HoldGlide, &mode
+        );
+        check_true(mode == "auto-interior-slider", "Expected auto-interior-slider for enclosed room");
+        check_true(roomPath != nullptr && roomPath->isValid(), "Interior slider path must be valid");
+
+        RoomClearanceProbe probe = SceneCameraPresets::probeClearance(
+            boxRoom, interiorCamPos,
+            glm::normalize(interiorCamTarget - interiorCamPos),
+            glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f), 4.0f
+        );
+        // Verify all evaluated samples stay inside room bounds with safe margin
+        for (int i = 0; i <= 40; ++i) {
+            float t = 0.5f * static_cast<float>(i);
+            CameraSample s = roomPath->evaluate(t, true);
+            check_true(s.position.x > boxRoom.boundsMin.x + 0.15f && s.position.x < boxRoom.boundsMax.x - 0.15f,
+                       "Slider X must remain inside room");
+            check_true(s.position.y > boxRoom.boundsMin.y + 0.15f && s.position.y < boxRoom.boundsMax.y - 0.15f,
+                       "Slider Y must remain inside room");
+            check_true(s.position.z > boxRoom.boundsMin.z + 0.15f && s.position.z < boxRoom.boundsMax.z - 0.15f,
+                       "Slider Z must remain inside room");
+        }
+        (void)probe;
+
+        std::string contRoomMode;
+        auto contRoomPath = SceneCameraPresets::buildDemoPath(
+            boxRoom, preset,
+            interiorCamPos, interiorCamTarget, boxRoom.cameraFov,
+            20.0f, 0.0f, DemoMotionStyle::Continuous, &contRoomMode
+        );
+        check_true(contRoomMode == "auto-interior-slider", "Expected auto-interior-slider in continuous mode");
+        check_true(contRoomPath != nullptr && contRoomPath->isValid(), "Continuous interior slider path must be valid");
+        for (int i = 0; i <= 40; ++i) {
+            float t = 0.5f * static_cast<float>(i);
+            CameraSample s = contRoomPath->evaluate(t, true);
+            check_true(s.position.x > boxRoom.boundsMin.x + 0.15f && s.position.x < boxRoom.boundsMax.x - 0.15f,
+                       "Continuous slider X must remain inside room");
+            check_true(s.position.y > boxRoom.boundsMin.y + 0.15f && s.position.y < boxRoom.boundsMax.y - 0.15f,
+                       "Continuous slider Y must remain inside room");
+            check_true(s.position.z > boxRoom.boundsMin.z + 0.15f && s.position.z < boxRoom.boundsMax.z - 0.15f,
+                       "Continuous slider Z must remain inside room");
+        }
+        std::cout << "  -> Interior clearance probe and safe slider bounds verified (hold-glide & continuous)." << std::endl;
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 11: Sidecar Save/Load & Catalog Lookup + Legacy Flight Discovery
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "[TEST 11] Sidecar Save/Load & Catalog Lookup..." << std::endl;
+        std::filesystem::path tempDir = std::filesystem::temp_directory_path() / "pathways_cam_preset_test";
+        std::filesystem::create_directories(tempDir);
+        std::filesystem::path sidecar = tempDir / "test_prop_camera.json";
+
+        SceneCameraPreset draft;
+        draft.sceneKey = "test_prop";
+        draft.staticCam.valid = true;
+        draft.staticCam.position = glm::vec3(1.5f, 2.0f, 3.5f);
+        draft.staticCam.target = glm::vec3(0.0f, 0.5f, 0.0f);
+        draft.staticCam.fov = 52.0f;
+        draft.demoCam.valid = true;
+        draft.demoCam.mode = DemoCameraMode::Path;
+        draft.demoCam.path = std::make_unique<CameraPath>("TestDemo", PathInterpolation::CatmullRom);
+        draft.demoCam.path->setLoop(true);
+        draft.demoCam.path->addKeyframe({ 0.0f, glm::vec3(1.5f, 2.0f, 3.5f), glm::vec3(0.0f, 0.5f, 0.0f), glm::vec3(0,1,0), 52.0f });
+        draft.demoCam.path->addKeyframe({ 4.0f, glm::vec3(2.5f, 2.0f, 2.5f), glm::vec3(0.0f, 0.5f, 0.0f), glm::vec3(0,1,0), 52.0f });
+
+        check_true(SceneCameraPresets::saveSidecar(sidecar.string(), draft), "saveSidecar must succeed");
+        SceneCameraPreset reloaded = SceneCameraPresets::loadForScene((tempDir / "test_prop.glb").string(), tempDir);
+        check_true(reloaded.staticCam.valid, "Reloaded staticCam must be valid");
+        assert_vec3_near(reloaded.staticCam.position, draft.staticCam.position, 1e-3f, "Static position parity");
+        assert_near(reloaded.staticCam.fov, 52.0f, 1e-2f, "Static FOV parity");
+        check_true(reloaded.demoCam.valid && reloaded.demoCam.mode == DemoCameraMode::Path, "Demo path mode parity");
+        check_true(reloaded.demoCam.path && reloaded.demoCam.path->getKeyframeCount() == 2, "Demo keyframe count parity");
+
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+        std::cout << "  -> Sidecar JSON authoring round-trip verified." << std::endl;
+    }
+
     std::cout << "==========================================================" << std::endl;
-    std::cout << " [SUCCESS] All Camera Path Spline Invariants Passed! (8/8)" << std::endl;
+    std::cout << " [SUCCESS] All Camera Path Spline Invariants Passed! (11/11)" << std::endl;
     std::cout << "==========================================================" << std::endl;
     return 0;
 }

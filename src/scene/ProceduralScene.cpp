@@ -3583,50 +3583,50 @@ static MineshaftMaterials initMineshaftMaterials(SceneData& scene) {
 
     // 9: Lantern Flame Mantle Emitter
     MaterialGPU matLanternFlame{};
-    matLanternFlame.albedo = glm::vec4(1.0f, 0.7f, 0.3f, 1.0f);
-    matLanternFlame.emissive = glm::vec4(30.0f, 14.0f, 3.2f, 1.0f);
+    matLanternFlame.albedo = glm::vec4(1.0f, 0.78f, 0.40f, 1.0f);
+    matLanternFlame.emissive = glm::vec4(48.0f, 24.0f, 7.0f, 1.0f);
     matLanternFlame.roughness = 0.1f;
     matLanternFlame.type = MATERIAL_EMISSIVE;
     scene.materials.push_back(matLanternFlame);
 
-    // 10: Refractive Amethyst / Violet Quartz Crystal
+    // 10: Refractive Rose-Pink Quartz Crystal
     MaterialGPU matCrystalViolet{};
-    matCrystalViolet.albedo = glm::vec4(0.92f, 0.72f, 1.0f, 1.0f);
+    matCrystalViolet.albedo = glm::vec4(1.0f, 0.72f, 0.86f, 1.0f);
     matCrystalViolet.roughness = 0.02f;
     matCrystalViolet.metallic = 0.0f;
     matCrystalViolet.ior = 1.55f;
     matCrystalViolet.transmission = 1.0f;
     matCrystalViolet.thickness = 0.18f;
     matCrystalViolet.dispersion = 0.045f;
-    matCrystalViolet.attenuationColor = glm::vec4(0.68f, 0.22f, 0.96f, 0.45f);
+    matCrystalViolet.attenuationColor = glm::vec4(0.98f, 0.24f, 0.58f, 0.45f);
     matCrystalViolet.type = MATERIAL_DIELECTRIC;
     scene.materials.push_back(matCrystalViolet);
 
-    // 11: Refractive Cyan Fluorite Crystal
+    // 11: Refractive Pink Tourmaline / Rose Crystal
     MaterialGPU matCrystalCyan{};
-    matCrystalCyan.albedo = glm::vec4(0.72f, 0.96f, 1.0f, 1.0f);
+    matCrystalCyan.albedo = glm::vec4(1.0f, 0.64f, 0.84f, 1.0f);
     matCrystalCyan.roughness = 0.02f;
     matCrystalCyan.metallic = 0.0f;
     matCrystalCyan.ior = 1.54f;
     matCrystalCyan.transmission = 1.0f;
     matCrystalCyan.thickness = 0.18f;
     matCrystalCyan.dispersion = 0.045f;
-    matCrystalCyan.attenuationColor = glm::vec4(0.18f, 0.85f, 0.96f, 0.45f);
+    matCrystalCyan.attenuationColor = glm::vec4(0.95f, 0.16f, 0.52f, 0.45f);
     matCrystalCyan.type = MATERIAL_DIELECTRIC;
     scene.materials.push_back(matCrystalCyan);
 
-    // 12: Glowing Violet Crystal Core
+    // 12: Glowing Rose-Pink Crystal Core
     MaterialGPU matCrystalCoreViolet{};
-    matCrystalCoreViolet.albedo = glm::vec4(0.9f, 0.5f, 1.0f, 1.0f);
-    matCrystalCoreViolet.emissive = glm::vec4(11.0f, 3.0f, 18.0f, 1.0f);
+    matCrystalCoreViolet.albedo = glm::vec4(1.0f, 0.58f, 0.82f, 1.0f);
+    matCrystalCoreViolet.emissive = glm::vec4(34.0f, 6.5f, 19.0f, 1.0f);
     matCrystalCoreViolet.roughness = 0.2f;
     matCrystalCoreViolet.type = MATERIAL_EMISSIVE;
     scene.materials.push_back(matCrystalCoreViolet);
 
-    // 13: Glowing Cyan Crystal Core
+    // 13: Glowing Deep Rose-Pink Crystal Core
     MaterialGPU matCrystalCoreCyan{};
-    matCrystalCoreCyan.albedo = glm::vec4(0.5f, 0.95f, 1.0f, 1.0f);
-    matCrystalCoreCyan.emissive = glm::vec4(2.5f, 14.0f, 18.0f, 1.0f);
+    matCrystalCoreCyan.albedo = glm::vec4(1.0f, 0.46f, 0.72f, 1.0f);
+    matCrystalCoreCyan.emissive = glm::vec4(28.0f, 4.5f, 16.5f, 1.0f);
     matCrystalCoreCyan.roughness = 0.2f;
     matCrystalCoreCyan.type = MATERIAL_EMISSIVE;
     scene.materials.push_back(matCrystalCoreCyan);
@@ -3785,12 +3785,16 @@ static void buildMinecartModel(std::vector<TriangleGPU>& tris, const glm::vec3& 
 
 // Model 2: Hanging Glass & Brass Mine Lantern (pivot at top hook, extends down along -Y)
 static void buildMineLanternModel(std::vector<TriangleGPU>& tris, const glm::vec3& pivotOrigin, const MineshaftMaterials& m) {
-    // Suspension hook & chain link at pivotOrigin (Y = 0 to -0.14)
-    addTorus(tris, pivotOrigin + glm::vec3(0.0f, -0.03f, 0.0f), 0.032f, 0.009f, m.castIron, 14, 8, glm::vec3(0, 0, 1));
-    addTorus(tris, pivotOrigin + glm::vec3(0.0f, -0.08f, 0.0f), 0.032f, 0.009f, m.castIron, 14, 8, glm::vec3(1, 0, 0));
+    // Suspension hook & dangling ceiling chain links from pivotOrigin (Y = 0 down to -0.34m)
+    addCylinder(tris, pivotOrigin + glm::vec3(0.0f, -0.02f, 0.0f), 0.048f, 0.04f, m.castIron, 12);
+    for (int cl = 0; cl < 5; ++cl) {
+        float yLink = -0.05f - static_cast<float>(cl) * 0.055f;
+        glm::vec3 axis = (cl % 2 == 0) ? glm::vec3(0, 0, 1) : glm::vec3(1, 0, 0);
+        addTorus(tris, pivotOrigin + glm::vec3(0.0f, yLink, 0.0f), 0.032f, 0.009f, m.castIron, 14, 8, axis);
+    }
 
-    // Lantern body center at Y = -0.34m below hook
-    glm::vec3 c = pivotOrigin + glm::vec3(0.0f, -0.34f, 0.0f);
+    // Lantern body center at Y = -0.54m below ceiling mount
+    glm::vec3 c = pivotOrigin + glm::vec3(0.0f, -0.54f, 0.0f);
 
     // Top fluted brass chimney & heat shield dome
     addCylinder(tris, c + glm::vec3(0.0f, 0.18f, 0.0f), 0.065f, 0.07f, m.brass, 16);
@@ -3802,8 +3806,8 @@ static void buildMineLanternModel(std::vector<TriangleGPU>& tris, const glm::vec
 
     // Inner brass burner cone & glowing warm flame mantle
     addCylinder(tris, c + glm::vec3(0.0f, -0.07f, 0.0f), 0.038f, 0.04f, m.brass, 12);
-    addSphere(tris, c + glm::vec3(0.0f, -0.01f, 0.0f), 0.042f, m.lanternFlame, 14, 14);
-    addOrientedCylinder(tris, c + glm::vec3(0.0f, -0.04f, 0.0f), c + glm::vec3(0.0f, 0.04f, 0.0f), 0.032f, 0.018f, m.lanternFlame, 12, true);
+    addSphere(tris, c + glm::vec3(0.0f, -0.01f, 0.0f), 0.048f, m.lanternFlame, 14, 14);
+    addOrientedCylinder(tris, c + glm::vec3(0.0f, -0.04f, 0.0f), c + glm::vec3(0.0f, 0.04f, 0.0f), 0.036f, 0.020f, m.lanternFlame, 12, true);
 
     // Hollow smooth dielectric glass globe (outer wall + inner wall for realistic refraction)
     addOrientedCylinder(tris, c + glm::vec3(0.0f, -0.09f, 0.0f), c + glm::vec3(0.0f, 0.01f, 0.0f), 0.092f, 0.112f, m.glass, 18, false);
@@ -3826,9 +3830,18 @@ static void buildMineLanternModel(std::vector<TriangleGPU>& tris, const glm::vec
                 c + dir * 0.105f + glm::vec3(0.0f,  0.13f, 0.0f),
                 0.012f, 0.012f, m.castIron);
     }
-    // Top bail arch connecting chimney to suspension hook
-    addBeam(tris, c + glm::vec3(-0.09f, 0.14f, 0.0f), pivotOrigin + glm::vec3(-0.02f, -0.10f, 0.0f), 0.014f, 0.014f, m.castIron);
-    addBeam(tris, c + glm::vec3( 0.09f, 0.14f, 0.0f), pivotOrigin + glm::vec3( 0.02f, -0.10f, 0.0f), 0.014f, 0.014f, m.castIron);
+    // Top bail arch connecting chimney to bottom suspension link
+    addBeam(tris, c + glm::vec3(-0.09f, 0.14f, 0.0f), pivotOrigin + glm::vec3(-0.02f, -0.30f, 0.0f), 0.014f, 0.014f, m.castIron);
+    addBeam(tris, c + glm::vec3( 0.09f, 0.14f, 0.0f), pivotOrigin + glm::vec3( 0.02f, -0.30f, 0.0f), 0.014f, 0.014f, m.castIron);
+}
+
+// Long iron drop-chain used to suspend cavern pendant lanterns from the high Zone 3 rock ceiling
+static void buildCeilingChainModel(std::vector<TriangleGPU>& tris, const MineshaftMaterials& m) {
+    for (int cl = 0; cl < 28; ++cl) {
+        float yLink = -static_cast<float>(cl) * 0.085f;
+        glm::vec3 axis = (cl % 2 == 0) ? glm::vec3(0, 0, 1) : glm::vec3(1, 0, 0);
+        addTorus(tris, glm::vec3(0.0f, yLink, 0.0f), 0.042f, 0.011f, m.castIron, 12, 8, axis);
+    }
 }
 
 // Model 3: Heavy Timber Tunnel Support Arch & Overhead Lagging
@@ -4130,10 +4143,10 @@ SceneData ProceduralScene::createMineshaftModelShowcase(const std::string& model
         addBeam(scene.triangles, glm::vec3(-0.45f, 0.0f, 0.0f), glm::vec3(-0.45f, 1.35f, 0.0f), 0.12f, 0.12f, m.timber);
         addBeam(scene.triangles, glm::vec3(-0.50f, 1.30f, 0.0f), glm::vec3( 0.05f, 1.30f, 0.0f), 0.10f, 0.10f, m.timber);
         buildMineLanternModel(scene.triangles, glm::vec3(0.0f, 1.25f, 0.0f), m);
-        addAreaLight(glm::vec3(-0.04f, 0.90f, 0.04f), glm::vec3(0.08f, 0.0f, 0.0f), glm::vec3(0.0f, 0.08f, 0.0f),
+        addAreaLight(glm::vec3(-0.04f, 0.71f, 0.04f), glm::vec3(0.08f, 0.0f, 0.0f), glm::vec3(0.0f, 0.08f, 0.0f),
                      glm::vec3(0.0f, 0.0f, 1.0f), glm::vec3(28.0f, 14.0f, 4.0f));
-        scene.cameraPosition = glm::vec3(0.58f, 0.98f, 0.82f);
-        scene.cameraTarget = glm::vec3(-0.04f, 0.90f, 0.0f);
+        scene.cameraPosition = glm::vec3(0.58f, 0.78f, 0.82f);
+        scene.cameraTarget = glm::vec3(-0.04f, 0.71f, 0.0f);
     } else if (modelName == "timber" || modelName == "arch") {
         buildTimberSupportModel(scene.triangles, glm::vec3(0.0f, 0.0f, 0.0f), m);
         buildMineLanternModel(scene.triangles, glm::vec3(-0.92f, 2.60f, 0.0f), m);
@@ -4145,7 +4158,7 @@ SceneData ProceduralScene::createMineshaftModelShowcase(const std::string& model
         buildTrestleSupportModel(scene.triangles, glm::vec3(0.0f, showcaseHeight, 0.0f), m, showcaseHeight);
         buildRailTrackSegmentModel(scene.triangles, glm::vec3(0.0f, showcaseHeight, 0.0f), m);
         buildMineLanternModel(scene.triangles, glm::vec3(-1.24f, showcaseHeight + 0.85f, 0.95f), m);
-        addAreaLight(glm::vec3(-1.10f, showcaseHeight + 0.55f, 1.05f), glm::vec3(0.10f, 0.0f, 0.0f), glm::vec3(0.0f, 0.10f, 0.0f),
+        addAreaLight(glm::vec3(-1.10f, showcaseHeight + 0.35f, 1.05f), glm::vec3(0.10f, 0.0f, 0.0f), glm::vec3(0.0f, 0.10f, 0.0f),
                      glm::vec3(0.5f, -0.3f, 0.8f), glm::vec3(24.0f, 13.0f, 4.0f));
         scene.cameraPosition = glm::vec3(2.55f, 2.05f, 4.45f);
         scene.cameraTarget = glm::vec3(0.0f, 1.55f, 0.0f);
@@ -4646,6 +4659,10 @@ SceneData ProceduralScene::createMineshaftScene() {
     buildMineLanternModel(scene.triangles, glm::vec3(0.0f, 0.0f, 0.0f), m);
     uint32_t blasLantern = recordBlasPrototype("Prototype_MineLantern", startLantern);
 
+    uint32_t startChain = static_cast<uint32_t>(scene.triangles.size());
+    buildCeilingChainModel(scene.triangles, m);
+    uint32_t blasCeilingChain = recordBlasPrototype("Prototype_CeilingChain", startChain);
+
     uint32_t startTimber = static_cast<uint32_t>(scene.triangles.size());
     buildTimberSupportModel(scene.triangles, glm::vec3(0.0f, 0.0f, 0.0f), m);
     uint32_t blasTimber = recordBlasPrototype("Prototype_TimberSupport", startTimber);
@@ -4745,31 +4762,47 @@ SceneData ProceduralScene::createMineshaftScene() {
 
             if (supportIdx % 2 == 0) {
                 float side = ((supportIdx / 2) % 2 == 0) ? -1.22f : 1.22f;
-                glm::vec3 hookWorld = pos + right * side + up * 1.22f;
+                glm::vec3 hookWorld = pos + right * side + up * 1.42f;
                 glm::mat4 lanternMat = glm::translate(glm::mat4(1.0f), hookWorld);
                 addInstance(blasLantern, lanternMat, true, hookWorld, glm::vec3(0.0f, 1.0f, 0.0f),
                             (side < 0.0f) ? 1.1f : -1.1f);
 
-                glm::vec3 flamePos = hookWorld - up * 0.34f - right * (side * 0.18f);
-                addStaticTrackLight(s, flamePos, glm::normalize(forward - up * 0.30f - right * (side * 0.35f)),
-                                    glm::vec3(46.0f, 24.0f, 7.0f), 0.22f);
+                // Offset emission quad inward clear of the lantern brass fount so bridge deck receives full warm light
+                glm::vec3 lightPos = hookWorld - up * 0.52f - right * (side * 0.22f);
+                addStaticTrackLight(s, lightPos, glm::normalize(forward * 0.35f - up * 0.55f - right * (side * 0.55f)),
+                                    glm::vec3(96.0f, 50.0f, 16.0f), 0.30f);
+            } else {
+                // Overhead cavern pendant lantern dangling from a long iron chain anchored in the cavern ceiling
+                float sideOff = ((supportIdx / 2) % 2 == 0) ? -0.45f : 0.45f;
+                glm::vec3 ceilingAnchor = pos + up * 5.75f + right * sideOff;
+                addInstance(blasCeilingChain, glm::translate(glm::mat4(1.0f), ceilingAnchor));
+
+                glm::vec3 hookWorld = ceilingAnchor - up * 2.35f;
+                addInstance(blasLantern, glm::translate(glm::mat4(1.0f), hookWorld),
+                            true, hookWorld, glm::vec3(0.0f, 1.0f, 0.0f), 0.9f);
+
+                // Place downward emitter just below the brass fount (Y = -0.78m from hook) so shadow rays never self-occlude
+                glm::vec3 underLantern = hookWorld - up * 0.78f;
+                addStaticTrackLight(s, underLantern, glm::normalize(-up * 0.85f + forward * 0.45f),
+                                    glm::vec3(150.0f, 82.0f, 26.0f), 0.46f);
+                addStaticTrackLight(s, underLantern + forward * 0.16f, glm::normalize(-up * 0.55f - right * (sideOff > 0 ? 0.7f : -0.7f)),
+                                    glm::vec3(95.0f, 52.0f, 18.0f), 0.40f);
             }
         } else if (!inTransition) {
             // Timber Support Arch inside standard tunnel (Zones 1, 2, 4)
             addInstance(blasTimber, frameMat);
 
-            float side = (supportIdx % 2 == 0) ? -0.92f : 0.92f;
-            glm::vec3 hookWorld = pos + right * side + up * 2.42f;
-            float tiltDeg = (supportIdx % 2 == 0) ? 9.0f : -9.0f;
-            glm::mat4 lanternMat = glm::translate(glm::mat4(1.0f), hookWorld) *
-                                   glm::rotate(glm::mat4(1.0f), glm::radians(tiltDeg), forward);
+            // Hang lantern directly from the overhead timber collar beam ceiling
+            float sideOff = (supportIdx % 2 == 0) ? -0.24f : 0.24f;
+            glm::vec3 hookWorld = pos + up * 2.75f + right * sideOff;
+            glm::mat4 lanternMat = glm::translate(glm::mat4(1.0f), hookWorld);
             addInstance(blasLantern, lanternMat, true, hookWorld, glm::vec3(0.0f, 1.0f, 0.0f),
-                        (supportIdx % 2 == 0) ? 1.25f : -1.25f);
+                        (supportIdx % 2 == 0) ? 1.15f : -1.15f);
 
-            glm::vec3 lanternColor = (s >= 375.0f) ? glm::vec3(62.0f, 34.0f, 8.0f) : glm::vec3(44.0f, 22.0f, 6.0f);
-            glm::vec3 flamePos = hookWorld - up * 0.34f - right * (side * 0.24f);
-            addStaticTrackLight(s, flamePos, glm::normalize(forward * 0.5f - up * 0.5f - right * (side * 0.35f)),
-                                lanternColor, 0.20f);
+            glm::vec3 lanternColor = (s >= 375.0f) ? glm::vec3(84.0f, 45.0f, 13.0f) : glm::vec3(68.0f, 36.0f, 11.0f);
+            glm::vec3 lightPos = hookWorld - up * 0.78f;
+            addStaticTrackLight(s, lightPos, glm::normalize(-up * 0.86f + forward * 0.26f),
+                                lanternColor, 0.26f);
         }
     }
 
@@ -4791,10 +4824,15 @@ SceneData ProceduralScene::createMineshaftScene() {
         addInstance(isCyan ? blasCrystalC : blasCrystalV, cMat);
 
         if (emitLight) {
-            glm::vec3 cLightColor = isCyan ? glm::vec3(11.0f, 46.0f, 58.0f) : glm::vec3(42.0f, 12.0f, 58.0f);
-            // Aim area light back toward the rock attachment surface and along the tunnel so the host rock wall/ceiling/ground is brightly lit
-            glm::vec3 lightDir = glm::normalize(-clusterUp * 0.72f - refDir * 0.69f);
-            addStaticTrackLight(sTrack, anchoredPos + clusterUp * (1.16f * scale), lightDir, cLightColor, 0.28f);
+            const bool inZone3Cavern = (sTrack >= 240.0f && sTrack <= 365.0f);
+            glm::vec3 cLightColor = isCyan
+                ? (inZone3Cavern ? glm::vec3(88.0f, 20.0f, 52.0f) : glm::vec3(54.0f, 12.0f, 32.0f))
+                : (inZone3Cavern ? glm::vec3(110.0f, 26.0f, 62.0f) : glm::vec3(68.0f, 16.0f, 38.0f));
+            // Aim area light back toward the rock attachment surface and along the tunnel so the host rock wall/ceiling/ground is richly bathed in pinkish glow
+            glm::vec3 lightDir = inZone3Cavern
+                ? glm::normalize(clusterUp * 0.35f - refDir * 0.75f)
+                : glm::normalize(-clusterUp * 0.72f - refDir * 0.69f);
+            addStaticTrackLight(sTrack, anchoredPos + clusterUp * (1.16f * scale), lightDir, cLightColor, inZone3Cavern ? 0.46f : 0.34f);
         }
     };
 
@@ -4841,7 +4879,7 @@ SceneData ProceduralScene::createMineshaftScene() {
             bool isCyanC = ((crystalCounter % 3) != 0);
 
             placeCrystalOnRock(sMid, wPosL,    wNormL,    fAxis, scaleWall, isCyanL, true);
-            placeCrystalOnRock(sMid, wPosR,    wNormR,    fAxis, scaleWall, isCyanR, (crystalCounter % 2 == 0));
+            placeCrystalOnRock(sMid, wPosR,    wNormR,    fAxis, scaleWall, isCyanR, true);
             placeCrystalOnRock(sMid, cPosCeil, cNormCeil, fAxis, scaleCeil, isCyanC, (crystalCounter % 2 == 1));
         } else {
             // In standard rock tunnels (Zones 1, 2, 4), place crystals across rock ground, rock walls, and rock ceiling!
@@ -4859,14 +4897,14 @@ SceneData ProceduralScene::createMineshaftScene() {
                 int secWall = sideLeft ? (ringSectors - 3 - (crystalCounter % 2)) : (2 + (crystalCounter % 2));
                 glm::vec3 wPos, wNorm;
                 evalRockWallQuad(secWall, wPos, wNorm);
-                placeCrystalOnRock(sMid, wPos, wNorm, fAxis, scale, isCyan, (crystalCounter % 2 == 0));
+                placeCrystalOnRock(sMid, wPos, wNorm, fAxis, scale, isCyan, true);
             } else if (mode == 1) {
                 // Rock ceiling attachment (upper arch / roof quad)
                 int secCeil = sideLeft ? (ringSectors / 2 + 1 + (crystalCounter % 2))
                                        : (ringSectors / 2 - 2 - (crystalCounter % 2));
                 glm::vec3 cPosQuad, cNormQuad;
                 evalRockWallQuad(secCeil, cPosQuad, cNormQuad);
-                placeCrystalOnRock(sMid, cPosQuad, cNormQuad, fAxis, scale * 0.92f, isCyan, (crystalCounter % 2 == 0));
+                placeCrystalOnRock(sMid, cPosQuad, cNormQuad, fAxis, scale * 0.92f, isCyan, true);
             } else {
                 // Rock ground attachment at the outer tunnel floor shoulder (tLat = 0.10 or 0.90 -> |rx| ~ 1.85m,
                 // well clear of the 0.76m wooden track sleepers at the center of the floor!)
@@ -4877,7 +4915,7 @@ SceneData ProceduralScene::createMineshaftScene() {
                 glm::vec3 floorPos  = 0.5f * (fPos0 + fPos1);
                 glm::vec3 inwardSide = sideLeft ? rAxis : -rAxis;
                 glm::vec3 floorNorm = glm::normalize(fNorm0 + fNorm1 + inwardSide * 0.35f);
-                placeCrystalOnRock(sMid, floorPos, floorNorm, fAxis, scale * 0.88f, isCyan, (crystalCounter % 2 == 0));
+                placeCrystalOnRock(sMid, floorPos, floorNorm, fAxis, scale * 0.88f, isCyan, true);
             }
         }
     }

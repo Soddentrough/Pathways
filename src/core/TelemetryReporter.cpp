@@ -50,6 +50,15 @@ void TelemetryReporter::dumpOutputFiles() {
     if (m_engine->m_reblurDenoiser && m_engine->m_reblurDenoiser->isInitialized()) {
         m_engine->m_reblurDenoiser->collectQueryResults();
     }
+    if (m_engine->m_nrcManager && m_engine->m_nrcManager->isInitialized()) {
+        m_engine->m_nrcManager->collectQueryResultsForSlot(0, false);
+        m_engine->m_nrcManager->collectQueryResultsForSlot(1, false);
+    }
+    if (m_engine->m_superResolution && m_engine->m_superResolution->getFsrUpscaler()) {
+        auto* fsr = m_engine->m_superResolution->getFsrUpscaler();
+        fsr->collectQueryResultsForSlot(0, false);
+        fsr->collectQueryResultsForSlot(1, false);
+    }
 
     // Drain remaining in-flight queries after vkDeviceWaitIdle
     uint32_t drainCount = std::min(m_engine->m_totalFramesRendered, Engine::MAX_FRAMES_IN_FLIGHT);
@@ -85,9 +94,15 @@ void TelemetryReporter::dumpOutputFiles() {
         if (timestamps[5] > timestamps[4]) {
             gpuUpwaysMs = (timestamps[5] - timestamps[4]) * m_engine->m_timestampPeriod * 1e-6;
         }
+        double gpuCausticsMs = 0.0;
+        if (m_engine->m_slotWroteCausticsQuery[slot] && timestamps[7] > timestamps[6]) {
+            gpuCausticsMs = (timestamps[7] - timestamps[6]) * m_engine->m_timestampPeriod * 1e-6;
+        }
+        m_engine->m_slotWroteCausticsQuery[slot] = false;
         if (gpuRtMs > 10000.0) gpuRtMs = 0.0;
         if (gpuTonemapMs > 10000.0) gpuTonemapMs = 0.0;
         if (gpuUpwaysMs > 10000.0) gpuUpwaysMs = 0.0;
+        if (gpuCausticsMs > 10000.0) gpuCausticsMs = 0.0;
 
         double secGpuMs = 0.0;
         double secTransferMs = 0.0;
@@ -120,12 +135,15 @@ void TelemetryReporter::dumpOutputFiles() {
             m_engine->m_lastSecGpuMs = secGpuMs;
             m_engine->m_lastTonemapMs = gpuTonemapMs;
             m_engine->m_lastUpwaysMs = gpuUpwaysMs;
+            m_engine->m_lastCausticsMs = gpuCausticsMs;
             m_engine->m_lastFrameTimeMs = totalGpuMs;
             m_engine->m_frameTimesMs.push_back(m_engine->m_lastFrameTimeMs);
 
             WavefrontStageSample wfSample;
             if (m_engine->m_lastWavefrontProfile.valid && m_engine->m_config.pipeline_type == PipelineType::Wavefront) {
                 wfSample.classifyMs = m_engine->m_lastWavefrontProfile.classifyMs;
+                wfSample.diReuseMs = m_engine->m_lastWavefrontProfile.diReuseMs;
+                wfSample.giReuseMs = m_engine->m_lastWavefrontProfile.giReuseMs;
                 uint32_t traceW = (m_engine->m_config.render_scale < 1.0f && m_engine->m_config.upscaler_mode != UpscalerMode::None) ?
                     static_cast<uint32_t>(m_engine->m_config.width * m_engine->m_config.render_scale) : m_engine->m_config.width;
                 uint32_t traceH = (m_engine->m_config.render_scale < 1.0f && m_engine->m_config.upscaler_mode != UpscalerMode::None) ?
@@ -502,6 +520,10 @@ FrameStats TelemetryReporter::getStats() const {
             stats.wavefront_stats.total_ms = m_engine->m_lastWavefrontProfile.totalMs;
             stats.wavefront_stats.classify_ms = m_engine->m_lastWavefrontProfile.classifyMs;
             stats.wavefront_stats.resolve_ms = m_engine->m_lastWavefrontProfile.resolveMs;
+            stats.wavefront_stats.di_reuse_ms = m_engine->m_lastWavefrontProfile.diReuseMs;
+            stats.wavefront_stats.di_reuse_shadow_ms = m_engine->m_lastWavefrontProfile.diReuseShadowMs;
+            stats.wavefront_stats.gi_reuse_ms = m_engine->m_lastWavefrontProfile.giReuseMs;
+            stats.wavefront_stats.gi_reuse_shadow_ms = m_engine->m_lastWavefrontProfile.giReuseShadowMs;
             stats.wavefront_stats.queue_memory_footprint_mb = m_engine->m_lastWavefrontProfile.queueMemoryFootprintMb;
             stats.wavefront_stats.estimated_vram_traffic_mb = m_engine->m_lastWavefrontProfile.estimatedVramTrafficMb;
             for (const auto& bp : m_engine->m_lastWavefrontProfile.bounces) {
@@ -528,6 +550,24 @@ FrameStats TelemetryReporter::getStats() const {
     stats.secondary_gpu_time_ms = m_engine->m_lastSecGpuMs;
     stats.tonemap_time_ms = m_engine->m_lastTonemapMs;
     stats.upways_time_ms = m_engine->m_lastUpwaysMs;
+    stats.caustics_time_ms = m_engine->m_lastCausticsMs;
+    if (m_engine->m_nrcManager && m_engine->m_nrcManager->isInitialized()) {
+        const auto& nt = m_engine->m_nrcManager->getLastPassTimings();
+        if (nt.valid) {
+            stats.nrc_train_ms = nt.trainMs;
+            stats.nrc_infer_ms = nt.inferMs;
+            stats.nrc_resolve_ms = nt.resolveMs;
+            stats.nrc_total_ms = nt.totalMs;
+        }
+    }
+    if (m_engine->m_superResolution && m_engine->m_superResolution->getFsrUpscaler()) {
+        const auto& ft = m_engine->m_superResolution->getFsrUpscaler()->getLastPassTimings();
+        if (ft.valid) {
+            stats.fsr_prep_ms = ft.prepMs;
+            stats.fsr_upscale_ms = ft.upscaleMs;
+            stats.fsr_total_ms = ft.totalMs;
+        }
+    }
 
     const bool isUpwaysActive =
         (m_engine->m_config.denoiser_mode == DenoiserMode::Upways ||
@@ -538,7 +578,7 @@ FrameStats TelemetryReporter::getStats() const {
         const auto& pt = upw->getLastPassTimings();
         stats.denoiser_mode_str = "Upways";
         stats.denoise_pass_names = {
-            "upwaysDenoisePrep", "upwaysDenoiserWmma", "upwaysUpscalerWmma", "upwaysUpscaleResolve", "unused"
+            "upwaysV6Prep", "upwaysV6IllumEncFlow", "upwaysV6DecHeadL0", "upwaysV6HrResolve", "unused"
         };
         stats.denoise_pass_ms[0] = pt.prepMs;
         stats.denoise_pass_ms[1] = pt.denoiserMs;
@@ -1070,6 +1110,8 @@ FrameStats TelemetryReporter::getStats() const {
         if (tally.hasWavefrontStages && tally.wavefrontSampleCount > 0) {
             s.pipeline_stages.is_wavefront = true;
             s.pipeline_stages.classify_ms = tally.getAvgClassifyMs();
+            s.pipeline_stages.di_reuse_ms = tally.getAvgDiReuseMs();
+            s.pipeline_stages.gi_reuse_ms = tally.getAvgGiReuseMs();
             s.pipeline_stages.primary_rays = tally.getAvgPrimaryRays();
             s.pipeline_stages.tonemap_ms = tally.getAvgTonemapMs();
             auto bounces = tally.getAvgBounces();

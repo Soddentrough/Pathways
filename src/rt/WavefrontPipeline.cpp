@@ -1,5 +1,6 @@
 #include "rt/WavefrontPipeline.hpp"
 #include "core/Logger.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "vulkan/Image.hpp"
 #include <array>
 #include <cstring>
@@ -172,6 +173,18 @@ WavefrontPipeline::~WavefrontPipeline() {
     if (m_shadeComplexSecNrcPipeline) vkDestroyPipeline(m_device, m_shadeComplexSecNrcPipeline, nullptr);
     if (m_shadeDielectricNrcPipeline) vkDestroyPipeline(m_device, m_shadeDielectricNrcPipeline, nullptr);
     if (m_shadeDielectricSecNrcPipeline) vkDestroyPipeline(m_device, m_shadeDielectricSecNrcPipeline, nullptr);
+    if (m_shadeDiffuseSecRestirNrcPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseSecRestirNrcPipeline, nullptr);
+    if (m_shadeComplexSecRestirNrcPipeline) vkDestroyPipeline(m_device, m_shadeComplexSecRestirNrcPipeline, nullptr);
+    if (m_shadeDielectricRestirNrcPipeline) vkDestroyPipeline(m_device, m_shadeDielectricRestirNrcPipeline, nullptr);
+    if (m_shadeDielectricSecRestirNrcPipeline) vkDestroyPipeline(m_device, m_shadeDielectricSecRestirNrcPipeline, nullptr);
+    if (m_classifyFastPipeline) vkDestroyPipeline(m_device, m_classifyFastPipeline, nullptr);
+    if (m_shadeDiffuseFastPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseFastPipeline, nullptr);
+    if (m_shadeComplexFastPipeline) vkDestroyPipeline(m_device, m_shadeComplexFastPipeline, nullptr);
+    if (m_shadeDielectricFastPipeline) vkDestroyPipeline(m_device, m_shadeDielectricFastPipeline, nullptr);
+    if (m_shadeEmissiveFastPipeline) vkDestroyPipeline(m_device, m_shadeEmissiveFastPipeline, nullptr);
+    if (m_shadeDiffuseSecFastPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseSecFastPipeline, nullptr);
+    if (m_shadeComplexSecFastPipeline) vkDestroyPipeline(m_device, m_shadeComplexSecFastPipeline, nullptr);
+    if (m_shadeDielectricSecFastPipeline) vkDestroyPipeline(m_device, m_shadeDielectricSecFastPipeline, nullptr);
     if (m_restirDiReusePipeline) vkDestroyPipeline(m_device, m_restirDiReusePipeline, nullptr);
     if (m_restirGiReusePipeline) vkDestroyPipeline(m_device, m_restirGiReusePipeline, nullptr);
     if (m_cohSortPrepPipeline) vkDestroyPipeline(m_device, m_cohSortPrepPipeline, nullptr);
@@ -813,6 +826,11 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
         throw std::runtime_error("WavefrontPipeline: Failed to create pipeline layout!");
     }
 
+    constexpr std::array<uint32_t, 4> kClassifyFastSpec   = { 0u, 0u, 1u, 1u };
+    constexpr std::array<uint32_t, 4> kPrimFastSpec       = { 1u, 1u, 1u, 1u };
+    constexpr std::array<uint32_t, 4> kDielFastSpec       = { 0u, 1u, 1u, 1u };
+    constexpr std::array<uint32_t, 4> kSecFastSpec        = { 0u, 0u, 1u, 1u };
+
     buildComputePipelinesBatch({
         { &classifyCode,            "classify",            &m_classifyPipeline },
         { &intersectCode,           "intersect",           &m_intersectPipeline },
@@ -824,7 +842,15 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
         { &shadeEmissiveCode,       "shade_emissive",      &m_shadeEmissivePipeline },
         { &shadeDiffuseSecCode,     "shade_diffuse_sec",   &m_shadeDiffuseSecPipeline },
         { &shadeComplexSecCode,     "shade_complex_sec",   &m_shadeComplexSecPipeline },
-        { &shadeDielectricSecCode,  "shade_dielectric_sec",&m_shadeDielectricSecPipeline }
+        { &shadeDielectricSecCode,  "shade_dielectric_sec",&m_shadeDielectricSecPipeline },
+        { &classifyCode,            "classify_fast",       &m_classifyFastPipeline,         kClassifyFastSpec, true },
+        { &shadeDiffuseCode,        "shade_diffuse_fast",  &m_shadeDiffuseFastPipeline,     kPrimFastSpec,     true },
+        { &shadeComplexCode,        "shade_complex_fast",  &m_shadeComplexFastPipeline,     kPrimFastSpec,     true },
+        { &shadeDielectricCode,     "shade_dielectric_fast",&m_shadeDielectricFastPipeline, kDielFastSpec,     true },
+        { &shadeEmissiveCode,       "shade_emissive_fast", &m_shadeEmissiveFastPipeline,    kSecFastSpec,      true },
+        { &shadeDiffuseSecCode,     "shade_diffuse_sec_fast",  &m_shadeDiffuseSecFastPipeline,  kSecFastSpec,  true },
+        { &shadeComplexSecCode,     "shade_complex_sec_fast",  &m_shadeComplexSecFastPipeline,  kSecFastSpec,  true },
+        { &shadeDielectricSecCode,  "shade_dielectric_sec_fast",&m_shadeDielectricSecFastPipeline, kSecFastSpec, true }
     });
 
     // Initialize DGCManager with Execution Set support flag:
@@ -856,7 +882,26 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
             m_shadeEmissivePipeline     // Slot 3: EMISSIVE
         };
 
-        m_dgcManager->initMaterialExecutionSets(m_primaryMatPipelines, m_secondaryMatPipelines);
+        if (m_shadeDiffuseFastPipeline && m_shadeComplexFastPipeline &&
+            m_shadeDielectricFastPipeline && m_shadeEmissiveFastPipeline) {
+            m_primaryFastMatPipelines = {
+                m_shadeDiffuseFastPipeline,
+                m_shadeComplexFastPipeline,
+                m_shadeDielectricFastPipeline,
+                m_shadeEmissiveFastPipeline
+            };
+            VkPipeline secFastDiff = m_shadeDiffuseSecFastPipeline ? m_shadeDiffuseSecFastPipeline : secDiffuse;
+            VkPipeline secFastComp = m_shadeComplexSecFastPipeline ? m_shadeComplexSecFastPipeline : secComplex;
+            VkPipeline secFastDiel = m_shadeDielectricSecFastPipeline ? m_shadeDielectricSecFastPipeline : secDielectric;
+            m_secondaryFastMatPipelines = {
+                secFastDiff,
+                secFastComp,
+                secFastDiel,
+                m_shadeEmissiveFastPipeline
+            };
+        }
+
+        rebuildMaterialExecutionSets();
     }
 }
 
@@ -873,8 +918,15 @@ void WavefrontPipeline::buildComputePipelinesBatch(const std::vector<ComputePipe
     }
 
     const size_t n = active.size();
+    static constexpr std::array<VkSpecializationMapEntry, 4> kSpecMapEntries = {{
+        { 0u, 0u * sizeof(uint32_t), sizeof(uint32_t) },
+        { 1u, 1u * sizeof(uint32_t), sizeof(uint32_t) },
+        { 2u, 2u * sizeof(uint32_t), sizeof(uint32_t) },
+        { 3u, 3u * sizeof(uint32_t), sizeof(uint32_t) }
+    }};
     std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> subgroupInfos(n);
     std::vector<VkShaderModuleCreateInfo> moduleInfos(n);
+    std::vector<VkSpecializationInfo> specInfos(n);
     std::vector<VkPipelineCreateFlags2CreateInfo> flags2Infos(n);
     std::vector<VkComputePipelineCreateInfo> compInfos(n);
     std::vector<VkPipeline> pipes(n, VK_NULL_HANDLE);
@@ -888,6 +940,13 @@ void WavefrontPipeline::buildComputePipelinesBatch(const std::vector<ComputePipe
         moduleInfos[i].pNext = m_supportsSubgroupSizeControl ? &subgroupInfos[i] : nullptr;
         moduleInfos[i].codeSize = active[i]->code->size();
         moduleInfos[i].pCode = reinterpret_cast<const uint32_t*>(active[i]->code->data());
+
+        if (active[i]->useSpecConstants) {
+            specInfos[i].mapEntryCount = static_cast<uint32_t>(kSpecMapEntries.size());
+            specInfos[i].pMapEntries = kSpecMapEntries.data();
+            specInfos[i].dataSize = sizeof(active[i]->specConstants);
+            specInfos[i].pData = active[i]->specConstants.data();
+        }
 
         flags2Infos[i].sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
         flags2Infos[i].pNext = nullptr;
@@ -903,6 +962,7 @@ void WavefrontPipeline::buildComputePipelinesBatch(const std::vector<ComputePipe
         compInfos[i].stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         compInfos[i].stage.module = VK_NULL_HANDLE;
         compInfos[i].stage.pName = "main";
+        compInfos[i].stage.pSpecializationInfo = active[i]->useSpecConstants ? &specInfos[i] : nullptr;
         compInfos[i].layout = m_pipelineLayout;
     }
 
@@ -1120,6 +1180,31 @@ void WavefrontPipeline::recordCoherenceSort(VkCommandBuffer cmd, uint32_t frameS
 }
 
 void WavefrontPipeline::rebuildMaterialExecutionSets() {
+    if (m_restirPrimaryNrcMatPipelines.empty() &&
+        m_shadeDiffuseRestirPipeline && m_shadeComplexRestirPipeline && m_shadeEmissiveRestirPipeline &&
+        (m_shadeDielectricRestirNrcPipeline || m_shadeDielectricRestirPipeline)) {
+        VkPipeline dielPrimNrc = m_shadeDielectricRestirNrcPipeline ? m_shadeDielectricRestirNrcPipeline : m_shadeDielectricRestirPipeline;
+        if (m_shadeDiffuseSecRestirNrcPipeline || m_shadeComplexSecRestirNrcPipeline || m_shadeDielectricSecRestirNrcPipeline) {
+            m_restirPrimaryNrcMatPipelines = {
+                m_shadeDiffuseRestirPipeline,
+                m_shadeComplexRestirPipeline,
+                dielPrimNrc,
+                m_shadeEmissiveRestirPipeline
+            };
+            VkPipeline secDiffRN = m_shadeDiffuseSecRestirNrcPipeline ? m_shadeDiffuseSecRestirNrcPipeline
+                                 : (m_shadeDiffuseSecRestirPipeline ? m_shadeDiffuseSecRestirPipeline : m_shadeDiffuseRestirPipeline);
+            VkPipeline secCompRN = m_shadeComplexSecRestirNrcPipeline ? m_shadeComplexSecRestirNrcPipeline
+                                 : (m_shadeComplexSecRestirPipeline ? m_shadeComplexSecRestirPipeline : m_shadeComplexRestirPipeline);
+            VkPipeline secDielRN = m_shadeDielectricSecRestirNrcPipeline ? m_shadeDielectricSecRestirNrcPipeline
+                                 : (m_shadeDielectricSecRestirPipeline ? m_shadeDielectricSecRestirPipeline : dielPrimNrc);
+            m_restirBounce1NrcMatPipelines = {
+                secDiffRN,
+                secCompRN,
+                secDielRN,
+                m_shadeEmissiveRestirPipeline
+            };
+        }
+    }
     if (m_dgcManager && !m_primaryMatPipelines.empty()) {
         m_dgcManager->initMaterialExecutionSets({
             m_primaryMatPipelines,
@@ -1127,7 +1212,11 @@ void WavefrontPipeline::rebuildMaterialExecutionSets() {
             m_restirPrimaryMatPipelines,
             m_restirBounce1MatPipelines,
             m_nrcPrimaryMatPipelines,
-            m_nrcSecondaryMatPipelines
+            m_nrcSecondaryMatPipelines,
+            m_primaryFastMatPipelines,
+            m_secondaryFastMatPipelines,
+            m_restirPrimaryNrcMatPipelines,
+            m_restirBounce1NrcMatPipelines
         });
     }
 }
@@ -1232,14 +1321,22 @@ void WavefrontPipeline::initNrcVariants(
     const std::vector<char>& shadeComplexNrcCode,
     const std::vector<char>& shadeComplexSecNrcCode,
     const std::vector<char>& shadeDielectricNrcCode,
-    const std::vector<char>& shadeDielectricSecNrcCode) {
+    const std::vector<char>& shadeDielectricSecNrcCode,
+    const std::vector<char>& shadeDiffuseSecRestirNrcCode,
+    const std::vector<char>& shadeComplexSecRestirNrcCode,
+    const std::vector<char>& shadeDielectricRestirNrcCode,
+    const std::vector<char>& shadeDielectricSecRestirNrcCode) {
     buildComputePipelinesBatch({
-        { &shadeDiffuseNrcCode,       "shade_diffuse_nrc",        &m_shadeDiffuseNrcPipeline },
-        { &shadeDiffuseSecNrcCode,    "shade_diffuse_sec_nrc",    &m_shadeDiffuseSecNrcPipeline },
-        { &shadeComplexNrcCode,       "shade_complex_nrc",        &m_shadeComplexNrcPipeline },
-        { &shadeComplexSecNrcCode,    "shade_complex_sec_nrc",    &m_shadeComplexSecNrcPipeline },
-        { &shadeDielectricNrcCode,    "shade_dielectric_nrc",     &m_shadeDielectricNrcPipeline },
-        { &shadeDielectricSecNrcCode, "shade_dielectric_sec_nrc", &m_shadeDielectricSecNrcPipeline }
+        { &shadeDiffuseNrcCode,             "shade_diffuse_nrc",              &m_shadeDiffuseNrcPipeline },
+        { &shadeDiffuseSecNrcCode,          "shade_diffuse_sec_nrc",          &m_shadeDiffuseSecNrcPipeline },
+        { &shadeComplexNrcCode,             "shade_complex_nrc",              &m_shadeComplexNrcPipeline },
+        { &shadeComplexSecNrcCode,          "shade_complex_sec_nrc",          &m_shadeComplexSecNrcPipeline },
+        { &shadeDielectricNrcCode,          "shade_dielectric_nrc",           &m_shadeDielectricNrcPipeline },
+        { &shadeDielectricSecNrcCode,       "shade_dielectric_sec_nrc",       &m_shadeDielectricSecNrcPipeline },
+        { &shadeDiffuseSecRestirNrcCode,    "shade_diffuse_sec_restir_nrc",   &m_shadeDiffuseSecRestirNrcPipeline },
+        { &shadeComplexSecRestirNrcCode,    "shade_complex_sec_restir_nrc",   &m_shadeComplexSecRestirNrcPipeline },
+        { &shadeDielectricRestirNrcCode,    "shade_dielectric_restir_nrc",    &m_shadeDielectricRestirNrcPipeline },
+        { &shadeDielectricSecRestirNrcCode, "shade_dielectric_sec_restir_nrc",&m_shadeDielectricSecRestirNrcPipeline }
     });
 
     if (m_nrcPrimaryMatPipelines.empty() &&
@@ -1329,6 +1426,17 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
     uint32_t fh = (sceneData.fullHeight > 0) ? sceneData.fullHeight : height;
     uint32_t storeWidth = (sceneData.tileOffsetX == 2u || sceneData.tileOffsetX == 3u) ? width : fw;
 
+    const bool dgcExecSetActive = (m_dgcManager && m_dgcManager->isSupported() && m_dgcManager->isMaterialDGCSupported());
+    const VkPipelineStageFlags2 indirectDstStages =
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+        (dgcExecSetActive ? VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT : 0);
+    const VkAccessFlags2 indirectDstAccess =
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+        (dgcExecSetActive ? VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT : 0);
+
     VkDeviceSize indirectClearBytes = std::clamp<VkDeviceSize>(
         static_cast<VkDeviceSize>(maxBounces) * (sceneData.sortMode != 0 ? 256 : 48),
         4096, m_indirectArgs[frameSlot]->getSize());
@@ -1337,7 +1445,9 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
         1024, m_dgcStream[frameSlot]->getSize());
 
     vkCmdFillBuffer(cmd, m_indirectArgs[frameSlot]->getBuffer(), 0, indirectClearBytes, 0);
-    vkCmdFillBuffer(cmd, m_dgcStream[frameSlot]->getBuffer(), 0, dgcClearBytes, 0);
+    if (dgcExecSetActive) {
+        vkCmdFillBuffer(cmd, m_dgcStream[frameSlot]->getBuffer(), 0, dgcClearBytes, 0);
+    }
     vkCmdFillBuffer(cmd, m_queueCounters[frameSlot]->getBuffer(), 0, 256, 0);
 
     recordMemoryBarrier2(cmd,
@@ -1430,9 +1540,16 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             }
 
             // 3a. Classify & Primary Ray Generation
-            VkPipeline classifyPipe = (((sceneData.cameraFlags & (1u << 10)) != 0u) && m_classifyAlphaPipeline != VK_NULL_HANDLE)
+            const bool wfHasAlphaMask = (sceneData.cameraFlags & (1u << 10)) != 0u;
+            const bool wfHasProxyBvh = (sceneData.cameraFlags & (1u << 19)) != 0u;
+            const bool wfNeedComplexShadow = ((sceneData.cameraFlags & (1u << 27)) != 0u) ||
+                                             (((sceneData.cameraFlags & (1u << 26)) != 0u) && ((sceneData.cameraFlags & (1u << 8)) != 0u));
+            const bool usePureMcFast = (sceneData.captureMlData == 0u) && !wfHasProxyBvh && !wfNeedComplexShadow;
+            VkPipeline classifyPipe = (wfHasAlphaMask && m_classifyAlphaPipeline != VK_NULL_HANDLE)
                 ? m_classifyAlphaPipeline
-                : m_classifyPipeline;
+                : ((usePureMcFast && !wfHasAlphaMask && m_classifyFastPipeline != VK_NULL_HANDLE)
+                    ? m_classifyFastPipeline
+                    : m_classifyPipeline);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, classifyPipe);
 
             WavefrontClassifyPC classifyPC{
@@ -1458,16 +1575,19 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 .pad0 = sceneData.gbufferFlags
             };
             vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(classifyPC), &classifyPC);
-            if (canProfileBatch) writeTimestamp(cmd, frameSlot, &batchTs.classifyStart);
-            vkCmdDispatch(cmd, (curBatchW + 7) / 8, (curBatchH + 3) / 4, 1);
-            if (canProfileBatch) writeTimestamp(cmd, frameSlot, &batchTs.classifyEnd);
+            {
+                ScopedGpuDebugLabel lblClassify(cmd, "Wavefront::Classify", 0.25f, 0.55f, 0.90f);
+                if (canProfileBatch) writeTimestamp(cmd, frameSlot, &batchTs.classifyStart);
+                vkCmdDispatch(cmd, (curBatchW + 7) / 8, (curBatchH + 3) / 4, 1);
+                if (canProfileBatch) writeTimestamp(cmd, frameSlot, &batchTs.classifyEnd);
+            }
 
             // Barrier: Classify -> Bounce 0 Shade (Global memory barrier2 covering compute + indirect/DGC preprocess)
             recordMemoryBarrier2(cmd,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
+                indirectDstStages,
+                indirectDstAccess);
 
             if (sampleIdx == 0 && batch == 0 && m_postClassifyCallback) {
                 m_postClassifyCallback(cmd, frameSlot);
@@ -1537,21 +1657,36 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
             if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.shadeStart);
 
-            if (useMaterialSort) {
+            {
+                ScopedGpuDebugLabel lblShade(cmd, "Wavefront::BounceShade", 0.25f, 0.70f, 0.95f);
+                if (useMaterialSort) {
                 bool isRestirGI = (sceneData.cameraFlags & (1u << 9)) != 0;
                 uint32_t execSetIdx = 0u;
                 const std::vector<VkPipeline>* matPipelinesPtr = &m_primaryMatPipelines;
                 if (isRestirGI && !m_restirPrimaryMatPipelines.empty()) {
                     if (b == 0u) {
-                        execSetIdx = 2u;
-                        matPipelinesPtr = &m_restirPrimaryMatPipelines;
-                    } else if (b == 1u) {
-                        if (sceneData.streamlineSecondaryShading && !m_restirBounce1MatPipelines.empty()) {
-                            execSetIdx = 3u;
-                            matPipelinesPtr = &m_restirBounce1MatPipelines;
+                        if (sceneData.enableNrc && !m_restirPrimaryNrcMatPipelines.empty()) {
+                            execSetIdx = 8u;
+                            matPipelinesPtr = &m_restirPrimaryNrcMatPipelines;
                         } else {
                             execSetIdx = 2u;
                             matPipelinesPtr = &m_restirPrimaryMatPipelines;
+                        }
+                    } else if (b == 1u) {
+                        if (sceneData.streamlineSecondaryShading && !m_restirBounce1MatPipelines.empty()) {
+                            if (sceneData.enableNrc && !m_restirBounce1NrcMatPipelines.empty()) {
+                                execSetIdx = 9u;
+                                matPipelinesPtr = &m_restirBounce1NrcMatPipelines;
+                            } else {
+                                execSetIdx = 3u;
+                                matPipelinesPtr = &m_restirBounce1MatPipelines;
+                            }
+                        } else if (sceneData.enableNrc && !m_nrcPrimaryMatPipelines.empty()) {
+                            execSetIdx = 4u;
+                            matPipelinesPtr = &m_nrcPrimaryMatPipelines;
+                        } else {
+                            execSetIdx = 0u;
+                            matPipelinesPtr = &m_primaryMatPipelines;
                         }
                     } else if (sceneData.enableNrc && !m_nrcPrimaryMatPipelines.empty()) {
                         if (sceneData.streamlineSecondaryShading && !m_nrcSecondaryMatPipelines.empty()) {
@@ -1562,8 +1697,13 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                             matPipelinesPtr = &m_nrcPrimaryMatPipelines;
                         }
                     } else if (sceneData.streamlineSecondaryShading && !m_secondaryMatPipelines.empty()) {
-                        execSetIdx = 1u;
-                        matPipelinesPtr = &m_secondaryMatPipelines;
+                        if (usePureMcFast && !m_secondaryFastMatPipelines.empty()) {
+                            execSetIdx = 7u;
+                            matPipelinesPtr = &m_secondaryFastMatPipelines;
+                        } else {
+                            execSetIdx = 1u;
+                            matPipelinesPtr = &m_secondaryMatPipelines;
+                        }
                     }
                 } else if (sceneData.enableNrc && !m_nrcPrimaryMatPipelines.empty()) {
                     if (b >= 1u && sceneData.streamlineSecondaryShading && !m_nrcSecondaryMatPipelines.empty()) {
@@ -1574,8 +1714,16 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                         matPipelinesPtr = &m_nrcPrimaryMatPipelines;
                     }
                 } else if (b >= 1u && sceneData.streamlineSecondaryShading && !m_secondaryMatPipelines.empty()) {
-                    execSetIdx = 1u;
-                    matPipelinesPtr = &m_secondaryMatPipelines;
+                    if (usePureMcFast && !m_secondaryFastMatPipelines.empty()) {
+                        execSetIdx = 7u;
+                        matPipelinesPtr = &m_secondaryFastMatPipelines;
+                    } else {
+                        execSetIdx = 1u;
+                        matPipelinesPtr = &m_secondaryMatPipelines;
+                    }
+                } else if (b == 0u && usePureMcFast && !m_primaryFastMatPipelines.empty()) {
+                    execSetIdx = 6u;
+                    matPipelinesPtr = &m_primaryFastMatPipelines;
                 }
                 const auto& matPipelines = *matPipelinesPtr;
 
@@ -1595,12 +1743,13 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 VkDeviceSize shadeOffset = static_cast<VkDeviceSize>(b * 3 + 0) * 16;
                 vkCmdDispatchIndirect(cmd, m_indirectArgs[frameSlot]->getBuffer(), shadeOffset);
             }
+            }
             if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.shadeEnd);
 
             // Determine if shadow and intersect passes are required
             bool hasInlineShadows = sceneData.inlineShadows && ((sceneData.cameraFlags & (1u << 6)) != 0);
             const bool hasAnyNeeLight = (sceneData.numLights > 0) || sceneData.envNeeEnabled;
-            const bool runRestirDiReusePass = (b == 0) && useMaterialSort && !hasInlineShadows &&
+            const bool runRestirDiReusePass = (b == 0) && useMaterialSort &&
                 ((sceneData.cameraFlags & (1u << 9)) != 0) &&
                 hasAnyNeeLight &&
                 (m_restirDiReusePipeline != VK_NULL_HANDLE);
@@ -1694,6 +1843,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
             // 4b. Shadow microkernel (100% coherent hardware ray queries via native vkCmdDispatchIndirect)
             if (needShadowDispatch) {
+                ScopedGpuDebugLabel lblShadow(cmd, "Wavefront::BounceShadow", 0.45f, 0.45f, 0.85f);
                 if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.shadowStart);
                 if (useShadowCoh) {
                     recordCoherenceSort(cmd, frameSlot, 1u, 0u, activeMaxCapacity, sbMin, sbMax, shadowSlot);
@@ -1708,6 +1858,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             // Dispatched consecutively without inter-pass barrier against Shadow (queues and targets are disjoint,
             // except when both Shadow and Intersect share m_coherenceSortedIndices on this bounce).
             if (needIntersect) {
+                ScopedGpuDebugLabel lblIntersect(cmd, "Wavefront::BounceIntersect", 0.20f, 0.65f, 0.70f);
                 VkPipeline intersectPipe = (((sceneData.cameraFlags & (1u << 10)) != 0u) && m_intersectAlphaPipeline != VK_NULL_HANDLE)
                     ? m_intersectAlphaPipeline
                     : m_intersectPipeline;
@@ -1750,11 +1901,12 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 recordMemoryBarrier2(cmd,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
-                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
+                    indirectDstStages,
+                    indirectDstAccess);
             }
 
             if (runRestirDiReusePass) {
+                ScopedGpuDebugLabel lblDiReuse(cmd, "Wavefront::RestirDiReuse", 0.85f, 0.65f, 0.20f);
                 if (!needIntersect) {
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1787,8 +1939,8 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
-                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
+                        indirectDstStages,
+                        indirectDstAccess);
                 }
             }
 
@@ -1804,6 +1956,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 const uint32_t reuseDispatchH = (sceneData.tileOffsetX == 3u) ? curBatchH : fh;
                 WavefrontShadePC reusePC = shadePC;
                 reusePC.currentBounce = (b + 1 < maxBounces) ? 1u : 0u;
+                ScopedGpuDebugLabel lblGiReuse(cmd, "Wavefront::RestirGiReuse", 0.90f, 0.55f, 0.20f);
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirGiReusePipeline);
                 vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(reusePC), &reusePC);
                 if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.giReuseStart);
@@ -1827,8 +1980,8 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     recordMemoryBarrier2(cmd,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT,
-                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
+                        indirectDstStages,
+                        indirectDstAccess);
                 }
             }
         } // end multi-bounce loop

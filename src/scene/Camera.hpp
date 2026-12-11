@@ -17,6 +17,7 @@ struct CameraUniform {
     uint32_t flags; // bit 0: direct, 1: indirect, 2: specular, 3: refraction, 4: shadows, 5: hasNonOpaque, 6: inlinePrimaryShadows, 7: lightTree, 8: caustics, 9: restir_pt, 10: alphaMask (ALPHA_MODE_MASK), 11: delta_unroll, 12: dynamicVideoBypass, 15: aerialPerspective, 16: stochasticLod, 20: shadowDenoiser, 21: taa, 22: spatialLightGrid, 23: accumulation reset (ReSTIR history kill; camera motion alone no longer sets it), 24: restir_pt_indirect, 25: reference_mode, 26: transparent_shadows, 27: alphaShadow (any alphaMode != OPAQUE)
     glm::mat4 unjitteredViewProj;
     glm::vec4 jitterOffset; // xy = pixel jitter [-0.5, 0.5], zw = NDC jitter
+    glm::vec4 prevJitterOffset{ 0.0f }; // xy = prev pixel jitter, zw = (curr - prev) pixel jitter delta
 };
 
 // Standard Halton sequence generator for low-discrepancy subpixel jittering
@@ -138,6 +139,8 @@ public:
         m_hasPrevViewProj = false;
         m_prevViewProj = glm::mat4(1.0f);
         m_prevView = glm::mat4(1.0f);
+        m_hasPrevJitter = false;
+        m_prevPixelJitter = glm::vec2(0.0f);
     }
     glm::mat4 getPrevViewMatrix() const { return m_hasPrevViewProj ? m_prevView : getViewMatrix(); }
     glm::mat4 getPrevViewProjMatrix() const { return m_hasPrevViewProj ? m_prevViewProj : (getProjectionMatrix() * getViewMatrix()); }
@@ -183,6 +186,8 @@ private:
     mutable glm::mat4 m_prevViewProj{ 1.0f };
     mutable glm::mat4 m_prevView{ 1.0f };
     mutable bool m_hasPrevViewProj = false;
+    mutable glm::vec2 m_prevPixelJitter{ 0.0f };
+    mutable bool m_hasPrevJitter = false;
 };
 
 } // namespace pathways

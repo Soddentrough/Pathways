@@ -284,7 +284,7 @@ bool PresentationManager::recordPresentation(
     );
 
     bool resetAccum = false;
-    const bool hasGui = (gui != nullptr && config.enable_gui);
+    const bool hasGui = (gui != nullptr && (config.enable_gui || config.mini_hud));
 
     if (hasGui) {
         // Transition swapImage to COLOR_ATTACHMENT_OPTIMAL for ImGui
@@ -306,6 +306,7 @@ bool PresentationManager::recordPresentation(
         vkCmdPipelineBarrier2(cmd, &depToColor);
 
         // Render ImGui overlay
+        gui->setInputSuppressed(isCameraActive);
         gui->newFrame();
         bool camMode = isCameraActive;
         if (gui->render(cmd, swapView, m_swapchain->getExtent().width, m_swapchain->getExtent().height,

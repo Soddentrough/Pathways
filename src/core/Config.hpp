@@ -235,6 +235,7 @@ struct Config {
 
     // Caustics & Forward Photon Injection (Vulkan 1.4 hardware rayQueryEXT)
     bool enable_caustics = false;         // Enable real-time forward ray-traced caustics [Default: disabled, opt-in via --caustics]
+    bool caustics_explicit = false;       // Set to true when --caustics / --no-caustics or UI toggle is explicitly set
     uint32_t caustic_photons = 1048576;   // Number of caustic photons traced per frame (default: 1048576 = 1024x1024)
 
     // ReSTIR PT Spatio-Temporal Reservoir Resampling
@@ -271,6 +272,11 @@ struct Config {
     bool adaptive_speed = true;    // Distance-adaptive camera movement speed (smooth approach to focus) [Default: true]
     bool test_scene_switching = false; // Run headless dynamic scene switching verification test
     bool test_dynamic_options = false; // Run headless dynamic runtime GUI option toggling verification test
+    float demo_cycle_seconds = 0.0f;   // >0: automatically cycle through all discovered scenes every N seconds
+    bool demo_camera = false;          // Use per-scene authored or geometry-aware animated demo camera
+    float demo_orbit_degrees = 0.0f;   // >0: override orbit arc angle (deg) for standalone subjects (also enables demo_camera)
+    bool demo_motion_continuous = true;  // true = continuous slow motion (default); false = Hold->Glide->Hold for Pure MC convergence
+    bool mini_hud = false;             // Show compact top-left FPS counter and frame time graph even with --no-gui
 
     // Camera view overrides (useful for headless testing & reproducible framing)
     std::optional<glm::vec3> camera_pos;

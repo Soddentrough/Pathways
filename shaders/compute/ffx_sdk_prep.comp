@@ -29,6 +29,9 @@ layout(binding = 8, rgba16f) readonly uniform image2D uPrevLinearGuide;
 layout(binding = 9, rgba16f) writeonly uniform image2D uCurrLinearColor;
 layout(binding = 10, rgba16f) writeonly uniform image2D uCurrLinearGuide;
 layout(binding = 11, r8) writeonly uniform image2D uSdkReactiveOut;
+layout(binding = 12, r8) writeonly uniform image2D uSdkTransparencyOut;
+layout(binding = 13, rgba32ui) readonly uniform uimage2D uMlPrimaryGuide;
+layout(binding = 14, rg32ui) readonly uniform uimage2D uMlSpecVmv;
 
 const float FFX_SKY_THRESHOLD = 65000.0;
 const float FFX_SKY_SENTINEL  = 65504.0;
@@ -42,8 +45,17 @@ layout(push_constant) uniform PushConstants {
     float jitterDeltaX;
     float jitterDeltaY;
     uint totalSamples;
-    uint flags; // bit 0: resetHistory, bit 1: cameraMoved, bit 2: inputIsDenoised, bit 3: hasSeparateRaw
+    uint flags; // bit 0: resetHistory, bit 1: cameraMoved, bit 2: inputIsDenoised, bit 3: hasSeparateRaw, bit 4: isUpscaling, bit 5: hasCompactMl
+    float currToPrevQuatX;
+    float currToPrevQuatY;
+    float currToPrevQuatZ;
+    float currToPrevQuatW;
 } pc;
+
+vec3 rotateQuat(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
 
 vec3 sanitizeHdr(vec3 c) {
     if (any(isnan(c)) || any(isinf(c))) {
@@ -74,6 +86,8 @@ void main() {
     bool cameraMoved = (pc.flags & 2u) != 0u;
     bool inputIsDenoised = (pc.flags & 4u) != 0u;
     bool hasSeparateRaw = (pc.flags & 8u) != 0u;
+    bool hasCompactMl = (pc.flags & 32u) != 0u;
+    vec3 currNPrev = normalize(rotateQuat(vec4(pc.currToPrevQuatX, pc.currToPrevQuatY, pc.currToPrevQuatZ, pc.currToPrevQuatW), currN));
 
     // During camera motion with DenoiserMode::None, feed the single-frame jittered radiance
     // matching dispatchUpscale.jitterOffset, then accumulate a surface-matched linear history
@@ -91,7 +105,7 @@ void main() {
         vec2 res = vec2(float(pc.renderWidth), float(pc.renderHeight));
         float mvZ = (isnan(mvFull.z) || isinf(mvFull.z)) ? 0.0 : mvFull.z;
         float expectedPrevZ = max(zView + mvZ, 1e-3);
-        vec2 prevUv = (vec2(pixelCoord) + 0.5) / res - mv;
+        vec2 prevUv = (vec2(pixelCoord) + 0.5 + vec2(pc.jitterDeltaX, pc.jitterDeltaY)) / res - mv;
         if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
             float relZTol = 0.06 + 0.12 * (1.0 - abs(currN.z));
             ivec2 maxPx = ivec2(int(pc.renderWidth) - 1, int(pc.renderHeight) - 1);
@@ -100,19 +114,19 @@ void main() {
             float nearPrevZ = nearGuide.w;
             bool nearPrevValid = (nearPrevZ > 1e-3 && nearPrevZ < FFX_SKY_THRESHOLD && !isnan(nearPrevZ) && !isinf(nearPrevZ));
             float nearRelZ = nearPrevValid ? (abs(expectedPrevZ - nearPrevZ) / expectedPrevZ) : 1.0;
-            if (!nearPrevValid || dot(currN, nearGuide.xyz) < 0.85 || nearRelZ > relZTol) {
+            if (!nearPrevValid || dot(currNPrev, nearGuide.xyz) < 0.85 || nearRelZ > relZTol) {
                 reactive = 0.65;
             }
         } else {
             reactive = 0.65;
         }
     }
-    if (!inputIsDenoised && cameraMoved && !resetHistory && !currIsSky) {
+    if (!inputIsDenoised && (cameraMoved || pc.totalSamples <= 1u) && !resetHistory && !currIsSky) {
         float mvZ = (isnan(mvFull.z) || isinf(mvFull.z)) ? 0.0 : mvFull.z;
         float expectedPrevZ = max(zView + mvZ, 1e-3);
-        vec2 prevUv = (vec2(pixelCoord) + 0.5) / vec2(float(pc.renderWidth), float(pc.renderHeight)) - mv;
+        vec2 prevUv = (vec2(pixelCoord) + 0.5 + vec2(pc.jitterDeltaX, pc.jitterDeltaY)) / vec2(float(pc.renderWidth), float(pc.renderHeight)) - mv;
         if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
-            vec2 prevSub = (vec2(pixelCoord) + 0.5) - mv * vec2(float(pc.renderWidth), float(pc.renderHeight)) - 0.5;
+            vec2 prevSub = (vec2(pixelCoord) + 0.5) + vec2(pc.jitterDeltaX, pc.jitterDeltaY) - mv * vec2(float(pc.renderWidth), float(pc.renderHeight)) - 0.5;
             ivec2 p00 = ivec2(floor(prevSub));
             vec2 f = prevSub - vec2(p00);
             ivec2 maxPx = ivec2(int(pc.renderWidth) - 1, int(pc.renderHeight) - 1);
@@ -132,7 +146,7 @@ void main() {
                     float prevZ = prevGuide.w;
                     if (prevZ > 1e-3 && prevZ < FFX_SKY_THRESHOLD && !isnan(prevZ) && !isinf(prevZ)) {
                         float relZ = abs(expectedPrevZ - prevZ) / expectedPrevZ;
-                        if (dot(currN, prevGuide.xyz) >= 0.85 && relZ <= relZTol) {
+                        if (dot(currNPrev, prevGuide.xyz) >= 0.85 && relZ <= relZTol) {
                             vec4 prevColCount = imageLoad(uPrevLinearColor, tc);
                             float tcCount = clamp(prevColCount.a, 0.0, 12.0);
                             if (tcCount >= 0.5 && !isnan(tcCount) && !isinf(tcCount)) {
@@ -203,8 +217,35 @@ void main() {
 
     outLinear = clamp(outLinear, vec3(0.0), vec3(65000.0));
 
+    float transpComp = 0.0;
+    if (hasCompactMl) {
+        uvec4 pg = imageLoad(uMlPrimaryGuide, pixelCoord);
+        if ((pg.y & 0xFFFFu) != 0u) {
+            bool mlTrans = (pg.y & (1u << 16u)) != 0u;
+            float mlReactive = float((pg.y >> 24u) & 0xFFu) * (1.0 / 255.0);
+            float roughness = unpackUnorm4x8(pg.z).a;
+            reactive = max(reactive, mlReactive);
+            if (mlTrans) {
+                transpComp = 0.85;
+            } else {
+                uvec2 specVmvRaw = imageLoad(uMlSpecVmv, pixelCoord).xy;
+                if (specVmvRaw.y != 0u) {
+                    vec2 sMv = unpackHalf2x16(specVmvRaw.x);
+                    if (!isnan(sMv.x) && !isnan(sMv.y) && !isinf(sMv.x) && !isinf(sMv.y)) {
+                        vec2 res = vec2(float(pc.renderWidth), float(pc.renderHeight));
+                        float vmvDivPx = length((sMv - mv) * res);
+                        float specWeight = 1.0 - smoothstep(0.10, 0.40, roughness);
+                        float vmvReact = specWeight * smoothstep(0.5, 4.0, vmvDivPx) * 0.75;
+                        reactive = max(reactive, vmvReact);
+                    }
+                }
+            }
+        }
+    }
+
     imageStore(uSdkColorOut, pixelCoord, vec4(outLinear, 1.0));
     imageStore(uSdkDepthOut, pixelCoord, vec4(devDepth, 0.0, 0.0, 0.0));
     imageStore(uSdkMotionOut, pixelCoord, vec4(mv.x, mv.y, 0.0, 0.0));
     imageStore(uSdkReactiveOut, pixelCoord, vec4(reactive, 0.0, 0.0, 0.0));
+    imageStore(uSdkTransparencyOut, pixelCoord, vec4(transpComp, 0.0, 0.0, 0.0));
 }

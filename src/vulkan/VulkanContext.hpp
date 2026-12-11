@@ -125,6 +125,7 @@ public:
     VkPhysicalDeviceType getDeviceType() const { return m_deviceProperties.deviceType; }
     uint64_t getTotalVramBytes() const;
     uint64_t getAllocatedVramBytes() const;
+    uint64_t getVramBudgetBytes() const;
     GpuArchitecture getArchitecture() const { return m_architecture; }
     std::string getArchitectureName() const;
     std::string getShortArchName() const;
@@ -167,6 +168,9 @@ public:
                              (m_vk12Features.shaderFloat16 == VK_TRUE) &&
                              m_hasInt8CoopMatrix;
         return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && (hasFp8 || hasInt8);
+    }
+    bool supportsNrcWmma() const {
+        return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && m_hasFp16CoopMatrix;
     }
     bool supportsFsr4() const {
         const bool hasFp8Ml = m_hasShaderFloat8 && m_hasShaderFloat8CoopMatrix && m_hasFp8CoopMatrix;

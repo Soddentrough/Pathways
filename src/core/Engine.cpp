@@ -1,4 +1,5 @@
 #include "core/Engine.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "core/Logger.hpp"
 #include "rt/FfxSdkRuntime.hpp"
 #include "ui/GuiManager.hpp"
@@ -157,6 +158,11 @@ Engine::Engine(const Config& config) : m_config(config) {
                 m_config.nrc_backend = NrcBackend::Auto;
             }
         }
+        if (m_config.enable_nrc && m_config.nrc_backend != NrcBackend::FfxRadianceCache &&
+            (!m_context || !m_context->supportsNrcWmma())) {
+            Logger::error("Neural Radiance Caching (NRC) requires Wave32 VK_KHR_cooperative_matrix FP16 WMMA; disabling NRC.");
+            m_config.enable_nrc = false;
+        }
     }
 
     m_presentation = std::make_unique<PresentationManager>(
@@ -252,8 +258,8 @@ Engine::Engine(const Config& config) : m_config(config) {
     m_inputController->setGuiToggleCallback([this]() {
         m_config.enable_gui = !m_config.enable_gui;
         Logger::info("GUI Overlay: {}", m_config.enable_gui ? "ENABLED" : "DISABLED");
-        if (!m_config.enable_gui && m_inputController && !m_sceneData.isMineshaftCoaster) {
-            m_inputController->setCameraMode(true);
+        if (m_inputController) {
+            m_inputController->syncGuiVisibility(m_config.enable_gui);
         }
     });
     m_inputController->setNextSceneCallback([this]() {
@@ -262,10 +268,62 @@ Engine::Engine(const Config& config) : m_config(config) {
     m_inputController->setPrevSceneCallback([this]() {
         cycleScene(-1);
     });
+    m_inputController->setSaveStaticCameraCallback([this]() {
+        if (!m_camera) return;
+        std::string curPath = m_sceneManager ? m_sceneManager->getCurrentScenePath() : m_config.scene_path;
+        m_authoringPreset.sceneKey = SceneCameraPresets::canonicalSceneKey(curPath);
+        m_authoringPreset.staticCam.valid = true;
+        m_authoringPreset.staticCam.position = m_camera->getPosition();
+        float dist = std::max(m_camera->getCurrentTargetDistance(), 0.5f);
+        m_authoringPreset.staticCam.target = m_camera->getPosition() + m_camera->getFront() * dist;
+        m_authoringPreset.staticCam.up = glm::vec3(0.0f, 1.0f, 0.0f);
+        m_authoringPreset.staticCam.fov = m_camera->getFov();
+        Logger::info("Authored static camera for '{}' at pos=({:.3f},{:.3f},{:.3f}), target=({:.3f},{:.3f},{:.3f}), fov={:.1f}",
+                     m_authoringPreset.sceneKey,
+                     m_authoringPreset.staticCam.position.x, m_authoringPreset.staticCam.position.y, m_authoringPreset.staticCam.position.z,
+                     m_authoringPreset.staticCam.target.x, m_authoringPreset.staticCam.target.y, m_authoringPreset.staticCam.target.z,
+                     m_authoringPreset.staticCam.fov);
+    });
+    m_inputController->setAddDemoKeyframeCallback([this]() {
+        if (!m_camera) return;
+        std::string curPath = m_sceneManager ? m_sceneManager->getCurrentScenePath() : m_config.scene_path;
+        m_authoringPreset.sceneKey = SceneCameraPresets::canonicalSceneKey(curPath);
+        if (!m_authoringPreset.demoCam.path) {
+            m_authoringPreset.demoCam.path = std::make_unique<CameraPath>(m_authoringPreset.sceneKey + "_demo", PathInterpolation::CatmullRom);
+            m_authoringPreset.demoCam.path->setLoop(true);
+        }
+        float nextT = m_authoringPreset.demoCam.path->getKeyframeCount() == 0
+            ? 0.0f
+            : (m_authoringPreset.demoCam.path->getEndTime() + 4.0f);
+        float dist = std::max(m_camera->getCurrentTargetDistance(), 0.5f);
+        CameraKeyframe kf{};
+        kf.time = nextT;
+        kf.position = m_camera->getPosition();
+        kf.target = m_camera->getPosition() + m_camera->getFront() * dist;
+        kf.up = glm::vec3(0.0f, 1.0f, 0.0f);
+        kf.fov = m_camera->getFov();
+        m_authoringPreset.demoCam.path->addKeyframe(kf);
+        m_authoringPreset.demoCam.valid = true;
+        m_authoringPreset.demoCam.mode = DemoCameraMode::Path;
+        Logger::info("Added demo keyframe #{} (t={:.1f}s) for '{}'. Press Shift+F8 to save.",
+                     m_authoringPreset.demoCam.path->getKeyframeCount(), nextT, m_authoringPreset.sceneKey);
+    });
+    m_inputController->setWriteCameraPresetCallback([this]() {
+        std::string curPath = m_sceneManager ? m_sceneManager->getCurrentScenePath() : m_config.scene_path;
+        std::filesystem::path scenesDir = m_sceneManager ? m_sceneManager->getScenesDir() : std::filesystem::path("scenes");
+        m_authoringPreset.sceneKey = SceneCameraPresets::canonicalSceneKey(curPath);
+        std::filesystem::path outPath = SceneCameraPresets::defaultSidecarWritePath(curPath, scenesDir);
+        if (SceneCameraPresets::saveSidecar(outPath.string(), m_authoringPreset)) {
+            if (m_config.demo_camera && m_authoringPreset.demoCam.path && m_authoringPreset.demoCam.path->isValid()) {
+                initDemoCameraForActiveScene(curPath);
+            }
+        }
+    });
     if (!m_config.headless && m_swapchain) {
         m_inputController->init();
-        if (!m_config.enable_gui && !m_sceneData.isMineshaftCoaster) {
-            m_inputController->setCameraMode(true);
+        m_inputController->setRailCameraActive(m_sceneData.isMineshaftCoaster);
+        if (!m_config.enable_gui) {
+            m_inputController->syncGuiVisibility(false);
         }
     }
 
@@ -787,11 +845,20 @@ void Engine::initScene() {
     }
 
     const std::string& resolvedScene = spec.resolvedPath;
-    if (!m_config.custom_hdri && m_config.hdri_path.empty()) {
-        std::string detected = m_sceneManager->detectSceneHdri(resolvedScene);
-        if (!detected.empty()) {
-            m_config.hdri_path = detected;
+    if (!m_config.custom_hdri) {
+        SceneEnvDefaults envDefaults = m_sceneManager->resolveSceneEnvDefaults(resolvedScene);
+        if (!envDefaults.hdriPath.empty() || m_config.hdri_path.empty()) {
+            m_config.hdri_path = envDefaults.hdriPath;
         }
+        if (!m_config.hdri_ground_explicit) {
+            m_config.hdri_ground_projection = envDefaults.groundProjection;
+        }
+        if (!m_config.hdri_keep_backdrop_explicit) {
+            m_config.hdri_strip_backdrop = envDefaults.stripBackdrop;
+        }
+    }
+    if (!m_config.caustics_explicit && !m_config.reference_mode) {
+        m_config.enable_caustics = (SceneCameraPresets::canonicalSceneKey(resolvedScene) == "cornell_caustic");
     }
 
     UsdLoadOptions options{};
@@ -816,6 +883,9 @@ void Engine::initScene() {
 
     // Unified Scene Ingestion (GPU buffers, textures, BLASes & TLAS)
     ingestStaticSceneIntoDynamicRegistry();
+
+    // Build per-scene demo camera trajectory while host triangles are still resident
+    initDemoCameraForActiveScene(resolvedScene);
 
     // HDRI Environment Map Initialization
     m_sceneEnvironment->loadForStaticScene(
@@ -907,7 +977,17 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         SceneRegistry::formatSceneName(std::filesystem::path(filepath).stem().string())
     };
     if (!m_config.custom_hdri) {
-        m_config.hdri_path = m_sceneManager ? m_sceneManager->detectSceneHdri(filepath) : "";
+        SceneEnvDefaults envDefaults = m_sceneManager ? m_sceneManager->resolveSceneEnvDefaults(filepath) : SceneEnvDefaults{};
+        m_config.hdri_path = envDefaults.hdriPath;
+        if (!m_config.hdri_ground_explicit) {
+            m_config.hdri_ground_projection = envDefaults.groundProjection;
+        }
+        if (!m_config.hdri_keep_backdrop_explicit) {
+            m_config.hdri_strip_backdrop = envDefaults.stripBackdrop;
+        }
+    }
+    if (!m_config.caustics_explicit && !m_config.reference_mode) {
+        m_config.enable_caustics = (SceneCameraPresets::canonicalSceneKey(filepath) == "cornell_caustic");
     }
     if (m_mgpu) {
         m_mgpu->setConfig(m_config);
@@ -949,7 +1029,14 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         m_videoBillboard->init(filepath, srcScene, m_context.get(), m_samplerCache.get());
     }
 
-    // Update primary descriptor sets
+    // Update primary descriptor sets (ensure caustics pipeline state matches active scene)
+    if (m_config.enable_caustics && m_sceneData.hasDielectrics && m_numLights > 0) {
+        if (!m_causticsPipeline) {
+            initCaustics();
+        }
+    } else if (!m_config.enable_caustics && m_causticsPipeline) {
+        m_causticsPipeline.reset();
+    }
     updateSceneDescriptors();
     if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics)) {
         ensureWavefrontAlphaPipeline();
@@ -984,6 +1071,10 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     m_frameIndex = m_config.rng_seed << 20;
     m_coasterSimTime = 0.0f;
     m_coasterLastEvalTime = -999.0f;
+    m_demoPathTime = 0.0f;
+    if (m_inputController) {
+        m_inputController->setRailCameraActive(m_sceneData.isMineshaftCoaster);
+    }
     if (m_sceneData.isMineshaftCoaster) {
         // Automatically parent camera to the second minecart facing forward and ensure looping animation is active
         if (m_cameraPath) {
@@ -993,7 +1084,6 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         if (m_config.animation_speed <= 0.0f) {
             m_config.animation_speed = 1.0f;
         }
-        setCameraMode(false);
         glm::vec3 cCamPos, cCamTarget, cCamUp;
         float cCamFov = 58.0f;
         glm::mat4 riderMat(1.0f), lead1Mat(1.0f), lead2Mat(1.0f);
@@ -1036,6 +1126,9 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     if (m_rtOrchestrator) {
         m_rtOrchestrator->invalidateDivergentAreaCache();
     }
+
+    // Build per-scene demo camera trajectory BEFORE host memory reclamation clears scene triangles
+    initDemoCameraForActiveScene(filepath);
 
     // Reclaim host memory used for scene geometry & texture ingestion (now safely resident in device VRAM)
     if (m_sceneManager) {
@@ -1171,6 +1264,14 @@ WavefrontSortMode Engine::getEffectiveWavefrontSortMode() const {
 }
 
 void Engine::ensureNrcInitialized() {
+    if (m_config.nrc_backend != NrcBackend::FfxRadianceCache &&
+        (!m_context || !m_context->supportsNrcWmma())) {
+        if (m_config.enable_nrc) {
+            Logger::error("Neural Radiance Caching (NRC) requires Wave32 VK_KHR_cooperative_matrix FP16 WMMA; disabling NRC.");
+            m_config.enable_nrc = false;
+        }
+        return;
+    }
     if (!m_rtOrchestrator) return;
     WavefrontPipeline* wf = m_rtOrchestrator->getWavefrontPipeline();
     if (wf && !wf->hasNrcPipelines()) {
@@ -1182,7 +1283,11 @@ void Engine::ensureNrcInitialized() {
                 loadShaderSPIRV("wavefront_shade_complex_nrc.comp.spv"),
                 loadShaderSPIRV("wavefront_shade_complex_sec_nrc.comp.spv"),
                 loadShaderSPIRV("wavefront_shade_dielectric_nrc.comp.spv"),
-                loadShaderSPIRV("wavefront_shade_dielectric_sec_nrc.comp.spv")
+                loadShaderSPIRV("wavefront_shade_dielectric_sec_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_diffuse_sec_restir_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_complex_sec_restir_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_dielectric_restir_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_dielectric_sec_restir_nrc.comp.spv")
             );
             m_context->savePipelineCache();
         } catch (const std::exception& e) {
@@ -1457,6 +1562,12 @@ void Engine::initPipelines() {
     if (m_wavefrontPipeline) {
         m_wavefrontPipeline->setPostClassifyCallback([this](VkCommandBuffer cmd, uint32_t frameSlot) {
             if (m_causticsPipeline && m_config.enable_caustics && m_sceneData.hasDielectrics && m_numLights > 0) {
+                ScopedGpuDebugLabel lblCausticsSplat(cmd, "Caustics::SplatFilter", 0.95f, 0.85f, 0.30f);
+                const bool writeCausticsTs = (m_queryPool != VK_NULL_HANDLE && frameSlot < MAX_FRAMES_IN_FLIGHT);
+                const uint32_t qCausticsBase = frameSlot * QUERIES_PER_FRAME;
+                if (writeCausticsTs) {
+                    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qCausticsBase + 6u);
+                }
                 m_causticsPipeline->recordSplatAndFilter(
                     cmd, frameSlot,
                     m_normalDepthImage,
@@ -1468,6 +1579,10 @@ void Engine::initPipelines() {
                     m_sceneData.dielectricBoundsMin,
                     m_sceneData.dielectricBoundsMax
                 );
+                if (writeCausticsTs) {
+                    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qCausticsBase + 7u);
+                    m_slotWroteCausticsQuery[frameSlot] = true;
+                }
             }
             // ReSTIR PT resampling is inline in the wavefront shade passes; no
             // post-classify dispatch is required.
@@ -2060,6 +2175,27 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
         const VkDeviceSize capBytes = static_cast<VkDeviceSize>(m_config.world_vram_budget_mb) * 1024ull * 1024ull;
         budget.softVramBudgetBytes = capBytes;
         budget.hardVramBudgetBytes = capBytes;
+    } else if (m_context) {
+        const bool isIntegrated =
+            (m_context->getDeviceProperties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        const uint64_t totalVram = m_context->getTotalVramBytes();
+        const uint64_t budgetVram = m_context->getVramBudgetBytes();
+        if (isIntegrated || (totalVram > 0 && totalVram <= 8ULL * 1024 * 1024 * 1024)) {
+            const uint64_t refBytes = (budgetVram > 0) ? budgetVram : totalVram;
+            budget.softVramBudgetBytes = static_cast<VkDeviceSize>(refBytes * 65 / 100);
+            budget.hardVramBudgetBytes = static_cast<VkDeviceSize>(refBytes * 80 / 100);
+            if (isIntegrated) {
+                budget.maxUploadBytesPerFrame = 8ull * 1024ull * 1024ull;
+                budget.maxBlasTrianglesPerFrame = 120'000u;
+                budget.maxBlasBuildsPerFrame = 12u;
+                budget.maxTextureUploadsPerFrame = 12u;
+            }
+            Logger::info("Auto-capped Open-World VRAM budget for {} ({} MB heap): soft={} MB, hard={} MB",
+                         isIntegrated ? "integrated APU" : "low-VRAM GPU",
+                         refBytes / (1024ull * 1024ull),
+                         budget.softVramBudgetBytes / (1024ull * 1024ull),
+                         budget.hardVramBudgetBytes / (1024ull * 1024ull));
+        }
     }
     m_dynamicScene->setStreamingBudget(budget);
 
@@ -2698,6 +2834,9 @@ void Engine::switchToStreamingWorldScene(const ResolvedSceneSpec& spec) {
         m_sceneManager->clearSceneData();
         syncScenePointers();
     }
+    if (m_inputController) {
+        m_inputController->setRailCameraActive(false);
+    }
 
     m_config.camera_pos.reset();
     m_config.camera_target.reset();
@@ -3063,9 +3202,15 @@ void Engine::renderFrame() {
         if (timestamps[5] > timestamps[4]) {
             gpuUpwaysMs = (timestamps[5] - timestamps[4]) * m_timestampPeriod * 1e-6;
         }
+        double gpuCausticsMs = 0.0;
+        if (m_slotWroteCausticsQuery[m_currentFrame] && timestamps[7] > timestamps[6]) {
+            gpuCausticsMs = (timestamps[7] - timestamps[6]) * m_timestampPeriod * 1e-6;
+        }
+        m_slotWroteCausticsQuery[m_currentFrame] = false;
         if (gpuRtMs > 10000.0) gpuRtMs = 0.0;
         if (gpuTonemapMs > 10000.0) gpuTonemapMs = 0.0;
         if (gpuUpwaysMs > 10000.0) gpuUpwaysMs = 0.0;
+        if (gpuCausticsMs > 10000.0) gpuCausticsMs = 0.0;
 
 
         double secGpuMs = 0.0;
@@ -3091,11 +3236,18 @@ void Engine::renderFrame() {
         bool completedSlotSkipped = m_slotSkippedRayTracing[m_currentFrame];
         m_lastTonemapMs = gpuTonemapMs;
         m_lastUpwaysMs = gpuUpwaysMs;
+        m_lastCausticsMs = gpuCausticsMs;
         if (m_denoiser && m_denoiser->isInitialized()) {
             m_denoiser->collectQueryResultsForSlot(m_currentFrame);
         }
         if (m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
             m_reblurDenoiser->collectQueryResultsForSlot(m_currentFrame);
+        }
+        if (m_nrcManager && m_nrcManager->isInitialized()) {
+            m_nrcManager->collectQueryResultsForSlot(m_currentFrame);
+        }
+        if (m_superResolution && m_superResolution->getFsrUpscaler()) {
+            m_superResolution->getFsrUpscaler()->collectQueryResultsForSlot(m_currentFrame);
         }
         const bool recordBvhTimingSample = (m_totalFramesRendered >= m_config.warmup_frames + MAX_FRAMES_IN_FLIGHT);
         if (m_tlasUpdatePipeline) {
@@ -3330,6 +3482,11 @@ void Engine::renderFrame() {
             m_config.nrc_backend = NrcBackend::Auto;
         }
     }
+    if (m_config.enable_nrc && m_config.nrc_backend != NrcBackend::FfxRadianceCache &&
+        (!m_context || !m_context->supportsNrcWmma())) {
+        Logger::error("Neural Radiance Caching (NRC) requires Wave32 VK_KHR_cooperative_matrix FP16 WMMA; disabling NRC.");
+        m_config.enable_nrc = false;
+    }
     m_config.upways_superres = (m_config.upscaler_mode == UpscalerMode::Upways);
 
     // Lazy allocation & reclamation of optional GPU subsystems (0 MB idle VRAM when inactive)
@@ -3537,10 +3694,8 @@ void Engine::renderFrame() {
             m_pendingTileSizeChange = false;
         }
 
-        if (m_config.upscaler_mode == UpscalerMode::Upways && m_config.render_scale >= 1.0f) {
-            m_config.render_scale = 0.5f;
-            m_lastRenderScale = 0.5f;
-        }
+        // Keep explicit 1.0x render_scale when --scaler upways native (or UI 1.0x) is selected;
+        // SuperResolutionManager handles native AA Stage 4 HR resolve directly.
 
         // Resize render-space G-buffers & ML guides first so Upways, FSR, Denoiser, and RT
         // descriptors never bind stale or soon-to-be-destroyed G-buffer VkImageViews.
@@ -3645,6 +3800,7 @@ void Engine::renderFrame() {
     // Update smooth continuous FPS keyboard navigation or camera trajectory
     bool pathActive = (m_cameraPath && m_cameraPath->isValid());
     bool pathMoving = false;
+    bool demoPathMoving = false;
     if (!sceneLoadingActive) {
         if (pathActive && m_camera) {
             float dt = 1.0f / (m_config.target_fps > 0 ? static_cast<float>(m_config.target_fps) : 60.0f);
@@ -3669,6 +3825,25 @@ void Engine::renderFrame() {
 
             if (m_config.camera_motion && m_camera) {
                 m_camera->processMouseMovement(2.0f, 0.0f);
+            }
+            if (!m_sceneData.isMineshaftCoaster && m_config.demo_camera && m_demoAutoPath && m_demoAutoPath->isValid() && m_camera) {
+                const bool demoFrozen = (m_config.camera_path_freeze_time >= 0.0f);
+                if (!demoFrozen) {
+                    float dt = 1.0f / (m_config.target_fps > 0 ? static_cast<float>(m_config.target_fps) : 60.0f);
+                    if (!m_config.headless && m_lastPresentationTimeMs > 0.01 && m_lastPresentationTimeMs < 1000.0) {
+                        dt = std::clamp(static_cast<float>(m_lastPresentationTimeMs * 0.001), 0.001f, 0.1f);
+                    }
+                    m_demoPathTime += dt;
+                }
+                const float evalDemoTime = demoFrozen ? m_config.camera_path_freeze_time : m_demoPathTime;
+                CameraSample sample = m_demoAutoPath->evaluate(evalDemoTime, true);
+                m_camera->setAnimatedPose(sample.position, sample.target, sample.up, sample.fov);
+                if (sample.isStationary || demoFrozen) {
+                    m_camera->resetMoved();
+                    demoPathMoving = false;
+                } else {
+                    demoPathMoving = true;
+                }
             }
         }
     }
@@ -3768,7 +3943,7 @@ void Engine::renderFrame() {
     bool instanceJustStopped = (!isAnimating && m_instanceMovedLastFrame);
 
     // Reset accumulation if camera moved, camera just came to a stop, dynamic instances moved/stopped, or UI settings changed
-    bool cameraMovedThisFrame = !sceneLoadingActive && ((m_camera && m_camera->hasMoved() && m_totalFramesRendered > 0) || m_config.camera_motion || pathMoving);
+    bool cameraMovedThisFrame = !sceneLoadingActive && ((m_camera && m_camera->hasMoved() && m_totalFramesRendered > 0) || m_config.camera_motion || pathMoving || demoPathMoving);
     bool cameraJustStopped = (!cameraMovedThisFrame && m_cameraMovedLastFrame);
     bool hardReset = m_resetAccumulation || (m_totalFramesRendered == 0);
     bool accumReset = cameraMovedThisFrame || cameraJustStopped || instanceMovedThisFrame || instanceJustStopped || hardReset || m_resetRawAccumOnly;
@@ -3914,6 +4089,11 @@ void Engine::renderFrame() {
     if (needGbufferGuides) {
         flags |= (1u << 14); // Active G-buffer guides (NormalDepth + MotionVector)
     }
+    if ((m_config.progressive_accumulation && !m_config.reference_mode) ||
+        m_config.denoiser_mode != DenoiserMode::None ||
+        m_config.upscaler_mode != UpscalerMode::None) {
+        flags |= (1u << 20); // UBO_FLAG_GROUND_SHADOW_1SPP: 1-ray grounded-HDRI shadow catcher under accum/denoising
+    }
     bool historyInvalidate = hardReset || sceneLoadingActive;
     if (historyInvalidate) {
         // Hard history reset flag for ReSTIR temporal taps. Camera motion
@@ -4049,6 +4229,7 @@ void Engine::renderFrame() {
     VkSemaphoreSubmitInfo videoUploadWaitSem{};
     bool hasVideoUploadWait = false;
     uint32_t qBase = m_currentFrame * QUERIES_PER_FRAME;
+    m_slotWroteCausticsQuery[m_currentFrame] = false;
 
     if (!isMgpu) {
         // --- Single GPU Execution Path ---
@@ -4314,6 +4495,7 @@ void Engine::renderFrame() {
                 );
                 ffxRrRun = true;
             } else if (useReblurPipeline && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
+                ScopedGpuDebugLabel lblReblur(cmd, "ReBLUR::Denoise", 0.65f, 0.45f, 0.90f);
                 const bool coupledWithFsr = (m_config.upscaler_mode == UpscalerMode::FSR);
                 m_reblurDenoiser->recordDenoise(
                     cmd, m_currentFrame, resetTemporal,
@@ -4396,6 +4578,7 @@ void Engine::renderFrame() {
             }
 
             tonemapConstants.visualizeSplit = 0;
+            ScopedGpuDebugLabel lblTonemap(cmd, "PostProcess::Tonemap", 0.85f, 0.40f, 0.40f);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 2);
             if (m_postProcess) {
                 m_postProcess->recordTonemap(cmd, tmSet, m_config.width, m_config.height, tonemapConstants);
@@ -5018,6 +5201,16 @@ void Engine::renderFrame() {
         }
         if (guiActions.takeScreenshot) {
             m_pendingScreenshot = true;
+        }
+        if (guiActions.toggleGui) {
+            m_config.enable_gui = !m_config.enable_gui;
+            Logger::info("GUI Overlay: {}", m_config.enable_gui ? "ENABLED" : "DISABLED");
+            if (m_inputController) {
+                m_inputController->syncGuiVisibility(m_config.enable_gui);
+            }
+        }
+        if (guiActions.quitRequested && m_window) {
+            m_window->close();
         }
         if (guiActions.cameraModeChanged) {
             setCameraMode(guiActions.newCameraMode);
@@ -5748,6 +5941,7 @@ void Engine::run() {
         bool savedBenchmark = m_config.benchmark;
         bool savedCameraMotion = m_config.camera_motion;
         bool savedAnimateObjects = m_config.animate_objects;
+        bool savedDemoCamera = m_config.demo_camera;
         glm::vec3 savedCamPos = m_camera ? m_camera->getPosition() : glm::vec3(0.0f);
         float savedCamYaw = m_camera ? m_camera->getYaw() : -90.0f;
         float savedCamPitch = m_camera ? m_camera->getPitch() : 0.0f;
@@ -5757,6 +5951,7 @@ void Engine::run() {
         m_config.benchmark = false;
         m_config.camera_motion = false;
         m_config.animate_objects = false;
+        m_config.demo_camera = false;
         m_wavefrontPipeline->setWarmupSppOverride(16u);
         if (m_mgpu) m_mgpu->setWarmupSppOverride(16u);
         auto warmupStart = std::chrono::steady_clock::now();
@@ -5783,6 +5978,8 @@ void Engine::run() {
         m_config.benchmark = savedBenchmark;
         m_config.camera_motion = savedCameraMotion;
         m_config.animate_objects = savedAnimateObjects;
+        m_config.demo_camera = savedDemoCamera;
+        m_demoPathTime = 0.0f;
         if (m_camera) {
             m_camera->setPose(savedCamPos, savedCamYaw, savedCamPitch);
             m_camera->setFov(savedCamFov);
@@ -5794,6 +5991,7 @@ void Engine::run() {
         m_prevDenoiseJitterUv = glm::vec2(0.0f);
         m_cameraPathTime = 0.0f;
         m_coasterSimTime = 0.0f;
+        m_coasterLastEvalTime = -999.0f;
         m_cameraMovedLastFrame = false;
         m_instanceMovedLastFrame = false;
         m_totalFramesRendered = 0;
@@ -5831,6 +6029,11 @@ void Engine::run() {
         if (m_gui) m_gui->resetHistory();
     }
 
+    auto lastDemoSwitchTime = std::chrono::steady_clock::now();
+    bool demoWasLoading = false;
+    int demoSceneCursor = m_currentSceneIndex >= 0 ? m_currentSceneIndex : 0;
+    int lastObservedSceneIdx = m_currentSceneIndex;
+
     while (!m_window->shouldClose()) {
         m_window->pollEvents();
 
@@ -5855,6 +6058,31 @@ void Engine::run() {
 
         renderFrame();
 
+        if (m_config.demo_cycle_seconds > 0.0f && m_sceneManager && m_availableScenes.size() > 1 && !isOpenWorldActive()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (m_currentSceneIndex >= 0 && m_currentSceneIndex != lastObservedSceneIdx) {
+                lastObservedSceneIdx = m_currentSceneIndex;
+                demoSceneCursor = m_currentSceneIndex;
+                lastDemoSwitchTime = now;
+            }
+            const bool loadingNow = m_sceneManager->isSceneLoading() || m_pendingSceneChange;
+            if (loadingNow) {
+                demoWasLoading = true;
+            } else if (demoWasLoading) {
+                demoWasLoading = false;
+                lastDemoSwitchTime = now;
+            } else if (std::chrono::duration<float>(now - lastDemoSwitchTime).count() >= m_config.demo_cycle_seconds) {
+                demoSceneCursor = (demoSceneCursor + 1) % static_cast<int>(m_availableScenes.size());
+                m_pendingSceneChange = true;
+                m_pendingScenePath = m_availableScenes[demoSceneCursor].filepath;
+                lastDemoSwitchTime = now;
+                Logger::info("Demo cycle -> Scene {}/{}: '{}' ({})",
+                             demoSceneCursor + 1, m_availableScenes.size(),
+                             m_availableScenes[demoSceneCursor].label,
+                             m_availableScenes[demoSceneCursor].filepath);
+            }
+        }
+
         if (m_config.frame_limit > 0 && m_totalFramesRendered >= (m_config.frame_limit + m_config.warmup_frames)) {
             if (m_config.warmup_frames > 0) {
                 Logger::info("Reached frame limit of {} frames ({} measured + {} warmup). Terminating loop.",
@@ -5867,6 +6095,42 @@ void Engine::run() {
     }
 
     dumpOutputFiles();
+}
+
+void Engine::initDemoCameraForActiveScene(const std::string& scenePath) {
+    m_demoAutoPath.reset();
+    m_demoPathTime = 0.0f;
+    m_authoringPreset = SceneCameraPreset{};
+    m_authoringPreset.sceneKey = SceneCameraPresets::canonicalSceneKey(scenePath);
+
+    if (m_sceneData.isMineshaftCoaster || !m_config.demo_camera || !m_config.camera_path.empty()) {
+        return;
+    }
+
+    const std::filesystem::path scenesDir = m_sceneManager ? m_sceneManager->getScenesDir() : std::filesystem::path("scenes");
+    SceneCameraPreset preset = SceneCameraPresets::loadForScene(scenePath, scenesDir);
+
+    glm::vec3 basePos = m_camera ? m_camera->getPosition() : m_sceneData.cameraPosition;
+    glm::vec3 baseTarget = (m_sceneData.hasCamera && glm::length(m_sceneData.cameraTarget - basePos) > 0.1f)
+        ? m_sceneData.cameraTarget
+        : (m_camera ? (basePos + m_camera->getFront() * std::max(m_camera->getFocalDistance(), 1.5f)) : m_sceneData.centralTarget);
+    float baseFov = m_camera ? m_camera->getFov() : m_sceneData.cameraFov;
+
+    const SceneData& srcScene = m_sceneManager ? m_sceneManager->getSceneData() : m_sceneData;
+    const float dwellSec = (m_config.demo_cycle_seconds > 1.0f) ? m_config.demo_cycle_seconds : 20.0f;
+    const DemoMotionStyle style = m_config.demo_motion_continuous ? DemoMotionStyle::Continuous : DemoMotionStyle::HoldGlide;
+    std::string resolvedMode;
+
+    m_demoAutoPath = SceneCameraPresets::buildDemoPath(
+        srcScene, preset, basePos, baseTarget, baseFov,
+        dwellSec, m_config.demo_orbit_degrees, style, &resolvedMode
+    );
+    if (m_demoAutoPath && m_demoAutoPath->isValid()) {
+        Logger::info("Demo camera ready for '{}': mode={} ({} keyframes, {:.1f}s, pacing={})",
+                     m_authoringPreset.sceneKey, resolvedMode,
+                     m_demoAutoPath->getKeyframeCount(), m_demoAutoPath->getDuration(),
+                     m_config.demo_motion_continuous ? "continuous" : "hold-glide");
+    }
 }
 
 } // namespace pathways

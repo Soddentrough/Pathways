@@ -1,5 +1,6 @@
 #include "rt/RayTracingOrchestrator.hpp"
 #include "core/Logger.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "scene/Material.hpp"
 #include "scene/Camera.hpp"
 
@@ -138,7 +139,11 @@ void RayTracingOrchestrator::initWavefrontNrcVariants(
     const std::vector<char>& shadeComplexNrcCode,
     const std::vector<char>& shadeComplexSecNrcCode,
     const std::vector<char>& shadeDielectricNrcCode,
-    const std::vector<char>& shadeDielectricSecNrcCode
+    const std::vector<char>& shadeDielectricSecNrcCode,
+    const std::vector<char>& shadeDiffuseSecRestirNrcCode,
+    const std::vector<char>& shadeComplexSecRestirNrcCode,
+    const std::vector<char>& shadeDielectricRestirNrcCode,
+    const std::vector<char>& shadeDielectricSecRestirNrcCode
 ) {
     if (m_wavefrontPipeline) {
         m_wavefrontPipeline->initNrcVariants(
@@ -147,7 +152,11 @@ void RayTracingOrchestrator::initWavefrontNrcVariants(
             shadeComplexNrcCode,
             shadeComplexSecNrcCode,
             shadeDielectricNrcCode,
-            shadeDielectricSecNrcCode
+            shadeDielectricSecNrcCode,
+            shadeDiffuseSecRestirNrcCode,
+            shadeComplexSecRestirNrcCode,
+            shadeDielectricRestirNrcCode,
+            shadeDielectricSecRestirNrcCode
         );
     }
 }
@@ -598,6 +607,7 @@ void RayTracingOrchestrator::recordRayTracing(
         wfSceneData.gbufferFlags = (1u << 31) | (needNormals ? 1u : 0u) | (needNdStore ? 2u : 0u) | (needMvStore ? 4u : 0u);
 
         if (causticsPipeline && config.enable_caustics && sceneData.hasDielectrics && numLights > 0) {
+            ScopedGpuDebugLabel lblCausticsTrace(cmd, "Caustics::Trace", 0.95f, 0.80f, 0.25f);
             causticsPipeline->recordTrace(
                 cmd, params.frameSlot,
                 numTriangles, numMaterials, numLights,
@@ -634,10 +644,10 @@ void RayTracingOrchestrator::recordRayTracing(
             float nrcLr = nrcWarmup
                 ? 5.8e-3f
                 : ((!params.cameraMovedLastFrame && config.progressive_accumulation) ? 2.3e-3f : 2.8e-3f);
-            // 1-WG online training runs concurrently with full-GPU inference (nrc_train.comp: 32 samples/step,
-            // numSteps clamped to [1, 16]). Warmup: 8 steps (256 samples/frame); steady-state: 6 steps (192
-            // samples/frame) under camera motion or 4 steps (128 samples/frame) when stationary.
-            uint32_t nrcBatch = nrcWarmup ? 256u : (params.cameraMovedLastFrame ? 192u : 128u);
+            // K=4 parallel WG training runs concurrently with full-GPU inference (128 samples/step,
+            // numSteps clamped to [1, 8]). Warmup: 4 steps (512 samples/frame); steady-state: 3 steps (384
+            // samples/frame) under camera motion or 2 steps (256 samples/frame) when stationary.
+            uint32_t nrcBatch = nrcWarmup ? 512u : (params.cameraMovedLastFrame ? 384u : 256u);
             m_nrcManager->recordInferenceAndTraining(cmd, nrcW, nrcH, nrcBMin, nrcBMax,
                                                      0, params.frameSlot, wfSceneData.captureMlData,
                                                      std::min(config.indirect_clamp, 35.0f),

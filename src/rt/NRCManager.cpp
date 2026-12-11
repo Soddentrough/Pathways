@@ -1,5 +1,6 @@
 #include "NRCManager.hpp"
 #include "rt/FfxSdkRuntime.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "core/Logger.hpp"
 
 #include <stdexcept>
@@ -24,6 +25,17 @@ NRCManager::NRCManager(VkDevice device, VmaAllocator allocator,
     createDescriptorSetLayouts();
     allocateDescriptorSets();
     createPipelines(inferSpv, trainSpv, resolveSpv);
+    if (m_physDevice != VK_NULL_HANDLE) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(m_physDevice, &props);
+        m_timestampPeriodNs = (props.limits.timestampPeriod > 0.0f) ? static_cast<double>(props.limits.timestampPeriod) : 1.0;
+        VkQueryPoolCreateInfo qpInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpInfo.queryCount = MAX_QUERY_SLOTS * QUERIES_PER_SLOT;
+        if (vkCreateQueryPool(m_device, &qpInfo, nullptr, &m_queryPool) != VK_SUCCESS) {
+            m_queryPool = VK_NULL_HANDLE;
+        }
+    }
     initFfxRadianceCacheContext();
     m_initialized = true;
     Logger::info("NRCManager initialized: {}x{} cache resolution ({}).", width, height, getActiveBackendName());
@@ -45,8 +57,47 @@ NRCManager::~NRCManager() {
         if (m_resolvePipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(m_device, m_resolvePipelineLayout, nullptr);
         if (m_resolveDescLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(m_device, m_resolveDescLayout, nullptr);
 
+        if (m_queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(m_device, m_queryPool, nullptr);
         if (m_descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(m_device, m_descriptorPool, nullptr);
     }
+}
+
+void NRCManager::collectQueryResultsForSlot(uint32_t slot, bool /*waitForResult*/) {
+    slot %= MAX_QUERY_SLOTS;
+    const uint32_t mask = m_querySlotMask[slot];
+    if (m_queryPool == VK_NULL_HANDLE || mask == 0u) {
+        return;
+    }
+    std::array<uint64_t, QUERIES_PER_SLOT * 2u> results{};
+    const uint32_t qBase = slot * QUERIES_PER_SLOT;
+    const VkResult res = vkGetQueryPoolResults(
+        m_device, m_queryPool, qBase, QUERIES_PER_SLOT,
+        sizeof(results), results.data(), sizeof(uint64_t) * 2u,
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (res != VK_SUCCESS && res != VK_NOT_READY) {
+        return;
+    }
+    auto pairReady = [&](uint32_t bit, uint32_t i0, uint32_t i1) {
+        if ((mask & bit) == 0u) return true;
+        return results[i0 * 2u + 1u] != 0ull && results[i1 * 2u + 1u] != 0ull;
+    };
+    if (!pairReady(1u, 0u, 1u) || !pairReady(2u, 2u, 3u) || !pairReady(4u, 4u, 5u)) {
+        return;
+    }
+    m_querySlotMask[slot] = 0u;
+    const double toMs = m_timestampPeriodNs * 1e-6;
+    auto deltaMs = [&](uint32_t bit, uint32_t i0, uint32_t i1) {
+        const uint64_t t0 = results[i0 * 2u];
+        const uint64_t t1 = results[i1 * 2u];
+        if ((mask & bit) == 0u || t1 <= t0) return 0.0;
+        double d = static_cast<double>(t1 - t0) * toMs;
+        return (d < 10000.0) ? d : 0.0;
+    };
+    m_lastTimings.trainMs   = deltaMs(1u, 0u, 1u);
+    m_lastTimings.inferMs   = deltaMs(2u, 2u, 3u);
+    m_lastTimings.resolveMs = deltaMs(4u, 4u, 5u);
+    m_lastTimings.totalMs   = m_lastTimings.trainMs + m_lastTimings.inferMs + m_lastTimings.resolveMs;
+    m_lastTimings.valid     = true;
 }
 
 void NRCManager::setBackend(NrcBackend backend) {
@@ -144,6 +195,12 @@ void NRCManager::initBuffers() {
     m_hashGridState = std::make_unique<Buffer>(m_allocator, 3ull * kHashEntries * 8ull, queueUsage,
                                                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
 
+    // 5c. Multi-WG NRC training gradient reduction buffer:
+    // retiredWgs+pad(16B) + dWFixed[9360](37,440B) + wgHashCount[32](128B) + wgHashKey[4096](16,384B) + wgHashGrad[4096](32,768B)
+    constexpr VkDeviceSize kGradAccumBytes = 16ull + 9360ull * 4ull + (4ull * 8ull) * 4ull + (4ull * 8ull * 128ull) * (4ull + 8ull);
+    m_trainGradAccum = std::make_unique<Buffer>(m_allocator, kGradAccumBytes, queueUsage,
+                                                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+
     // 6. Atomic Accumulation Buffer: 6 channels (diffuse RGB + specular RGB) * width * height * sizeof(uint32_t) bytes in Device-Local VRAM
     VkDeviceSize atomicAccumSize = static_cast<VkDeviceSize>(m_width) * m_height * 6ull * sizeof(uint32_t);
     m_atomicAccumBuffer = std::make_unique<Buffer>(m_allocator, atomicAccumSize, queueUsage,
@@ -226,14 +283,15 @@ void NRCManager::createDescriptorSetLayouts() {
         throw std::runtime_error("NRCManager: Failed to create inference descriptor set layout!");
     }
 
-    // Training Layout: TrainQueue(0), Weights(1), Momentum(2), Counters(3), HashGrid(4), HashGridState(5)
+    // Training Layout: TrainQueue(0), Weights(1), Momentum(2), Counters(3), HashGrid(4), HashGridState(5), TrainGradAccum(6)
     std::vector<VkDescriptorSetLayoutBinding> trainBindings = {
         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-        { 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        { 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        { 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
     };
     VkDescriptorSetLayoutCreateInfo trainLayoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     trainLayoutInfo.bindingCount = static_cast<uint32_t>(trainBindings.size());
@@ -324,6 +382,7 @@ void NRCManager::allocateDescriptorSets() {
     // Write persistent buffer bindings for training descriptor set
     VkDescriptorBufferInfo trainQueueInfo{ m_trainQueue->getBuffer(), 0, VK_WHOLE_SIZE };
     VkDescriptorBufferInfo momInfo{ m_weightMomentum->getBuffer(), 0, VK_WHOLE_SIZE };
+    VkDescriptorBufferInfo gradAccumInfo{ m_trainGradAccum->getBuffer(), 0, VK_WHOLE_SIZE };
 
     std::vector<VkWriteDescriptorSet> trainWrites = {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &trainQueueInfo, nullptr },
@@ -331,7 +390,8 @@ void NRCManager::allocateDescriptorSets() {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &momInfo, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &countersInfo, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hashGridInfo, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hashStateInfo, nullptr }
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hashStateInfo, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gradAccumInfo, nullptr }
     };
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(trainWrites.size()), trainWrites.data(), 0, nullptr);
 
@@ -536,6 +596,7 @@ void NRCManager::resize(uint32_t width, uint32_t height) {
     VkDescriptorBufferInfo hashGridInfo{ m_hashGrid->getBuffer(), 0, VK_WHOLE_SIZE };
     VkDescriptorBufferInfo inferHashGridInfo{ m_inferHashGrid->getBuffer(), 0, VK_WHOLE_SIZE };
     VkDescriptorBufferInfo hashStateInfo{ m_hashGridState->getBuffer(), 0, VK_WHOLE_SIZE };
+    VkDescriptorBufferInfo gradAccumInfo{ m_trainGradAccum->getBuffer(), 0, VK_WHOLE_SIZE };
 
     std::vector<VkWriteDescriptorSet> writes = {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_inferDescSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &atomicAccumInfo, nullptr },
@@ -550,6 +611,7 @@ void NRCManager::resize(uint32_t width, uint32_t height) {
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &countersInfo, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hashGridInfo, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hashStateInfo, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_trainDescSet, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gradAccumInfo, nullptr },
 
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_resolveDescSets[0], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &atomicAccumInfo, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_resolveDescSets[1], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &atomicAccumInfo, nullptr }
@@ -625,6 +687,7 @@ void NRCManager::resetCounters(VkCommandBuffer cmd) {
         vkCmdFillBuffer(cmd, m_hashGrid->getBuffer(), 0, VK_WHOLE_SIZE, 0);
         vkCmdFillBuffer(cmd, m_inferHashGrid->getBuffer(), 0, VK_WHOLE_SIZE, 0);
         vkCmdFillBuffer(cmd, m_hashGridState->getBuffer(), 0, VK_WHOLE_SIZE, 0);
+        vkCmdFillBuffer(cmd, m_trainGradAccum->getBuffer(), 0, VK_WHOLE_SIZE, 0);
         m_needsGpuInit = false;
         m_inferSnapshotDirty = false;
     } else if (m_inferSnapshotDirty) {
@@ -850,7 +913,7 @@ void NRCManager::recordTraining(VkCommandBuffer cmd, uint32_t frameIndex,
         extent.z > 1e-4f ? 1.0f / extent.z : 1.0f
     );
 
-    const uint32_t numSteps = (batchSize > 0u) ? std::clamp((batchSize + 31u) / 32u, 1u, 16u) : 0u;
+    const uint32_t numSteps = (batchSize > 0u) ? std::clamp((batchSize + 127u) / 128u, 1u, 8u) : 0u;
 
     struct TrainPushConstants {
         uint32_t trainCount;
@@ -868,25 +931,38 @@ void NRCManager::recordTraining(VkCommandBuffer cmd, uint32_t frameIndex,
     pc.batchSize = batchSize;
     pc.learningRate = learningRate;
     pc.frameIndex = frameIndex;
-    pc.adamStepBase = m_adamStep;
-    pc.numSteps = numSteps;
-    pc.pad0 = 0u;
     pc.pad1 = 0u;
     pc.worldMin = glm::vec4(worldMin, 0.0f);
     pc.invWorldExtent = glm::vec4(invExtent, 0.0f);
 
-    vkCmdPushConstants(cmd, m_trainPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-
-    // nrc_train.comp executes numSteps x 32-sample self-training mini-batches in Workgroup 0.
-    uint32_t dispatchCount = (numSteps > 0u && m_maxTrainRecords > 0u) ? 1u : 0u;
-    if (dispatchCount > 0) {
-        vkCmdDispatch(cmd, dispatchCount, 1, 1);
+    // K = 4 workgroups x 32 samples/WG = 128 samples per step.
+    if (numSteps > 0u && m_maxTrainRecords > 0u) {
+        for (uint32_t stepIdx = 0u; stepIdx < numSteps; ++stepIdx) {
+            if (stepIdx > 0u) {
+                std::array<VkBufferMemoryBarrier2, 5> stepBars = {
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_trainGradAccum->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_weights->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_weightMomentum->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_hashGrid->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_hashGridState->getBuffer(), 0, VK_WHOLE_SIZE }
+                };
+                VkDependencyInfo stepDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                stepDep.bufferMemoryBarrierCount = static_cast<uint32_t>(stepBars.size());
+                stepDep.pBufferMemoryBarriers = stepBars.data();
+                vkCmdPipelineBarrier2(cmd, &stepDep);
+            }
+            pc.adamStepBase = m_adamStep + stepIdx;
+            pc.numSteps = 1u;
+            pc.pad0 = stepIdx;
+            vkCmdPushConstants(cmd, m_trainPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, 4u, 1u, 1u);
+        }
         m_adamStep += numSteps;
         m_inferSnapshotDirty = true;
     }
 
     // Barrier: Training updates weights & hash grid -> next frame inference snapshot copy or direct read
-    std::array<VkBufferMemoryBarrier2, 2> outBarriers = {
+    std::array<VkBufferMemoryBarrier2, 3> outBarriers = {
         VkBufferMemoryBarrier2{
             VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -902,6 +978,14 @@ void NRCManager::recordTraining(VkCommandBuffer cmd, uint32_t frameIndex,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
             m_hashGrid->getBuffer(), 0, VK_WHOLE_SIZE
+        },
+        VkBufferMemoryBarrier2{
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            m_trainGradAccum->getBuffer(), 0, VK_WHOLE_SIZE
         }
     };
     VkDependencyInfo outDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
@@ -963,10 +1047,22 @@ void NRCManager::recordInferenceAndTraining(VkCommandBuffer cmd, uint32_t width,
         extent.z > 1e-4f ? 1.0f / extent.z : 1.0f
     );
 
-    // 1. Dispatch 1-WG Training FIRST so CU 0 starts training concurrently alongside full-GPU inference
-    //    (m_inferPipeline reads frozen snapshot m_inferWeights / m_inferHashGrid; zero WAR hazard).
-    const uint32_t numSteps = (batchSize > 0u) ? std::clamp((batchSize + 31u) / 32u, 1u, 16u) : 0u;
+    // 1. Dispatch 4-WG Parallel Training FIRST (reads live weights & accumulates gradients into m_trainGradAccum
+    //    while m_inferPipeline reads frozen snapshot m_inferWeights / m_inferHashGrid; zero WAR hazard).
+    const uint32_t qSlot = frameSlot % MAX_QUERY_SLOTS;
+    const uint32_t qBase = qSlot * QUERIES_PER_SLOT;
+    uint32_t qMask = 0u;
+    if (m_queryPool != VK_NULL_HANDLE) {
+        collectQueryResultsForSlot(qSlot, false);
+        vkCmdResetQueryPool(cmd, m_queryPool, qBase, QUERIES_PER_SLOT);
+    }
+
+    const uint32_t numSteps = (batchSize > 0u) ? std::clamp((batchSize + 127u) / 128u, 1u, 8u) : 0u;
     if (m_trainPipeline != VK_NULL_HANDLE && numSteps > 0u && m_maxTrainRecords > 0u) {
+        ScopedGpuDebugLabel lblTrain(cmd, "NRC::Train", 0.90f, 0.55f, 0.20f);
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 0u);
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_trainPipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_trainPipelineLayout, 0, 1, &m_trainDescSet, 0, nullptr);
 
@@ -986,50 +1082,79 @@ void NRCManager::recordInferenceAndTraining(VkCommandBuffer cmd, uint32_t width,
         tpc.batchSize = batchSize;
         tpc.learningRate = learningRate;
         tpc.frameIndex = frameIndex;
-        tpc.adamStepBase = m_adamStep;
-        tpc.numSteps = numSteps;
-        tpc.pad0 = 0u;
         tpc.pad1 = 0u;
         tpc.worldMin = glm::vec4(worldMin, 0.0f);
         tpc.invWorldExtent = glm::vec4(invExtent, 0.0f);
-        vkCmdPushConstants(cmd, m_trainPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), &tpc);
 
-        vkCmdDispatch(cmd, 1, 1, 1);
+        for (uint32_t stepIdx = 0u; stepIdx < numSteps; ++stepIdx) {
+            if (stepIdx > 0u) {
+                std::array<VkBufferMemoryBarrier2, 5> stepBars = {
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_trainGradAccum->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_weights->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_weightMomentum->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_hashGrid->getBuffer(), 0, VK_WHOLE_SIZE },
+                    VkBufferMemoryBarrier2{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, m_hashGridState->getBuffer(), 0, VK_WHOLE_SIZE }
+                };
+                VkDependencyInfo stepDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                stepDep.bufferMemoryBarrierCount = static_cast<uint32_t>(stepBars.size());
+                stepDep.pBufferMemoryBarriers = stepBars.data();
+                vkCmdPipelineBarrier2(cmd, &stepDep);
+            }
+            tpc.adamStepBase = m_adamStep + stepIdx;
+            tpc.numSteps = 1u;
+            tpc.pad0 = stepIdx;
+            vkCmdPushConstants(cmd, m_trainPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), &tpc);
+            vkCmdDispatch(cmd, 4u, 1u, 1u);
+        }
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 1u);
+            qMask |= 1u;
+        }
         m_adamStep += numSteps;
         m_inferSnapshotDirty = true;
     }
 
     // 2. Immediately (NO barrier) dispatch Inference across remaining CUs
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_inferPipeline);
-    std::array<VkDescriptorSet, 2> inferSets = { m_inferDescSet, m_resolveDescSets[frameSlot % 2u] };
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_inferPipelineLayout, 0,
-                            static_cast<uint32_t>(inferSets.size()), inferSets.data(), 0, nullptr);
+    {
+        ScopedGpuDebugLabel lblInfer(cmd, "NRC::Infer", 0.30f, 0.75f, 0.90f);
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 2u);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_inferPipeline);
+        std::array<VkDescriptorSet, 2> inferSets = { m_inferDescSet, m_resolveDescSets[frameSlot % 2u] };
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_inferPipelineLayout, 0,
+                                static_cast<uint32_t>(inferSets.size()), inferSets.data(), 0, nullptr);
 
-    uint32_t resolveFlags = (useDirectResolve ? 0x80000000u : 0u) | (captureMlData & 0xFFu);
-    float resolveFlagsFloat = 0.0f;
-    std::memcpy(&resolveFlagsFloat, &resolveFlags, sizeof(resolveFlagsFloat));
+        uint32_t resolveFlags = (useDirectResolve ? 0x80000000u : 0u) | (captureMlData & 0xFFu);
+        float resolveFlagsFloat = 0.0f;
+        std::memcpy(&resolveFlagsFloat, &resolveFlags, sizeof(resolveFlagsFloat));
 
-    struct InferPushConstants {
-        uint32_t width;
-        uint32_t height;
-        uint32_t queryCount;
-        float maxRadiance;
-        glm::vec4 worldMin;
-        glm::vec4 invWorldExtent;
-    } ipc;
-    ipc.width = width;
-    ipc.height = height;
-    ipc.queryCount = queryCountOverride > 0 ? queryCountOverride : m_maxQueries;
-    ipc.maxRadiance = (maxRadiance > 0.0f) ? maxRadiance : 10.0f;
-    ipc.worldMin = glm::vec4(worldMin, (captureMlData != 0u) ? 1.0f : 0.0f);
-    ipc.invWorldExtent = glm::vec4(invExtent, resolveFlagsFloat);
-    vkCmdPushConstants(cmd, m_inferPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
+        struct InferPushConstants {
+            uint32_t width;
+            uint32_t height;
+            uint32_t queryCount;
+            float maxRadiance;
+            glm::vec4 worldMin;
+            glm::vec4 invWorldExtent;
+        } ipc;
+        ipc.width = width;
+        ipc.height = height;
+        ipc.queryCount = queryCountOverride > 0 ? queryCountOverride : m_maxQueries;
+        ipc.maxRadiance = (maxRadiance > 0.0f) ? maxRadiance : 10.0f;
+        ipc.worldMin = glm::vec4(worldMin, (captureMlData != 0u) ? 1.0f : 0.0f);
+        ipc.invWorldExtent = glm::vec4(invExtent, resolveFlagsFloat);
+        vkCmdPushConstants(cmd, m_inferPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
 
-    if (queryCountOverride > 0) {
-        uint32_t dispatchCount = (queryCountOverride + 63u) / 64u;
-        vkCmdDispatch(cmd, dispatchCount, 1, 1);
-    } else {
-        vkCmdDispatchIndirect(cmd, m_counters->getBuffer(), 8);
+        if (queryCountOverride > 0) {
+            uint32_t dispatchCount = (queryCountOverride + 63u) / 64u;
+            vkCmdDispatch(cmd, dispatchCount, 1, 1);
+        } else {
+            vkCmdDispatchIndirect(cmd, m_counters->getBuffer(), 8);
+        }
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 3u);
+            qMask |= 2u;
+        }
     }
 
     if (!useDirectResolve) {
@@ -1046,6 +1171,10 @@ void NRCManager::recordInferenceAndTraining(VkCommandBuffer cmd, uint32_t width,
         vkCmdPipelineBarrier2(cmd, &inferToResolveDep);
 
         if (m_resolvePipeline != VK_NULL_HANDLE) {
+            ScopedGpuDebugLabel lblResolve(cmd, "NRC::Resolve", 0.35f, 0.85f, 0.65f);
+            if (m_queryPool != VK_NULL_HANDLE) {
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 4u);
+            }
             uint32_t slot = frameSlot % 2u;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipelineLayout, 0, 1, &m_resolveDescSets[slot], 0, nullptr);
@@ -1058,7 +1187,14 @@ void NRCManager::recordInferenceAndTraining(VkCommandBuffer cmd, uint32_t width,
             } rpc{ width, height, captureMlData, 0u };
             vkCmdPushConstants(cmd, m_resolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
             vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 15u) / 16u, 1);
+            if (m_queryPool != VK_NULL_HANDLE) {
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 5u);
+                qMask |= 4u;
+            }
         }
+    }
+    if (m_queryPool != VK_NULL_HANDLE) {
+        m_querySlotMask[qSlot] = qMask;
     }
 
     // Unified post-NRC barrier: makes direct/resolved image writes visible to tonemap/denoiser

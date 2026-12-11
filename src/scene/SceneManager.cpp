@@ -1,5 +1,6 @@
 #include "scene/SceneManager.hpp"
 #include "streaming/UsdPayloadSectorSource.hpp"
+#include "scene/SceneCameraPresets.hpp"
 #include "core/Logger.hpp"
 #include "scene/SceneGeometryPipeline.hpp"
 #include "scene/LightMapping.hpp"
@@ -255,8 +256,45 @@ std::string SceneManager::resolveScenePath(const std::string& inputPath) const {
     return resolvedScene;
 }
 
-std::string SceneManager::detectSceneHdri(const std::string& scenePath) const {
-    if (scenePath.empty()) return "";
+SceneEnvDefaults SceneManager::resolveSceneEnvDefaults(const std::string& scenePath) const {
+    SceneEnvDefaults res{};
+    if (scenePath.empty()) return res;
+
+    std::error_code ec;
+    const std::string key = SceneCameraPresets::canonicalSceneKey(scenePath);
+    const std::filesystem::path scenesRoot = m_scenesDir.empty() ? discoverScenesDirectory() : m_scenesDir;
+
+    if (key == "bmw_m6") {
+        std::vector<std::filesystem::path> bmwHdris = {
+            scenesRoot / "hdri" / "small_hangar_01_4k.exr",
+            std::filesystem::path("scenes/hdri/small_hangar_01_4k.exr")
+        };
+        for (const auto& cand : bmwHdris) {
+            if (std::filesystem::exists(cand, ec)) {
+                res.hdriPath = cand.string();
+                res.groundProjection = true;
+                res.stripBackdrop = true;
+                Logger::info("SceneManager: Applying default BMW hangar HDRI '{}' (ground projection + backdrop strip)", res.hdriPath);
+                return res;
+            }
+        }
+    } else if (key == "point_instanced_med_city") {
+        std::vector<std::filesystem::path> medHdris = {
+            scenesRoot / "Scanlands" / "textures" / "versveldpas_1k.hdr",
+            std::filesystem::path("scenes/Scanlands/textures/versveldpas_1k.hdr"),
+            scenesRoot / "hdri" / "abandoned_greenhouse_4k.exr"
+        };
+        for (const auto& cand : medHdris) {
+            if (std::filesystem::exists(cand, ec)) {
+                res.hdriPath = cand.string();
+                res.groundProjection = false;
+                res.stripBackdrop = false;
+                Logger::info("SceneManager: Applying default sky HDRI '{}' for Mediterranean City", res.hdriPath);
+                return res;
+            }
+        }
+    }
+
     std::filesystem::path sp(scenePath);
     std::filesystem::path sceneDir = sp.has_parent_path() ? sp.parent_path() : std::filesystem::current_path();
     std::vector<std::filesystem::path> hdriCandidates = {
@@ -267,13 +305,17 @@ std::string SceneManager::detectSceneHdri(const std::string& scenePath) const {
         sceneDir / "textures and hdri" / "golden_gate_hills_2k.hdr",
     };
     for (const auto& cand : hdriCandidates) {
-        std::error_code ec;
         if (std::filesystem::exists(cand, ec)) {
             Logger::info("SceneManager: Auto-detected scene HDRI environment map: '{}'", cand.string());
-            return cand.string();
+            res.hdriPath = cand.string();
+            return res;
         }
     }
-    return "";
+    return res;
+}
+
+std::string SceneManager::detectSceneHdri(const std::string& scenePath) const {
+    return resolveSceneEnvDefaults(scenePath).hdriPath;
 }
 
 std::string SceneManager::getActiveSceneName(const std::string& fallbackPath) const {
@@ -451,11 +493,22 @@ void SceneManager::requestSceneChange(const std::string& filepath, const Config&
     usdOptions.cameraPosOverride = config.camera_pos;
     usdOptions.viewportAspect = (config.height > 0) ? (static_cast<float>(config.width) / static_cast<float>(config.height)) : (16.0f / 9.0f);
     std::string resolvedNext = resolveScenePath(filepath);
-    std::string nextHdri = config.custom_hdri ? config.hdri_path : detectSceneHdri(resolvedNext);
+    Config cfgCopy = config;
+    std::string nextHdri = cfgCopy.hdri_path;
+    if (!cfgCopy.custom_hdri) {
+        SceneEnvDefaults envDefaults = resolveSceneEnvDefaults(resolvedNext);
+        nextHdri = envDefaults.hdriPath;
+        cfgCopy.hdri_path = nextHdri;
+        if (!cfgCopy.hdri_ground_explicit) {
+            cfgCopy.hdri_ground_projection = envDefaults.groundProjection;
+        }
+        if (!cfgCopy.hdri_keep_backdrop_explicit) {
+            cfgCopy.hdri_strip_backdrop = envDefaults.stripBackdrop;
+        }
+    }
     usdOptions.suppressFallbackSun = !nextHdri.empty();
-    usdOptions.stripStudioBackdrop = config.hdri_strip_backdrop;
+    usdOptions.stripStudioBackdrop = cfgCopy.hdri_strip_backdrop;
 
-    const Config cfgCopy = config;
     m_sceneLoadingFuture = std::async(std::launch::async,
         [filepath, nextHdri, usdOptions, cfgCopy, cachedEnvKey]() -> PreparedScenePayload {
             PreparedScenePayload payload;
@@ -534,6 +587,7 @@ bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepa
     }
 
     m_sceneData = std::move(newScene);
+    m_currentScenePath = filepath;
     m_cachedDivergentAreaRatio = -1.0f;
     const bool usePrebuilt = (prebuilt != nullptr && prebuilt->cpuPrepared);
 
@@ -648,6 +702,21 @@ void SceneManager::updateCamera(Camera* camera, const Config& config) {
     glm::vec3 camUp = m_sceneData.cameraUp;
     float camFov = m_sceneData.cameraFov;
     bool hasOverride = false;
+    bool usedStaticPreset = false;
+
+    const SceneCameraPreset camPreset = SceneCameraPresets::loadForScene(m_currentScenePath, m_scenesDir);
+    if (camPreset.staticCam.valid) {
+        camPos = camPreset.staticCam.position;
+        camTarget = camPreset.staticCam.target;
+        camUp = camPreset.staticCam.up;
+        camFov = camPreset.staticCam.fov;
+        m_sceneData.cameraPosition = camPos;
+        m_sceneData.cameraTarget = camTarget;
+        m_sceneData.cameraUp = camUp;
+        m_sceneData.cameraFov = camFov;
+        m_sceneData.hasCamera = true;
+        usedStaticPreset = true;
+    }
 
     if (config.camera_pos.has_value()) {
         camPos = *config.camera_pos;
@@ -678,7 +747,7 @@ void SceneManager::updateCamera(Camera* camera, const Config& config) {
                      camTarget.x, camTarget.y, camTarget.z,
                      camUp.x, camUp.y, camUp.z,
                      camFov,
-                     hasOverride ? " [CLI Override]" : "");
+                     hasOverride ? " [CLI Override]" : (usedStaticPreset ? " [Static Preset]" : ""));
     }
 }
 
@@ -693,9 +762,17 @@ SceneData SceneManager::reloadPreparedSceneData(const std::string& filepath, con
         : (16.0f / 9.0f);
 
     std::string resolvedPath = resolveScenePath(filepath);
-    std::string activeHdri = config.custom_hdri ? config.hdri_path : detectSceneHdri(resolvedPath);
+    Config effectiveCfg = config;
+    std::string activeHdri = effectiveCfg.hdri_path;
+    if (!effectiveCfg.custom_hdri) {
+        SceneEnvDefaults envDefaults = resolveSceneEnvDefaults(resolvedPath);
+        activeHdri = envDefaults.hdriPath;
+        if (!effectiveCfg.hdri_keep_backdrop_explicit) {
+            effectiveCfg.hdri_strip_backdrop = envDefaults.stripBackdrop;
+        }
+    }
     usdOptions.suppressFallbackSun = !activeHdri.empty();
-    usdOptions.stripStudioBackdrop = config.hdri_strip_backdrop;
+    usdOptions.stripStudioBackdrop = effectiveCfg.hdri_strip_backdrop;
     SceneData prepared = loadRawSceneData(resolvedPath, usdOptions);
     if (prepared.triangles.empty()) {
         prepared = ProceduralScene::createCornellBox();

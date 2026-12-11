@@ -210,6 +210,8 @@ void Camera::lookAt(glm::vec3 position, glm::vec3 target, glm::vec3 up) {
     updateVectors();
     m_moved = true;
     m_hasPrevViewProj = false;
+    m_hasPrevJitter = false;
+    m_prevPixelJitter = glm::vec2(0.0f);
 }
 
 void Camera::setAnimatedPose(const glm::vec3& position, const glm::vec3& target, const glm::vec3& up, float fov) {
@@ -482,6 +484,7 @@ CameraUniform Camera::getUniformData(uint32_t frameIndex, uint32_t spp, uint32_t
 
     ubo.viewInverse = glm::inverse(view);
     ubo.projInverse = glm::inverse(proj);
+    const bool hadPrevHistory = m_hasPrevViewProj;
     ubo.unjitteredViewProj = unjitteredViewProj;
     ubo.prevViewProj = m_hasPrevViewProj ? m_prevViewProj : unjitteredViewProj;
     if (updatePrev) {
@@ -497,6 +500,12 @@ CameraUniform Camera::getUniformData(uint32_t frameIndex, uint32_t spp, uint32_t
     ubo.maxBounces = maxBounces;
     ubo.flags = flags;
     ubo.jitterOffset = glm::vec4(pixelJitter.x, pixelJitter.y, ndcJitter.x, ndcJitter.y);
+    const glm::vec2 prevJit = (enableTaa && m_hasPrevJitter && hadPrevHistory) ? m_prevPixelJitter : pixelJitter;
+    ubo.prevJitterOffset = glm::vec4(prevJit.x, prevJit.y, pixelJitter.x - prevJit.x, pixelJitter.y - prevJit.y);
+    if (updatePrev) {
+        m_prevPixelJitter = pixelJitter;
+        m_hasPrevJitter = enableTaa;
+    }
 
     return ubo;
 }

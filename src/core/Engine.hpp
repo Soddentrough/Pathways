@@ -13,6 +13,7 @@
 #include "vulkan/DescriptorHeap.hpp"
 #include "scene/Camera.hpp"
 #include "scene/CameraPath.hpp"
+#include "scene/SceneCameraPresets.hpp"
 #include "scene/ProceduralScene.hpp"
 #include "utils/ImageDumper.hpp"
 #include "rt/AccelerationStructure.hpp"
@@ -280,7 +281,7 @@ private:
     uint32_t m_currentFrame = 0;
 
     // Timestamp Profiling
-    static constexpr uint32_t QUERIES_PER_FRAME = 6;
+    static constexpr uint32_t QUERIES_PER_FRAME = 8;
     VkQueryPool m_queryPool = VK_NULL_HANDLE;
     float m_timestampPeriod = 1.0f; // ns per tick
 
@@ -450,6 +451,12 @@ private:
     std::vector<SceneEntry> m_availableScenes;
     int m_currentSceneIndex = -1;
 
+    // Per-scene demo trajectory & interactive authoring state
+    std::unique_ptr<CameraPath> m_demoAutoPath;
+    float m_demoPathTime = 0.0f;
+    SceneCameraPreset m_authoringPreset;
+    void initDemoCameraForActiveScene(const std::string& scenePath);
+
     // Scene metadata
     SceneData m_sceneData;
     uint32_t m_numTriangles = 0;
@@ -485,6 +492,8 @@ private:
     double m_lastSecGpuMs = 0.0;
     double m_lastTonemapMs = 0.0;
     double m_lastUpwaysMs = 0.0;
+    double m_lastCausticsMs = 0.0;
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotWroteCausticsQuery = {false, false};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotSkippedRayTracing = {false, false};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotWasBandParallel = {false, false};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> m_slotWasReblurBandParallel = {false, false};

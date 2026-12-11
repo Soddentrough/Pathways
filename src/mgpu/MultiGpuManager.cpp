@@ -2538,7 +2538,11 @@ void MultiGpuManager::ensureSecondaryNrc(GpuDeviceNode* secNode) {
                 loadShaderSPIRV("wavefront_shade_complex_nrc.comp.spv"),
                 loadShaderSPIRV("wavefront_shade_complex_sec_nrc.comp.spv"),
                 loadShaderSPIRV("wavefront_shade_dielectric_nrc.comp.spv"),
-                loadShaderSPIRV("wavefront_shade_dielectric_sec_nrc.comp.spv")
+                loadShaderSPIRV("wavefront_shade_dielectric_sec_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_diffuse_sec_restir_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_complex_sec_restir_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_dielectric_restir_nrc.comp.spv"),
+                loadShaderSPIRV("wavefront_shade_dielectric_sec_restir_nrc.comp.spv")
             );
             secNode->context->savePipelineCache();
         } catch (const std::exception& e) {

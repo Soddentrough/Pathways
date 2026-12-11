@@ -18,13 +18,25 @@ layout(set = 0, binding = 6, rgba16f)  writeonly uniform image2D   uCurrColorHr;
 layout(set = 0, binding = 7, rgba16f)  writeonly uniform image2D   uOutputColor;    // HR RGBA16F final
 layout(set = 0, binding = 8)           writeonly buffer  BandPackOut { uint rgb9e5[]; } g_bandPackOut;
 
-// LDS <= 6,912 B (9x16 max LR tile -> 144 entries * 48 B, keeps Waves=16.0)
-shared f16vec4 s_lrRad[144];
-shared f16vec4 s_lrGeo[144];    // dep, mv.x, mv.y, rough
-shared f16vec4 s_lrGuide0[144]; // qC(2), kT(2)
-shared f16vec4 s_lrGuide1[144]; // pC(2), tHr_r2, tHr_gain
-shared f16vec4 s_lrNrmRe[144];  // nrm(3), react(1)
-shared f16vec4 s_lrOkLog[144];  // hdrLogOklab(rad.rgb)(3), upwaysLog1pLuma(rad.rgb)(1)
+// LDS <= 7,944 B (19x11 max LR tile at 1.0x native -> 209 entries * 38 B, keeps Waves=16.0)
+shared f16vec4   s_lrRad[209];
+shared f16vec4   s_lrGeo[209];    // dep, mv.x, mv.y, rough
+shared f16vec4   s_lrGuide0[209]; // qC(2), kT(2)
+shared f16vec4   s_lrGuide1[209]; // pC(2), tHr_r2, tHr_gain
+shared uint      s_lrGeomL0[209]; // packed oct normal + FP16 packedZ
+shared float16_t s_lrReact[210];  // react(1)
+
+vec3 loadLrNrm(uint ap) {
+    vec3 tmpN;
+    float tmpPkZ;
+    unpackGeomL0V6(s_lrGeomL0[ap], tmpN, tmpPkZ);
+    return vec3(f16vec3(tmpN));
+}
+
+vec4 loadLrOkLog(uint ap) {
+    vec3 r = vec3(s_lrRad[ap].rgb);
+    return vec4(f16vec4(hdrLogOklab(r), upwaysLog1pLuma(r)));
+}
 
 void main() {
     uint t  = gl_LocalInvocationIndex; // 0..127
@@ -48,8 +60,8 @@ void main() {
                        ivec2(0), ivec2(lrW - 1, lrH - 1));
     ivec2 lrC1 = clamp(ivec2(floor((vec2(wgX + 15, wgY + 7 + int(pc.bandHrY0)) + 0.5) * lrOverFullHr - vec2(0.0, float(pc.bandLrY0)) - vec2(jx, jy))) + 2,
                        ivec2(0), ivec2(lrW - 1, lrH - 1));
-    uint tileW = clamp(uint(lrC1.x - lrC0.x + 1), 1u, 16u);
-    uint tileH = clamp(uint(lrC1.y - lrC0.y + 1), 1u, 9u);
+    uint tileW = clamp(uint(lrC1.x - lrC0.x + 1), 1u, 19u);
+    uint tileH = clamp(uint(lrC1.y - lrC0.y + 1), 1u, 11u);
     uint numLr = tileW * tileH;
 
     for (uint pass = 0u; pass < 2u; ++pass) {
@@ -65,16 +77,17 @@ void main() {
             bool pxSky = (rr.x < -0.5);
             float rough = clamp(pxSky ? (-rr.x - 1.0) : rr.x, 0.0, 1.0);
             float react = clamp(rr.y, 0.0, 1.0);
+            uint rawGeom = imageLoad(uCurrGeomL0, q).r;
             vec3 nrm;
             float pkZ;
-            unpackGeomL0V6(imageLoad(uCurrGeomL0, q).r, nrm, pkZ);
+            unpackGeomL0V6(rawGeom, nrm, pkZ);
             float dep  = clamp(abs(pkZ), 0.0, 10000.0);
             pxSky = pxSky || (dep >= 9999.0);
 
-            s_lrRad[ap]   = f16vec4(float16_t(rad.r), float16_t(rad.g), float16_t(rad.b), float16_t(pxSky ? -1.0 : clamp(rad.a, 0.0, 1.0)));
-            s_lrGeo[ap]   = f16vec4(float16_t(dep), float16_t(mv.x), float16_t(mv.y), float16_t(rough));
-            s_lrNrmRe[ap] = f16vec4(float16_t(nrm.x), float16_t(nrm.y), float16_t(nrm.z), float16_t(react));
-            s_lrOkLog[ap] = f16vec4(hdrLogOklab(rad.rgb), upwaysLog1pLuma(rad.rgb));
+            s_lrRad[ap]    = f16vec4(float16_t(rad.r), float16_t(rad.g), float16_t(rad.b), float16_t(pxSky ? -1.0 : clamp(rad.a, 0.0, 1.0)));
+            s_lrGeo[ap]    = f16vec4(float16_t(dep), float16_t(mv.x), float16_t(mv.y), float16_t(rough));
+            s_lrGeomL0[ap] = rawGeom;
+            s_lrReact[ap]  = float16_t(react);
 
             uint px = uint(q.y * lrW + q.x);
             uvec4 g4 = g_srGuide.g4[px];
@@ -98,7 +111,7 @@ void main() {
 
     vec4 rC = vec4(s_lrRad[cAp]);
     vec4 gC = vec4(s_lrGeo[cAp]);
-    vec4 nrC = vec4(s_lrNrmRe[cAp]);
+    vec4 nrC = vec4(loadLrNrm(cAp), float(s_lrReact[cAp]));
     vec4 g0C = vec4(s_lrGuide0[cAp]);
     vec4 g1C = vec4(s_lrGuide1[cAp]);
 
@@ -118,7 +131,7 @@ void main() {
     }
 
     float confL0  = clamp(rC.a, 0.0, 1.0);
-    float cLog    = float(s_lrOkLog[cAp].w);
+    float cLog    = loadLrOkLog(cAp).w;
     vec2  qC      = g0C.xy;
     vec2  pC      = g1C.xy;
     float tHr_r2  = g1C.z;
@@ -144,13 +157,13 @@ void main() {
         vec4 tr = vec4(s_lrRad[ap]);
         vec4 tg = vec4(s_lrGeo[ap]);
         vec2 kT = vec2(s_lrGuide0[ap].zw);
-        vec4 tok = vec4(s_lrOkLog[ap]);
+        vec4 tok = loadLrOkLog(ap);
         nbOkSum += tok.xyz;
         nbOkSqSum += tok.xyz * tok.xyz;
         if (tg.x < minZ) {
             minZ = tg.x;
             dilMv = tg.yz;
-            minZNrm = vec3(s_lrNrmRe[ap].xyz);
+            minZNrm = loadLrNrm(ap);
         }
         float dx = lrCoord.x - (float(lrC.x + ox) + 0.5 + jx);
         float dy = lrCoord.y - (float(lrC.y + oy) + 0.5 + jy);
@@ -169,7 +182,7 @@ void main() {
         int sx = clamp(lcX + dxDiag[k], 0, int(tileW) - 1);
         int sy = clamp(lcY + dyDiag[k], 0, int(tileH) - 1);
         uint ap = uint(sy) * tileW + uint(sx);
-        vec3 okTap = vec3(s_lrOkLog[ap].xyz);
+        vec3 okTap = loadLrOkLog(ap).xyz;
         nbOkSum += okTap;
         nbOkSqSum += okTap * okTap;
     }

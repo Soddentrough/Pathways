@@ -206,6 +206,61 @@ int main() {
     ImGui::End();
     ImGui::Render();
 
+    // Frame 8b-8d: Gamepad left-stick scroll suppression regression test (Camera mode vs UI mode)
+    io.AddMouseWheelEvent(0.0f, 0.0f);
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    ImGuiWindowFlags gamepadNavFlags = ImGuiWindowFlags_None;
+
+    // Focus the scrollable gamepad test window with a click
+    io.AddMousePosEvent(500.0f, 65.0f);
+    io.AddMouseButtonEvent(0, true);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(450.0f, 20.0f));
+    ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
+    check_true(ImGui::Begin("GamepadScrollPanel", nullptr, gamepadNavFlags), "Begin gamepad panel focus frame");
+    renderWindowContent();
+    ImGui::End();
+    ImGui::Render();
+
+    io.AddMouseButtonEvent(0, false);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(450.0f, 20.0f));
+    ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
+    check_true(ImGui::Begin("GamepadScrollPanel", nullptr, gamepadNavFlags), "Begin gamepad panel release frame");
+    renderWindowContent();
+    float gpScrollInit = ImGui::GetScrollY();
+    ImGui::End();
+    ImGui::Render();
+
+    // Camera mode (suppressed): clearing NavEnableGamepad must block LStick scrolling
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, true, 1.0f);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(450.0f, 20.0f));
+    ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
+    check_true(ImGui::Begin("GamepadScrollPanel", nullptr, gamepadNavFlags), "Begin gamepad panel suppressed frame");
+    renderWindowContent();
+    float gpScrollSuppressed = ImGui::GetScrollY();
+    ImGui::End();
+    ImGui::Render();
+    check_true(gpScrollSuppressed == gpScrollInit, "Clearing NavEnableGamepad prevents left stick from scrolling UI");
+
+    // UI mode (enabled): restoring NavEnableGamepad allows LStick scrolling again
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, true, 1.0f);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(450.0f, 20.0f));
+    ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f));
+    check_true(ImGui::Begin("GamepadScrollPanel", nullptr, gamepadNavFlags), "Begin gamepad panel enabled frame");
+    renderWindowContent();
+    float gpScrollEnabled = ImGui::GetScrollY();
+    ImGui::End();
+    ImGui::Render();
+    check_true(gpScrollEnabled > gpScrollSuppressed, "Enabling NavEnableGamepad allows left stick scrolling in UI mode");
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, false, 0.0f);
+    std::cout << "[PASS] Frame 8b-8d: Gamepad left-stick scroll suppression verified (suppressed="
+              << gpScrollSuppressed << "px, enabled=" << gpScrollEnabled << "px)." << std::endl;
+
     ImGui::DestroyContext(ctx);
 
     // =========================================================================
@@ -442,6 +497,24 @@ int main() {
 
             check_true(!guiMgr.hasOpenPopupOrActiveItem(), "No popup open initially");
             check_true(!guiMgr.closeOpenPopupOrActiveItem(), "closeOpenPopupOrActiveItem returns false when idle");
+
+            guiMgr.setInputSuppressed(true);
+            guiMgr.newFrame();
+            ImGuiIO& realIo = ImGui::GetIO();
+            check_true(guiMgr.isInputSuppressed(), "GuiManager reports input suppressed");
+            check_true((realIo.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) == 0, "Real GuiManager clears NavEnableGamepad when suppressed");
+            check_true((realIo.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) == 0, "Real GuiManager clears NavEnableKeyboard when suppressed");
+            check_true((realIo.ConfigFlags & ImGuiConfigFlags_NoMouse) != 0, "Real GuiManager sets NoMouse when suppressed");
+            ImGui::EndFrame();
+
+            guiMgr.setInputSuppressed(false);
+            guiMgr.newFrame();
+            check_true(!guiMgr.isInputSuppressed(), "GuiManager reports input restored");
+            check_true((realIo.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0, "Real GuiManager restores NavEnableGamepad");
+            check_true((realIo.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0, "Real GuiManager restores NavEnableKeyboard");
+            check_true((realIo.ConfigFlags & ImGuiConfigFlags_NoMouse) == 0, "Real GuiManager clears NoMouse");
+            ImGui::EndFrame();
+
             check_true(vkCtx.getValidationErrors() == 0, "Zero Vulkan validation errors during GuiManager HDR pipeline switches");
             std::cout << "[PASS] Real GuiManager HDR10 PQ & scRGB Linear pipeline recreation verified (0 validation errors)." << std::endl;
         }

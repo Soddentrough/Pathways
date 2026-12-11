@@ -395,6 +395,7 @@ bool writeDielectricPsrSurfaceGuides(
 #endif
 
 void main() {
+    uint captureMlData = WF_EFFECTIVE_CAPTURE_ML(pc.captureMlData);
     uint idx = gl_GlobalInvocationID.x;
     uint activeCount = queueCounters.currentMaterialCounts[2]; // Dielectric queue
     bool inRange = (idx < activeCount);
@@ -482,11 +483,11 @@ void main() {
             float skyMisW = 1.0;
             if (bounce > 0u && pc.hasEnvMap == 1u && envNeeActive() && pc.envMapIntensity > 0.0) {
                 float skyLightScale = (bounce >= 2u)
-                    ? restirSecondaryMisLightScale(bounce - 1u, pc.numLights, pc.captureMlData, pc.enableNrc)
+                    ? restirSecondaryMisLightScale(bounce - 1u, pc.numLights, captureMlData, pc.enableNrc)
                     : 1.0;
 #if ENABLE_RESTIR_PT
                 if (bounce == 1u && ((ubo.flags & (1u << 9)) != 0u) && x1ContextHasDiRestirMis(x1Contexts[pixelIndex])) {
-                    skyLightScale = restirDiMisLightScale(pc.numLights, pc.captureMlData);
+                    skyLightScale = restirDiMisLightScale(pc.numLights, captureMlData);
                 }
 #endif
                 skyMisW = envHitMisWeightScaled(rayDir, skyPdfCode, pc.numLights, skyLightScale);
@@ -498,13 +499,13 @@ void main() {
             }
             skyContrib *= invSpp;
             ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
-            if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+            if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                 vec4 prev = imageLoad(uAccumImage, pixelCoord);
                 imageStore(uAccumImage, pixelCoord, vec4(addFp16Stochastic(prev.rgb, skyContrib, seed), prev.a));
             }
-            if (pc.captureMlData != 0u) {
-                if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
-                    if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+            if (captureMlData != 0u) {
+                if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                    if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
 #if !IS_SECONDARY_BOUNCE
                         if (bounce == 0u) {
                             if (pc.sppSampleIndex == 0u) {
@@ -521,9 +522,9 @@ void main() {
                         }
                     }
                 } else {
-                    bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+                    bool isV4 = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
 #if !IS_SECONDARY_BOUNCE
-                    bool isMlDenoiser = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                    bool isMlDenoiser = (captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
                     if (isMlDenoiser && bounce == 0u) {
                         vec4 prevSkip = imageLoad(uMlSkipImage, pixelCoord);
                         imageStore(uMlSkipImage, pixelCoord, vec4(addFp16Stochastic(prevSkip.rgb, skyContrib, seed), prevSkip.a));
@@ -534,9 +535,9 @@ void main() {
                             wfAddSplitIndirect(pixelCoord,
                                                outIsSpecularPath ? vec3(0.0) : skyContrib,
                                                outIsSpecularPath ? skyContrib : vec3(0.0),
-                                               pc.captureMlData, seed);
+                                               captureMlData, seed);
                         }
-                        if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                        if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
                             if (outIsSpecularPath) {
                                 vec3 outSpec = isV4
                                     ? demodulateMlSafe(skyContrib, imageLoad(uMlSpecAlbedoImage, pixelCoord).rgb)
@@ -618,7 +619,7 @@ void main() {
             float emitLightScale = 1.0;
 #if ENABLE_RESTIR_PT
             if (((ubo.flags & (1u << 9)) != 0u) && bounce == 1u && x1ContextHasDiRestirMis(x1Contexts[pixelIndex])) {
-                emitLightScale = restirDiMisLightScale(pc.numLights, pc.captureMlData);
+                emitLightScale = restirDiMisLightScale(pc.numLights, captureMlData);
             }
 #endif
             float emitMisW = shouldSuppressCausticEmitterHit(causticApplied, isSpecularPath, inPdfCode, bounce)
@@ -634,13 +635,13 @@ void main() {
                 }
                 emissiveContrib *= invSpp;
                 ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
-                if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+                if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                     vec4 prev = imageLoad(uAccumImage, pixelCoord);
                     imageStore(uAccumImage, pixelCoord, vec4(addFp16Stochastic(prev.rgb, emissiveContrib, seed), prev.a));
                 }
-                if (pc.captureMlData != 0u) {
-                    if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
-                        if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                if (captureMlData != 0u) {
+                    if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                        if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
 #if !IS_SECONDARY_BOUNCE
                             if (bounce == 0u) {
                                 if (pc.sppSampleIndex == 0u) {
@@ -657,9 +658,9 @@ void main() {
                             }
                         }
                     } else {
-                        bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+                        bool isV4 = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
 #if !IS_SECONDARY_BOUNCE
-                        bool isMlDenoiser = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                        bool isMlDenoiser = (captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
                         if (isMlDenoiser && bounce == 0u) {
                             vec4 prevSkip = imageLoad(uMlSkipImage, pixelCoord);
                             imageStore(uMlSkipImage, pixelCoord, vec4(addFp16Stochastic(prevSkip.rgb, emissiveContrib, seed), prevSkip.a));
@@ -670,9 +671,9 @@ void main() {
                                 wfAddSplitIndirect(pixelCoord,
                                                    outIsSpecularPath ? vec3(0.0) : emissiveContrib,
                                                    outIsSpecularPath ? emissiveContrib : vec3(0.0),
-                                                   pc.captureMlData, seed);
+                                                   captureMlData, seed);
                             }
-                            if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                            if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
                                 if (outIsSpecularPath) {
                                     vec3 outSpec = isV4
                                         ? demodulateMlSafe(emissiveContrib, imageLoad(uMlSpecAlbedoImage, pixelCoord).rgb)
@@ -739,7 +740,7 @@ void main() {
                 vec3 nextDirection = vec3(0.0);
                 vec3 nextOrigin;
 
-                float rFlip = (bounce == 0u || pc.captureMlData != 0u || ((ubo.flags & (1u << 9)) != 0u))
+                float rFlip = (bounce == 0u || captureMlData != 0u || ((ubo.flags & (1u << 9)) != 0u))
                     ? sampleSobolOwen1D(pixelIndex + pc.pixelOffsetY * pc.width, pc.width, pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex, bounce * 4u + 1u)
                     : randFloat(seed);
                 bool reflected0 = (cannotRefract || rFlip < reflectProb);
@@ -802,15 +803,15 @@ void main() {
                         survivesToNext = true;
                         nextGeom.originPackedDir = vec4(nextOrigin, uintBitsToFloat(packOct32(nextDirection)));
                         bool initNrcSkip = (bounce == 0u) ? true : (((stateAuxFlags & 1u) != 0u) && bounce < 2u);
-                        nextState = packRayState(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, initNrcSkip, (stateAuxFlags & 2u) != 0u);
+                        nextState = packRayStateSpread(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, initNrcSkip, (stateAuxFlags & 2u) != 0u, unpackRaySpreadCode(state));
 
                         // Delta-Chain Unrolling: Collapse consecutive smooth dielectric events on-chip
                         // without consuming global Wavefront bounce passes, preserving bounce budget for scene lighting.
-                        bool isV4Capture = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+                        bool isV4Capture = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
 #if !IS_SECONDARY_BOUNCE
-                        bool isCompact = (pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
-                        bool isMlDenoiser = (pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
-                        bool hasGbufferTargets = (pc.captureMlData != 0u) || ((ubo.flags & ((1u << 9) | (1u << 14))) != 0u);
+                        bool isCompact = (captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
+                        bool isMlDenoiser = (captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
+                        bool hasGbufferTargets = (captureMlData != 0u) || ((ubo.flags & ((1u << 9) | (1u << 14))) != 0u);
                         bool domReflect0 = cannotRefract || (reflectProb >= 0.5);
                         bool enablePsrGuides = (bounce == 0u) && (pc.sppSampleIndex == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact) && hasGbufferTargets;
                         uvec2 currPsrPacked;
@@ -877,13 +878,13 @@ void main() {
                                     }
                                     vec3 skyContrib = clampIndirectRadiance(throughput * skyColor, pc.indirectClamp) * invSpp;
                                     ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
-                                    if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+                                    if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                                         vec4 prev = imageLoad(uAccumImage, pixelCoord);
                                         imageStore(uAccumImage, pixelCoord, vec4(addFp16Stochastic(prev.rgb, skyContrib, seed), prev.a));
                                     }
-                                    if (pc.captureMlData != 0u) {
-                                        if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
-                                            if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                                    if (captureMlData != 0u) {
+                                        if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                                            if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
 #if !IS_SECONDARY_BOUNCE
                                                 if (bounce == 0u && ((!reflected0 && !hadInternalReflect) || enablePsrGuides)) {
                                                     wfAddCompactMlSkip(pixelCoord, skyContrib);
@@ -906,8 +907,8 @@ void main() {
                                             wfAddSplitIndirect(pixelCoord,
                                                                outIsSpecularPath ? vec3(0.0) : skyContrib,
                                                                outIsSpecularPath ? skyContrib : vec3(0.0),
-                                                               pc.captureMlData, seed);
-                                            if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                                                               captureMlData, seed);
+                                            if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
                                                 if (outIsSpecularPath) {
                                                     vec3 outSpec = isV4Capture
                                                         ? demodulateMlSafe(skyContrib, imageLoad(uMlSpecAlbedoImage, pixelCoord).rgb)
@@ -927,12 +928,12 @@ void main() {
 #if !IS_SECONDARY_BOUNCE
                                     if (bounce == 0u) {
                                         if (outIsSpecularPath) {
-                                            wfStoreIndirectSpecularHitDist(pixelCoord, psrPathLength, true, pc.captureMlData, pc.sppSampleIndex);
+                                            wfStoreIndirectSpecularHitDist(pixelCoord, psrPathLength, true, captureMlData, pc.sppSampleIndex);
                                         } else {
                                             if (isCompact && !isV4Capture && pc.sppSampleIndex == 0u) {
                                                 imageStore(uMlDiffHitDistImage, pixelCoord, vec4(1.0, 0.0, 0.0, 0.0));
                                             }
-                                            wfStoreIndirectDiffuseHitDist(pixelCoord, psrPathLength, true, pc.captureMlData, pc.sppSampleIndex);
+                                            wfStoreIndirectDiffuseHitDist(pixelCoord, psrPathLength, true, captureMlData, pc.sppSampleIndex);
                                         }
                                     }
                                     if (enablePsrGuides) {
@@ -997,13 +998,13 @@ void main() {
                                     }
                                     if (bounce == 0u) {
                                         if (outIsSpecularPath) {
-                                            wfStoreIndirectSpecularHitDist(psrCoord, psrPathLength, false, pc.captureMlData, pc.sppSampleIndex);
+                                            wfStoreIndirectSpecularHitDist(psrCoord, psrPathLength, false, captureMlData, pc.sppSampleIndex);
                                         } else {
                                             if (isCompact && !isV4Capture && pc.sppSampleIndex == 0u) {
                                                 float normDist = clamp(psrPathLength / (1.0 + max(psrPathLength, 0.0)), 0.0, 1.0);
                                                 imageStore(uMlDiffHitDistImage, psrCoord, vec4(normDist, 0.0, 0.0, 0.0));
                                             }
-                                            wfStoreIndirectDiffuseHitDist(psrCoord, psrPathLength, false, pc.captureMlData, pc.sppSampleIndex);
+                                            wfStoreIndirectDiffuseHitDist(psrCoord, psrPathLength, false, captureMlData, pc.sppSampleIndex);
                                         }
                                     }
 #endif
@@ -1030,12 +1031,12 @@ void main() {
                                             bool rEmitVis = (tri.padding0 == TRI_LIGHT_NONE) || (rFront && tri.padding0 != TRI_LIGHT_NEE_ONLY);
                                             if (rEmitVis && length(rEmit) > 1e-3) {
                                                 vec3 emitContrib = clampIndirectRadiance(throughput * rEmit, pc.indirectClamp) * invSpp;
-                                                if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
+                                                if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                                                     vec4 prev = imageLoad(uAccumImage, psrCoord);
                                                     imageStore(uAccumImage, psrCoord, vec4(addFp16Stochastic(prev.rgb, emitContrib, seed), prev.a));
                                                 }
-                                                if (pc.captureMlData != 0u) {
-                                                    if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
+                                                if (captureMlData != 0u) {
+                                                    if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                                                         wfAddCompactMlIrradiance(psrCoord,
                                                                                  outIsSpecularPath ? vec3(0.0) : emitContrib,
                                                                                  outIsSpecularPath ? emitContrib : vec3(0.0));
@@ -1043,8 +1044,8 @@ void main() {
                                                         wfAddSplitIndirect(psrCoord,
                                                                            outIsSpecularPath ? vec3(0.0) : emitContrib,
                                                                            outIsSpecularPath ? emitContrib : vec3(0.0),
-                                                                           pc.captureMlData, seed);
-                                                        if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
+                                                                           captureMlData, seed);
+                                                        if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
                                                             if (outIsSpecularPath) {
                                                                 vec3 outSpec = isV4Capture
                                                                     ? demodulateMlSafe(emitContrib, imageLoad(uMlSpecAlbedoImage, psrCoord).rgb)
@@ -1099,7 +1100,7 @@ void main() {
 #else
                                     bool curNrcSkip = (((stateAuxFlags & 1u) != 0u) && bounce < 2u);
 #endif
-                                    nextState = packRayState(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkip, (stateAuxFlags & 2u) != 0u);
+                                    nextState = packRayStateSpread(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkip, (stateAuxFlags & 2u) != 0u, unpackRaySpreadCode(state));
                                     survivesToNext = true;
                                     break;
                                 }
@@ -1147,7 +1148,7 @@ void main() {
 #else
                                     bool curNrcSkipInt = (((stateAuxFlags & 1u) != 0u) && bounce < 2u);
 #endif
-                                    nextState = packRayState(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkipInt, (stateAuxFlags & 2u) != 0u);
+                                    nextState = packRayStateSpread(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkipInt, (stateAuxFlags & 2u) != 0u, unpackRaySpreadCode(state));
                                     survivesToNext = true;
                                     continue;
                                 }
@@ -1171,7 +1172,7 @@ void main() {
                                     }
                                 }
 
-                                float rFlipD = (pc.captureMlData != 0u || ((ubo.flags & (1u << 9)) != 0u))
+                                float rFlipD = (captureMlData != 0u || ((ubo.flags & (1u << 9)) != 0u))
                                     ? sampleSobolOwen1D(pixelIndex + pc.pixelOffsetY * pc.width, pc.width, pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex, bounce * 4u + deltaEvents + 1u)
                                     : randFloat(seed);
 #if !IS_SECONDARY_BOUNCE
@@ -1261,7 +1262,7 @@ void main() {
 #else
                                 bool curNrcSkipEnd = (((stateAuxFlags & 1u) != 0u) && bounce < 2u);
 #endif
-                                nextState = packRayState(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkipEnd, (stateAuxFlags & 2u) != 0u);
+                                nextState = packRayStateSpread(f16vec3(throughput), seed, pixelIndex, outIsSpecularPath, causticApplied, dispersionChannel, 0u, curNrcSkipEnd, (stateAuxFlags & 2u) != 0u, unpackRaySpreadCode(state));
                                 survivesToNext = true;
 
                                 // Exited solid dielectric into air: hand off directly to Wavefront Intersect without an extra inline trace
@@ -1271,7 +1272,7 @@ void main() {
                             }
 #if !IS_SECONDARY_BOUNCE
                             if (psrHitTri == -1) {
-                                writeDielectricPsrSkyGuides(ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)), rayDir, pc.captureMlData);
+                                writeDielectricPsrSkyGuides(ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)), rayDir, captureMlData);
                             } else if (psrHitTri >= 0) {
                                 InstanceGPU pInst = instances[psrHitInstIdx];
                                 vec2 pBary = unpackUnorm2x16(psrHitBaryPacked);
@@ -1288,7 +1289,7 @@ void main() {
                                     currOrigin, currDirection, rayDir, mat3(c0, c1, c2),
                                     psrClosestT, psrPathLength, psrHitInstIdx,
                                     pNorm, pUv, pMatId, pArch, throughput,
-                                    pc.captureMlData, pc.numMaterials, true);
+                                    captureMlData, pc.numMaterials, true);
                             }
 #endif
                         }

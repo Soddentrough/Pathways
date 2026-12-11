@@ -16,6 +16,13 @@
 #include "nrc_common.glsl"
 #include "wavefront_shared.glsl"
 
+layout(constant_id = 0) const uint WF_SPEC_PRIMARY_ONLY = 0u;
+layout(constant_id = 1) const uint WF_SPEC_SIMPLE_OPAQUE_SHADOW = 0u;
+layout(constant_id = 2) const uint WF_SPEC_NO_PROXY_BVH = 0u;
+layout(constant_id = 3) const uint WF_SPEC_NO_ML_CAPTURE = 0u;
+
+#define WF_EFFECTIVE_CAPTURE_ML(pcCaptureMl) ((WF_SPEC_NO_ML_CAPTURE != 0u) ? 0u : (pcCaptureMl))
+
 #define DECLARE_SCENE_TEXTURES_BINDING(bind_idx) \
     layout(set = 1, binding = 0) uniform sampler2D sceneTextures[]; \
     vec4 sampleSceneTexture(uint texId, vec2 uv) { \
@@ -24,9 +31,17 @@
     } \
     vec4 sampleSceneTextureLod(uint texId, vec2 uv, float baseLod) { \
         uint idx = texId - 1u; \
-        int levels = textureQueryLevels(sceneTextures[nonuniformEXT(idx)]); \
-        float lod = clamp(baseLod + float(max(levels - 1, 0)), 0.0, 12.0); \
-        return textureLod(sceneTextures[nonuniformEXT(idx)], uv, lod); \
+        vec4 result = vec4(0.0); \
+        while (true) { \
+            uint firstIdx = subgroupBroadcastFirst(idx); \
+            if (firstIdx == idx) { \
+                int levels = textureQueryLevels(sceneTextures[nonuniformEXT(firstIdx)]); \
+                float lod = clamp(baseLod + float(max(levels - 1, 0)), 0.0, 12.0); \
+                result = textureLod(sceneTextures[nonuniformEXT(firstIdx)], uv, lod); \
+                break; \
+            } \
+        } \
+        return result; \
     }
 
 #define SAMPLE_SCENE_TEXTURE(texId, uv) sampleSceneTexture((texId), (uv))
@@ -169,6 +184,7 @@ void commitNestedDielectricStack(inout uvec2 stack, uint hitMatId, float hitIor,
 #define UBO_FLAG_DEBUG_CLUSTER_LOD_LEVELS (1u << 17u)
 #define UBO_FLAG_DEBUG_CLUSTER_IDS        (1u << 18u)
 #define UBO_FLAG_PROXY_BVH                (1u << 19u)
+#define UBO_FLAG_GROUND_SHADOW_1SPP       (1u << 20u)
 
 void applyClusterDebugOverride(uint uboFlags, uint instFlags, uint instIdx, inout vec3 baseRgb, inout float metallic) {
     if ((uboFlags & (UBO_FLAG_DEBUG_CLUSTER_LOD_LEVELS | UBO_FLAG_DEBUG_CLUSTER_IDS)) == 0u) {
@@ -631,16 +647,25 @@ struct RayState {
 
 #define SPECULAR_FLAG_BIT             (1u << 31)
 #define CAUSTIC_APPLIED_BIT           (1u << 30)
-#define PIXEL_INDEX_MASK              (0x3FFFFFFFu)
+#define PATH_SPREAD_SHIFT             25u
+#define PATH_SPREAD_MASK              (0x1Fu << PATH_SPREAD_SHIFT)
+#define PIXEL_INDEX_MASK              (0x01FFFFFFu)
 
-RayState packRayState(f16vec3 throughput, uint seed, uint pixelIndex, bool isSpecularPath, bool causticApplied, uint dispersionChannel, uint pdfCode, bool nrcSkip, bool primaryTransmissive) {
+RayState packRayStateSpread(f16vec3 throughput, uint seed, uint pixelIndex, bool isSpecularPath, bool causticApplied, uint dispersionChannel, uint pdfCode, bool nrcSkip, bool primaryTransmissive, uint spreadCode) {
     RayState s;
     s.stateData.x = packHalf2x16(vec2(throughput.rg));
     uint flags = (nrcSkip ? 1u : 0u) | (primaryTransmissive ? 2u : 0u) | ((dispersionChannel & 3u) << 2u);
     s.stateData.y = (packHalf2x16(vec2(throughput.b, 0.0)) & 0xFFFFu) | (flags << 16u) | ((pdfCode & 0xFFFu) << 20u);
     s.stateData.z = seed;
-    s.stateData.w = (pixelIndex & PIXEL_INDEX_MASK) | (isSpecularPath ? SPECULAR_FLAG_BIT : 0u) | (causticApplied ? CAUSTIC_APPLIED_BIT : 0u);
+    s.stateData.w = (pixelIndex & PIXEL_INDEX_MASK)
+                  | ((spreadCode & 0x1Fu) << PATH_SPREAD_SHIFT)
+                  | (isSpecularPath ? SPECULAR_FLAG_BIT : 0u)
+                  | (causticApplied ? CAUSTIC_APPLIED_BIT : 0u);
     return s;
+}
+
+RayState packRayState(f16vec3 throughput, uint seed, uint pixelIndex, bool isSpecularPath, bool causticApplied, uint dispersionChannel, uint pdfCode, bool nrcSkip, bool primaryTransmissive) {
+    return packRayStateSpread(throughput, seed, pixelIndex, isSpecularPath, causticApplied, dispersionChannel, pdfCode, nrcSkip, primaryTransmissive, 0u);
 }
 
 RayState packRayState(f16vec3 throughput, uint seed, uint pixelIndex, bool isSpecularPath, bool causticApplied, uint dispersionChannel, uint pdfCode, bool nrcSkip) {
@@ -671,6 +696,35 @@ bool unpackRayPrimaryTransmissive(RayState s) {
     return ((s.stateData.y >> 17u) & 1u) != 0u;
 }
 
+uint unpackRaySpreadCode(RayState s) {
+    return (s.stateData.w >> PATH_SPREAD_SHIFT) & 0x1Fu;
+}
+
+// Müller et al. 2021 path-spread area termination quantized into 5 bits [29:25] of stateData.w.
+float wfDecodePathSpread(uint code) {
+    if (code == 0u) return 0.0;
+    return max(0.0, (exp2(float(code) * 0.25) - 1.0) * 0.25);
+}
+
+uint wfEncodePathSpread(float spreadRatio) {
+    if (!(spreadRatio > 0.0) || isnan(spreadRatio) || isinf(spreadRatio)) return 0u;
+    float enc = log2(1.0 + clamp(spreadRatio, 0.0, 500.0) * 4.0) * 4.0;
+    return clamp(uint(round(enc)), 1u, 31u);
+}
+
+uint wfUpdatePathSpread(uint prevCode, float segDist, float bsdfPdf, float primaryDepth, float tanHalfFovY) {
+    float safeDist = max(segDist, 0.0);
+    float solidCone = max(tanHalfFovY * max(primaryDepth, 0.25), 0.05);
+    float stepSpread = (bsdfPdf > 1e-5)
+        ? (safeDist * inversesqrt(4.0 * 3.14159265 * bsdfPdf) / solidCone)
+        : 0.0;
+    return wfEncodePathSpread(wfDecodePathSpread(prevCode) + min(stepSpread, 32.0));
+}
+
+bool wfPathSpreadExceeded(uint spreadCode, uint bounce) {
+    return (bounce >= 1u) && (wfDecodePathSpread(spreadCode) >= 1.5);
+}
+
 void unpackRayState(RayState s, out f16vec3 throughput, out uint seed, out uint pixelIndex, out bool isSpecularPath, out bool causticApplied, out uint dispersionChannel) {
     vec2 rg = unpackHalf2x16(s.stateData.x);
     vec2 bz = unpackHalf2x16(s.stateData.y & 0xFFFFu);
@@ -692,10 +746,11 @@ void unpackRayState(RayState s, out f16vec3 throughput, out uint seed, out uint 
 // the primary viewing ray, while retaining true reflDist for HitT bilateral filtering.
 #define RECORD_SPECULAR_VMV(pixelIdx, pt, hitDist, isMiss) \
     do { \
-        if (pc.currentBounce == 1u && isSpecularPath && pc.captureMlData != 0u && pc.sppSampleIndex == 0u) { \
+        uint capMlVmv_ = WF_EFFECTIVE_CAPTURE_ML(pc.captureMlData); \
+        if (WF_SPEC_PRIMARY_ONLY == 0u && pc.currentBounce == 1u && isSpecularPath && capMlVmv_ != 0u && pc.sppSampleIndex == 0u) { \
             ivec2 pCoord_ = ivec2(int((pixelIdx) % pc.width), int((pixelIdx) / pc.width)); \
-            wfStoreIndirectSpecularHitDist(pCoord_, float(hitDist), (isMiss), pc.captureMlData, pc.sppSampleIndex); \
-            const bool isCompact_ = (pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u; \
+            wfStoreIndirectSpecularHitDist(pCoord_, float(hitDist), (isMiss), capMlVmv_, pc.sppSampleIndex); \
+            const bool isCompact_ = (capMlVmv_ & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u; \
             bool skipVmv_ = false; \
             vec2 vSurf_ = vec2(0.0); \
             if (isCompact_) { \
@@ -760,20 +815,21 @@ void unpackRayState(RayState s, out f16vec3 throughput, out uint seed, out uint 
 // or write-only uMlDiffHitDistImage (compact live r8, avoiding RMW on rgba32ui) for Upways and raw hit distance into uIndirectDiffuseImage.a for 4-signal.
 #define RECORD_DIFFUSE_HIT_DIST(pixelIdx, hitDist, isMiss) \
     do { \
-        if (pc.currentBounce == 1u && !isSpecularPath && \
-            ((pc.captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) && \
+        uint capMlDhd_ = WF_EFFECTIVE_CAPTURE_ML(pc.captureMlData); \
+        if (WF_SPEC_PRIMARY_ONLY == 0u && pc.currentBounce == 1u && !isSpecularPath && \
+            ((capMlDhd_ & ML_CAPTURE_ML_DENOISER_MASK) != 0u) && \
             pc.sppSampleIndex == 0u) { \
             ivec2 dCoord_ = ivec2(int((pixelIdx) % pc.width), int((pixelIdx) / pc.width)); \
-            if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) { \
+            if ((capMlDhd_ & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) { \
                 float normDist_ = (isMiss) ? 1.0 : clamp(float(hitDist) / (1.0 + max(float(hitDist), 0.0)), 0.0, 1.0); \
                 imageStore(uMlDiffHitDistImage, dCoord_, vec4(normDist_, 0.0, 0.0, 0.0)); \
             } else { \
-                if ((pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u) { \
+                if ((capMlDhd_ & ML_CAPTURE_UPWAYS_V4_BIT) != 0u) { \
                     vec4 dPrev_ = imageLoad(uMlDiffuseImage, dCoord_); \
                     float normDist_ = (isMiss) ? 1.0 : clamp(float(hitDist) / (1.0 + max(float(hitDist), 0.0)), 0.0, 1.0); \
                     imageStore(uMlDiffuseImage, dCoord_, vec4(dPrev_.rgb, normDist_)); \
                 } \
-                wfStoreIndirectDiffuseHitDist(dCoord_, float(hitDist), (isMiss), pc.captureMlData, pc.sppSampleIndex); \
+                wfStoreIndirectDiffuseHitDist(dCoord_, float(hitDist), (isMiss), capMlDhd_, pc.sppSampleIndex); \
             } \
         } \
     } while(false)

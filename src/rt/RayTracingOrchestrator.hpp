@@ -116,7 +116,11 @@ public:
         const std::vector<char>& shadeComplexNrcCode,
         const std::vector<char>& shadeComplexSecNrcCode,
         const std::vector<char>& shadeDielectricNrcCode,
-        const std::vector<char>& shadeDielectricSecNrcCode
+        const std::vector<char>& shadeDielectricSecNrcCode,
+        const std::vector<char>& shadeDiffuseSecRestirNrcCode = {},
+        const std::vector<char>& shadeComplexSecRestirNrcCode = {},
+        const std::vector<char>& shadeDielectricRestirNrcCode = {},
+        const std::vector<char>& shadeDielectricSecRestirNrcCode = {}
     );
 
     /// Initializes NRCManager.

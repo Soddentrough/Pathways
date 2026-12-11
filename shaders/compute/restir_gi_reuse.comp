@@ -31,6 +31,7 @@ layout(binding = 1) uniform CameraUBO {
     uint flags;
     mat4 unjitteredViewProj;
     vec4 jitterOffset;
+    vec4 prevJitterOffset;
 } ubo;
 
 WAVEFRONT_QUEUE_COUNTERS_BINDING(11);

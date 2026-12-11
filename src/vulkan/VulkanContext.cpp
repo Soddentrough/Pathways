@@ -1,4 +1,5 @@
 #include "vulkan/VulkanContext.hpp"
+#include "vulkan/GpuDebugLabel.hpp"
 #include "core/Logger.hpp"
 
 #define VMA_IMPLEMENTATION
@@ -239,9 +240,7 @@ void VulkanContext::createInstance(const Config& config) {
 #endif
         instanceExtensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     }
-    if (m_validationLayersEnabled) {
-        instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-    }
+    instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 
     // Query supported instance extensions to filter out unsupported ones
     uint32_t supportedExtCount = 0;
@@ -277,6 +276,7 @@ void VulkanContext::createInstance(const Config& config) {
     if (res != VK_SUCCESS) {
         throw std::runtime_error("Failed to create Vulkan Instance! Result: " + std::to_string(res));
     }
+    GpuDebugLabelDispatch::init(m_instance);
 }
 
 void VulkanContext::setupDebugMessenger() {
@@ -334,6 +334,7 @@ GpuArchitecture detectAmdArchitecture(uint32_t deviceID, const std::string& name
         case 0x1681: // Rembrandt [Radeon 680M]
         case 0x164d: // Rembrandt
         case 0x164c: // Lucienne
+        case 0x163f: // Van Gogh / Aerith / Sephiroth [Steam Deck]
             return GpuArchitecture::AmdRDNA2;
         // RDNA1 (gfx101x)
         case 0x7310: // Navi 10 [Radeon Pro W5700X]
@@ -370,6 +371,7 @@ GpuArchitecture detectAmdArchitecture(uint32_t deviceID, const std::string& name
         return GpuArchitecture::AmdRDNA3;
     }
     if (nameLower.find("rdna2") != std::string::npos || nameLower.find("gfx103") != std::string::npos ||
+        nameLower.find("vangogh") != std::string::npos || nameLower.find("0405") != std::string::npos ||
         nameLower.find("6950") != std::string::npos || nameLower.find("6900") != std::string::npos ||
         nameLower.find("6800") != std::string::npos || nameLower.find("6700") != std::string::npos ||
         nameLower.find("6600") != std::string::npos || nameLower.find("6500") != std::string::npos ||
@@ -1816,6 +1818,21 @@ uint64_t VulkanContext::getAllocatedVramBytes() const {
         }
     }
     return allocated;
+}
+
+uint64_t VulkanContext::getVramBudgetBytes() const {
+    if (!m_allocator) return getTotalVramBytes();
+    VkPhysicalDeviceMemoryProperties memProperties;
+    vkGetPhysicalDeviceMemoryProperties(m_physicalDevice, &memProperties);
+    std::vector<VmaBudget> budgets(memProperties.memoryHeapCount);
+    vmaGetHeapBudgets(m_allocator, budgets.data());
+    uint64_t budget = 0;
+    for (uint32_t i = 0; i < memProperties.memoryHeapCount; ++i) {
+        if (memProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            budget += budgets[i].budget;
+        }
+    }
+    return (budget > 0) ? budget : getTotalVramBytes();
 }
 
 } // namespace pathways

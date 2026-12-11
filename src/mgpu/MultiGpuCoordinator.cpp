@@ -496,7 +496,7 @@ void MultiGpuCoordinator::recordPrimaryRayTracing(
     vkBeginCommandBuffer(cmd, &rtBeginInfo);
 
     if (queryPool != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(cmd, queryPool, qBase, 6);
+        vkCmdResetQueryPool(cmd, queryPool, qBase, 8u); // Matches Engine::QUERIES_PER_FRAME
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool, qBase + 0);
     }
 
