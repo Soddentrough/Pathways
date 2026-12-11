@@ -370,7 +370,7 @@ UpwaysV6Engine::UpwaysV6Engine(
     createPipelines(prepSpv, s1IllumSpv, s2EncSpv, s3SanaFlowSpv, s2DecSpv, s2HeadSpv, l0ResolveSpv, s4HrResolveSpv);
 
     Logger::info(
-        "Upways v6.3 initialized ({} active params, {} B {} weights loaded).",
+        "Upways v6.4 initialized ({} active params, {} B {} weights loaded).",
         upways_v6::ACTIVE_PARAMETER_COUNT,
         upways_v6::TOTAL_WEIGHT_BYTES,
         upwaysPrecisionDisplayName(m_precision)
@@ -509,6 +509,7 @@ void UpwaysV6Engine::initWeights(const std::string& weightsPath) {
     m_w32S2Enc = makeUploadSsbo(m_allocator, rawWeights.data() + upways_v6::BYTE_S2ENC_FP32, upways_v6::S2ENC_FP32_BYTES);
     m_w32S2Dec = makeUploadSsbo(m_allocator, rawWeights.data() + upways_v6::BYTE_S2DEC_FP32, upways_v6::S2DEC_FP32_BYTES);
     m_w32S3    = makeUploadSsbo(m_allocator, rawWeights.data() + upways_v6::BYTE_S3_FP32,   upways_v6::S3_FP32_BYTES);
+    m_w32S2L0  = makeUploadSsbo(m_allocator, rawWeights.data() + upways_v6::BYTE_S2L0_FP32, upways_v6::S2L0_FP32_BYTES);
     m_w32S4    = makeUploadSsbo(m_allocator, rawWeights.data() + upways_v6::BYTE_S4_FP32,   upways_v6::S4_FP32_BYTES);
 
     m_adaTable.loadFromFp16Bytes(rawWeights.data() + upways_v6::BYTE_ADALN_FP16);
@@ -537,33 +538,27 @@ void UpwaysV6Engine::initRenderResources(uint32_t slotMask) {
             continue;
         }
         m_accDiffL0[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32G32B32A32_SFLOAT, kStorageUsage
         );
         m_accSpecL0[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32G32B32A32_SFLOAT, kStorageUsage
         );
         m_geomL0[s] = std::make_unique<Image>(
             m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32_UINT, kStorageOnlyUsage
-        );
-        m_momentsL0[s] = std::make_unique<Image>(
-            m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
         );
         m_slotWidth[s] = m_inputWidth;
         m_slotHeight[s] = m_inputHeight;
         m_lrSlotTransitioned[s] = false;
     }
 
+    m_rawIrrL0 = std::make_unique<Image>(
+        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32G32_UINT, kStorageOnlyUsage
+    );
     m_remodL0 = std::make_unique<Image>(
         m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32G32B32A32_UINT, kStorageOnlyUsage
     );
-    m_geomL1 = std::make_unique<Image>(
-        m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
-    );
     m_mvValL1 = std::make_unique<Image>(
         m_device, m_allocator, m_dims.w1, m_dims.h1, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
-    );
-    m_geomL2 = std::make_unique<Image>(
-        m_device, m_allocator, m_dims.w2, m_dims.h2, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
     );
     m_cleanRadLr = std::make_unique<Image>(
         m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
@@ -701,16 +696,13 @@ void UpwaysV6Engine::ensureActiveSlotSized() {
         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
     m_accDiffL0[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32G32B32A32_SFLOAT, kStorageUsage
     );
     m_accSpecL0[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
+        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32G32B32A32_SFLOAT, kStorageUsage
     );
     m_geomL0[curr] = std::make_unique<Image>(
         m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R32_UINT, kStorageOnlyUsage
-    );
-    m_momentsL0[curr] = std::make_unique<Image>(
-        m_device, m_allocator, m_dims.w0, m_dims.h0, VK_FORMAT_R16G16B16A16_SFLOAT, kStorageUsage
     );
     const VkDeviceSize n3 = static_cast<VkDeviceSize>(m_dims.w3) * m_dims.h3;
     m_x1PrevBuf[curr] = makeDeviceSsbo(m_allocator, std::max<VkDeviceSize>(4096ULL, n3 * 32ULL + 256ULL));
@@ -773,10 +765,9 @@ void UpwaysV6Engine::transitionInitialLayouts(VkCommandBuffer cmd) {
     };
 
     if (!m_transientsTransitioned) {
+        transitionAndClear(m_rawIrrL0.get());
         transitionAndClear(m_remodL0.get());
-        transitionAndClear(m_geomL1.get());
         transitionAndClear(m_mvValL1.get());
-        transitionAndClear(m_geomL2.get());
         transitionAndClear(m_cleanRadLr.get());
         transitionAndClear(m_lrMeta.get());
         for (uint32_t s = 0; s < 2u; ++s) {
@@ -796,7 +787,6 @@ void UpwaysV6Engine::transitionInitialLayouts(VkCommandBuffer cmd) {
             transitionAndClear(m_accDiffL0[i].get());
             transitionAndClear(m_accSpecL0[i].get());
             transitionAndClear(m_geomL0[i].get());
-            transitionAndClear(m_momentsL0[i].get());
             clearSsbo(m_x1PrevBuf[i].get());
             m_lrSlotTransitioned[i] = true;
         }
@@ -822,8 +812,8 @@ void UpwaysV6Engine::createDescriptorSetLayouts() {
 
     m_prepDescLayout = makeSetLayout(m_device, {
         S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
-        C_TEX, C_TEX, S_IMG, C_TEX,
-        S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
+        C_TEX, C_TEX, S_IMG,
+        S_IMG, S_IMG, S_IMG, S_IMG, S_IMG,
         S_BUF, S_BUF, S_BUF, S_BUF, S_BUF
     });
     m_s1DescLayout = makeSetLayout(m_device, {
@@ -844,9 +834,11 @@ void UpwaysV6Engine::createDescriptorSetLayouts() {
         S_BUF, S_BUF, S_BUF, S_BUF, S_BUF
     });
     m_l0ResDescLayout = makeSetLayout(m_device, {
-        C_TEX, C_TEX, S_IMG, C_TEX, C_TEX,
+        S_BUF,
+        C_TEX, C_TEX, S_IMG, S_IMG, S_IMG, S_IMG,
+        S_BUF, S_BUF,
         S_IMG, S_IMG,
-        S_BUF, S_BUF, S_BUF,
+        S_BUF,
         S_IMG, S_IMG,
         S_BUF
     });
@@ -1029,21 +1021,16 @@ void UpwaysV6Engine::refreshDescriptors() {
         addTex(ds, 6u, m_accDiffL0[prev].get());
         addTex(ds, 7u, m_accSpecL0[prev].get());
         addImg(ds, 8u, m_geomL0[prev].get());
-        addTex(ds, 9u, m_momentsL0[prev].get());
-        addImg(ds, 10u, m_accDiffL0[curr].get());
-        addImg(ds, 11u, m_accSpecL0[curr].get());
-        addImg(ds, 12u, m_geomL0[curr].get());
-        addImg(ds, 13u, m_momentsL0[curr].get());
-        addImg(ds, 14u, m_lrMeta.get());
-        addImg(ds, 15u, m_remodL0.get());
-        addImg(ds, 16u, m_geomL1.get());
-        addImg(ds, 17u, m_mvValL1.get());
-        addImg(ds, 18u, m_geomL2.get());
-        addBuf(ds, 19u, m_actPool[0].get());
-        addBuf(ds, 20u, m_actPool[1].get());
-        addBuf(ds, 21u, m_actPool[2].get());
-        addBuf(ds, 22u, m_actPool[6].get());
-        addBuf(ds, 23u, m_actPool[9].get());
+        addImg(ds, 9u, m_rawIrrL0.get());
+        addImg(ds, 10u, m_geomL0[curr].get());
+        addImg(ds, 11u, m_lrMeta.get());
+        addImg(ds, 12u, m_remodL0.get());
+        addImg(ds, 13u, m_mvValL1.get());
+        addBuf(ds, 14u, m_actPool[0].get());
+        addBuf(ds, 15u, m_actPool[1].get());
+        addBuf(ds, 16u, m_actPool[2].get());
+        addBuf(ds, 17u, m_actPool[6].get());
+        addBuf(ds, 18u, m_actPool[9].get());
     }
 
     // Stage 1: Illumination Pyramid (stages 0, 1, 2)
@@ -1136,21 +1123,23 @@ void UpwaysV6Engine::refreshDescriptors() {
                 ? std::max<VkDeviceSize>(m_bandPackSize[pack], 256ULL)
                 : m_dummyBandPackBuffer->getSize();
 
-            // L0 Bilateral Resolve [curr][pack]
+            // Stage 2d L0 Neural-Retention 1/N Resolve [curr][pack]
             VkDescriptorSet l0Ds = m_l0ResDescSets[curr][pack];
-            addTex(l0Ds, 0u, m_accDiffL0[curr].get());
-            addTex(l0Ds, 1u, m_accSpecL0[curr].get());
-            addImg(l0Ds, 2u, m_geomL0[curr].get());
-            addTex(l0Ds, 3u, m_geomL1.get());
-            addTex(l0Ds, 4u, m_geomL2.get());
-            addImg(l0Ds, 5u, m_remodL0.get());
-            addImg(l0Ds, 6u, m_lrMeta.get());
+            addBuf(l0Ds, 0u, m_w32S2L0.get());
+            addTex(l0Ds, 1u, m_accDiffL0[prev].get());
+            addTex(l0Ds, 2u, m_accSpecL0[prev].get());
+            addImgView(l0Ds, 3u, surfMvView);
+            addImgView(l0Ds, 4u, specVmvView);
+            addImg(l0Ds, 5u, m_rawIrrL0.get());
+            addImg(l0Ds, 6u, m_remodL0.get());
             addBuf(l0Ds, 7u, m_actPool[9].get());
             addBuf(l0Ds, 8u, m_actPool[11].get());
-            addBuf(l0Ds, 9u, m_actPool[10].get());
-            addImg(l0Ds, 10u, m_cleanRadLr.get());
-            addImg(l0Ds, 11u, m_outputImage.get());
-            addBufRaw(l0Ds, 12u, bpBuf, bpSz);
+            addImg(l0Ds, 9u, m_accDiffL0[curr].get());
+            addImg(l0Ds, 10u, m_accSpecL0[curr].get());
+            addBuf(l0Ds, 11u, m_actPool[10].get());
+            addImg(l0Ds, 12u, m_cleanRadLr.get());
+            addImg(l0Ds, 13u, m_outputImage.get());
+            addBufRaw(l0Ds, 14u, bpBuf, bpSz);
 
             // Stage 4 HR Resolve [curr][pack]
             VkDescriptorSet rDs = m_s4HrDescSets[curr][pack];
@@ -1241,7 +1230,7 @@ void UpwaysV6Engine::createPipelines(
         std::filesystem::create_directories(cacheDir, ec);
         if (!ec) {
             cachePath = cacheDir / std::format(
-                "upways_v63_vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
+                "upways_v64_vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
                 props.vendorID,
                 props.deviceID,
                 upwaysPrecisionName(m_precision)
@@ -1400,7 +1389,7 @@ void UpwaysV6Engine::createPipelines(
             std::vector<uint8_t> outCache(cacheBytes);
             if (vkGetPipelineCacheData(m_device, m_pipelineCache, &cacheBytes, outCache.data()) == VK_SUCCESS) {
                 std::filesystem::path tmpPath = cacheDir / std::format(
-                    "upways_v63_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
+                    "upways_v64_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
                     props.vendorID,
                     props.deviceID,
                     static_cast<unsigned long>(std::chrono::steady_clock::now().time_since_epoch().count())
@@ -1423,7 +1412,7 @@ void UpwaysV6Engine::createPipelines(
         std::chrono::steady_clock::now() - tCompileStart
     ).count();
     Logger::info(
-        "Upways v6.3 compiled 18 compute pipelines ({}) in {:.1f} ms (disk cache: {}).",
+        "Upways v6.4 compiled 18 compute pipelines ({}) in {:.1f} ms (disk cache: {}).",
         upwaysPrecisionDisplayName(m_precision),
         compileMs,
         cachePath.empty() ? "none" : cachePath.filename().string()

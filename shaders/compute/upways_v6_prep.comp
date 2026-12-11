@@ -3,11 +3,11 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "upways_v6_common.glsl"
 
-// Upways v6.3 Dispatch 1: L0 Geometry-Validated Bilateral Temporal EMA + L1/L2 Packing (SPEC_L2_DOWNSHIFT)
+// Upways v6.4 Dispatch 1: Pure-ML Deterministic Coordinate Warp + L1/L2 Feature Packing (SPEC_L2_DOWNSHIFT)
 // Dispatched at W1*2 x H1*2 in 16x8 workgroups (1 L0 pixel per thread, coalesced Wave32):
-//   - Pre-rotates currNrm once into previous-frame space (zero per-tap quaternion math).
-//   - Fuses diffuse + specular L0 reprojection when surfMv == specMv.
-//   - Reduces 2x2 L0 -> L1 via zero-LDS Wave32 subgroup shuffles, then 2x2 L1 -> L2 via 6,144 B LDS.
+//   - Zero temporal EMA mixing, zero bilateral weights, zero moment tracking, zero sample caps.
+//   - Emits compact rg32ui raw irradiance (uRawIrrL0Out) & packs (dz, dn) in uRemodL0Out.w (8 B/px total vs 48 B/px).
+//   - Reduces 2x2 L0 -> L1 via zero-LDS Wave32 subgroup shuffles, then 2x2 L1 -> L2 via 6,144 B FP32 LDS.
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_L2_DOWNSHIFT = 0u;
@@ -22,31 +22,26 @@ layout(set = 0, binding = 5, r32ui)     readonly  uniform uimage2D  uMlSkipCompa
 layout(set = 0, binding = 6)                      uniform sampler2D uPrevDiffL0Tex;
 layout(set = 0, binding = 7)                      uniform sampler2D uPrevSpecL0Tex;
 layout(set = 0, binding = 8, r32ui)     readonly  uniform uimage2D  uPrevGeomL0;
-layout(set = 0, binding = 9)                      uniform sampler2D uPrevMomentsL0Tex;
 
-layout(set = 0, binding = 10, rgba16f)  writeonly uniform image2D   uAccDiffL0;
-layout(set = 0, binding = 11, rgba16f)  writeonly uniform image2D   uAccSpecL0;
-layout(set = 0, binding = 12, r32ui)    writeonly uniform uimage2D  uCurrGeomL0;
-layout(set = 0, binding = 13, rgba16f)  writeonly uniform image2D   uCurrMomentsL0;
-layout(set = 0, binding = 14, rg32ui)   writeonly uniform uimage2D  uLrMetaOut;
-layout(set = 0, binding = 15, rgba32ui) writeonly uniform uimage2D  uRemodL0Out;
+layout(set = 0, binding = 9, rg32ui)    writeonly uniform uimage2D  uRawIrrL0Out;
+layout(set = 0, binding = 10, r32ui)    writeonly uniform uimage2D  uCurrGeomL0;
+layout(set = 0, binding = 11, rg32ui)   writeonly uniform uimage2D  uLrMetaOut;
+layout(set = 0, binding = 12, rgba32ui) writeonly uniform uimage2D  uRemodL0Out;
 
-layout(set = 0, binding = 16, rgba16f)  writeonly uniform image2D   uCurrGeomL1;
-layout(set = 0, binding = 17, rgba16f)  writeonly uniform image2D   uCurrMvValL1;
-layout(set = 0, binding = 18, rgba16f)  writeonly uniform image2D   uCurrGeomL2;
-layout(set = 0, binding = 19)           writeonly buffer  OutS1Buf     { uvec4 act4[]; } g_s1In;
-layout(set = 0, binding = 20)           writeonly buffer  OutEgBuf     { uvec4 act4[]; } g_egIn;
-layout(set = 0, binding = 21)           writeonly buffer  OutEcBuf     { uvec4 act4[]; } g_ecIn;
-layout(set = 0, binding = 22)           writeonly buffer  OutFineL1Buf { uvec4 act4[]; } g_fineL1;
-layout(set = 0, binding = 23)           writeonly buffer  OutS1SkipL2Buf { uvec4 fp16_6[]; } g_s1SkipL2;
+layout(set = 0, binding = 13, rgba16f)  writeonly uniform image2D   uCurrMvValL1;
+layout(set = 0, binding = 14)           writeonly buffer  OutS1Buf     { uvec4 act4[]; } g_s1In;
+layout(set = 0, binding = 15)           writeonly buffer  OutEgBuf     { uvec4 act4[]; } g_egIn;
+layout(set = 0, binding = 16)           writeonly buffer  OutEcBuf     { uvec4 act4[]; } g_ecIn;
+layout(set = 0, binding = 17)           writeonly buffer  OutFineL1Buf { uvec4 act4[]; } g_fineL1;
+layout(set = 0, binding = 18)           writeonly buffer  OutS1SkipL2Buf { uvec4 fp16_6[]; } g_s1SkipL2;
 
-// 16 L1-pair slots x 24 f16vec4 channels = 3,072 B LDS (zero VGPR spill across barrier, 16/16 waves)
-shared f16vec4 s_l2[16][24];
+// 16 L1-pair slots x 24 FP32 vec4 channels = 6,144 B LDS (zero VGPR spill, Waves=16.0)
+shared vec4 s_l2[16][24];
 
 void storePairH2(uint slot, bool isLead, uint ch, vec4 v) {
     vec4 a = 0.5 * (v + subgroupShuffleXor(v, 2u));
     if (isLead) {
-        s_l2[slot][ch] = f16vec4(a);
+        s_l2[slot][ch] = a;
     }
 }
 
@@ -80,265 +75,6 @@ vec3 maxQuadW32_3(vec3 v) {
     return max(s, subgroupShuffleXor(s, 16u));
 }
 
-vec4 avgPairH_4(vec4 v) {
-    return 0.5 * (v + subgroupShuffleXor(v, 2u));
-}
-
-void reprojectL0ChannelFast(
-    sampler2D prevTex,
-    sampler2D prevMomTex,
-    int momOffset,
-    vec2 mv,
-    vec2 uv0,
-    vec2 jitDeltaUv,
-    ivec2 dims0,
-    int fullLrH,
-    uint bandLrY0,
-    vec3 currNrmPrevSpace,
-    vec3 currNrm,
-    float expPrevZ,
-    float currSignPkZ,
-    float currLum,
-    bool enableSr,
-    bool tightSpecPow32,
-    bool hasLiveCam,
-    bool resetC,
-    bool isSpecChan,
-    bool currIsTrans,
-    out vec3 outWAcc,
-    out float outWCnt,
-    out vec2 outWMom,
-    out vec3 outWNrm,
-    out float outWDep,
-    out float outValidW
-) {
-    outWAcc   = vec3(0.0);
-    outWCnt   = 0.0;
-    outWMom   = vec2(0.0);
-    outWNrm   = currNrm;
-    outWDep   = expPrevZ;
-    outValidW = 0.0;
-    if (resetC) {
-        return;
-    }
-
-    vec2 prevUv = uv0 - mv + jitDeltaUv;
-    float cx = prevUv.x * float(dims0.x) - 0.5;
-    float cy = (prevUv.y * float(fullLrH) - float(bandLrY0)) - 0.5;
-    bool inBand = (prevUv.x >= 0.0) && (prevUv.x < 1.0)
-               && (prevUv.y >= 0.0) && (prevUv.y < 1.0)
-               && (cy >= -0.5) && (cy < float(dims0.y) - 0.5);
-    if (!inBand) {
-        return;
-    }
-
-    BilinearTaps bt = computeBilinearTaps(vec2(cx, cy), dims0);
-    ivec2 idxArr[4] = ivec2[4](bt.i00, bt.i10, bt.i01, bt.i11);
-    float ez = max(expPrevZ, 1e-4);
-    float invDenomZ = -1.4426950409 / max(0.06 * ez, 0.015);
-
-    float sumW = 0.0;
-    vec3 accNum = vec3(0.0);
-    float cntNum = 0.0;
-    vec2 momNum = vec2(0.0);
-    vec3 nrmNum = vec3(0.0);
-    float depNum = 0.0;
-
-    for (int k = 0; k < 4; ++k) {
-        if (!bt.inBounds4[k]) {
-            continue;
-        }
-        ivec2 tc = idxArr[k];
-        vec3 pN = currNrmPrevSpace;
-        float tapZ = ez;
-        float wt = 0.0;
-        vec4 pa = vec4(0.0);
-        float tapCnt = 0.0;
-        if (isSpecChan && currIsTrans) {
-            pa = texelFetch(prevTex, tc, 0);
-            if (pa.a < 0.0) {
-                wt = bt.w[k];
-                tapCnt = abs(pa.a);
-            }
-        } else {
-            float pkZ;
-            unpackGeomL0V6(imageLoad(uPrevGeomL0, tc).r, pN, pkZ);
-            tapZ = abs(pkZ);
-            float wz = exp2(abs(ez - tapZ) * invDenomZ);
-            float wn16 = fastPow16(max(dot(currNrmPrevSpace, pN), 0.0));
-            float wn = tightSpecPow32 ? (wn16 * wn16) : wn16;
-            float wcls = ((pkZ >= 0.0 ? 1.0 : -1.0) == currSignPkZ) ? 1.0 : 0.0;
-            wt = bt.w[k] * wz * wn * wcls;
-            if (wt > 0.0) {
-                pa = texelFetch(prevTex, tc, 0);
-                if (isSpecChan && (pa.a < 0.0)) {
-                    wt = 0.0;
-                } else {
-                    tapCnt = isSpecChan ? abs(pa.a) : pa.a;
-                }
-            }
-        }
-        if (wt <= 0.0) {
-            continue;
-        }
-
-        vec4 pm = texelFetch(prevMomTex, tc, 0);
-        vec2 mpair = (momOffset == 0) ? pm.xy : pm.zw;
-        sumW   += wt;
-        accNum += wt * clampFp16Rgb(pa.rgb);
-        cntNum += wt * tapCnt;
-        momNum += wt * mpair;
-        nrmNum += wt * pN;
-        depNum += wt * tapZ;
-    }
-
-    if (sumW > 0.05) {
-        float invW = 1.0 / sumW;
-        outWAcc = accNum * invW;
-        outWCnt = cntNum * invW;
-        outWMom = momNum * invW;
-        vec3 avgN = nrmNum * invW;
-        outWNrm = hasLiveCam
-            ? normalizeNormalV6(rotateByQuatV6(pc.prevToCurrViewQuat, avgN))
-            : normalizeNormalV6(avgN);
-        outWDep   = clamp(sanitizeFloat(depNum * invW, expPrevZ), 0.0, 10000.0);
-        outValidW = clamp((sumW - 0.05) / 0.10, 0.0, 1.0);
-    }
-}
-
-void reprojectL0BothSameMv(
-    vec2 mv,
-    vec2 uv0,
-    vec2 jitDeltaUv,
-    ivec2 dims0,
-    int fullLrH,
-    uint bandLrY0,
-    vec3 currNrmPrevSpace,
-    vec3 currNrm,
-    float expPrevZ,
-    float currSignPkZ,
-    float rawDLum,
-    float rawSLum,
-    bool enableSr,
-    bool skipSpec,
-    bool tightSpecPow32,
-    bool hasLiveCam,
-    bool resetC,
-    bool currIsTrans,
-    out vec3 outWAccD, out float outWCntD, out vec2 outWMomD, out vec3 outWNrmD, out float outWDepD, out float outValidD,
-    out vec3 outWAccS, out float outWCntS, out vec2 outWMomS, out float outValidS
-) {
-    outWAccD = vec3(0.0); outWCntD = 0.0; outWMomD = vec2(0.0);
-    outWNrmD = currNrm;   outWDepD = expPrevZ; outValidD = 0.0;
-    outWAccS = vec3(0.0); outWCntS = 0.0; outWMomS = vec2(0.0);
-    outValidS = 0.0;
-    if (resetC) {
-        return;
-    }
-
-    vec2 prevUv = uv0 - mv + jitDeltaUv;
-    float cx = prevUv.x * float(dims0.x) - 0.5;
-    float cy = (prevUv.y * float(fullLrH) - float(bandLrY0)) - 0.5;
-    bool inBand = (prevUv.x >= 0.0) && (prevUv.x < 1.0)
-               && (prevUv.y >= 0.0) && (prevUv.y < 1.0)
-               && (cy >= -0.5) && (cy < float(dims0.y) - 0.5);
-    if (!inBand) {
-        return;
-    }
-
-    BilinearTaps bt = computeBilinearTaps(vec2(cx, cy), dims0);
-    ivec2 idxArr[4] = ivec2[4](bt.i00, bt.i10, bt.i01, bt.i11);
-    float ez = max(expPrevZ, 1e-4);
-    float invDenomZ = -1.4426950409 / max(0.06 * ez, 0.015);
-
-    float sumWD = 0.0, sumWS = 0.0;
-    vec3  accNumD = vec3(0.0), accNumS = vec3(0.0);
-    float cntNumD = 0.0, cntNumS = 0.0;
-    vec2  momNumD = vec2(0.0), momNumS = vec2(0.0);
-    vec3  nrmNumD = vec3(0.0);
-    float depNumD = 0.0;
-
-    for (int k = 0; k < 4; ++k) {
-        if (!bt.inBounds4[k]) {
-            continue;
-        }
-        ivec2 tc = idxArr[k];
-        vec3 pN;
-        float pkZ;
-        unpackGeomL0V6(imageLoad(uPrevGeomL0, tc).r, pN, pkZ);
-        float tapZ = abs(pkZ);
-        float wz = exp2(abs(ez - tapZ) * invDenomZ);
-        float wnD = fastPow16(max(dot(currNrmPrevSpace, pN), 0.0));
-        float wnS = (!skipSpec && tightSpecPow32) ? (wnD * wnD) : wnD;
-        float wcls = ((pkZ >= 0.0 ? 1.0 : -1.0) == currSignPkZ) ? 1.0 : 0.0;
-        float baseW = bt.w[k] * wz * wcls;
-        float wtD = baseW * wnD;
-        float wtS = 0.0;
-        vec4 ps = vec4(0.0);
-        float tapCntS = 0.0;
-        if (!skipSpec) {
-            if (currIsTrans) {
-                ps = texelFetch(uPrevSpecL0Tex, tc, 0);
-                if (ps.a < 0.0) {
-                    wtS = bt.w[k];
-                    tapCntS = abs(ps.a);
-                }
-            } else {
-                wtS = baseW * wnS;
-                if (wtS > 0.0) {
-                    ps = texelFetch(uPrevSpecL0Tex, tc, 0);
-                    if (ps.a < 0.0) {
-                        wtS = 0.0;
-                    } else {
-                        tapCntS = abs(ps.a);
-                    }
-                }
-            }
-        }
-        if (wtD <= 0.0 && wtS <= 0.0) {
-            continue;
-        }
-
-        vec4 pm = texelFetch(uPrevMomentsL0Tex, tc, 0);
-        if (wtD > 0.0) {
-            vec4 pd = texelFetch(uPrevDiffL0Tex, tc, 0);
-            sumWD   += wtD;
-            accNumD += wtD * clampFp16Rgb(pd.rgb);
-            cntNumD += wtD * pd.a;
-            momNumD += wtD * pm.xy;
-            nrmNumD += wtD * pN;
-            depNumD += wtD * tapZ;
-        }
-
-        if (wtS > 0.0) {
-            sumWS   += wtS;
-            accNumS += wtS * clampFp16Rgb(ps.rgb);
-            cntNumS += wtS * tapCntS;
-            momNumS += wtS * pm.zw;
-        }
-    }
-
-    if (sumWD > 0.05) {
-        float invWD = 1.0 / sumWD;
-        outWAccD = accNumD * invWD;
-        outWCntD = cntNumD * invWD;
-        outWMomD = momNumD * invWD;
-        vec3 avgN = nrmNumD * invWD;
-        outWNrmD = hasLiveCam
-            ? normalizeNormalV6(rotateByQuatV6(pc.prevToCurrViewQuat, avgN))
-            : normalizeNormalV6(avgN);
-        outWDepD  = clamp(sanitizeFloat(depNumD * invWD, expPrevZ), 0.0, 10000.0);
-        outValidD = clamp((sumWD - 0.05) / 0.10, 0.0, 1.0);
-    }
-    if (sumWS > 0.05) {
-        float invWS = 1.0 / sumWS;
-        outWAccS  = accNumS * invWS;
-        outWCntS  = cntNumS * invWS;
-        outWMomS  = momNumS * invWS;
-        outValidS = clamp((sumWS - 0.05) / 0.10, 0.0, 1.0);
-    }
-}
-
 void main() {
     uint lx = gl_LocalInvocationID.x; // 0..15
     uint ly = gl_LocalInvocationID.y; // 0..7
@@ -362,10 +98,9 @@ void main() {
 
     bool resetGlobal = ((pc.flags & UPWAYS_V6_FLAG_RESET_HISTORY) != 0u) || (pc.frameIndex == 0u);
     bool enableSr    = (pc.flags & UPWAYS_V6_FLAG_ENABLE_SUPERRES) != 0u;
-    float nMaxD      = enableSr ? 16.0 : 64.0;
-    float invLog64   = 0.24044917348; // 1.0 / ln(64.0)
     int fullLrH      = int(max(pc.fullLrHeight, pc.lrHeight));
     vec2 fullSize0   = vec2(float(max(W, 1)), float(max(fullLrH, 1)));
+    vec2 bandSizeF   = vec2(float(max(W, 1)), float(max(H, 1)));
     bool hasLiveCam  = hasUpwaysLiveCamV6();
     vec2 jitDeltaUv  = (!resetGlobal && pc.frameIndex > 0u)
         ? ((vec2(pc.jitterX, pc.jitterY) - pc.camMotionParams.zw) / fullSize0)
@@ -398,164 +133,146 @@ void main() {
         irr, aDiff, aSpec, sk, dep, matCls, transBit, zeroDiffAlb, specInvZ,
         rawD, rawS, aDeff, aSeff, skipEff, pxSky, pxDiel, pxTrans
     );
+    rawD = clampFp16Rgb(rawD);
+    rawS = clampFp16Rgb(rawS);
 
     float depPos = max(dep, 1e-4);
-    float packedZ = ((rough < 0.06) || pxTrans) ? -depPos : depPos;
-    float currSignPkZ = (packedZ >= 0.0) ? 1.0 : -1.0;
-
-    bool resetC = resetGlobal || pxSky;
-    vec2 uv0 = (vec2(float(q.x), float(q.y + int(pc.bandLrY0))) + vec2(0.5)) / fullSize0;
+    bool resetC  = resetGlobal || pxSky;
+    vec2 uv0     = (vec2(float(q.x), float(q.y + int(pc.bandLrY0))) + vec2(0.5)) / fullSize0;
     float expPrevZ = computeExpectedPrevZV6(q, W, H, pc.bandLrY0, uint(fullLrH), dep, 1.0);
 
     vec4 invQ = vec4(-pc.prevToCurrViewQuat.xyz, pc.prevToCurrViewQuat.w);
     vec3 currNrmPrevSpace = hasLiveCam ? normalizeNormalV6(rotateByQuatV6(invQ, nrm)) : nrm;
-    bool tightSpecPow32 = (rough < 0.08);
 
-    vec3 wAccD = vec3(0.0), wNrmD = nrm, wAccS = vec3(0.0);
-    float wCntD = 0.0, wDepD = expPrevZ, validSurf = 0.0, wCntS = 0.0, validVirt = 0.0;
-    vec2 wMomD = vec2(0.0), wMomS = vec2(0.0);
-    float rawDLum = upwaysLog1pLuma(rawD);
-    float rawSLum = upwaysLog1pLuma(rawS);
-    bool lockSpec1 = false;
+    // Pure deterministic bilinear coordinate warp (diffuse) + nearest prev geom deltas
+    vec2 prevUvD     = uv0 - surfMv + jitDeltaUv;
+    vec2 prevBandUvD = vec2(prevUvD.x, (prevUvD.y * float(fullLrH) - float(pc.bandLrY0)) / float(max(H, 1)));
+    bool inBndD      = (!resetC)
+                    && all(greaterThanEqual(prevUvD, vec2(0.0))) && all(lessThan(prevUvD, vec2(1.0)))
+                    && (prevBandUvD.y >= 0.0) && (prevBandUvD.y < 1.0);
 
-    vec2 dmv = specMv - surfMv;
-    if (dot(dmv, dmv) < 1e-12) {
-        reprojectL0BothSameMv(
-            surfMv, uv0, jitDeltaUv, ivec2(W, H), fullLrH, pc.bandLrY0,
-            currNrmPrevSpace, nrm, expPrevZ, currSignPkZ, rawDLum, rawSLum, enableSr, lockSpec1,
-            tightSpecPow32, hasLiveCam, resetC, pxTrans,
-            wAccD, wCntD, wMomD, wNrmD, wDepD, validSurf,
-            wAccS, wCntS, wMomS, validVirt
-        );
-    } else {
-        reprojectL0ChannelFast(
-            uPrevDiffL0Tex, uPrevMomentsL0Tex, 0,
-            surfMv, uv0, jitDeltaUv, ivec2(W, H), fullLrH, pc.bandLrY0,
-            currNrmPrevSpace, nrm, expPrevZ, currSignPkZ, rawDLum, enableSr, false, hasLiveCam, resetC, false, false,
-            wAccD, wCntD, wMomD, wNrmD, wDepD, validSurf
-        );
-        if (!lockSpec1) {
-            vec3 _wNrmS;
-            float _wDepS;
-            reprojectL0ChannelFast(
-                uPrevSpecL0Tex, uPrevMomentsL0Tex, 2,
-                specMv, uv0, jitDeltaUv, ivec2(W, H), fullLrH, pc.bandLrY0,
-                currNrmPrevSpace, nrm, expPrevZ, currSignPkZ, rawSLum, enableSr, tightSpecPow32, hasLiveCam, resetC, true, pxTrans,
-                wAccS, wCntS, wMomS, _wNrmS, _wDepS, validVirt
-            );
-        }
+    vec3  wPrevD  = vec3(0.0);
+    float wPrevND = 0.0;
+    float dzC     = 0.0;
+    float dnC     = 0.0;
+    if (inBndD) {
+        vec4 wD4 = texture(uPrevDiffL0Tex, prevBandUvD);
+        wPrevD  = clampFp16Rgb(sanitizeRgb(wD4.rgb));
+        wPrevND = clamp(sanitizeFloat(wD4.a, 0.0), 0.0, 64.0);
+
+        ivec2 nearCoord = clamp(ivec2(floor(prevBandUvD * bandSizeF)), ivec2(0), ivec2(W - 1, H - 1));
+        vec3  prevN;
+        float prevZRaw;
+        unpackGeomL0V6(imageLoad(uPrevGeomL0, nearCoord).r, prevN, prevZRaw);
+        float prevZ = clamp(abs(prevZRaw), 1e-4, 10000.0);
+        dzC = clamp((expPrevZ - prevZ) / max(expPrevZ, 0.05), -2.0, 2.0);
+        dnC = clamp(1.0 - dot(currNrmPrevSpace, prevN), 0.0, 2.0);
     }
 
-    float dzC = (validSurf > 0.0) ? (clamp((expPrevZ - wDepD) / max(expPrevZ, 0.05), -2.0, 2.0) * validSurf) : 0.0;
-    float dnC = (validSurf > 0.0) ? (clamp(1.0 - dot(nrm, wNrmD), 0.0, 2.0) * validSurf) : 0.0;
+    // Specular coordinate warp
+    vec2  dmv         = specMv - surfMv;
+    bool  sameMv      = dot(dmv, dmv) < 1e-12;
+    vec2  prevUvS     = sameMv ? prevUvD : (uv0 - specMv + jitDeltaUv);
+    vec2  prevBandUvS = sameMv ? prevBandUvD : vec2(prevUvS.x, (prevUvS.y * float(fullLrH) - float(pc.bandLrY0)) / float(max(H, 1)));
+    bool  inBndS      = sameMv
+        ? inBndD
+        : ((!resetC)
+           && all(greaterThanEqual(prevUvS, vec2(0.0))) && all(lessThan(prevUvS, vec2(1.0)))
+           && (prevBandUvS.y >= 0.0) && (prevBandUvS.y < 1.0));
 
-    float nD = 1.0;
-    vec3  accD = rawD;
-    float m1D = rawDLum;
-    float m2D = rawDLum * rawDLum;
-    if (validSurf > 0.0) {
-        nD = min(wCntD * validSurf + 1.0, nMaxD);
-        if (react > 0.5) nD = min(nD, 8.0);
-        float alphaD = max(1.0 / nD, 1.0 / nMaxD);
-        accD = mix(wAccD, rawD, alphaD);
-        m1D  = mix(wMomD.x, rawDLum, alphaD);
-        m2D  = mix(wMomD.y, rawDLum * rawDLum, alphaD);
+    vec3  wPrevS  = vec3(0.0);
+    float wPrevNS = 0.0;
+    if (inBndS) {
+        vec4 wS4 = texture(uPrevSpecL0Tex, prevBandUvS);
+        wPrevS  = clampFp16Rgb(sanitizeRgb(wS4.rgb));
+        wPrevNS = clamp(sanitizeFloat(wS4.a, 0.0), 0.0, 64.0);
     }
-    float varD = max(m2D - m1D * m1D, 0.0);
-
-    float nMaxS = enableSr ? 16.0 : 64.0;
-    float nS = 1.0;
-    vec3  accS = rawS;
-    float m1S = rawSLum;
-    float m2S = rawSLum * rawSLum;
-    if (!lockSpec1 && (validVirt > 0.0)) {
-        nS = min(wCntS * validVirt + 1.0, nMaxS);
-        if (react > 0.5) nS = min(nS, 8.0);
-        float alphaS = max(1.0 / nS, 1.0 / nMaxS);
-        accS = mix(wAccS, rawS, alphaS);
-        m1S  = mix(wMomS.x, rawSLum, alphaS);
-        m2S  = mix(wMomS.y, rawSLum * rawSLum, alphaS);
-    }
-    float varS = max(m2S - m1S * m1S, 0.0);
 
     if (storeL0) {
-        imageStore(uAccDiffL0, q, vec4(clampFp16Rgb(accD), nD));
-        imageStore(uAccSpecL0, q, vec4(clampFp16Rgb(accS), pxTrans ? -nS : nS));
-        imageStore(uCurrGeomL0, q, uvec4(packGeomL0V6(nrm, packedZ), 0u, 0u, 0u));
-        imageStore(uCurrMomentsL0, q, vec4(m1D, m2D, m1S, m2S));
+        imageStore(uRawIrrL0Out, q, uvec4(packRGB9E5(rawD), packRGB9E5(rawS), 0u, 0u));
+        imageStore(uCurrGeomL0, q, uvec4(packGeomL0V6(nrm, depPos), 0u, 0u, 0u));
         if (enableSr) {
             float packedRough = pxSky ? -(rough + 1.0) : rough;
             imageStore(uLrMetaOut, q, uvec4(smv, packHalf2x16(vec2(packedRough, react)), 0u, 0u));
         }
-        uint rough7 = uint(clamp(roundEven(rough * 127.0), 0.0, 127.0));
-        uint skyRoughByte = (pxSky ? 0x80u : 0x00u) | rough7;
+        uint rough7         = uint(clamp(roundEven(rough * 127.0), 0.0, 127.0));
+        uint react7         = uint(clamp(roundEven(react * 127.0), 0.0, 127.0));
+        uint skyRoughByte   = (pxSky ? 0x80u : 0x00u) | rough7;
+        uint transReactByte = (pxTrans ? 0x80u : 0x00u) | react7;
         uint rm0 = (packUnorm4x8(vec4(aDeff, 0.0)) & 0x00FFFFFFu) | (skyRoughByte << 24u);
+        uint rm1 = (packUnorm4x8(vec4(aSeff, 0.0)) & 0x00FFFFFFu) | (transReactByte << 24u);
         uvec4 remodPacked = uvec4(
             rm0,
-            packUnorm4x8(vec4(aSeff, pxTrans ? 1.0 : 0.0)),
+            rm1,
             packRGB9E5(pxSky ? rawS : skipEff),
-            packHalf2x16(vec2(clamp(varD, 0.0, 16.0), clamp(varS, 0.0, 16.0)))
+            packHalf2x16(vec2(dzC, dnC))
         );
         imageStore(uRemodL0Out, q, remodPacked);
     }
 
     // -------------------------------------------------------------------------
-    // Stage A + B: Wave32 2x2 L0 -> L1 Reduction & Immediate Stream into s_l2 (3,072 B)
-    // Staged by L1/L2 outputs so peak live VGPRs stay <= 96 (16/16 waves on RDNA 4).
+    // Stage A + B: Wave32 2x2 L0 -> L1 Reduction & Immediate Stream into s_l2 (6,144 B FP32)
+    // Uncontaminated raw + warped history (zero EMA, zero sample caps)
     // -------------------------------------------------------------------------
-    vec3 okAccD  = hdrLogOklab(accD);
-    vec3 okAccS  = hdrLogOklab(accS);
-    vec3 okAccD1 = avgQuadW32_3(okAccD);
-    vec3 okAccS1 = avgQuadW32_3(okAccS);
+    vec3 okRawD  = hdrLogOklab(rawD);
+    vec3 okRawS  = hdrLogOklab(rawS);
+    vec3 okHistD = inBndD ? hdrLogOklab(wPrevD) : okRawD;
+    vec3 okHistS = inBndS ? hdrLogOklab(wPrevS) : okRawS;
+
+    const float invLog65 = 0.23955613756; // 1.0 / ln(65.0)
+    float logPrevND = safeLog1pF(clamp(wPrevND, 0.0, 64.0)) * invLog65;
+    float logPrevNS = safeLog1pF(clamp(wPrevNS, 0.0, 64.0)) * invLog65;
+    float innovD    = abs(okRawD.x - okHistD.x);
+    float innovS    = abs(okRawS.x - okHistS.x);
+
+    vec3 okHistD1 = avgQuadW32_3(okHistD);
+    vec3 okHistS1 = avgQuadW32_3(okHistS);
 
     vec3  nMean1     = avgQuadW32_3(nrm);
     vec3  nrm1       = normalizeNormalV6(nMean1);
-    float pkZ1       = avgQuadW32_1(packedZ);
     float lZC        = log(1.0 + clamp(dep, 0.0, 10000.0));
     float log1pZ1    = avgQuadW32_1(lZC);
     float rough1     = avgQuadW32_1(rough);
     float dz1        = avgQuadW32_1(dzC);
-    float logCntD1   = avgQuadW32_1(log(clamp(nD, 1.0, 8.0)) * invLog64);
-    float logCntS1   = avgQuadW32_1(log(clamp(nS, 1.0, 8.0)) * invLog64);
-    float log1pVarD1 = avgQuadW32_1(log(1.0 + varD));
-    float log1pVarS1 = avgQuadW32_1(log(1.0 + varS));
+    float logPrevND1 = avgQuadW32_1(logPrevND);
+    float logPrevNS1 = avgQuadW32_1(logPrevNS);
+    float innovD1    = avgQuadW32_1(innovD);
+    float innovS1    = avgQuadW32_1(innovS);
     vec2  sMv1       = avgQuadW32_2(surfMv);
-    float validSurf1 = avgQuadW32_1(validSurf);
+    float inBndD1    = avgQuadW32_1(inBndD ? 1.0 : 0.0);
 
     bool isL1Lead = ((lx & 1u) == 0u) && ((ly & 1u) == 0u);
     if (isL1Lead && (qx < W1) && (qy < H1)) {
         g_fineL1.act4[uint(qy * W1 + qx)] = uvec4(
-            packAct4(vec4(okAccD1, okAccS1.x)),
-            packAct4(vec4(okAccS1.yz, nrm1.xy)),
-            packAct4(vec4(nrm1.z, log1pZ1, rough1, logCntD1)),
-            packAct4(vec4(logCntS1, log1pVarD1, log1pVarS1, dz1))
+            packAct4(vec4(okHistD1, okHistS1.x)),
+            packAct4(vec4(okHistS1.yz, nrm1.xy)),
+            packAct4(vec4(nrm1.z, log1pZ1, rough1, logPrevND1)),
+            packAct4(vec4(logPrevNS1, innovD1, innovS1, dz1))
         );
-        imageStore(uCurrGeomL1, ivec2(qx, qy), vec4(nrm1, pkZ1));
-        imageStore(uCurrMvValL1, ivec2(qx, qy), vec4(sMv1.x, sMv1.y, validSurf1, 0.0));
+        imageStore(uCurrMvValL1, ivec2(qx, qy), vec4(sMv1.x, sMv1.y, inBndD1, 0.0));
     }
 
     bool isH2Lead = ((lx & 3u) == 0u) && ((ly & 1u) == 0u);
     uint slot = (ly >> 1u) * 4u + (lx >> 2u);
 
-    storePairH2(slot, isH2Lead, 0u, vec4(nrm1, pkZ1));
-    storePairH2(slot, isH2Lead, 1u, vec4(okAccD1, okAccS1.x));
+    storePairH2(slot, isH2Lead, 1u, vec4(okHistD1, okHistS1.x));
 
-    vec3 okRawD1  = avgQuadW32_3((validSurf > 0.0) ? hdrLogOklab(rawD) : okAccD);
-    vec3 okRawS1  = avgQuadW32_3((validVirt > 0.0) ? hdrLogOklab(rawS) : okAccS);
-    vec3 spreadD1 = maxQuadW32_3(okAccD) - minQuadW32_3(okAccD);
-    vec3 spreadS1 = maxQuadW32_3(okAccS) - minQuadW32_3(okAccS);
-    storePairH2(slot, isH2Lead, 2u,  vec4(okAccS1.yz, okRawD1.xy));
+    vec3 okRawD1  = avgQuadW32_3(okRawD);
+    vec3 okRawS1  = avgQuadW32_3(okRawS);
+    vec3 spreadD1 = maxQuadW32_3(okHistD) - minQuadW32_3(okHistD);
+    vec3 spreadS1 = maxQuadW32_3(okHistS) - minQuadW32_3(okHistS);
+    storePairH2(slot, isH2Lead, 2u,  vec4(okHistS1.yz, okRawD1.xy));
     storePairH2(slot, isH2Lead, 3u,  vec4(okRawD1.z, okRawS1));
-    storePairH2(slot, isH2Lead, 7u,  vec4(log1pVarD1, log1pVarS1, spreadD1.xy));
+    storePairH2(slot, isH2Lead, 7u,  vec4(innovD1, innovS1, spreadD1.xy));
     storePairH2(slot, isH2Lead, 8u,  vec4(spreadD1.z, spreadS1));
     storePairH2(slot, isH2Lead, 21u, vec4(pc.jitterY, spreadD1));
     storePairH2(slot, isH2Lead, 22u, vec4(okRawD1, okRawS1.x));
-    storePairH2(slot, isH2Lead, 23u, vec4(okRawS1.yz, log1pVarD1, log1pVarS1));
+    storePairH2(slot, isH2Lead, 23u, vec4(okRawS1.yz, innovD1, innovS1));
 
     float dhd1       = avgQuadW32_1(imageLoad(uMlDiffHitDist, q).r);
     float specDistL1 = avgQuadW32_1(clamp(log(1.0 + max(specDist, 0.0)) * 0.25, 0.0, 2.0));
-    storePairH2(slot, isH2Lead, 4u,  vec4(dhd1, specDistL1, logCntD1, logCntS1));
-    storePairH2(slot, isH2Lead, 17u, vec4(okAccS1.yz, dhd1, specDistL1));
+    storePairH2(slot, isH2Lead, 4u,  vec4(dhd1, specDistL1, logPrevND1, logPrevNS1));
+    storePairH2(slot, isH2Lead, 17u, vec4(okHistS1.yz, dhd1, specDistL1));
 
     storePairH2(slot, isH2Lead, 5u, vec4(nMean1, log1pZ1));
     storePairH2(slot, isH2Lead, 9u, vec4(nMean1, clamp(1.0 - dot(nMean1, nMean1), 0.0, 1.0)));
@@ -580,8 +297,8 @@ void main() {
     storePairH2(slot, isH2Lead, 12u, vec4(aDiff1, aSpec1.x));
     storePairH2(slot, isH2Lead, 13u, vec4(aSpec1.yz, pc.jitterX, pc.jitterY));
 
-    float log2Sx = log2(clamp(float(max(pc.hrWidth, 1u)) / float(max(pc.lrWidth, 1u)), 1.0, 4.0));
-    float log2Sy = log2(clamp(float(max(pc.fullHrHeight, pc.hrHeight)) / float(max(fullLrH, 1)), 1.0, 4.0));
+    float log2Sx = log2(max(float(max(pc.hrWidth, 1u)) / float(max(pc.lrWidth, 1u)), 1e-4));
+    float log2Sy = log2(max(float(max(pc.fullHrHeight, pc.hrHeight)) / float(max(fullLrH, 1)), 1e-4));
     {
         vec3 ad10 = subgroupShuffleXor(aDeff, 1u);
         vec3 ad01 = subgroupShuffleXor(aDeff, 16u);
@@ -601,7 +318,7 @@ void main() {
     vec2  spMv1       = avgQuadW32_2(specMv);
     storePairH2(slot, isH2Lead, 16u, vec4(react1, dhd1, isSky1, specDist011));
     storePairH2(slot, isH2Lead, 18u, vec4(react1, clamp(sMv1 * 8.0, vec2(-4.0), vec2(4.0)), clamp(spMv1.x * 8.0, -4.0, 4.0)));
-    storePairH2(slot, isH2Lead, 19u, vec4(clamp(spMv1.y * 8.0, -4.0, 4.0), logCntD1, logCntS1, dz1));
+    storePairH2(slot, isH2Lead, 19u, vec4(clamp(spMv1.y * 8.0, -4.0, 4.0), logPrevND1, logPrevNS1, dz1));
     storePairH2(slot, isH2Lead, 20u, vec4(dn1, log2Sx, log2Sy, pc.jitterX));
     barrier();
 
@@ -614,17 +331,15 @@ void main() {
             int y2 = qy >> 1;
             if ((x2 < W2) && (y2 < H2)) {
                 uint oddSlot = slot + 4u;
-                vec4 g2 = 0.5 * (vec4(s_l2[slot][0]) + vec4(s_l2[oddSlot][0]));
-                imageStore(uCurrGeomL2, ivec2(x2, y2), vec4(normalizeNormalV6(g2.rgb), g2.w));
 
-                vec4 s0 = 0.5 * (vec4(s_l2[slot][1]) + vec4(s_l2[oddSlot][1]));
-                vec4 s1 = 0.5 * (vec4(s_l2[slot][2]) + vec4(s_l2[oddSlot][2]));
-                vec4 s2 = 0.5 * (vec4(s_l2[slot][3]) + vec4(s_l2[oddSlot][3]));
-                vec4 s3 = 0.5 * (vec4(s_l2[slot][4]) + vec4(s_l2[oddSlot][4]));
-                vec4 s4 = 0.5 * (vec4(s_l2[slot][5]) + vec4(s_l2[oddSlot][5]));
-                vec4 s5 = 0.5 * (vec4(s_l2[slot][6]) + vec4(s_l2[oddSlot][6]));
-                vec4 s6 = 0.5 * (vec4(s_l2[slot][7]) + vec4(s_l2[oddSlot][7]));
-                vec4 s7 = 0.5 * (vec4(s_l2[slot][8]) + vec4(s_l2[oddSlot][8]));
+                vec4 s0 = 0.5 * (s_l2[slot][1] + s_l2[oddSlot][1]);
+                vec4 s1 = 0.5 * (s_l2[slot][2] + s_l2[oddSlot][2]);
+                vec4 s2 = 0.5 * (s_l2[slot][3] + s_l2[oddSlot][3]);
+                vec4 s3 = 0.5 * (s_l2[slot][4] + s_l2[oddSlot][4]);
+                vec4 s4 = 0.5 * (s_l2[slot][5] + s_l2[oddSlot][5]);
+                vec4 s5 = 0.5 * (s_l2[slot][6] + s_l2[oddSlot][6]);
+                vec4 s6 = 0.5 * (s_l2[slot][7] + s_l2[oddSlot][7]);
+                vec4 s7 = 0.5 * (s_l2[slot][8] + s_l2[oddSlot][8]);
 
                 uint px2 = uint(y2 * W2 + x2);
                 uint outBase = px2 * 2u;
@@ -637,25 +352,25 @@ void main() {
                     0u
                 );
 
-                vec4 eg0 = 0.5 * (vec4(s_l2[slot][9])  + vec4(s_l2[oddSlot][9]));
-                vec4 eg1 = 0.5 * (vec4(s_l2[slot][10]) + vec4(s_l2[oddSlot][10]));
-                vec4 eg2 = 0.5 * (vec4(s_l2[slot][11]) + vec4(s_l2[oddSlot][11]));
-                vec4 eg3 = 0.5 * (vec4(s_l2[slot][12]) + vec4(s_l2[oddSlot][12]));
-                vec4 eg4 = 0.5 * (vec4(s_l2[slot][13]) + vec4(s_l2[oddSlot][13]));
-                vec4 eg5 = 0.5 * (vec4(s_l2[slot][14]) + vec4(s_l2[oddSlot][14]));
-                vec4 eg6 = 0.5 * (vec4(s_l2[slot][15]) + vec4(s_l2[oddSlot][15]));
-                vec4 eg7 = 0.5 * (vec4(s_l2[slot][16]) + vec4(s_l2[oddSlot][16]));
+                vec4 eg0 = 0.5 * (s_l2[slot][9]  + s_l2[oddSlot][9]);
+                vec4 eg1 = 0.5 * (s_l2[slot][10] + s_l2[oddSlot][10]);
+                vec4 eg2 = 0.5 * (s_l2[slot][11] + s_l2[oddSlot][11]);
+                vec4 eg3 = 0.5 * (s_l2[slot][12] + s_l2[oddSlot][12]);
+                vec4 eg4 = 0.5 * (s_l2[slot][13] + s_l2[oddSlot][13]);
+                vec4 eg5 = 0.5 * (s_l2[slot][14] + s_l2[oddSlot][14]);
+                vec4 eg6 = 0.5 * (s_l2[slot][15] + s_l2[oddSlot][15]);
+                vec4 eg7 = 0.5 * (s_l2[slot][16] + s_l2[oddSlot][16]);
 
                 g_egIn.act4[outBase + 0u] = uvec4(packAct4(eg0), packAct4(eg1), packAct4(eg2), packAct4(eg3));
                 g_egIn.act4[outBase + 1u] = uvec4(packAct4(eg4), packAct4(eg5), packAct4(eg6), packAct4(eg7));
 
-                vec4 ec1 = 0.5 * (vec4(s_l2[slot][17]) + vec4(s_l2[oddSlot][17]));
-                vec4 ec2 = 0.5 * (vec4(s_l2[slot][18]) + vec4(s_l2[oddSlot][18]));
-                vec4 ec3 = 0.5 * (vec4(s_l2[slot][19]) + vec4(s_l2[oddSlot][19]));
-                vec4 ec4 = 0.5 * (vec4(s_l2[slot][20]) + vec4(s_l2[oddSlot][20]));
-                vec4 ec5 = 0.5 * (vec4(s_l2[slot][21]) + vec4(s_l2[oddSlot][21]));
-                vec4 ec6 = 0.5 * (vec4(s_l2[slot][22]) + vec4(s_l2[oddSlot][22]));
-                vec4 ec7 = 0.5 * (vec4(s_l2[slot][23]) + vec4(s_l2[oddSlot][23]));
+                vec4 ec1 = 0.5 * (s_l2[slot][17] + s_l2[oddSlot][17]);
+                vec4 ec2 = 0.5 * (s_l2[slot][18] + s_l2[oddSlot][18]);
+                vec4 ec3 = 0.5 * (s_l2[slot][19] + s_l2[oddSlot][19]);
+                vec4 ec4 = 0.5 * (s_l2[slot][20] + s_l2[oddSlot][20]);
+                vec4 ec5 = 0.5 * (s_l2[slot][21] + s_l2[oddSlot][21]);
+                vec4 ec6 = 0.5 * (s_l2[slot][22] + s_l2[oddSlot][22]);
+                vec4 ec7 = 0.5 * (s_l2[slot][23] + s_l2[oddSlot][23]);
 
                 g_ecIn.act4[outBase + 0u] = uvec4(packAct4(s0),  packAct4(ec1), packAct4(ec2), packAct4(ec3));
                 g_ecIn.act4[outBase + 1u] = uvec4(packAct4(ec4), packAct4(ec5), packAct4(ec6), packAct4(ec7));
@@ -664,10 +379,8 @@ void main() {
     } else {
         if (((lx & 3u) == 0u) && ((ly & 3u) == 0u)) {
             uint oddSlot = slot + 4u;
-            vec4 g2nat = 0.5 * (vec4(s_l2[slot][0]) + vec4(s_l2[oddSlot][0]));
-            s_l2[slot][0] = f16vec4(vec4(normalizeNormalV6(g2nat.rgb), g2nat.w));
             for (uint k = 1u; k < 24u; ++k) {
-                s_l2[slot][k] = f16vec4(0.5 * (vec4(s_l2[slot][k]) + vec4(s_l2[oddSlot][k])));
+                s_l2[slot][k] = 0.5 * (s_l2[slot][k] + s_l2[oddSlot][k]);
             }
         }
         barrier();
@@ -684,19 +397,16 @@ void main() {
                 int r01 = (y2_0 + 1 < H2) ? (r00 + 8) : r00;
                 int r11 = (y2_0 + 1 < H2) ? (r10 + 8) : r10;
 
-                vec4 g2 = 0.25 * (vec4(s_l2[r00][0]) + vec4(s_l2[r10][0]) + vec4(s_l2[r01][0]) + vec4(s_l2[r11][0]));
-                imageStore(uCurrGeomL2, ivec2(x2d, y2d), vec4(normalizeNormalV6(g2.rgb), g2.w));
-
                 uint px2d = uint(y2d * W2D + x2d);
                 uint outBase = px2d * 2u;
-                vec4 s0Avg = 0.25 * (vec4(s_l2[r00][1]) + vec4(s_l2[r10][1]) + vec4(s_l2[r01][1]) + vec4(s_l2[r11][1]));
-                vec4 s1Avg = 0.25 * (vec4(s_l2[r00][2]) + vec4(s_l2[r10][2]) + vec4(s_l2[r01][2]) + vec4(s_l2[r11][2]));
+                vec4 s0Avg = 0.25 * (s_l2[r00][1] + s_l2[r10][1] + s_l2[r01][1] + s_l2[r11][1]);
+                vec4 s1Avg = 0.25 * (s_l2[r00][2] + s_l2[r10][2] + s_l2[r01][2] + s_l2[r11][2]);
                 uint p0 = packAct4(s0Avg);
                 g_s1In.act4[outBase + 0u] = uvec4(
                     p0,
                     packAct4(s1Avg),
-                    packAct4(0.25 * (vec4(s_l2[r00][3]) + vec4(s_l2[r10][3]) + vec4(s_l2[r01][3]) + vec4(s_l2[r11][3]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][4]) + vec4(s_l2[r10][4]) + vec4(s_l2[r01][4]) + vec4(s_l2[r11][4])))
+                    packAct4(0.25 * (s_l2[r00][3] + s_l2[r10][3] + s_l2[r01][3] + s_l2[r11][3])),
+                    packAct4(0.25 * (s_l2[r00][4] + s_l2[r10][4] + s_l2[r01][4] + s_l2[r11][4]))
                 );
                 g_s1SkipL2.fp16_6[px2d] = uvec4(
                     packHalf2x16(s0Avg.xy),
@@ -705,34 +415,34 @@ void main() {
                     0u
                 );
                 g_s1In.act4[outBase + 1u] = uvec4(
-                    packAct4(0.25 * (vec4(s_l2[r00][5]) + vec4(s_l2[r10][5]) + vec4(s_l2[r01][5]) + vec4(s_l2[r11][5]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][6]) + vec4(s_l2[r10][6]) + vec4(s_l2[r01][6]) + vec4(s_l2[r11][6]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][7]) + vec4(s_l2[r10][7]) + vec4(s_l2[r01][7]) + vec4(s_l2[r11][7]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][8]) + vec4(s_l2[r10][8]) + vec4(s_l2[r01][8]) + vec4(s_l2[r11][8])))
+                    packAct4(0.25 * (s_l2[r00][5] + s_l2[r10][5] + s_l2[r01][5] + s_l2[r11][5])),
+                    packAct4(0.25 * (s_l2[r00][6] + s_l2[r10][6] + s_l2[r01][6] + s_l2[r11][6])),
+                    packAct4(0.25 * (s_l2[r00][7] + s_l2[r10][7] + s_l2[r01][7] + s_l2[r11][7])),
+                    packAct4(0.25 * (s_l2[r00][8] + s_l2[r10][8] + s_l2[r01][8] + s_l2[r11][8]))
                 );
                 g_egIn.act4[outBase + 0u] = uvec4(
-                    packAct4(0.25 * (vec4(s_l2[r00][9])  + vec4(s_l2[r10][9])  + vec4(s_l2[r01][9])  + vec4(s_l2[r11][9]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][10]) + vec4(s_l2[r10][10]) + vec4(s_l2[r01][10]) + vec4(s_l2[r11][10]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][11]) + vec4(s_l2[r10][11]) + vec4(s_l2[r01][11]) + vec4(s_l2[r11][11]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][12]) + vec4(s_l2[r10][12]) + vec4(s_l2[r01][12]) + vec4(s_l2[r11][12])))
+                    packAct4(0.25 * (s_l2[r00][9]  + s_l2[r10][9]  + s_l2[r01][9]  + s_l2[r11][9])),
+                    packAct4(0.25 * (s_l2[r00][10] + s_l2[r10][10] + s_l2[r01][10] + s_l2[r11][10])),
+                    packAct4(0.25 * (s_l2[r00][11] + s_l2[r10][11] + s_l2[r01][11] + s_l2[r11][11])),
+                    packAct4(0.25 * (s_l2[r00][12] + s_l2[r10][12] + s_l2[r01][12] + s_l2[r11][12]))
                 );
                 g_egIn.act4[outBase + 1u] = uvec4(
-                    packAct4(0.25 * (vec4(s_l2[r00][13]) + vec4(s_l2[r10][13]) + vec4(s_l2[r01][13]) + vec4(s_l2[r11][13]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][14]) + vec4(s_l2[r10][14]) + vec4(s_l2[r01][14]) + vec4(s_l2[r11][14]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][15]) + vec4(s_l2[r10][15]) + vec4(s_l2[r01][15]) + vec4(s_l2[r11][15]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][16]) + vec4(s_l2[r10][16]) + vec4(s_l2[r01][16]) + vec4(s_l2[r11][16])))
+                    packAct4(0.25 * (s_l2[r00][13] + s_l2[r10][13] + s_l2[r01][13] + s_l2[r11][13])),
+                    packAct4(0.25 * (s_l2[r00][14] + s_l2[r10][14] + s_l2[r01][14] + s_l2[r11][14])),
+                    packAct4(0.25 * (s_l2[r00][15] + s_l2[r10][15] + s_l2[r01][15] + s_l2[r11][15])),
+                    packAct4(0.25 * (s_l2[r00][16] + s_l2[r10][16] + s_l2[r01][16] + s_l2[r11][16]))
                 );
                 g_ecIn.act4[outBase + 0u] = uvec4(
                     p0,
-                    packAct4(0.25 * (vec4(s_l2[r00][17]) + vec4(s_l2[r10][17]) + vec4(s_l2[r01][17]) + vec4(s_l2[r11][17]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][18]) + vec4(s_l2[r10][18]) + vec4(s_l2[r01][18]) + vec4(s_l2[r11][18]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][19]) + vec4(s_l2[r10][19]) + vec4(s_l2[r01][19]) + vec4(s_l2[r11][19])))
+                    packAct4(0.25 * (s_l2[r00][17] + s_l2[r10][17] + s_l2[r01][17] + s_l2[r11][17])),
+                    packAct4(0.25 * (s_l2[r00][18] + s_l2[r10][18] + s_l2[r01][18] + s_l2[r11][18])),
+                    packAct4(0.25 * (s_l2[r00][19] + s_l2[r10][19] + s_l2[r01][19] + s_l2[r11][19]))
                 );
                 g_ecIn.act4[outBase + 1u] = uvec4(
-                    packAct4(0.25 * (vec4(s_l2[r00][20]) + vec4(s_l2[r10][20]) + vec4(s_l2[r01][20]) + vec4(s_l2[r11][20]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][21]) + vec4(s_l2[r10][21]) + vec4(s_l2[r01][21]) + vec4(s_l2[r11][21]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][22]) + vec4(s_l2[r10][22]) + vec4(s_l2[r01][22]) + vec4(s_l2[r11][22]))),
-                    packAct4(0.25 * (vec4(s_l2[r00][23]) + vec4(s_l2[r10][23]) + vec4(s_l2[r01][23]) + vec4(s_l2[r11][23])))
+                    packAct4(0.25 * (s_l2[r00][20] + s_l2[r10][20] + s_l2[r01][20] + s_l2[r11][20])),
+                    packAct4(0.25 * (s_l2[r00][21] + s_l2[r10][21] + s_l2[r01][21] + s_l2[r11][21])),
+                    packAct4(0.25 * (s_l2[r00][22] + s_l2[r10][22] + s_l2[r01][22] + s_l2[r11][22])),
+                    packAct4(0.25 * (s_l2[r00][23] + s_l2[r10][23] + s_l2[r01][23] + s_l2[r11][23]))
                 );
             }
         }

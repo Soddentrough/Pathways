@@ -251,7 +251,7 @@ private:
     std::array<uint32_t, 2> m_slotWidth = { 0u, 0u };
     std::array<uint32_t, 2> m_slotHeight = { 0u, 0u };
 
-    // Weights (862,992 B total across 9 device SSBOs + CPU AdaLnTable)
+    // Weights (866,112 B total across 10 device SSBOs + CPU AdaLnTable)
     std::unique_ptr<Buffer> m_w8S1;
     std::unique_ptr<Buffer> m_w8S2Enc;
     std::unique_ptr<Buffer> m_w8S2Dec;
@@ -260,18 +260,17 @@ private:
     std::unique_ptr<Buffer> m_w32S2Enc;
     std::unique_ptr<Buffer> m_w32S2Dec;
     std::unique_ptr<Buffer> m_w32S3;
+    std::unique_ptr<Buffer> m_w32S2L0;
     std::unique_ptr<Buffer> m_w32S4;
     AdaLnTable              m_adaTable{};
 
-    // L0, L1, L2 & HR Images (all RGBA16F except m_lrMeta RG32UI & m_remodL0 RGBA32UI)
+    // L0, L1, L2 & HR Images (accDiff/SpecL0 RGBA32F, m_rawIrrL0/lrMeta RG32UI, m_remodL0 RGBA32UI)
     std::array<std::unique_ptr<Image>, 2> m_accDiffL0;
     std::array<std::unique_ptr<Image>, 2> m_accSpecL0;
     std::array<std::unique_ptr<Image>, 2> m_geomL0;
-    std::array<std::unique_ptr<Image>, 2> m_momentsL0;
+    std::unique_ptr<Image>                m_rawIrrL0;
     std::unique_ptr<Image>                m_remodL0;
-    std::unique_ptr<Image>                m_geomL1;
     std::unique_ptr<Image>                m_mvValL1;
-    std::unique_ptr<Image>                m_geomL2;
     std::unique_ptr<Image>                m_cleanRadLr;
     std::unique_ptr<Image>                m_lrMeta;
     std::array<std::unique_ptr<Image>, 2> m_colorHr;
