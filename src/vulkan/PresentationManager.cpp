@@ -284,7 +284,9 @@ bool PresentationManager::recordPresentation(
     );
 
     bool resetAccum = false;
-    const bool hasGui = (gui != nullptr && (config.enable_gui || config.mini_hud));
+    const bool hasGui = (gui != nullptr &&
+        (config.enable_gui || config.mini_hud ||
+         stats.ab_toast_timer > 0.0f || stats.screenshot_notification_timer > 0.0f));
 
     if (hasGui) {
         // Transition swapImage to COLOR_ATTACHMENT_OPTIMAL for ImGui

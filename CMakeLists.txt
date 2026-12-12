@@ -161,6 +161,11 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/nrc_resolve.comp
     ${SHADER_DIR}/compute/upways_band_pack.comp
     ${SHADER_DIR}/compute/upways_band_stitch.comp
+    ${SHADER_DIR}/compute/upways_deck_prep.comp
+    ${SHADER_DIR}/compute/upways_deck_dp4a_pw.comp
+    ${SHADER_DIR}/compute/upways_deck_partial_dw.comp
+    ${SHADER_DIR}/compute/upways_deck_l0_resolve.comp
+    ${SHADER_DIR}/compute/upways_deck_s4_aniso_hr.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -644,8 +649,8 @@ if(WIN32)
     endif()
 endif()
 
-# Deploy Upways v6.3 GenSS-RT neural reconstruction weights to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_v6_weights_fp8.bin upways_v6_weights_int8.bin)
+# Deploy Upways v6.3 GenSS-RT & Deck Lite neural reconstruction weights to build tree
+foreach(UPWAYS_WEIGHT_FILE upways_v6_weights_fp8.bin upways_v6_weights_int8.bin upways_deck_weights_int8.bin)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
         file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
@@ -941,6 +946,9 @@ if(WIN32)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin" DESTINATION data/models)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin" DESTINATION data/models)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico" DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
@@ -1008,6 +1016,9 @@ else()
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/pathways)

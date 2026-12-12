@@ -117,8 +117,8 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         return;
     }
     try {
-        const UpwaysComputePrecision prec = UpwaysPipeline::selectPrecision(
-            m_physicalDevice, config.upways_precision, m_instance
+        const UpwaysModel targetModel = UpwaysPipeline::selectModel(
+            m_physicalDevice, config.upways_model, m_instance
         );
 
         VkFormat format = (config.accum_format == AccumFormat::RGBA32_SFLOAT) ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -129,38 +129,68 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         bool isSuperRes = (inW < outW || inH < outH) ||
                           (config.upscaler_mode == UpscalerMode::Upways && config.upways_superres);
 
-        const std::string ext = (prec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
-        auto prepCode      = m_shaderLoader("upways_v6_prep" + ext);
-        auto s1IllumCode   = m_shaderLoader("upways_v6_s1_illum" + ext);
-        auto s2EncCode     = m_shaderLoader("upways_v6_s2_encoders" + ext);
-        auto s3FlowCode    = m_shaderLoader("upways_v6_s3_sana_flow" + ext);
-        auto s2DecCode     = m_shaderLoader("upways_v6_s2_drad_dec" + ext);
-        auto s2HeadCode    = m_shaderLoader("upways_v6_s2_drad_head" + ext);
-        auto l0ResolveCode = m_shaderLoader("upways_v6_l0_resolve" + ext);
-        auto s4ResolveCode = m_shaderLoader("upways_v6_s4_hr_resolve" + ext);
+        if (targetModel == UpwaysModel::DeckLite) {
+            auto prepCode = m_shaderLoader("upways_deck_prep.comp.spv");
+            auto pwCode   = m_shaderLoader("upways_deck_dp4a_pw.comp.spv");
+            auto dwCode   = m_shaderLoader("upways_deck_partial_dw.comp.spv");
+            auto l0Code   = m_shaderLoader("upways_deck_l0_resolve.comp.spv");
+            auto s4Code   = m_shaderLoader("upways_deck_s4_aniso_hr.comp.spv");
 
-        m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
-            m_device,
-            m_physicalDevice,
-            m_allocator,
-            inW,
-            inH,
-            outW,
-            outH,
-            prepCode,
-            s1IllumCode,
-            s2EncCode,
-            s3FlowCode,
-            s2DecCode,
-            s2HeadCode,
-            l0ResolveCode,
-            s4ResolveCode,
-            config.upways_weights_path,
-            isSuperRes,
-            format,
-            prec,
-            outH
-        );
+            m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
+                m_device,
+                m_physicalDevice,
+                m_allocator,
+                inW,
+                inH,
+                outW,
+                outH,
+                prepCode,
+                pwCode,
+                dwCode,
+                l0Code,
+                s4Code,
+                config.upways_weights_path,
+                isSuperRes,
+                format,
+                outH
+            );
+        } else {
+            const UpwaysComputePrecision prec = UpwaysPipeline::selectPrecision(
+                m_physicalDevice, config.upways_precision, m_instance
+            );
+            const std::string ext = (prec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
+            auto prepCode      = m_shaderLoader("upways_v6_prep" + ext);
+            auto s1IllumCode   = m_shaderLoader("upways_v6_s1_illum" + ext);
+            auto s2EncCode     = m_shaderLoader("upways_v6_s2_encoders" + ext);
+            auto s3FlowCode    = m_shaderLoader("upways_v6_s3_sana_flow" + ext);
+            auto s2DecCode     = m_shaderLoader("upways_v6_s2_drad_dec" + ext);
+            auto s2HeadCode    = m_shaderLoader("upways_v6_s2_drad_head" + ext);
+            auto l0ResolveCode = m_shaderLoader("upways_v6_l0_resolve" + ext);
+            auto s4ResolveCode = m_shaderLoader("upways_v6_s4_hr_resolve" + ext);
+
+            m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
+                m_device,
+                m_physicalDevice,
+                m_allocator,
+                inW,
+                inH,
+                outW,
+                outH,
+                prepCode,
+                s1IllumCode,
+                s2EncCode,
+                s3FlowCode,
+                s2DecCode,
+                s2HeadCode,
+                l0ResolveCode,
+                s4ResolveCode,
+                config.upways_weights_path,
+                isSuperRes,
+                format,
+                prec,
+                outH
+            );
+        }
 
         if (m_bandStitchPipeline == VK_NULL_HANDLE) {
             std::array<VkDescriptorSetLayoutBinding, 2> stitchBindings{};
@@ -223,8 +253,11 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         }
 
         Logger::info(
-            "Upways v6.3 GenSS-RT ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
-            upwaysPrecisionDisplayName(prec)
+            "Upways {} ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
+            upwaysModelName(m_upwaysPipeline->getModel()),
+            (m_upwaysPipeline->getModel() == UpwaysModel::DeckLite)
+                ? "INT8 DP4a"
+                : upwaysPrecisionDisplayName(m_upwaysPipeline->getPrecision())
         );
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string("Upways was requested but initialization failed: ") + e.what());
@@ -404,7 +437,8 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
                                     PostProcessPipeline* postProcess, VkCommandBuffer cmd,
                                     FsrVersion fsrVersion,
                                     UpwaysPrecision upwaysPrecision,
-                                    const std::string& upwaysWeightsPath) {
+                                    const std::string& upwaysWeightsPath,
+                                    UpwaysModel upwaysModel) {
     Config cfgStub{};
     cfgStub.width = width;
     cfgStub.height = height;
@@ -414,6 +448,7 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
     cfgStub.upways_superres = upwaysSuperres;
     cfgStub.accum_format = accumFormat;
     cfgStub.fsr_version = fsrVersion;
+    cfgStub.upways_model = upwaysModel;
     cfgStub.upways_precision = upwaysPrecision;
     cfgStub.upways_weights_path = upwaysWeightsPath;
 
@@ -428,11 +463,14 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
 
     destroyUpwaysResources();
     if (isUpwaysRequested(cfgStub)) {
-        const UpwaysComputePrecision targetPrec = UpwaysPipeline::selectPrecision(
-            m_physicalDevice, cfgStub.upways_precision, m_instance
+        const UpwaysModel targetModel = UpwaysPipeline::selectModel(
+            m_physicalDevice, cfgStub.upways_model, m_instance
         );
+        const bool precMismatch = (targetModel == UpwaysModel::V6) && m_upwaysPipeline &&
+                                  (m_upwaysPipeline->getPrecision() != UpwaysPipeline::selectPrecision(
+                                      m_physicalDevice, cfgStub.upways_precision, m_instance));
         bool recreated = false;
-        if (m_upwaysPipeline && m_upwaysPipeline->getPrecision() != targetPrec) {
+        if (m_upwaysPipeline && (m_upwaysPipeline->getModel() != targetModel || precMismatch)) {
             vkDeviceWaitIdle(m_device);
             destroyUpwaysPipelines();
             recreated = true;
@@ -555,10 +593,13 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
         return false;
     }
 
-    const UpwaysComputePrecision targetPrec = UpwaysPipeline::selectPrecision(
-        m_physicalDevice, config.upways_precision, m_instance
+    const UpwaysModel targetModel = UpwaysPipeline::selectModel(
+        m_physicalDevice, config.upways_model, m_instance
     );
-    if (m_upwaysPipeline && m_upwaysPipeline->getPrecision() != targetPrec) {
+    const bool precMismatch = (targetModel == UpwaysModel::V6) && m_upwaysPipeline &&
+                              (m_upwaysPipeline->getPrecision() != UpwaysPipeline::selectPrecision(
+                                  m_physicalDevice, config.upways_precision, m_instance));
+    if (m_upwaysPipeline && (m_upwaysPipeline->getModel() != targetModel || precMismatch)) {
         vkDeviceWaitIdle(m_device);
         destroyUpwaysPipelines();
     }

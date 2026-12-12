@@ -539,6 +539,39 @@ int main() {
         ic.setCameraMode(false);
         check_true(!cam.isOrbiting(), "setCameraMode(false) clears active orbit state");
 
+        // Gamepad D-pad left/right live model A/B cycling + keyboard A/B hotkeys
+        {
+            int nextModels = 0;
+            int prevModels = 0;
+            int abFlips = 0;
+            ic.setNextUpwaysModelCallback([&]() { nextModels++; });
+            ic.setPrevUpwaysModelCallback([&]() { prevModels++; });
+            ic.setFlipUpwaysModelABCallback([&]() { abFlips++; });
+
+            icCfg.enable_gui = false;
+            ic.setCameraMode(true);
+            sendBtn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT, true);
+            sendBtn(SDL_GAMEPAD_BUTTON_DPAD_LEFT, true);
+            check_true(nextModels == 1 && prevModels == 1,
+                       "Gamepad DPAD_LEFT/RIGHT fires Upways A/B model cycling callbacks in flight mode");
+
+            auto sendKey = [&](SDL_Keycode key, SDL_Keymod mod = SDL_KMOD_NONE) {
+                SDL_Event ke{};
+                ke.type = SDL_EVENT_KEY_DOWN;
+                ke.key.key = key;
+                ke.key.mod = mod;
+                ke.key.repeat = false;
+                return ic.handleEvent(ke);
+            };
+            sendKey(SDLK_RIGHTBRACKET);
+            sendKey(SDLK_LEFTBRACKET);
+            sendKey(SDLK_M);
+            sendKey(SDLK_M, SDL_KMOD_SHIFT);
+            sendKey(SDLK_B);
+            check_true(nextModels == 3 && prevModels == 3 && abFlips == 1,
+                       "Keyboard [/]/M/Shift+M/B trigger live Upways A/B model cycling and flip");
+        }
+
         SDL_Quit();
     }
     std::cout << "[PASS] InputController tests passed." << std::endl;
@@ -763,6 +796,18 @@ int main() {
         check_true(owScene.scene_path == "open-world", "--scene open-world parsed cleanly");
         Config sahScene = parseArgs({ "pathways", "--scene", "bvh-stress-sah" });
         check_true(sahScene.scene_path == "bvh-stress-sah", "--scene bvh-stress-sah parsed cleanly");
+
+        // --upways-model CLI parsing
+        Config umAuto = parseArgs({ "pathways", "--upways-model", "auto" });
+        check_true(umAuto.upways_model == UpwaysModel::Auto, "--upways-model auto parsed");
+        Config umV6Fp8 = parseArgs({ "pathways", "--upways-model", "v6-fp8" });
+        check_true(umV6Fp8.upways_model == UpwaysModel::V6 && umV6Fp8.upways_precision == UpwaysPrecision::Fp8,
+                   "--upways-model v6-fp8 selects V6 + FP8");
+        Config umV6Int8 = parseArgs({ "pathways", "--upways-model=v6-int8" });
+        check_true(umV6Int8.upways_model == UpwaysModel::V6 && umV6Int8.upways_precision == UpwaysPrecision::Int8,
+                   "--upways-model=v6-int8 selects V6 + INT8");
+        Config umDeck = parseArgs({ "pathways", "--upways-model", "deck-lite" });
+        check_true(umDeck.upways_model == UpwaysModel::DeckLite, "--upways-model deck-lite selects DeckLite");
 
         // Malformed camera args warn safely without crashing
         Config badCam = parseArgs({ "pathways", "--camera", "bad", "--camera-fov", "notanumber" });

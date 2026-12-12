@@ -78,6 +78,12 @@ enum class UpwaysPrecision : uint8_t {
     Fp16 = 3  // Legacy IEEE FP16 WMMA enum (unsupported in Upways v6.3; falls back to Auto FP8 -> INT8)
 };
 
+enum class UpwaysModel : uint8_t {
+    Auto     = 0, // v6.4 WMMA when supported, otherwise Deck Lite INT8 DP4a
+    V6       = 1, // Upways v6.4 ("GenSS-RT-v6.4", Wave32 WMMA)
+    DeckLite = 2  // Upways-Deck Lite INT8 ("GenSS-Deck-v1", Pure Vulkan 1.3 DP4a)
+};
+
 // Post-mortem visualization overlays written directly over the output image
 // (bypass accumulation & tonemap). ReSTIR views require --restir.
 enum class DebugViewMode {
@@ -216,6 +222,7 @@ struct Config {
     bool upways_superres = false;         // Upways Continuous Super-Resolution (e.g. 1080p -> 4K)
     bool upways_heuristic_fallback = false; // Debug bypass: force analytical temporal/spatial heuristic instead of WMMA U-Net + KPN
     std::string upways_weights_path = ""; // Custom path to upways_weights.bin
+    UpwaysModel upways_model = UpwaysModel::Auto; // Model architecture: Auto, V6 (WMMA), DeckLite (DP4a)
     UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8), Fp8, Int8 (Fp16 falls back to Auto)
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]
@@ -276,7 +283,7 @@ struct Config {
     bool demo_camera = false;          // Use per-scene authored or geometry-aware animated demo camera
     float demo_orbit_degrees = 0.0f;   // >0: override orbit arc angle (deg) for standalone subjects (also enables demo_camera)
     bool demo_motion_continuous = true;  // true = continuous slow motion (default); false = Hold->Glide->Hold for Pure MC convergence
-    bool mini_hud = false;             // Show compact top-left FPS counter and frame time graph even with --no-gui
+    bool mini_hud = true;              // Show compact top-left FPS counter, model details, and frame time graph when GUI is hidden [Default: true, disable with --no-mini-hud]
 
     // Camera view overrides (useful for headless testing & reproducible framing)
     std::optional<glm::vec3> camera_pos;

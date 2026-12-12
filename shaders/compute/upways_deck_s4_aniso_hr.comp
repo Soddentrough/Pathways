@@ -1,0 +1,316 @@
+#version 460
+#define UPWAYS_PRECISION_MODE 1
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "upways_deck_common.glsl"
+
+// Stage 4: 9-Tap Oriented-Gaussian Subpixel Attention + 5-Tap Bicubic HR Warp (`Waves=16.0`, `LDS=8,172 B <= 8,192 B`).
+// - Clones shaders/roofline/deck_s4_aniso_hr.comp directly against g_w32.w32v[DECK_V4_S4_MLP_BASE + t].
+// - SPEC_SINGLE_HR_WRITE: 0 = dual write (uCurrColorHr + uOutputColor), 1 = single write (uCurrColorHr only).
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SINGLE_HR_WRITE = 1u;
+
+layout(set = 0, binding = 0) readonly  buffer WeightFp32Buf { vec4 w32v[]; }  g_w32;
+layout(set = 0, binding = 1) readonly  buffer InSrGuideBuf  { uvec4 g4[]; }   g_srGuide;
+layout(set = 0, binding = 2)                     uniform sampler2D tCleanRadLr;
+layout(set = 0, binding = 3, rg32ui)   readonly  uniform uimage2D  uLrMeta;
+layout(set = 0, binding = 4, r32ui)    readonly  uniform uimage2D  uCurrGeomL0;
+layout(set = 0, binding = 5)                     uniform sampler2D uPrevColorHr;
+layout(set = 0, binding = 6, rgba16f)  writeonly uniform image2D   uCurrColorHr;
+layout(set = 0, binding = 7, rgba16f)  writeonly uniform image2D   uOutputColor;
+layout(set = 0, binding = 8)           writeonly buffer  BandPackOut { uint rgb9e5[]; } g_bandPackOut;
+
+shared f16vec4   s_lrRad[209];
+shared f16vec4   s_lrGeo[209];
+shared f16vec4   s_lrGuide0[209];
+shared f16vec4   s_lrGuide1[209];
+shared uint      s_lrGeomL0[209];
+shared f16vec4   s_w[81];
+
+vec3 loadLrNrm(uint ap) {
+    vec3 tmpN;
+    float tmpPkZ;
+    unpackGeomL0V6(s_lrGeomL0[ap], tmpN, tmpPkZ);
+    return vec3(f16vec3(tmpN));
+}
+
+float16_t evalHrRow16(uint wb, f16vec4 hx0, f16vec4 hx1, f16vec4 hx2, f16vec4 hx3) {
+    f16vec2 v2 = s_w[wb + 0u].xy * hx0.xy + s_w[wb + 0u].zw * hx0.zw;
+    v2 = fma(s_w[wb + 1u].xy, hx1.xy, v2); v2 = fma(s_w[wb + 1u].zw, hx1.zw, v2);
+    v2 = fma(s_w[wb + 2u].xy, hx2.xy, v2); v2 = fma(s_w[wb + 2u].zw, hx2.zw, v2);
+    v2 = fma(s_w[wb + 3u].xy, hx3.xy, v2); v2 = fma(s_w[wb + 3u].zw, hx3.zw, v2);
+    float16_t v = v2.x + v2.y;
+    return (v >= float16_t(0.0)) ? v : (float16_t(0.125) * v);
+}
+
+float evalHrOut16(uint ob, f16vec4 hd0, f16vec4 hd1, f16vec4 hd2, f16vec4 hd3) {
+    f16vec2 v2 = s_w[ob + 0u].xy * hd0.xy + s_w[ob + 0u].zw * hd0.zw;
+    v2 = fma(s_w[ob + 1u].xy, hd1.xy, v2); v2 = fma(s_w[ob + 1u].zw, hd1.zw, v2);
+    v2 = fma(s_w[ob + 2u].xy, hd2.xy, v2); v2 = fma(s_w[ob + 2u].zw, hd2.zw, v2);
+    v2 = fma(s_w[ob + 3u].xy, hd3.xy, v2); v2 = fma(s_w[ob + 3u].zw, hd3.zw, v2);
+    return float(v2.x + v2.y);
+}
+
+void main() {
+    uint t  = gl_LocalInvocationIndex; // 0..127
+    if (t < 81u) {
+        s_w[t] = f16vec4(g_w32.w32v[DECK_V4_S4_MLP_BASE + t]);
+    }
+    uint lx = t & 15u;
+    uint ly = t >> 4u;
+    int lrW = int(pc.lrWidth);
+    int lrH = int(pc.lrHeight);
+    int hrW = int(pc.hrWidth);
+    int hrH = int(pc.hrHeight);
+    int fullLrH = int(max(pc.fullLrHeight, pc.lrHeight));
+    int fullHrH = int(max(pc.fullHrHeight, pc.hrHeight));
+    vec2 lrOverFullHr = vec2(float(lrW), float(fullLrH)) / vec2(float(hrW), float(fullHrH));
+    vec2 fullHrSizeF  = vec2(float(hrW), float(fullHrH));
+
+    int wgX = int(gl_WorkGroupID.x * 16u);
+    int wgY = int(gl_WorkGroupID.y * 8u);
+    float jx = clamp(sanitizeFloat(pc.jitterX, 0.0), -1.0, 1.0);
+    float jy = clamp(sanitizeFloat(pc.jitterY, 0.0), -1.0, 1.0);
+
+    ivec2 lrC0 = clamp(ivec2(floor((vec2(wgX,      wgY     + int(pc.bandHrY0)) + 0.5) * lrOverFullHr - vec2(0.0, float(pc.bandLrY0)) - vec2(jx, jy))) - 1,
+                       ivec2(0), ivec2(lrW - 1, lrH - 1));
+    ivec2 lrC1 = clamp(ivec2(floor((vec2(wgX + 15, wgY + 7 + int(pc.bandHrY0)) + 0.5) * lrOverFullHr - vec2(0.0, float(pc.bandLrY0)) - vec2(jx, jy))) + 2,
+                       ivec2(0), ivec2(lrW - 1, lrH - 1));
+    uint tileW = clamp(uint(lrC1.x - lrC0.x + 1), 1u, 19u);
+    uint tileH = clamp(uint(lrC1.y - lrC0.y + 1), 1u, 11u);
+    uint numLr = tileW * tileH;
+
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint ap = pass * 128u + t;
+        if (ap < numLr) {
+            uint ay = ap / tileW;
+            uint ax = ap - ay * tileW;
+            ivec2 q = clamp(ivec2(lrC0.x + int(ax), lrC0.y + int(ay)), ivec2(0), ivec2(lrW - 1, lrH - 1));
+            vec4 rad   = texelFetch(tCleanRadLr, q, 0);
+            uvec2 meta = imageLoad(uLrMeta, q).xy;
+            vec2 mv    = unpackHalf2x16(meta.x);
+            vec2 rr    = unpackHalf2x16(meta.y);
+            float pxSkyF = (rr.x < -0.5) ? 1.0 : 0.0;
+            float rough = clamp((rr.x < -0.5) ? (-rr.x - 1.0) : rr.x, 0.0, 1.0);
+            float react = clamp(rr.y, 0.0, 1.0);
+            uint rawGeom = imageLoad(uCurrGeomL0, q).r;
+            vec3 nrm;
+            float pkZ;
+            unpackGeomL0V6(rawGeom, nrm, pkZ);
+            float dep  = clamp(abs(pkZ), 0.0, 10000.0);
+            bool pxSky = (pxSkyF > 0.5) || (dep >= 9999.0);
+
+            s_lrRad[ap]    = f16vec4(float16_t(rad.r), float16_t(rad.g), float16_t(rad.b), float16_t(pxSky ? -1.0 : clamp(rad.a, 0.0, 1.0)));
+            s_lrGeo[ap]    = f16vec4(float16_t(dep), float16_t(mv.x), float16_t(mv.y), float16_t(rough));
+            s_lrGeomL0[ap] = rawGeom;
+
+            uint px = uint(q.y * lrW + q.x);
+            uvec4 g4 = g_srGuide.g4[px];
+            s_lrGuide0[ap] = f16vec4(unpackHalf2x16(g4.x), unpackHalf2x16(g4.y));
+            s_lrGuide1[ap] = f16vec4(unpackHalf2x16(g4.z), float16_t(react), float16_t(upwaysLog1pLuma(rad.rgb)));
+        }
+    }
+    barrier();
+
+    ivec2 hrPos = ivec2(wgX + int(lx), wgY + int(ly));
+    if (hrPos.x >= hrW || hrPos.y >= hrH) {
+        return;
+    }
+
+    vec2 lrCoord = (vec2(float(hrPos.x), float(hrPos.y + int(pc.bandHrY0))) + vec2(0.5)) * lrOverFullHr - vec2(0.0, float(pc.bandLrY0));
+    vec2 dejit   = lrCoord - vec2(jx, jy);
+    ivec2 lrC    = clamp(ivec2(floor(dejit + vec2(1e-5))), lrC0, lrC0 + ivec2(int(tileW) - 1, int(tileH) - 1));
+    int lcX      = lrC.x - lrC0.x;
+    int lcY      = lrC.y - lrC0.y;
+    uint cAp     = uint(lcY) * tileW + uint(lcX);
+
+    vec4 rC  = vec4(s_lrRad[cAp]);
+    vec4 gC  = vec4(s_lrGeo[cAp]);
+    vec4 g0C = vec4(s_lrGuide0[cAp]);
+    vec4 g1C = vec4(s_lrGuide1[cAp]);
+
+    vec3  cRad  = rC.rgb;
+    float cD    = gC.x;
+    bool  isSky = (rC.a < 0.0) || (cD >= 9999.0);
+    if (isSky) {
+        imageStore(uCurrColorHr, hrPos, vec4(cRad, 0.0));
+        if (SPEC_SINGLE_HR_WRITE == 0u) {
+            imageStore(uOutputColor, hrPos, vec4(cRad, 1.0));
+            if ((pc.flags & UPWAYS_V6_FLAG_FUSED_BAND_PACK) != 0u &&
+                uint(hrPos.y) >= pc.keepHrYStart && uint(hrPos.y) < pc.keepHrYEnd) {
+                uint packIdx = (uint(hrPos.y) - pc.keepHrYStart) * uint(hrW) + uint(hrPos.x);
+                g_bandPackOut.rgb9e5[packIdx] = packRGB9E5(cRad);
+            }
+        }
+        return;
+    }
+
+    float cReact  = float(g1C.z);
+    float confL0  = clamp(rC.a, 0.0, 1.0);
+    float cLog    = g1C.w;
+    float lxx     = max(abs(g0C.x), 0.25);
+    float lyy     = max(abs(g0C.y), 0.25);
+    float lxy     = g0C.z;
+    float pZ      = g0C.w;
+    float pL      = g1C.x;
+
+    float ls[9];
+    float sumL    = 0.0;
+    float minZ    = 1e30;
+    uint  minZAp  = cAp;
+    vec2  dilMv   = vec2(0.0);
+    float minR2   = 10.0;
+
+    uint tapIdx = 0u;
+    [[unroll]] for (int oy = -1; oy <= 1; ++oy) {
+        int sy = clamp(lcY + oy, 0, int(tileH) - 1);
+        float dy = lrCoord.y - (float(lrC.y + oy) + 0.5 + jy);
+        [[unroll]] for (int ox = -1; ox <= 1; ++ox) {
+            int sx = clamp(lcX + ox, 0, int(tileW) - 1);
+            uint ap = uint(sy) * tileW + uint(sx);
+            vec4 tg = vec4(s_lrGeo[ap]);
+            if (tg.x < minZ) {
+                minZ   = tg.x;
+                minZAp = ap;
+                dilMv  = tg.yz;
+            }
+            float dx = lrCoord.x - (float(lrC.x + ox) + 0.5 + jx);
+            float r2 = dx * dx + dy * dy;
+            minR2 = min(minR2, r2);
+            float u = lxx * dx + lxy * dy;
+            float v = lyy * dy;
+            float d2Aniso = u * u + v * v;
+            float dZ = clamp((tg.x - cD) / max(cD, 1e-2), -2.0, 2.0);
+            float dL = clamp(float(s_lrGuide1[ap].w) - cLog, -4.0, 4.0);
+            ls[tapIdx] = -0.5 * d2Aniso + pZ * dZ + pL * dL;
+            sumL += ls[tapIdx];
+            ++tapIdx;
+        }
+    }
+    vec3 cNrm    = loadLrNrm(cAp);
+    vec3 minZNrm = (minZAp == cAp) ? cNrm : loadLrNrm(minZAp);
+
+    float meanL = (1.0 / 9.0) * sumL;
+    float maxL  = -16.0;
+    [[unroll]] for (uint k = 0u; k < 9u; ++k) {
+        ls[k] = clamp(ls[k] - meanL, -16.0, 16.0);
+        maxL = max(maxL, ls[k]);
+    }
+
+    vec3  iAtt = vec3(0.0);
+    float sumW = 0.0;
+    tapIdx = 0u;
+    [[unroll]] for (int oy = -1; oy <= 1; ++oy) {
+        int sy = clamp(lcY + oy, 0, int(tileH) - 1);
+        [[unroll]] for (int ox = -1; ox <= 1; ++ox) {
+            int sx = clamp(lcX + ox, 0, int(tileW) - 1);
+            uint ap = uint(sy) * tileW + uint(sx);
+            float w = exp2((ls[tapIdx] - maxL) * 1.442695);
+            sumW += w;
+            iAtt += w * vec3(s_lrRad[ap].rgb);
+            ++tapIdx;
+        }
+    }
+    iAtt /= max(sumW, 1e-8);
+
+    bool resetH = ((pc.flags & UPWAYS_V6_FLAG_RESET_HISTORY) != 0u) || (pc.frameIndex == 0u);
+    vec2 currFullUv = (vec2(float(hrPos.x), float(hrPos.y + int(pc.bandHrY0))) + vec2(0.5)) / fullHrSizeF;
+    vec2 prevFullUv = currFullUv - dilMv;
+    vec2 prevBandUv = vec2(prevFullUv.x, (prevFullUv.y * float(fullHrH) - float(pc.bandHrY0)) / float(max(hrH, 1)));
+    bool inBnd  = (!isSky) && (!resetH)
+               && all(greaterThanEqual(prevFullUv, vec2(0.0))) && all(lessThan(prevFullUv, vec2(1.0)))
+               && (prevBandUv.y >= 0.0) && (prevBandUv.y < 1.0);
+    float mvHrL1 = abs(dilMv.x) * fullHrSizeF.x + abs(dilMv.y) * fullHrSizeF.y;
+    vec4 wPrev4 = vec4(0.0);
+    if (inBnd) {
+        vec2 hrSizeF = vec2(float(hrW), float(hrH));
+        vec2 invHrSize = 1.0 / hrSizeF;
+        vec2 samplePos = prevBandUv * hrSizeF;
+        if (mvHrL1 < 1e-3) {
+            ivec2 p1 = clamp(ivec2(floor(samplePos)), ivec2(0), ivec2(hrW - 1, hrH - 1));
+            wPrev4 = texelFetch(uPrevColorHr, p1, 0);
+        } else {
+            vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+            vec2 f  = clamp(samplePos - texPos1, vec2(0.0), vec2(1.0));
+            vec2 f2 = f * f;
+            vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+            vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+            vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+            vec2 w3 = f2 * (-0.5 + 0.5 * f);
+            vec2 w12 = w1 + w2;
+            vec2 off12 = w2 / max(w12, vec2(1e-6));
+
+            vec2 uvMin = 0.5 * invHrSize;
+            vec2 uvMax = 1.0 - 0.5 * invHrSize;
+            vec2 tc0  = clamp((texPos1 - 1.0)   * invHrSize, uvMin, uvMax);
+            vec2 tc12 = clamp((texPos1 + off12) * invHrSize, uvMin, uvMax);
+            vec2 tc3  = clamp((texPos1 + 2.0)   * invHrSize, uvMin, uvMax);
+
+            float wt0 = w12.x * w0.y;
+            float wt1 = w0.x  * w12.y;
+            float wt2 = w12.x * w12.y;
+            float wt3 = w3.x  * w12.y;
+            float wt4 = w12.x * w3.y;
+            float wSum = max(wt0 + wt1 + wt2 + wt3 + wt4, 1e-6);
+
+            wPrev4 = (
+                wt0 * texture(uPrevColorHr, vec2(tc12.x, tc0.y))
+              + wt1 * texture(uPrevColorHr, vec2(tc0.x,  tc12.y))
+              + wt2 * texture(uPrevColorHr, vec2(tc12.x, tc12.y))
+              + wt3 * texture(uPrevColorHr, vec2(tc3.x,  tc12.y))
+              + wt4 * texture(uPrevColorHr, vec2(tc12.x, tc3.y))
+            ) / wSum;
+        }
+    }
+    vec3  wPrev = inBnd ? clampFp16Rgb(sanitizeRgb(wPrev4.rgb)) : vec3(0.0);
+    float wNHr  = inBnd ? clamp(sanitizeFloat(wPrev4.a, 0.0), 0.0, 64.0) : 0.0;
+
+    float logAtt     = upwaysLog1pLuma(iAtt);
+    float logPrv     = inBnd ? upwaysLog1pLuma(wPrev) : 0.0;
+    const float invLog65 = 0.23955613756;
+    float logPrevNHr = inBnd ? (safeLog1pF(wNHr) * invLog65) : 0.0;
+    float dxC = lrCoord.x - (float(lrC.x) + 0.5 + jx);
+    float dyC = lrCoord.y - (float(lrC.y) + 0.5 + jy);
+    float log2Sx = log2(max(float(hrW) / float(max(lrW, 1)), 1e-4));
+    float log2Sy = log2(max(float(fullHrH) / float(max(fullLrH, 1)), 1e-4));
+    float dzCenter = clamp((minZ - cD) / max(cD, 1e-2), -2.0, 2.0);
+    float dnMinZ   = clamp(1.0 - dot(minZNrm, cNrm), 0.0, 2.0);
+
+    f16vec4 hx0 = f16vec4(logAtt, inBnd ? clamp(logPrv - logAtt, -4.0, 4.0) : 0.0, logPrevNHr, minR2);
+    f16vec4 hx1 = f16vec4(dxC, dyC, log2Sx, log2Sy);
+    f16vec4 hx2 = f16vec4(abs(cLog - logAtt), safeLog1pF(mvHrL1), confL0, dzCenter);
+    f16vec4 hx3 = f16vec4(dnMinZ, gC.w, cReact, inBnd ? 1.0 : 0.0);
+
+    f16vec4 hd0 = f16vec4(evalHrRow16(0u, hx0, hx1, hx2, hx3), evalHrRow16(4u, hx0, hx1, hx2, hx3), evalHrRow16(8u, hx0, hx1, hx2, hx3), evalHrRow16(12u, hx0, hx1, hx2, hx3));
+    f16vec4 hd1 = f16vec4(evalHrRow16(16u, hx0, hx1, hx2, hx3), evalHrRow16(20u, hx0, hx1, hx2, hx3), evalHrRow16(24u, hx0, hx1, hx2, hx3), evalHrRow16(28u, hx0, hx1, hx2, hx3));
+    f16vec4 hd2 = f16vec4(evalHrRow16(32u, hx0, hx1, hx2, hx3), evalHrRow16(36u, hx0, hx1, hx2, hx3), evalHrRow16(40u, hx0, hx1, hx2, hx3), evalHrRow16(44u, hx0, hx1, hx2, hx3));
+    f16vec4 hd3 = f16vec4(evalHrRow16(48u, hx0, hx1, hx2, hx3), evalHrRow16(52u, hx0, hx1, hx2, hx3), evalHrRow16(56u, hx0, hx1, hx2, hx3), evalHrRow16(60u, hx0, hx1, hx2, hx3));
+    vec4 outLogits = vec4(
+        evalHrOut16(64u, hd0, hd1, hd2, hd3),
+        evalHrOut16(68u, hd0, hd1, hd2, hd3),
+        evalHrOut16(72u, hd0, hd1, hd2, hd3),
+        evalHrOut16(76u, hd0, hd1, hd2, hd3)
+    ) + vec4(s_w[80u]);
+
+    float gateSr    = upwaysSigmoid(outLogits.x);
+    float detailBst = tanh(outLogits.y);
+    float rHr       = inBnd ? upwaysSigmoid(outLogits.z) : 0.0;
+    float wSample   = max(upwaysSigmoid(outLogits.w), 1e-3);
+
+    vec3  iDetail = clampFp16Rgb(iAtt + detailBst * (iAtt - cRad));
+    vec3  iSr     = clampFp16Rgb(mix(cRad, iDetail, gateSr));
+    float nHrNext = clamp(rHr * wNHr + wSample, 0.0, 64.0);
+    float alphaNew = wSample / max(nHrNext, 1e-6);
+    vec3  finalHr = clampFp16Rgb(mix(wPrev, iSr, alphaNew));
+
+    imageStore(uCurrColorHr, hrPos, vec4(finalHr, nHrNext));
+    if (SPEC_SINGLE_HR_WRITE == 0u) {
+        imageStore(uOutputColor, hrPos, vec4(finalHr, 1.0));
+        if ((pc.flags & UPWAYS_V6_FLAG_FUSED_BAND_PACK) != 0u &&
+            uint(hrPos.y) >= pc.keepHrYStart && uint(hrPos.y) < pc.keepHrYEnd) {
+            uint packIdx = (uint(hrPos.y) - pc.keepHrYStart) * uint(hrW) + uint(hrPos.x);
+            g_bandPackOut.rgb9e5[packIdx] = packRGB9E5(finalHr);
+        }
+    }
+}

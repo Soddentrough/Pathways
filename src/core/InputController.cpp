@@ -384,8 +384,30 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 }
                 return true;
             }
+            if (e.key.key == SDLK_RIGHTBRACKET) {
+                if (m_onNextUpwaysModel) m_onNextUpwaysModel();
+                return true;
+            }
+            if (e.key.key == SDLK_LEFTBRACKET) {
+                if (m_onPrevUpwaysModel) m_onPrevUpwaysModel();
+                return true;
+            }
+            if (e.key.key == SDLK_M) {
+                if (e.key.mod & SDL_KMOD_SHIFT) {
+                    if (m_onPrevUpwaysModel) m_onPrevUpwaysModel();
+                } else {
+                    if (m_onNextUpwaysModel) m_onNextUpwaysModel();
+                }
+                return true;
+            }
+            if (e.key.key == SDLK_B) {
+                if (m_onFlipUpwaysModelAB) m_onFlipUpwaysModelAB();
+                return true;
+            }
         }
-        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H)) {
+        if (e.type == SDL_EVENT_KEY_UP &&
+            (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H ||
+             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
             return true;
         }
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
@@ -467,12 +489,18 @@ bool InputController::handleEvent(const SDL_Event& e) {
                     rumble(0x1500, 0x2500, 40);
                 }
             } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
-                if (m_onNextScene) {
+                if (m_onNextUpwaysModel) {
+                    m_onNextUpwaysModel();
+                    rumble(0x2800, 0x4500, 55);
+                } else if (m_onNextScene) {
                     m_onNextScene();
                     rumble(0x2000, 0x3000, 60);
                 }
             } else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
-                if (m_onPrevScene) {
+                if (m_onPrevUpwaysModel) {
+                    m_onPrevUpwaysModel();
+                    rumble(0x2800, 0x4500, 55);
+                } else if (m_onPrevScene) {
                     m_onPrevScene();
                     rumble(0x2000, 0x3000, 60);
                 }
@@ -538,17 +566,23 @@ bool InputController::handleEvent(const SDL_Event& e) {
             return true;
         }
 
-        // Gamepad D-pad scene navigation outside ImGui controls
+        // Gamepad D-pad left/right live model A/B cycling outside ImGui controls
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && (!m_gui->wantCaptureKeyboard() && !m_gui->wantCaptureMouse())) {
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
-                if (m_onNextScene) {
+                if (m_onNextUpwaysModel) {
+                    m_onNextUpwaysModel();
+                    rumble(0x2800, 0x4500, 55);
+                } else if (m_onNextScene) {
                     m_onNextScene();
                     rumble(0x2000, 0x3000, 60);
                 }
                 return true;
             }
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
-                if (m_onPrevScene) {
+                if (m_onPrevUpwaysModel) {
+                    m_onPrevUpwaysModel();
+                    rumble(0x2800, 0x4500, 55);
+                } else if (m_onPrevScene) {
                     m_onPrevScene();
                     rumble(0x2000, 0x3000, 60);
                 }
@@ -556,7 +590,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
             }
         }
 
-        // G / H keys toggle GUI overlay, N / P keys cycle scenes when not typing in ImGui text fields
+        // G / H keys toggle GUI overlay, N / P cycle scenes, [/]/M/B switch Upways A/B models when not typing
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !m_gui->wantTextInput()) {
             if (e.key.key == SDLK_G || e.key.key == SDLK_H) {
                 if (m_onToggleGui) {
@@ -576,8 +610,30 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 }
                 return true;
             }
+            if (e.key.key == SDLK_RIGHTBRACKET) {
+                if (m_onNextUpwaysModel) m_onNextUpwaysModel();
+                return true;
+            }
+            if (e.key.key == SDLK_LEFTBRACKET) {
+                if (m_onPrevUpwaysModel) m_onPrevUpwaysModel();
+                return true;
+            }
+            if (e.key.key == SDLK_M) {
+                if (e.key.mod & SDL_KMOD_SHIFT) {
+                    if (m_onPrevUpwaysModel) m_onPrevUpwaysModel();
+                } else {
+                    if (m_onNextUpwaysModel) m_onNextUpwaysModel();
+                }
+                return true;
+            }
+            if (e.key.key == SDLK_B) {
+                if (m_onFlipUpwaysModelAB) m_onFlipUpwaysModelAB();
+                return true;
+            }
         }
-        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H) && !m_gui->wantTextInput()) {
+        if (e.type == SDL_EVENT_KEY_UP && !m_gui->wantTextInput() &&
+            (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H ||
+             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
             return true;
         }
 
@@ -674,14 +730,20 @@ bool InputController::handleEvent(const SDL_Event& e) {
         }
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
-                if (m_onNextScene) {
+                if (m_onNextUpwaysModel) {
+                    m_onNextUpwaysModel();
+                    rumble(0x2800, 0x4500, 55);
+                } else if (m_onNextScene) {
                     m_onNextScene();
                     rumble(0x2000, 0x3000, 60);
                 }
                 return true;
             }
             if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
-                if (m_onPrevScene) {
+                if (m_onPrevUpwaysModel) {
+                    m_onPrevUpwaysModel();
+                    rumble(0x2800, 0x4500, 55);
+                } else if (m_onPrevScene) {
                     m_onPrevScene();
                     rumble(0x2000, 0x3000, 60);
                 }
@@ -707,8 +769,30 @@ bool InputController::handleEvent(const SDL_Event& e) {
                 }
                 return true;
             }
+            if (e.key.key == SDLK_RIGHTBRACKET) {
+                if (m_onNextUpwaysModel) m_onNextUpwaysModel();
+                return true;
+            }
+            if (e.key.key == SDLK_LEFTBRACKET) {
+                if (m_onPrevUpwaysModel) m_onPrevUpwaysModel();
+                return true;
+            }
+            if (e.key.key == SDLK_M) {
+                if (e.key.mod & SDL_KMOD_SHIFT) {
+                    if (m_onPrevUpwaysModel) m_onPrevUpwaysModel();
+                } else {
+                    if (m_onNextUpwaysModel) m_onNextUpwaysModel();
+                }
+                return true;
+            }
+            if (e.key.key == SDLK_B) {
+                if (m_onFlipUpwaysModelAB) m_onFlipUpwaysModelAB();
+                return true;
+            }
         }
-        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H)) {
+        if (e.type == SDL_EVENT_KEY_UP &&
+            (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H ||
+             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
             return true;
         }
     }

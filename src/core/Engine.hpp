@@ -442,6 +442,8 @@ private:
     UpscalerMode m_lastUpscalerMode = UpscalerMode::None;
     DenoiserMode m_lastDenoiserMode = DenoiserMode::None;
     FsrVersion m_lastFsrVersion = FsrVersion::Auto;
+    UpwaysModel m_lastUpwaysModel = UpwaysModel::Auto;
+    UpwaysPrecision m_lastUpwaysPrecision = UpwaysPrecision::Auto;
     uint32_t m_lastTileSize = 64;
     uint32_t m_lastBatchCount = 0;
     uint32_t m_lastBatchPixels = 0;
@@ -522,6 +524,40 @@ private:
     std::future<bool> m_pendingScreenshotFuture;
     std::string m_lastScreenshotPath = "";
     float m_screenshotNotificationTimer = 0.0f;
+
+    struct AbModelState {
+        DenoiserMode denoiser = DenoiserMode::None;
+        UpscalerMode upscaler = UpscalerMode::None;
+        FsrVersion fsrVersion = FsrVersion::Auto;
+        UpwaysModel upwaysModel = UpwaysModel::Auto;
+        UpwaysPrecision upwaysPrecision = UpwaysPrecision::Auto;
+        bool upwaysSuperRes = false;
+        float renderScale = 1.0f;
+
+        bool sameReconstruction(const AbModelState& o) const noexcept {
+            return denoiser == o.denoiser &&
+                   upscaler == o.upscaler &&
+                   fsrVersion == o.fsrVersion &&
+                   upwaysModel == o.upwaysModel &&
+                   upwaysPrecision == o.upwaysPrecision &&
+                   upwaysSuperRes == o.upwaysSuperRes;
+        }
+    };
+    AbModelState captureAbModelState() const noexcept;
+    void applyAbModelState(const AbModelState& st);
+    void syncAbModelHistory();
+    void showAbModelToast();
+    void cycleUpwaysModel(int delta);
+    void flipUpwaysModelAB();
+
+    AbModelState m_currentAbState{};
+    bool m_hasCurrentAbState = false;
+    AbModelState m_prevAbState{};
+    bool m_hasPrevAbState = false;
+    float m_lastAbUpscaleScale = 0.6666667f;
+    std::string m_abToastTitle = "";
+    std::string m_abToastDetail = "";
+    float m_abToastTimer = 0.0f;
 
     // Input & Interaction Subsystem (Keyboard, Mouse, Gamepad)
     std::unique_ptr<InputController> m_inputController;

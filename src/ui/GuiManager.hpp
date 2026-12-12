@@ -15,6 +15,8 @@ struct DisplayInfo;
 
 struct GuiActions {
     bool resetAccumulation = false;
+    bool flipUpwaysModelAB = false;
+    bool triggerAbToast = false;
     bool toggleFullscreen = false;
     bool takeScreenshot = false;
     bool toggleGui = false;

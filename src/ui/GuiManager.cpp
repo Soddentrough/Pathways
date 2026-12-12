@@ -448,6 +448,46 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
     bool isPortrait = (aspect < 1.05f);
     const float s = m_uiScale;
 
+    std::string modelFullLabel;
+    std::string modelGraphTag;
+    ImVec4 modelBadgeColor(0.35f, 0.95f, 0.55f, 1.0f);
+    if (config.upscaler_mode == UpscalerMode::Upways || config.denoiser_mode == DenoiserMode::Upways) {
+        const bool isDeck = (stats.upways_model_str == "deck-v1");
+        const bool isFp8 = (!isDeck && stats.upways_precision_str == "fp8");
+        const char* modeRole = (config.upscaler_mode == UpscalerMode::Upways)
+            ? "SR"
+            : ((config.upscaler_mode == UpscalerMode::FSR) ? "Denoiser + FSR" : "Native Denoiser");
+        if (isDeck) {
+            modelFullLabel = std::format("Upways Deck Lite v1 (INT8 DP4a · {})", modeRole);
+            modelGraphTag = "Deck Lite v1 [INT8 DP4a]";
+        } else {
+            const char* precType = isFp8 ? "FP8 WMMA" : "INT8 WMMA";
+            modelFullLabel = std::format("Upways v6.4 GenSS-RT ({} · {})", precType, modeRole);
+            modelGraphTag = std::format("Upways v6.4 [{}]", precType);
+        }
+    } else if (config.upscaler_mode == UpscalerMode::FSR) {
+        modelBadgeColor = ImVec4(0.55f, 0.85f, 1.0f, 1.0f);
+        if (config.denoiser_mode == DenoiserMode::Reblur) {
+            modelFullLabel = std::format("{} + ReBLUR v2 (Analytical SR)", stats.upscaler_mode_str);
+            modelGraphTag = std::format("{} + ReBLUR", stats.upscaler_mode_str);
+        } else {
+            modelFullLabel = std::format("{} (Analytical SR)", stats.upscaler_mode_str);
+            modelGraphTag = stats.upscaler_mode_str;
+        }
+    } else if (config.denoiser_mode == DenoiserMode::Reblur) {
+        modelBadgeColor = ImVec4(0.55f, 0.85f, 1.0f, 1.0f);
+        modelFullLabel = "ReBLUR v2 (Analytical Denoiser)";
+        modelGraphTag = "ReBLUR v2 [Analytical]";
+    } else if (config.denoiser_mode == DenoiserMode::FfxRayRegeneration) {
+        modelBadgeColor = ImVec4(0.55f, 0.85f, 1.0f, 1.0f);
+        modelFullLabel = "FSR Ray Regeneration (4-Signal)";
+        modelGraphTag = "FSR Ray Regen";
+    } else {
+        modelBadgeColor = ImVec4(0.75f, 0.80f, 0.86f, 1.0f);
+        modelFullLabel = "Pure Monte Carlo (Native 1.0x)";
+        modelGraphTag = "Pure MC [Native]";
+    }
+
     if (!config.enable_gui && config.mini_hud) {
         float fps = (m_smoothedFrameTime > 0.0001f) ? (1000.0f / m_smoothedFrameTime) : 0.0f;
         float presFps = (m_smoothedPresTime > 0.0001f) ? (1000.0f / m_smoothedPresTime) : fps;
@@ -478,17 +518,24 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.86f, 0.90f, 0.96f, 1.0f), " (%.2f ms)", m_smoothedFrameTime);
 
-            char overlayBuf[48];
-            std::snprintf(overlayBuf, sizeof(overlayBuf), "%.2f ms", currentFrameTime);
+            if (config.upscaler_mode == UpscalerMode::Upways || config.denoiser_mode == DenoiserMode::Upways) {
+                ImGui::TextColored(modelBadgeColor, "%s  [%.2f ms]", modelFullLabel.c_str(), stats.upways_time_ms);
+            } else {
+                ImGui::TextColored(modelBadgeColor, "%s", modelFullLabel.c_str());
+            }
+
+            char overlayBuf[96];
+            std::snprintf(overlayBuf, sizeof(overlayBuf), "%s | %.2f ms", modelGraphTag.c_str(), currentFrameTime);
             float graphMax = std::max(16.0f, historyMax * 1.25f);
             ImGui::PlotLines("##MiniFrameTime", m_frameTimeHistory, static_cast<int>(HISTORY_SIZE), m_historyOffset,
-                             overlayBuf, 0.0f, graphMax, ImVec2(236.0f * s, 46.0f * s));
+                             overlayBuf, 0.0f, graphMax, ImVec2(280.0f * s, 46.0f * s));
             ImGui::TextDisabled("Min %.1f | Avg %.1f | Max %.1f ms", historyMin, historyAvg, historyMax);
+            ImGui::TextDisabled("D-Pad L/R or [/]: A/B Model | Start/H: Menu");
         }
         ImGui::End();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar(2);
-    } else {
+    } else if (config.enable_gui) {
 
     ImGuiCond layoutCond = ImGuiCond_FirstUseEver;
     if (!m_layoutInitialized || m_lastWasPortrait != isPortrait ||
@@ -530,11 +577,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         ctrlW = sidebarW;
         ctrlH = std::max(200.0f * s, dispH - ctrlY - 12.0f * s);
     } else if (isCompactLandscape) {
-        // Handheld / compact landscape (e.g. Steam Deck 1280x800): narrow sidebar + collapsed telemetry bar
+        // Handheld / compact landscape (e.g. Steam Deck 1280x800): compact open telemetry card + narrow sidebar
         hudX = 10.0f * s;
         hudY = 10.0f * s;
-        hudW = std::min(340.0f * s, dispW * 0.30f);
-        hudH = std::min(dispH - 20.0f * s, 740.0f * s);
+        hudW = std::min(400.0f * s, dispW * 0.34f);
+        hudH = std::min(dispH - 20.0f * s, 385.0f * s);
 
         ctrlW = std::min(360.0f * s, dispW * 0.32f);
         ctrlX = std::max(hudX + hudW + 10.0f * s, dispW - ctrlW - 10.0f * s);
@@ -560,19 +607,18 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
     float presFps = (m_smoothedPresTime > 0.0001f) ? (1000.0f / m_smoothedPresTime) : fps;
     float avgFps = (historyAvg > 0.0001f) ? (1000.0f / historyAvg) : 0.0f;
 
-    char hudTitle[160];
+    char hudTitle[200];
     if (config.target_fps > 0) {
-        std::snprintf(hudTitle, sizeof(hudTitle), "Pathways Telemetry HUD  -  Display: %.0f FPS (%.2f ms) | GPU: %.2f ms (%.0f FPS)###TelemetryHUD",
-                      presFps, currentPresTime, currentFrameTime, fps);
+        std::snprintf(hudTitle, sizeof(hudTitle), "%.0f FPS (%.2f ms) | %s  [GPU %.2f ms]###TelemetryHUD",
+                      presFps, currentPresTime, modelGraphTag.c_str(), currentFrameTime);
     } else {
-        std::snprintf(hudTitle, sizeof(hudTitle), "Pathways Telemetry HUD  -  %.0f FPS (%.2f ms)###TelemetryHUD", fps, currentFrameTime);
+        std::snprintf(hudTitle, sizeof(hudTitle), "%.0f FPS (%.2f ms) | %s###TelemetryHUD",
+                      fps, currentFrameTime, modelGraphTag.c_str());
     }
 
     ImGui::SetNextWindowPos(ImVec2(hudX, hudY), layoutCond);
     ImGui::SetNextWindowSize(ImVec2(hudW, hudH), layoutCond);
-    if (isCompactLandscape) {
-        ImGui::SetNextWindowCollapsed(true, layoutCond);
-    }
+    ImGui::SetNextWindowCollapsed(false, layoutCond);
 
     ImGuiWindowFlags hudFlags = ImGuiWindowFlags_NoScrollbar;
     ImGui::SetNextWindowBgAlpha(0.76f);
@@ -656,6 +702,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
+        if (config.upscaler_mode == UpscalerMode::Upways || config.denoiser_mode == DenoiserMode::Upways) {
+            ImGui::TextColored(modelBadgeColor, "Model: %s  |  Upways: %.2f ms", modelFullLabel.c_str(), stats.upways_time_ms);
+        } else {
+            ImGui::TextColored(modelBadgeColor, "Model: %s", modelFullLabel.c_str());
+        }
         ImGui::Spacing();
 
         // 1. Target Status Banner
@@ -700,8 +751,8 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         ImGui::Separator();
 
         // 2. Latency Rolling Graph with Target Budget Line
-        char overlayBuf[64];
-        std::snprintf(overlayBuf, sizeof(overlayBuf), "Current: %.2f ms", currentFrameTime);
+        char overlayBuf[128];
+        std::snprintf(overlayBuf, sizeof(overlayBuf), "%s  |  %.2f ms", modelGraphTag.c_str(), currentFrameTime);
         float graphMax = std::max(16.0f, historyMax * 1.2f);
         ImGui::PlotLines("Latency", m_frameTimeHistory, static_cast<int>(HISTORY_SIZE), m_historyOffset,
                          overlayBuf, 0.0f, graphMax, ImVec2(hudW - 60.0f * s, 75.0f * s));
@@ -939,10 +990,18 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const auto& dp = stats.denoiser_profiler_stats;
                     const double totMs = dp.total_pass_ms > 0.0001 ? dp.total_pass_ms : stats.upways_time_ms;
                     if (dp.mode == "upways") {
-                        ImGui::Text("  Upways v6.3 GenSS-RT:  %.3f ms", totMs);
+                        if (stats.upways_model_str == "deck-v1") {
+                            ImGui::Text("  Upways Deck Lite v1: %.3f ms", totMs);
+                        } else {
+                            ImGui::Text("  Upways v6.4 GenSS-RT:  %.3f ms", totMs);
+                        }
                         ImGui::TextDisabled("    - Prep (L0 EMA):     %.3f ms", dp.temporal_ms);
-                        ImGui::TextDisabled("    - S1/S2Enc/S3Flow:   %.3f ms", dp.neural_guide_ms);
-                        ImGui::TextDisabled("    - Dec+L0 Resolve:    %.3f ms", dp.upscale_resolve_ms);
+                        ImGui::TextDisabled(
+                            (stats.upways_model_str == "deck-v1") ? "    - DP4a+DW Backbone:  %.3f ms" : "    - S1/S2Enc/S3Flow:   %.3f ms",
+                            dp.neural_guide_ms);
+                        ImGui::TextDisabled(
+                            (stats.upways_model_str == "deck-v1") ? "    - L0 Resolve MLP:    %.3f ms" : "    - Dec+L0 Resolve:    %.3f ms",
+                            dp.upscale_resolve_ms);
                         ImGui::TextDisabled("    - Stage 4 HR SR:     %.3f ms", dp.history_copy_ms);
                     } else if (dp.mode == "reblur") {
                         ImGui::Text("  ReBLUR v2 (3-Pass):    %.3f ms", totMs);
@@ -989,12 +1048,12 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::Text("Distance Clamping:  %s", config.distance_clamping ? "Scene-Scale Invariant (D_scene * 1.25)" : "Disabled (10,000m)");
             }
             ImGui::Text("Ray Scheduling:     %s (Wave%u)", stats.ray_accelerator_name.c_str(), stats.subgroup_size > 0 ? stats.subgroup_size : 32u);
-            ImGui::Text("ML CoopMatrix:      %s (FP8: %s, INT8: %s, FP16: %s, Upways WMMA: %s, FSR4 ML: %s)",
-                        stats.has_cooperative_matrix ? "SUPPORTED" : "NO",
+            ImGui::Text("ML Support:         CoopMatrix %s (FP8: %s, INT8: %s, WMMA: %s) | DP4a Deck: %s | FSR4 ML: %s",
+                        stats.has_cooperative_matrix ? "YES" : "NO",
                         stats.has_fp8_coop_matrix ? "YES" : "NO",
                         stats.has_int8_coop_matrix ? "YES" : "NO",
-                        stats.has_fp16_coop_matrix ? "YES" : "NO",
                         stats.supports_upways_wmma ? "YES" : "NO",
+                        stats.supports_upways_deck ? "YES" : "NO",
                         stats.supports_fsr4 ? "SUPPORTED" : "UNSUPPORTED");
             ImGui::Text("Command Execution:  %s", stats.has_dgc ? "GPU-Driven Indirect (VK_EXT_dgc)" : "Host Recorded Dispatch");
             ImGui::Text("Ray Throughput:     %.2f GigaRays/sec", stats.rays_per_second * 1e-9);
@@ -1028,10 +1087,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "Lighting:     Fallback Synthetic Sun (0 lights in asset)");
             }
             const char* verStr = (stats.upways_version_str.empty() || stats.upways_version_str == "none")
-                ? "6.3"
+                ? "6.4"
                 : stats.upways_version_str.c_str();
+            const char* backendTag = (stats.upways_model_str == "deck-v1") ? "DP4a" : "WMMA";
             if (config.denoiser_mode == DenoiserMode::Upways) {
-                ImGui::Text("Denoising:    Upways %s WMMA (%s)", verStr, stats.upways_precision_str.c_str());
+                ImGui::Text("Denoising:    Upways %s %s (%s)", verStr, backendTag, stats.upways_precision_str.c_str());
             } else if (config.denoiser_mode == DenoiserMode::FfxRayRegeneration) {
                 ImGui::Text("Denoising:    AMD FSR Ray Regeneration (4-Signal)");
             } else if (config.denoiser_mode == DenoiserMode::Reblur) {
@@ -1042,7 +1102,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (config.upscaler_mode == UpscalerMode::FSR) {
                 ImGui::Text("Upscaling:    AMD %s Temporal Upscaler (%.2fx)", stats.upscaler_mode_str.c_str(), config.render_scale);
             } else if (config.upscaler_mode == UpscalerMode::Upways) {
-                ImGui::Text("Upscaling:    Upways %s WMMA SR (%s, %.2fx)", verStr, stats.upways_precision_str.c_str(), config.render_scale);
+                ImGui::Text("Upscaling:    Upways %s %s SR (%s, %.2fx)", verStr, backendTag, stats.upways_precision_str.c_str(), config.render_scale);
             }
             if (config.progressive_accumulation) {
                 uint32_t activeSpp = (stats.dynamic_spp > 0) ? stats.dynamic_spp : config.spp;
@@ -1176,6 +1236,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (actions) actions->quitRequested = true;
         }
         ImGui::PopStyleColor(2);
+        ImGui::Checkbox("Keep FPS / Model / Graph HUD when UI Hidden", &config.mini_hud);
 
         // 1. UNIFIED SCENE SELECTOR (TOP-LEVEL ZERO-SCROLL ACCESS)
         if (!availableScenes.empty()) {
@@ -1485,13 +1546,14 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     if (config.render_scale >= 0.999f) config.render_scale = 0.6666667f;
                 });
             ImGui::SameLine();
-            drawQuickUpscalerBtn("Upways SR", config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways_wmma, false,
-                "Upways v6.3 GenSS-RT WMMA Spatiotemporal Backbone + 5-Tap Bicubic HR Resolve (FP8 E4M3fn / INT8 QAT via VK_KHR_cooperative_matrix).", [&]() {
+            drawQuickUpscalerBtn("Upways SR", config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways, false,
+                "Upways Neural SR: v6.4 GenSS-RT WMMA (RDNA 3/4) or Deck Lite INT8 DP4a (all Vulkan 1.3 DP4a GPUs including Steam Deck).", [&]() {
                     m_fsr4StubSelected = false;
                     config.upscaler_mode = UpscalerMode::Upways;
                     config.denoiser_mode = DenoiserMode::Upways;
                     config.upways_superres = true;
                     if (config.render_scale >= 0.999f) config.render_scale = 0.6666667f;
+                    if (actions) actions->triggerAbToast = true;
                 });
 
             if (config.upscaler_mode != UpscalerMode::None) {
@@ -1525,7 +1587,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 const char* activeUpscalerDesc =
                     (hwMl && isFsr4Selected) ? "AMD FSR 4.1.2 ML" :
                     isFsr3Selected ? "AMD FSR 3.1.6" :
-                    (config.upscaler_mode == UpscalerMode::Upways) ? "Upways v6.3 WMMA Neural SR" : "Disabled";
+                    (config.upscaler_mode == UpscalerMode::Upways)
+                        ? ((stats.upways_model_str == "deck-v1") ? "Upways Deck Lite [INT8 DP4a] SR" : "Upways v6.4 WMMA Neural SR")
+                        : "Disabled";
                 ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
                                    "Active: %s  |  %ux%u -> %ux%u (%.0f%% Scale)",
                                    activeUpscalerDesc, rW, rH, config.width, config.height, config.render_scale * 100.0f);
@@ -1594,31 +1658,121 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             drawQuickDenoiserBtn(DenoiserMode::Reblur, "ReBLUR", true,
                 "Analytical NRD ReBLUR v2 3-dispatch spatiotemporal denoiser (works on all Vulkan 1.4 GPUs; supports Native 1.0x and FSR coupling).");
             ImGui::SameLine();
-            drawQuickDenoiserBtn(DenoiserMode::Upways, "Upways", stats.supports_upways_wmma,
-                "Upways v6.3 GenSS-RT WMMA Spatiotemporal Backbone (FP8 E4M3fn / INT8 QAT): runs standalone at render-res alongside FSR / Native 1.0x, or coupled with Upways Continuous Subpixel SR.");
+            drawQuickDenoiserBtn(DenoiserMode::Upways, "Upways", stats.supports_upways,
+                "Upways Neural Denoiser / Super-Resolution: supports v6.4 GenSS-RT WMMA (FP8/INT8) and Deck Lite INT8 DP4a.");
             ImGui::SameLine();
             drawQuickDenoiserBtn(DenoiserMode::FfxRayRegeneration, "Ray Regen", stats.supports_fsr_rr,
                 stats.supports_fsr_rr ? "AMD FSR Ray Regeneration 1.2.1 (Vulkan SDK Denoiser Provider)."
                                       : "Unavailable on Vulkan: FidelityFX SDK 2.4.0 does not ship amd_fidelityfx_denoiser_vk (stub active).");
 
+            if (stats.supports_upways) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Upways Model (Live A/B | D-Pad L/R or B):");
+                const float abBtnW = (availW - spacingX * 3.0f) * 0.25f;
+                const bool upwaysOn = (config.denoiser_mode == DenoiserMode::Upways || config.upscaler_mode == UpscalerMode::Upways);
+                const bool fp8Supp = stats.has_shader_float8 && stats.has_fp8_coop_matrix;
+                const bool int8WmmaSupp = stats.has_int8_coop_matrix;
+                const bool deckSupp = stats.supports_upways_deck;
+                const bool activeFp8 = upwaysOn && stats.upways_model_str != "deck-v1" && stats.upways_precision_str == "fp8";
+                const bool activeInt8 = upwaysOn && stats.upways_model_str != "deck-v1" && stats.upways_precision_str == "int8";
+                const bool activeDeck = upwaysOn && stats.upways_model_str == "deck-v1";
+
+                auto activateUpwaysModelBtn = [&](const char* lbl, bool active, bool supported, const char* tip, auto applyFn) {
+                    if (!supported) {
+                        ImGui::BeginDisabled(true);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.16f, 0.18f, 0.35f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.16f, 0.18f, 0.35f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.16f, 0.18f, 0.35f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.42f, 0.44f, 0.48f, 0.55f));
+                    } else if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.54f, 0.42f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.64f, 0.50f, 1.0f));
+                    } else {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.18f, 0.24f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.28f, 0.38f, 1.0f));
+                    }
+                    if (ImGui::Button(lbl, ImVec2(abBtnW, 26.0f * s)) && supported) {
+                        applyFn();
+                        settingsChanged = true;
+                        if (actions) {
+                            actions->resetAccumulation = true;
+                            actions->triggerAbToast = true;
+                        }
+                    }
+                    if (!supported) {
+                        ImGui::PopStyleColor(4);
+                        ImGui::EndDisabled();
+                    } else {
+                        ImGui::PopStyleColor(2);
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && tip) {
+                        ImGui::SetTooltip("%s", tip);
+                    }
+                };
+
+                auto ensureUpwaysActive = [&]() {
+                    m_fsr4StubSelected = false;
+                    config.denoiser_mode = DenoiserMode::Upways;
+                    if (config.upscaler_mode != UpscalerMode::FSR && config.upscaler_mode != UpscalerMode::Upways) {
+                        config.upscaler_mode = UpscalerMode::Upways;
+                        config.upways_superres = true;
+                        if (config.render_scale >= 0.999f) config.render_scale = 0.6666667f;
+                    }
+                };
+
+                activateUpwaysModelBtn("v6.4 FP8", activeFp8, fp8Supp,
+                    "Upways v6.4 GenSS-RT FP8 E4M3fn WMMA (RDNA 4 primary tier).", [&]() {
+                        ensureUpwaysActive();
+                        config.upways_model = UpwaysModel::V6;
+                        config.upways_precision = UpwaysPrecision::Fp8;
+                    });
+                ImGui::SameLine();
+                activateUpwaysModelBtn("v6.4 INT8", activeInt8, int8WmmaSupp,
+                    "Upways v6.4 GenSS-RT INT8 QAT WMMA (RDNA 3/3.5/4 cooperative matrix).", [&]() {
+                        ensureUpwaysActive();
+                        config.upways_model = UpwaysModel::V6;
+                        config.upways_precision = UpwaysPrecision::Int8;
+                    });
+                ImGui::SameLine();
+                activateUpwaysModelBtn("Deck Lite", activeDeck, deckSupp,
+                    "Upways-Deck Lite INT8 DP4a (GenSS-Deck-v1, 95 KB pure Vulkan 1.3 DP4a for Steam Deck & all GPUs).", [&]() {
+                        ensureUpwaysActive();
+                        config.upways_model = UpwaysModel::DeckLite;
+                    });
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.36f, 0.64f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.46f, 0.78f, 1.0f));
+                if (ImGui::Button("Flip A/B", ImVec2(abBtnW, 26.0f * s))) {
+                    if (actions) actions->flipUpwaysModelAB = true;
+                }
+                ImGui::PopStyleColor(2);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Instant blink A/B toggle between the current model and previous model (Key: B).");
+                }
+            }
+
             if (config.denoiser_mode != DenoiserMode::None || config.upscaler_mode == UpscalerMode::Upways) {
                 uint32_t rW = config.getRenderWidth();
                 uint32_t rH = config.getRenderHeight();
                 const char* activeVer = (stats.upways_version_str.empty() || stats.upways_version_str == "none")
-                    ? "6.3"
+                    ? "6.4"
                     : stats.upways_version_str.c_str();
+                const char* backendKind = (stats.upways_model_str == "deck-v1") ? "DP4a" : "WMMA";
                 if (config.upscaler_mode == UpscalerMode::Upways) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active Denoiser: Upways %s WMMA [%s] Coupled Neural SR + Denoiser (%ux%u -> %ux%u)",
-                                       activeVer, stats.upways_precision_str.c_str(), rW, rH, config.width, config.height);
+                                       "Active: Upways %s %s [%s] SR (%ux%u -> %ux%u | %.2f ms)",
+                                       activeVer, backendKind, stats.upways_precision_str.c_str(),
+                                       rW, rH, config.width, config.height, stats.upways_time_ms);
                 } else if (config.denoiser_mode == DenoiserMode::Upways && config.upscaler_mode == UpscalerMode::FSR) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active Denoiser: Upways %s WMMA [%s] Neural Denoiser (%ux%u, Jitter-Preserving -> %s)",
-                                       activeVer, stats.upways_precision_str.c_str(), rW, rH, isFsr4Selected ? "FSR 4.1.2 ML" : "FSR 3.1.6");
+                                       "Active: Upways %s %s [%s] Denoiser (%ux%u -> %s | %.2f ms)",
+                                       activeVer, backendKind, stats.upways_precision_str.c_str(), rW, rH,
+                                       isFsr4Selected ? "FSR 4.1.2 ML" : "FSR 3.1.6", stats.upways_time_ms);
                 } else if (config.denoiser_mode == DenoiserMode::Upways) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active Denoiser: Upways %s WMMA [%s] Neural Denoiser (Native %ux%u)",
-                                       activeVer, stats.upways_precision_str.c_str(), rW, rH);
+                                       "Active: Upways %s %s [%s] Denoiser (Native %ux%u | %.2f ms)",
+                                       activeVer, backendKind, stats.upways_precision_str.c_str(),
+                                       rW, rH, stats.upways_time_ms);
                 } else if (config.denoiser_mode == DenoiserMode::Reblur && config.upscaler_mode == UpscalerMode::FSR) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
                                        "Active Denoiser: Analytical ReBLUR v2 (%ux%u, Jitter-Preserving -> %s)",
@@ -2411,9 +2565,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (ImGui::BeginCombo("Denoiser Mode", denoiserModeLabels[denoiserIdx])) {
                 for (int n = 0; n < IM_ARRAYSIZE(denoiserModeLabels); ++n) {
                     const DenoiserMode candMode = static_cast<DenoiserMode>(n);
-                    const bool needsCoop = (candMode == DenoiserMode::Upways);
+                    const bool needsUpways = (candMode == DenoiserMode::Upways);
                     const bool needsFfxRr = (candMode == DenoiserMode::FfxRayRegeneration);
-                    const bool itemDisabled = (needsCoop && !stats.supports_upways_wmma) || (needsFfxRr && !stats.supports_fsr_rr);
+                    const bool itemDisabled = (needsUpways && !stats.supports_upways) || (needsFfxRr && !stats.supports_fsr_rr);
                     if (itemDisabled) ImGui::BeginDisabled(true);
                     const bool isSelected = (denoiserIdx == n);
                     if (ImGui::Selectable(denoiserModeLabels[n], isSelected)) {
@@ -2428,7 +2582,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                             ImGui::SetTooltip("%s", needsFfxRr
                                 ? "Unavailable on Vulkan: FidelityFX SDK 2.4.0 does not ship amd_fidelityfx_denoiser_vk (stub active)."
-                                : "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 WMMA support (FP8 E4M3fn or INT8).");
+                                : "Unavailable: Requires VK_KHR_cooperative_matrix WMMA or Vulkan 1.3 integer dot product (DP4a).");
                         }
                     }
                 }
@@ -2482,9 +2636,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 { UpscalerChoiceId::Fsr3, "AMD FSR 3.1 (SDK Super-Resolution)",
                   isFsr3ComboSelected, stats.supports_fsr3,
                   "Unavailable: Requires AMD FidelityFX Upscaler Vulkan provider (amd_fidelityfx_upscaler_vk)." },
-                { UpscalerChoiceId::UpwaysSr, "Upways v6.3 SR (WMMA Neural Super-Resolution)",
-                  config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways_wmma,
-                  "Unavailable: Requires VK_KHR_cooperative_matrix 16x16 FP8 or INT8 WMMA support." }
+                { UpscalerChoiceId::UpwaysSr, "Upways Neural SR (v6.4 WMMA / Deck Lite DP4a)",
+                  config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways,
+                  "Unavailable: Requires VK_KHR_cooperative_matrix WMMA or Vulkan 1.3 integer dot product (DP4a)." }
             };
             const char* curUpscalerLabel = upscalerItems[0].label;
             for (const auto& item : upscalerItems) {
@@ -2650,6 +2804,52 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             }
 
             if (config.denoiser_mode == DenoiserMode::Upways || config.upscaler_mode == UpscalerMode::Upways) {
+                struct ModelOption {
+                    UpwaysModel model;
+                    const char* label;
+                    bool supported;
+                    const char* tooltip;
+                };
+                const ModelOption modelOptions[] = {
+                    { UpwaysModel::Auto, "Auto (v6.4 WMMA -> Deck Lite DP4a)", stats.supports_upways,
+                      "Uses v6.4 GenSS-RT WMMA when supported, automatically selecting Deck Lite INT8 DP4a on GPUs without cooperative matrix." },
+                    { UpwaysModel::V6, "v6.4 GenSS-RT (Wave32 WMMA)", stats.supports_upways_wmma,
+                      "Full 739K-param Sana-Flow + WMMA neural denoiser & upscaler (FP8 E4M3fn / INT8 QAT)." },
+                    { UpwaysModel::DeckLite, "Deck Lite v1 (Pure Vulkan 1.3 DP4a)", stats.supports_upways_deck,
+                      "Compact 80.7K-param INT8 DP4a neural denoiser & upscaler engineered for Steam Deck Van Gogh & all Vulkan 1.3 GPUs." },
+                };
+                const char* modelPreview = modelOptions[0].label;
+                for (const auto& mo : modelOptions) {
+                    if (mo.model == config.upways_model) {
+                        modelPreview = mo.label;
+                        break;
+                    }
+                }
+                if (ImGui::BeginCombo("Upways Model", modelPreview)) {
+                    for (const auto& mo : modelOptions) {
+                        const bool isSelected = (config.upways_model == mo.model);
+                        if (!mo.supported) ImGui::BeginDisabled(true);
+                        if (ImGui::Selectable(mo.label, isSelected)) {
+                            config.upways_model = mo.model;
+                            settingsChanged = true;
+                            if (actions) {
+                                actions->resetAccumulation = true;
+                                actions->triggerAbToast = true;
+                            }
+                        }
+                        if (isSelected) ImGui::SetItemDefaultFocus();
+                        if (!mo.supported) {
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                ImGui::SetTooltip("%s", mo.tooltip);
+                            }
+                        } else if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", mo.tooltip);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+
                 struct PrecisionOption {
                     UpwaysPrecision mode;
                     const char* label;
@@ -2660,13 +2860,13 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 const bool autoSupported = fp8Supported || stats.has_int8_coop_matrix;
                 const PrecisionOption options[] = {
                     { UpwaysPrecision::Auto, "Auto (FP8 -> INT8)", autoSupported,
-                      "Automatically selects FP8 E4M3fn on RDNA 4, falling back to INT8 QAT on RDNA 3/3.5 for Upways v6.3 GenSS-RT." },
+                      "Automatically selects FP8 E4M3fn on RDNA 4, falling back to INT8 QAT on RDNA 3/3.5 for Upways v6.4 GenSS-RT." },
                     { UpwaysPrecision::Fp8, "FP8 E4M3fn", fp8Supported,
-                      "Native FP8 E4M3fn cooperative matrix WMMA (primary RDNA 4 tier for Upways v6.3 GenSS-RT)." },
+                      "Native FP8 E4M3fn cooperative matrix WMMA (primary RDNA 4 tier for Upways v6.4 GenSS-RT)." },
                     { UpwaysPrecision::Int8, "INT8 QAT", stats.has_int8_coop_matrix,
                       "Dedicated QAT-trained INT8 cooperative matrix WMMA (RDNA 3/3.5 & RDNA 4 fallback tier)." },
-                    { UpwaysPrecision::Fp16, "FP16 (Unsupported in v6.3)", false,
-                      "Unavailable in Upways v6.3 GenSS-RT (FP8 E4M3fn and INT8 QAT only; falls back to Auto)." },
+                    { UpwaysPrecision::Fp16, "FP16 (Unsupported in v6.4)", false,
+                      "Unavailable in Upways v6.4 GenSS-RT (FP8 E4M3fn and INT8 QAT only; falls back to Auto)." },
                 };
                 const char* previewLabel = options[0].label;
                 for (const auto& opt : options) {
@@ -2675,12 +2875,19 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         break;
                     }
                 }
-                if (ImGui::BeginCombo("Upways WMMA Precision", previewLabel)) {
+                const bool deckOnlySelected = (stats.upways_model_str == "deck-v1");
+                if (deckOnlySelected) ImGui::BeginDisabled(true);
+                if (ImGui::BeginCombo("Upways WMMA Precision", deckOnlySelected ? "INT8 DP4a (Fixed in Deck Lite)" : previewLabel)) {
                     for (const auto& opt : options) {
                         const bool isSelected = (config.upways_precision == opt.mode);
                         if (!opt.supported) ImGui::BeginDisabled(true);
                         if (ImGui::Selectable(opt.label, isSelected)) {
                             config.upways_precision = opt.mode;
+                            settingsChanged = true;
+                            if (actions) {
+                                actions->resetAccumulation = true;
+                                actions->triggerAbToast = true;
+                            }
                         }
                         if (isSelected) ImGui::SetItemDefaultFocus();
                         if (!opt.supported) {
@@ -2697,9 +2904,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     }
                     ImGui::EndCombo();
                 }
-                ImGui::TextDisabled("Active model: Upways %s [%s]",
-                                    (stats.upways_version_str.empty() || stats.upways_version_str == "none") ? "6.3" : stats.upways_version_str.c_str(),
-                                    stats.upways_precision_str.c_str());
+                if (deckOnlySelected) ImGui::EndDisabled();
+                ImGui::TextDisabled("Active model: Upways %s [%s] (%.2f ms)",
+                                    (stats.upways_version_str.empty() || stats.upways_version_str == "none") ? "6.4" : stats.upways_version_str.c_str(),
+                                    stats.upways_precision_str.c_str(),
+                                    stats.upways_time_ms);
             }
 
             if (ImGui::Checkbox("ACES Filmic Tonemapping", &config.aces_tonemap)) {
@@ -2789,6 +2998,8 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::BulletText("Shift (Hold): Sprint Boost (3.0x Speed for Fast Relocation)");
                 ImGui::BulletText("F Key: Focus on Central Object");
                 ImGui::BulletText("N / P: Next / Previous Scene");
+                ImGui::BulletText("] / [ (or M / Shift+M): Cycle Upways / A/B Model");
+                ImGui::BulletText("B: Instant A/B Flip Between Current & Previous Model");
                 ImGui::BulletText("Mouse Wheel: Continuously Scale Camera Speed");
                 ImGui::BulletText("Mouse: Freelook Orientation (FPS Mode)");
                 ImGui::BulletText("ESC: Release Mouse (FPS Mode) / Exit (UI)");
@@ -2808,7 +3019,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::BulletText("Right Stick Click (R3): Focus on Targeted Object");
                 ImGui::BulletText("Square / X: Hold to Orbit around Target");
                 ImGui::BulletText("D-Pad Up / Down: Increase / Decrease Camera Fly Speed");
-                ImGui::BulletText("D-Pad Left / Right (Flight / HUD Off): Previous / Next Scene");
+                ImGui::BulletText("D-Pad Left / Right (Flight / HUD Off): Cycle Upways A/B Model");
                 ImGui::BulletText("Triangle / Y: Level Horizon / Camera Pitch");
                 ImGui::BulletText("D-Pad / Left Stick (in UI): Navigate Controls & Menus");
                 ImGui::TreePop();
@@ -3082,6 +3293,32 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             }
             ImGui::End();
         }
+    }
+
+    // Live Upways A/B model switch toast notification badge (visible even when GUI is hidden)
+    if (stats.ab_toast_timer > 0.0f && !stats.ab_toast_title.empty()) {
+        ImGuiWindowFlags toastFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
+        float alpha = std::min(1.0f, stats.ab_toast_timer * 1.5f);
+        ImGui::SetNextWindowBgAlpha(0.90f * alpha);
+        float toastW = std::min(620.0f * s, dispW - 40.0f * s);
+        float topY = (stats.screenshot_notification_timer > 0.0f) ? 88.0f * s : 22.0f * s;
+        ImGui::SetNextWindowPos(ImVec2((dispW - toastW) * 0.5f, topY), ImGuiCond_Always);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.09f, 0.14f, 0.94f * alpha));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.28f, 0.85f, 1.0f, 0.85f * alpha));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * s, 10.0f * s));
+        if (ImGui::Begin("##AbModelToast", nullptr, toastFlags)) {
+            ImGui::TextColored(ImVec4(0.35f, 0.92f, 1.0f, alpha), "LIVE A/B MODEL:  %s", stats.ab_toast_title.c_str());
+            if (!stats.ab_toast_detail.empty()) {
+                ImGui::TextColored(ImVec4(0.84f, 0.88f, 0.94f, alpha), "%s", stats.ab_toast_detail.c_str());
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
     }
 
     // On-screen screenshot captured toast notification badge

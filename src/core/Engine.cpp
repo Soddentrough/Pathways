@@ -129,8 +129,8 @@ Engine::Engine(const Config& config) : m_config(config) {
                 }
             }
         } else if (m_config.upscaler_mode == UpscalerMode::Upways &&
-                   (!m_context || !m_context->supportsUpwaysWmma())) {
-            Logger::error("Upways Super-Resolution requires Wave32 VK_KHR_cooperative_matrix WMMA (FP8, INT8, or FP16); disabling upscaling.");
+                   (!m_context || !m_context->supportsUpways())) {
+            Logger::error("Upways Super-Resolution requires Wave32 VK_KHR_cooperative_matrix WMMA or Vulkan 1.3 integerDotProduct (DP4a); disabling upscaling.");
             m_config.upscaler_mode = UpscalerMode::None;
             m_config.render_scale = 1.0f;
             m_config.render_width = 0;
@@ -144,8 +144,8 @@ Engine::Engine(const Config& config) : m_config(config) {
                 m_config.denoiser_mode = DenoiserMode::None;
             }
         } else if (m_config.denoiser_mode == DenoiserMode::Upways &&
-                   (!m_context || !m_context->supportsUpwaysWmma())) {
-            Logger::error("Upways Neural Denoiser requires Wave32 VK_KHR_cooperative_matrix WMMA (FP8, INT8, or FP16); disabling denoiser.");
+                   (!m_context || !m_context->supportsUpways())) {
+            Logger::error("Upways Neural Denoiser requires Wave32 VK_KHR_cooperative_matrix WMMA or Vulkan 1.3 integerDotProduct (DP4a); disabling denoiser.");
             m_config.denoiser_mode = DenoiserMode::None;
         }
 
@@ -268,6 +268,15 @@ Engine::Engine(const Config& config) : m_config(config) {
     m_inputController->setPrevSceneCallback([this]() {
         cycleScene(-1);
     });
+    m_inputController->setNextUpwaysModelCallback([this]() {
+        cycleUpwaysModel(1);
+    });
+    m_inputController->setPrevUpwaysModelCallback([this]() {
+        cycleUpwaysModel(-1);
+    });
+    m_inputController->setFlipUpwaysModelABCallback([this]() {
+        flipUpwaysModelAB();
+    });
     m_inputController->setSaveStaticCameraCallback([this]() {
         if (!m_camera) return;
         std::string curPath = m_sceneManager ? m_sceneManager->getCurrentScenePath() : m_config.scene_path;
@@ -339,6 +348,13 @@ Engine::Engine(const Config& config) : m_config(config) {
     m_lastUpscalerMode = m_config.upscaler_mode;
     m_lastDenoiserMode = m_config.denoiser_mode;
     m_lastFsrVersion = m_config.fsr_version;
+    m_lastUpwaysModel = m_config.upways_model;
+    m_lastUpwaysPrecision = m_config.upways_precision;
+    if (m_config.render_scale < 0.999f) {
+        m_lastAbUpscaleScale = m_config.render_scale;
+    }
+    m_currentAbState = captureAbModelState();
+    m_hasCurrentAbState = true;
     m_lastTileSize = m_config.tile_size;
     m_lastBatchCount = m_config.batch_count;
     m_lastBatchPixels = m_config.batch_pixels;
@@ -3451,8 +3467,8 @@ void Engine::renderFrame() {
                 }
             }
         } else if (m_config.upscaler_mode == UpscalerMode::Upways &&
-                   (!m_context || !m_context->supportsUpwaysWmma())) {
-            Logger::error("Upways Super-Resolution requires Wave32 VK_KHR_cooperative_matrix WMMA (FP8, INT8, or FP16); disabling upscaling.");
+                   (!m_context || !m_context->supportsUpways())) {
+            Logger::error("Upways Super-Resolution requires Wave32 VK_KHR_cooperative_matrix WMMA or Vulkan 1.3 integerDotProduct (DP4a); disabling upscaling.");
             m_config.upscaler_mode = UpscalerMode::None;
             m_config.render_scale = 1.0f;
             m_config.render_width = 0;
@@ -3467,8 +3483,8 @@ void Engine::renderFrame() {
             m_config.denoiser_mode = DenoiserMode::None;
         }
     } else if (m_config.denoiser_mode == DenoiserMode::Upways &&
-               (!m_context || !m_context->supportsUpwaysWmma())) {
-        Logger::error("Upways Neural Denoiser requires Wave32 VK_KHR_cooperative_matrix WMMA (FP8, INT8, or FP16); disabling denoiser.");
+               (!m_context || !m_context->supportsUpways())) {
+        Logger::error("Upways Neural Denoiser requires Wave32 VK_KHR_cooperative_matrix WMMA or Vulkan 1.3 integerDotProduct (DP4a); disabling denoiser.");
         m_config.denoiser_mode = DenoiserMode::None;
     }
     if (m_config.nrc_backend == NrcBackend::FfxRadianceCache) {
@@ -3567,6 +3583,8 @@ void Engine::renderFrame() {
                                     (m_config.upscaler_mode != m_lastUpscalerMode) ||
                                     (m_config.denoiser_mode != m_lastDenoiserMode) ||
                                     (m_config.fsr_version != m_lastFsrVersion) ||
+                                    (m_config.upways_model != m_lastUpwaysModel) ||
+                                    (m_config.upways_precision != m_lastUpwaysPrecision) ||
                                     (m_config.tile_size != m_lastTileSize);
     bool batchingChanged = (m_config.batch_count != m_lastBatchCount) ||
                            (m_config.batch_pixels != m_lastBatchPixels);
@@ -3581,10 +3599,19 @@ void Engine::renderFrame() {
             vkDeviceWaitIdle(m_mgpu->getSecondaryContext()->getDevice());
         }
 
+        const bool upwaysVariantChanged = (m_config.upways_model != m_lastUpwaysModel) ||
+                                          (m_config.upways_precision != m_lastUpwaysPrecision);
+        if (upwaysVariantChanged) {
+            m_resetAccumulation = true;
+        }
+        syncAbModelHistory();
+
         m_lastRenderScale = m_config.render_scale;
         m_lastUpscalerMode = m_config.upscaler_mode;
         m_lastDenoiserMode = m_config.denoiser_mode;
         m_lastFsrVersion = m_config.fsr_version;
+        m_lastUpwaysModel = m_config.upways_model;
+        m_lastUpwaysPrecision = m_config.upways_precision;
         m_lastTileSize = m_config.tile_size;
         m_lastBatchCount = m_config.batch_count;
         m_lastBatchPixels = m_config.batch_pixels;
@@ -3744,7 +3771,8 @@ void Engine::renderFrame() {
                     m_postProcess.get(), m_commandBuffers[0],
                     m_config.fsr_version,
                     m_config.upways_precision,
-                    m_config.upways_weights_path
+                    m_config.upways_weights_path,
+                    m_config.upways_model
                 );
             }
         }
@@ -5186,6 +5214,13 @@ void Engine::renderFrame() {
             m_resetAccumulation = true;
             if (!m_config.headless) m_frameTimesMs.clear();
         }
+        if (guiActions.triggerAbToast) {
+            syncAbModelHistory();
+            showAbModelToast();
+        }
+        if (guiActions.flipUpwaysModelAB) {
+            flipUpwaysModelAB();
+        }
         if (guiActions.exportTelemetry) {
             exportTelemetry(guiActions.exportTelemetryPath);
         }
@@ -5309,6 +5344,12 @@ void Engine::renderFrame() {
             ? static_cast<float>(m_lastPresentationTimeMs * 0.001)
             : 0.016f;
         m_screenshotNotificationTimer = std::max(0.0f, m_screenshotNotificationTimer - dt);
+    }
+    if (m_abToastTimer > 0.0f) {
+        float dt = (m_lastPresentationTimeMs > 0.01 && m_lastPresentationTimeMs < 1000.0)
+            ? static_cast<float>(m_lastPresentationTimeMs * 0.001)
+            : 0.016f;
+        m_abToastTimer = std::max(0.0f, m_abToastTimer - dt);
     }
 
     if (m_camera && !sceneLoadingActive) {
@@ -5543,7 +5584,8 @@ void Engine::onResize(uint32_t newWidth, uint32_t newHeight, bool forceRecreate)
                 m_postProcess.get(), m_commandBuffers[0],
                 m_config.fsr_version,
                 m_config.upways_precision,
-                m_config.upways_weights_path
+                m_config.upways_weights_path,
+                m_config.upways_model
             );
         }
     }
@@ -6131,6 +6173,261 @@ void Engine::initDemoCameraForActiveScene(const std::string& scenePath) {
                      m_demoAutoPath->getKeyframeCount(), m_demoAutoPath->getDuration(),
                      m_config.demo_motion_continuous ? "continuous" : "hold-glide");
     }
+}
+
+Engine::AbModelState Engine::captureAbModelState() const noexcept {
+    AbModelState st{};
+    st.denoiser = m_config.denoiser_mode;
+    st.upscaler = m_config.upscaler_mode;
+    st.fsrVersion = m_config.fsr_version;
+    st.upwaysModel = m_config.upways_model;
+    st.upwaysPrecision = m_config.upways_precision;
+    st.upwaysSuperRes = m_config.upways_superres;
+    st.renderScale = m_config.render_scale;
+    return st;
+}
+
+void Engine::applyAbModelState(const AbModelState& st) {
+    m_config.denoiser_mode = st.denoiser;
+    m_config.upscaler_mode = st.upscaler;
+    m_config.fsr_version = st.fsrVersion;
+    m_config.upways_model = st.upwaysModel;
+    m_config.upways_precision = st.upwaysPrecision;
+    m_config.upways_superres = st.upwaysSuperRes;
+    m_config.render_scale = st.renderScale;
+    m_config.render_width = 0u;
+    m_config.render_height = 0u;
+    if (st.renderScale < 0.999f) {
+        m_lastAbUpscaleScale = st.renderScale;
+    }
+    m_resetAccumulation = true;
+    if (!m_config.headless) {
+        m_frameTimesMs.clear();
+    }
+}
+
+void Engine::syncAbModelHistory() {
+    if (m_config.render_scale < 0.999f) {
+        m_lastAbUpscaleScale = m_config.render_scale;
+    }
+    const AbModelState now = captureAbModelState();
+    if (!m_hasCurrentAbState) {
+        m_currentAbState = now;
+        m_hasCurrentAbState = true;
+        return;
+    }
+    if (!now.sameReconstruction(m_currentAbState)) {
+        m_prevAbState = m_currentAbState;
+        m_hasPrevAbState = true;
+        m_currentAbState = now;
+    } else {
+        m_currentAbState = now;
+    }
+}
+
+void Engine::showAbModelToast() {
+    std::string title;
+    if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
+        const UpwaysModel resolvedModel = m_context
+            ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
+            : m_config.upways_model;
+        if (resolvedModel == UpwaysModel::DeckLite) {
+            title = "Upways Deck Lite [INT8 DP4a]";
+        } else {
+            const UpwaysComputePrecision prec = m_context
+                ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
+                : UpwaysComputePrecision::Fp8;
+            title = (prec == UpwaysComputePrecision::Fp8)
+                ? "Upways v6.4 [FP8 WMMA]"
+                : "Upways v6.4 [INT8 WMMA]";
+        }
+        if (m_config.upscaler_mode == UpscalerMode::FSR) {
+            title += " + FSR";
+        } else if (m_config.upscaler_mode != UpscalerMode::Upways) {
+            title += " (Native Denoiser)";
+        }
+    } else if (m_config.upscaler_mode == UpscalerMode::FSR) {
+        title = (m_config.denoiser_mode == DenoiserMode::Reblur)
+            ? "FSR 3.1 + ReBLUR v2"
+            : "FSR 3.1 Upscaler";
+    } else if (m_config.denoiser_mode == DenoiserMode::Reblur) {
+        title = "ReBLUR v2 (Native 1.0x)";
+    } else {
+        title = "Off (Pure Monte Carlo)";
+    }
+
+    const uint32_t rW = m_config.getRenderWidth();
+    const uint32_t rH = m_config.getRenderHeight();
+    const int scalePct = static_cast<int>(std::lround(m_config.render_scale * 100.0f));
+    m_abToastTitle = title;
+    m_abToastDetail = std::format(
+        "{}x{} -> {}x{} ({}%)  |  D-Pad L/R or [ / ]: Cycle  |  B: Flip A/B",
+        rW, rH, m_config.width, m_config.height, scalePct
+    );
+    m_abToastTimer = 3.0f;
+    Logger::info("Live A/B Model -> {} ({}x{} -> {}x{}, {}%)", title, rW, rH, m_config.width, m_config.height, scalePct);
+}
+
+void Engine::cycleUpwaysModel(int delta) {
+    struct Preset {
+        const char* label;
+        DenoiserMode denoiser;
+        UpscalerMode upscaler;
+        FsrVersion fsrVer;
+        UpwaysModel upwaysModel;
+        UpwaysPrecision upwaysPrecision;
+        bool usesScale;
+    };
+
+    const bool hasFp8 = m_context && m_context->hasShaderFloat8() && m_context->hasFp8CooperativeMatrix() && m_context->supportsUpwaysWmma();
+    const bool hasInt8Wmma = m_context && m_context->hasInt8CooperativeMatrix() && m_context->supportsUpwaysWmma();
+    const bool hasDeck = m_context && m_context->supportsUpwaysDeckDp4a();
+    const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
+        m_context->getPhysicalDevice(), m_context->getDevice(), 3u
+    );
+
+    std::vector<Preset> presets;
+    if (hasFp8) {
+        presets.push_back({ "v6.4 FP8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::V6, UpwaysPrecision::Fp8, true });
+    }
+    if (hasInt8Wmma) {
+        presets.push_back({ "v6.4 INT8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::V6, UpwaysPrecision::Int8, true });
+    }
+    if (hasDeck) {
+        presets.push_back({ "Deck Lite", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::DeckLite, UpwaysPrecision::Int8, true });
+    }
+    if (hasFsr3) {
+        presets.push_back({ "FSR 3.1 + ReBLUR", DenoiserMode::Reblur, UpscalerMode::FSR, FsrVersion::Fsr3, UpwaysModel::Auto, UpwaysPrecision::Auto, true });
+    }
+    presets.push_back({ "Off (Pure MC)", DenoiserMode::None, UpscalerMode::None, FsrVersion::Auto, UpwaysModel::Auto, UpwaysPrecision::Auto, false });
+
+    if (presets.empty()) {
+        return;
+    }
+
+    syncAbModelHistory();
+    const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
+
+    const UpwaysModel curResolvedModel = m_context
+        ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
+        : m_config.upways_model;
+    const UpwaysComputePrecision curResolvedPrec = (curResolvedModel == UpwaysModel::V6 && m_context)
+        ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
+        : UpwaysComputePrecision::Int8;
+
+    int curIdx = -1;
+    for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+        const auto& p = presets[static_cast<size_t>(i)];
+        if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
+            if (p.denoiser != DenoiserMode::Upways) continue;
+            if (p.upwaysModel != curResolvedModel) continue;
+            if (p.upwaysModel == UpwaysModel::DeckLite ||
+                (p.upwaysPrecision == UpwaysPrecision::Fp8 && curResolvedPrec == UpwaysComputePrecision::Fp8) ||
+                (p.upwaysPrecision == UpwaysPrecision::Int8 && curResolvedPrec == UpwaysComputePrecision::Int8)) {
+                curIdx = i;
+                break;
+            }
+        } else if (m_config.upscaler_mode == UpscalerMode::FSR && p.upscaler == UpscalerMode::FSR) {
+            curIdx = i;
+            break;
+        } else if (m_config.upscaler_mode == UpscalerMode::None &&
+                   m_config.denoiser_mode != DenoiserMode::Upways &&
+                   p.upscaler == UpscalerMode::None) {
+            curIdx = i;
+            break;
+        }
+    }
+
+    const int n = static_cast<int>(presets.size());
+    const int step = (delta >= 0) ? 1 : -1;
+    const int nextIdx = (curIdx < 0)
+        ? ((delta >= 0) ? 0 : (n - 1))
+        : ((curIdx + step + n) % n);
+
+    const Preset& target = presets[static_cast<size_t>(nextIdx)];
+    AbModelState nextState{};
+    nextState.denoiser = target.denoiser;
+    nextState.upscaler = target.upscaler;
+    nextState.fsrVersion = target.fsrVer;
+    nextState.upwaysModel = target.upwaysModel;
+    nextState.upwaysPrecision = target.upwaysPrecision;
+    nextState.upwaysSuperRes = (target.upscaler == UpscalerMode::Upways);
+    nextState.renderScale = target.usesScale ? activeScale : 1.0f;
+
+    applyAbModelState(nextState);
+    syncAbModelHistory();
+    showAbModelToast();
+}
+
+void Engine::flipUpwaysModelAB() {
+    syncAbModelHistory();
+    if (m_hasPrevAbState && !m_prevAbState.sameReconstruction(m_currentAbState)) {
+        AbModelState target = m_prevAbState;
+        if (target.upscaler != UpscalerMode::None && m_config.render_scale < 0.999f) {
+            target.renderScale = m_config.render_scale;
+        } else if (target.upscaler != UpscalerMode::None && target.renderScale >= 0.999f) {
+            target.renderScale = m_lastAbUpscaleScale;
+        }
+        applyAbModelState(target);
+        syncAbModelHistory();
+        showAbModelToast();
+        return;
+    }
+
+    // First-press smart A/B default: v6.4 <-> Deck Lite on workstation; Deck Lite <-> FSR 3.1 + ReBLUR on Steam Deck
+    const bool hasWmma = m_context && m_context->supportsUpwaysWmma();
+    const bool hasDeck = m_context && m_context->supportsUpwaysDeckDp4a();
+    const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
+        m_context->getPhysicalDevice(), m_context->getDevice(), 3u
+    );
+    const UpwaysModel curResolved = (m_context && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways))
+        ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
+        : UpwaysModel::Auto;
+    const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
+
+    AbModelState alt{};
+    if ((m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) &&
+        curResolved == UpwaysModel::V6 && hasDeck) {
+        alt.denoiser = DenoiserMode::Upways;
+        alt.upscaler = UpscalerMode::Upways;
+        alt.upwaysModel = UpwaysModel::DeckLite;
+        alt.upwaysPrecision = UpwaysPrecision::Int8;
+        alt.upwaysSuperRes = true;
+        alt.renderScale = activeScale;
+    } else if ((m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) &&
+               curResolved == UpwaysModel::DeckLite && hasWmma) {
+        alt.denoiser = DenoiserMode::Upways;
+        alt.upscaler = UpscalerMode::Upways;
+        alt.upwaysModel = UpwaysModel::V6;
+        alt.upwaysPrecision = (m_context && m_context->hasFp8CooperativeMatrix()) ? UpwaysPrecision::Fp8 : UpwaysPrecision::Int8;
+        alt.upwaysSuperRes = true;
+        alt.renderScale = activeScale;
+    } else if (m_config.denoiser_mode == DenoiserMode::Upways && hasFsr3) {
+        alt.denoiser = DenoiserMode::Reblur;
+        alt.upscaler = UpscalerMode::FSR;
+        alt.fsrVersion = FsrVersion::Fsr3;
+        alt.renderScale = activeScale;
+    } else if (hasDeck) {
+        alt.denoiser = DenoiserMode::Upways;
+        alt.upscaler = UpscalerMode::Upways;
+        alt.upwaysModel = UpwaysModel::DeckLite;
+        alt.upwaysPrecision = UpwaysPrecision::Int8;
+        alt.upwaysSuperRes = true;
+        alt.renderScale = activeScale;
+    } else if (hasWmma) {
+        alt.denoiser = DenoiserMode::Upways;
+        alt.upscaler = UpscalerMode::Upways;
+        alt.upwaysModel = UpwaysModel::V6;
+        alt.upwaysPrecision = UpwaysPrecision::Auto;
+        alt.upwaysSuperRes = true;
+        alt.renderScale = activeScale;
+    } else {
+        return;
+    }
+
+    applyAbModelState(alt);
+    syncAbModelHistory();
+    showAbModelToast();
 }
 
 } // namespace pathways

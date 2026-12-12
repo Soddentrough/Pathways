@@ -3137,10 +3137,17 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
 
 
     if (packet.isUpwaysBandParallel && needCompactMl) {
-        const UpwaysComputePrecision targetPrec = UpwaysPipeline::selectPrecision(
-            node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
+        const UpwaysModel targetModel = UpwaysPipeline::selectModel(
+            node->context->getPhysicalDevice(), m_config.upways_model, m_primaryContext->getInstance()
         );
-        if (node->upwaysPipeline && node->upwaysPipeline->getPrecision() != targetPrec) {
+        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::V6)
+            ? UpwaysPipeline::selectPrecision(
+                  node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
+              )
+            : UpwaysComputePrecision::Int8;
+        if (node->upwaysPipeline &&
+            (node->upwaysPipeline->getModel() != targetModel ||
+             (targetModel == UpwaysModel::V6 && node->upwaysPipeline->getPrecision() != targetPrec))) {
             vkDeviceWaitIdle(device);
             node->upwaysPipeline.reset();
             node->resetUpwaysBindingCache();
@@ -3152,29 +3159,50 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             : VK_FORMAT_R16G16B16A16_SFLOAT;
 
         if (!node->upwaysPipeline) {
-            const std::string ext = (targetPrec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
-            node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
-                device,
-                node->context->getPhysicalDevice(),
-                node->context->getAllocator(),
-                packet.renderWidth,
-                packet.upwaysBand.botLrH,
-                packet.displayWidth,
-                packet.upwaysBand.botHrH,
-                loadShaderSPIRV("upways_v6_prep" + ext),
-                loadShaderSPIRV("upways_v6_s1_illum" + ext),
-                loadShaderSPIRV("upways_v6_s2_encoders" + ext),
-                loadShaderSPIRV("upways_v6_s3_sana_flow" + ext),
-                loadShaderSPIRV("upways_v6_s2_drad_dec" + ext),
-                loadShaderSPIRV("upways_v6_s2_drad_head" + ext),
-                loadShaderSPIRV("upways_v6_l0_resolve" + ext),
-                loadShaderSPIRV("upways_v6_s4_hr_resolve" + ext),
-                m_config.upways_weights_path,
-                isSuperRes,
-                upwaysFmt,
-                targetPrec,
-                packet.upwaysBand.botHrH
-            );
+            if (targetModel == UpwaysModel::DeckLite) {
+                node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
+                    device,
+                    node->context->getPhysicalDevice(),
+                    node->context->getAllocator(),
+                    packet.renderWidth,
+                    packet.upwaysBand.botLrH,
+                    packet.displayWidth,
+                    packet.upwaysBand.botHrH,
+                    loadShaderSPIRV("upways_deck_prep.comp.spv"),
+                    loadShaderSPIRV("upways_deck_dp4a_pw.comp.spv"),
+                    loadShaderSPIRV("upways_deck_partial_dw.comp.spv"),
+                    loadShaderSPIRV("upways_deck_l0_resolve.comp.spv"),
+                    loadShaderSPIRV("upways_deck_s4_aniso_hr.comp.spv"),
+                    m_config.upways_weights_path,
+                    isSuperRes,
+                    upwaysFmt,
+                    packet.upwaysBand.botHrH
+                );
+            } else {
+                const std::string ext = (targetPrec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
+                node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
+                    device,
+                    node->context->getPhysicalDevice(),
+                    node->context->getAllocator(),
+                    packet.renderWidth,
+                    packet.upwaysBand.botLrH,
+                    packet.displayWidth,
+                    packet.upwaysBand.botHrH,
+                    loadShaderSPIRV("upways_v6_prep" + ext),
+                    loadShaderSPIRV("upways_v6_s1_illum" + ext),
+                    loadShaderSPIRV("upways_v6_s2_encoders" + ext),
+                    loadShaderSPIRV("upways_v6_s3_sana_flow" + ext),
+                    loadShaderSPIRV("upways_v6_s2_drad_dec" + ext),
+                    loadShaderSPIRV("upways_v6_s2_drad_head" + ext),
+                    loadShaderSPIRV("upways_v6_l0_resolve" + ext),
+                    loadShaderSPIRV("upways_v6_s4_hr_resolve" + ext),
+                    m_config.upways_weights_path,
+                    isSuperRes,
+                    upwaysFmt,
+                    targetPrec,
+                    packet.upwaysBand.botHrH
+                );
+            }
             node->resetUpwaysBindingCache();
         } else if (node->upwaysPipeline->getInputWidth() != packet.renderWidth ||
                    node->upwaysPipeline->getInputHeight() != packet.upwaysBand.botLrH ||

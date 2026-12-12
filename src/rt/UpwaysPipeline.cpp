@@ -1,6 +1,7 @@
 #include "UpwaysPipeline.hpp"
 
 #include "core/Logger.hpp"
+#include "rt/UpwaysDeckEngine.hpp"
 #include "rt/UpwaysV6Engine.hpp"
 
 #include <atomic>
@@ -160,6 +161,71 @@ bool UpwaysPipeline::supportsFp16CoopMatrix(VkPhysicalDevice physicalDevice, VkI
     return queryCoopMatrixSupport(physicalDevice, instance).fp16;
 }
 
+bool UpwaysPipeline::supportsDeckDp4a(VkPhysicalDevice physicalDevice) {
+    if (physicalDevice == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkPhysicalDeviceVulkan13Features vk13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceVulkan12Features vk12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceVulkan11Features vk11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+    vk11.pNext = &vk12;
+    vk12.pNext = &vk13;
+    VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    f2.pNext = &vk11;
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &f2);
+    return (vk13.shaderIntegerDotProduct == VK_TRUE) &&
+           (vk13.subgroupSizeControl == VK_TRUE) &&
+           (vk12.shaderInt8 == VK_TRUE) &&
+           (vk12.storageBuffer8BitAccess == VK_TRUE) &&
+           (vk12.shaderFloat16 == VK_TRUE) &&
+           (vk11.storageBuffer16BitAccess == VK_TRUE);
+}
+
+UpwaysModel UpwaysPipeline::selectModel(
+    VkPhysicalDevice physicalDevice,
+    UpwaysModel requested,
+    VkInstance instance
+) {
+    const CoopMatrixSupport wmma = queryCoopMatrixSupport(physicalDevice, instance);
+    const bool hasWmma = wmma.fp8 || wmma.int8;
+    const bool hasDeck = supportsDeckDp4a(physicalDevice);
+
+    auto pickAuto = [&]() -> UpwaysModel {
+        if (hasWmma) return UpwaysModel::V6;
+        if (hasDeck) return UpwaysModel::DeckLite;
+        throw std::runtime_error(
+            "UpwaysPipeline: GPU lacks both Wave32 VK_KHR_cooperative_matrix (v6.4) and Vulkan 1.3 DP4a (Deck Lite)."
+        );
+    };
+
+    static std::atomic<uint32_t> s_modelWarnMask{ 0u };
+    auto warnOnce = [&](uint32_t bit, const char* msg) {
+        if ((s_modelWarnMask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u) {
+            Logger::warn("{}", msg);
+        }
+    };
+
+    switch (requested) {
+        case UpwaysModel::V6:
+            if (hasWmma) return UpwaysModel::V6;
+            if (hasDeck) {
+                warnOnce(1u, "UpwaysPipeline: Requested model 'v6.4' (WMMA) is unsupported on this GPU; falling back to 'Deck Lite INT8 DP4a'.");
+                return UpwaysModel::DeckLite;
+            }
+            return pickAuto();
+        case UpwaysModel::DeckLite:
+            if (hasDeck) return UpwaysModel::DeckLite;
+            if (hasWmma) {
+                warnOnce(2u, "UpwaysPipeline: Requested model 'Deck Lite' (DP4a) is unsupported on this GPU; falling back to 'v6.4 GenSS-RT WMMA'.");
+                return UpwaysModel::V6;
+            }
+            return pickAuto();
+        case UpwaysModel::Auto:
+        default:
+            return pickAuto();
+    }
+}
+
 UpwaysComputePrecision UpwaysPipeline::selectPrecision(
     VkPhysicalDevice physicalDevice,
     UpwaysPrecision requested,
@@ -252,12 +318,36 @@ UpwaysPipeline::UpwaysPipeline(
           weightsPath, enableSuperRes, imageFormat, precision, outputFullHeight
       )) {}
 
+UpwaysPipeline::UpwaysPipeline(
+    VkDevice device,
+    VkPhysicalDevice physicalDevice,
+    VmaAllocator allocator,
+    uint32_t inputWidth,
+    uint32_t inputHeight,
+    uint32_t outputWidth,
+    uint32_t outputHeight,
+    const std::vector<char>& deckPrepSpv,
+    const std::vector<char>& deckPwSpv,
+    const std::vector<char>& deckDwSpv,
+    const std::vector<char>& deckL0ResolveSpv,
+    const std::vector<char>& deckS4HrResolveSpv,
+    const std::string& weightsPath,
+    bool enableSuperRes,
+    VkFormat imageFormat,
+    uint32_t outputFullHeight
+)
+    : m_deckEngine(std::make_unique<UpwaysDeckEngine>(
+          device, physicalDevice, allocator,
+          inputWidth, inputHeight, outputWidth, outputHeight,
+          deckPrepSpv, deckPwSpv, deckDwSpv, deckL0ResolveSpv, deckS4HrResolveSpv,
+          weightsPath, enableSuperRes, imageFormat, outputFullHeight
+      )) {}
+
 UpwaysPipeline::~UpwaysPipeline() = default;
 
 void UpwaysPipeline::transitionInitialLayouts(VkCommandBuffer cmd) {
-    if (m_v6Engine) {
-        m_v6Engine->transitionInitialLayouts(cmd);
-    }
+    if (m_v6Engine) m_v6Engine->transitionInitialLayouts(cmd);
+    if (m_deckEngine) m_deckEngine->transitionInitialLayouts(cmd);
 }
 
 void UpwaysPipeline::resize(
@@ -268,9 +358,8 @@ void UpwaysPipeline::resize(
     bool enableSuperRes,
     uint32_t outputFullHeight
 ) {
-    if (m_v6Engine) {
-        m_v6Engine->resize(inputWidth, inputHeight, outputWidth, outputHeight, enableSuperRes, outputFullHeight);
-    }
+    if (m_v6Engine) m_v6Engine->resize(inputWidth, inputHeight, outputWidth, outputHeight, enableSuperRes, outputFullHeight);
+    if (m_deckEngine) m_deckEngine->resize(inputWidth, inputHeight, outputWidth, outputHeight, enableSuperRes, outputFullHeight);
 }
 
 void UpwaysPipeline::updateDescriptors(
@@ -287,6 +376,12 @@ void UpwaysPipeline::updateDescriptors(
             mlDiffHitDistView, mlSpecVmvView, mlSkipCompactView
         );
     }
+    if (m_deckEngine) {
+        m_deckEngine->updateDescriptors(
+            mlIrradianceView, mlPrimaryGuideView, mlSurfaceMvView,
+            mlDiffHitDistView, mlSpecVmvView, mlSkipCompactView
+        );
+    }
 }
 
 void UpwaysPipeline::setBandPackTargets(
@@ -295,9 +390,8 @@ void UpwaysPipeline::setBandPackTargets(
     VkBuffer slot1Buffer,
     VkDeviceSize slot1Size
 ) {
-    if (m_v6Engine) {
-        m_v6Engine->setBandPackTargets(slot0Buffer, slot0Size, slot1Buffer, slot1Size);
-    }
+    if (m_v6Engine) m_v6Engine->setBandPackTargets(slot0Buffer, slot0Size, slot1Buffer, slot1Size);
+    if (m_deckEngine) m_deckEngine->setBandPackTargets(slot0Buffer, slot0Size, slot1Buffer, slot1Size);
 }
 
 void UpwaysPipeline::recordFrame(
@@ -317,55 +411,77 @@ void UpwaysPipeline::recordFrame(
             coupledWithExternalUpscaler, zeroResidualMode, exposureScale, band, cameraMotion
         );
     }
+    if (m_deckEngine) {
+        m_deckEngine->recordFrame(
+            cmd, frameIndex, resetHistory, jitter,
+            coupledWithExternalUpscaler, zeroResidualMode, exposureScale, band, cameraMotion
+        );
+    }
 }
 
 Image* UpwaysPipeline::getOutputImage() const {
-    return m_v6Engine ? m_v6Engine->getOutputImage() : nullptr;
+    if (m_v6Engine) return m_v6Engine->getOutputImage();
+    return m_deckEngine ? m_deckEngine->getOutputImage() : nullptr;
 }
 
 Image* UpwaysPipeline::getCleanRadLrImage() const {
-    return m_v6Engine ? m_v6Engine->getCleanRadLrImage() : nullptr;
+    if (m_v6Engine) return m_v6Engine->getCleanRadLrImage();
+    return m_deckEngine ? m_deckEngine->getCleanRadLrImage() : nullptr;
 }
 
 uint32_t UpwaysPipeline::getInputWidth() const {
-    return m_v6Engine ? m_v6Engine->getInputWidth() : 0u;
+    if (m_v6Engine) return m_v6Engine->getInputWidth();
+    return m_deckEngine ? m_deckEngine->getInputWidth() : 0u;
 }
 
 uint32_t UpwaysPipeline::getInputHeight() const {
-    return m_v6Engine ? m_v6Engine->getInputHeight() : 0u;
+    if (m_v6Engine) return m_v6Engine->getInputHeight();
+    return m_deckEngine ? m_deckEngine->getInputHeight() : 0u;
 }
 
 uint32_t UpwaysPipeline::getOutputWidth() const {
-    return m_v6Engine ? m_v6Engine->getOutputWidth() : 0u;
+    if (m_v6Engine) return m_v6Engine->getOutputWidth();
+    return m_deckEngine ? m_deckEngine->getOutputWidth() : 0u;
 }
 
 uint32_t UpwaysPipeline::getOutputHeight() const {
-    return m_v6Engine ? m_v6Engine->getOutputHeight() : 0u;
+    if (m_v6Engine) return m_v6Engine->getOutputHeight();
+    return m_deckEngine ? m_deckEngine->getOutputHeight() : 0u;
 }
 
 uint32_t UpwaysPipeline::getOutputFullHeight() const {
-    return m_v6Engine ? m_v6Engine->getOutputFullHeight() : 0u;
+    if (m_v6Engine) return m_v6Engine->getOutputFullHeight();
+    return m_deckEngine ? m_deckEngine->getOutputFullHeight() : 0u;
 }
 
 bool UpwaysPipeline::isSuperResEnabled() const {
-    return m_v6Engine ? m_v6Engine->isSuperResEnabled() : false;
+    if (m_v6Engine) return m_v6Engine->isSuperResEnabled();
+    return m_deckEngine ? m_deckEngine->isSuperResEnabled() : false;
 }
 
 bool UpwaysPipeline::isHistoryValid() const {
-    return m_v6Engine ? m_v6Engine->isHistoryValid() : false;
+    if (m_v6Engine) return m_v6Engine->isHistoryValid();
+    return m_deckEngine ? m_deckEngine->isHistoryValid() : false;
+}
+
+UpwaysModel UpwaysPipeline::getModel() const {
+    return m_deckEngine ? UpwaysModel::DeckLite : UpwaysModel::V6;
 }
 
 UpwaysComputePrecision UpwaysPipeline::getPrecision() const {
-    return m_v6Engine ? m_v6Engine->getPrecision() : UpwaysComputePrecision::Int8;
+    if (m_v6Engine) return m_v6Engine->getPrecision();
+    return UpwaysComputePrecision::Int8;
 }
 
 bool UpwaysPipeline::isInitialized() const {
-    return m_v6Engine ? m_v6Engine->isInitialized() : false;
+    if (m_v6Engine) return m_v6Engine->isInitialized();
+    return m_deckEngine ? m_deckEngine->isInitialized() : false;
 }
 
 const UpwaysPassTimings& UpwaysPipeline::getLastPassTimings() const {
     static const UpwaysPassTimings kEmpty{};
-    return m_v6Engine ? m_v6Engine->getLastPassTimings() : kEmpty;
+    if (m_v6Engine) return m_v6Engine->getLastPassTimings();
+    return m_deckEngine ? m_deckEngine->getLastPassTimings() : kEmpty;
 }
 
 } // namespace pathways

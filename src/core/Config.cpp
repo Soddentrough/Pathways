@@ -313,7 +313,8 @@ void Config::printUsage(const char* progName) {
               << "  --demo-camera           Enable per-scene curated or geometry-aware demo camera (auto-discovers *_camera/*_flight.json)\n"
               << "  --demo-motion <mode>    Demo camera pacing: 'hold-glide' (Pure MC friendly [default]) or 'continuous'\n"
               << "  --demo-orbit [deg]      Override subject orbit arc in degrees (default: 45 deg; enables --demo-camera)\n"
-              << "  --mini-hud              Show compact top-left FPS counter and frame-time graph (works with --no-gui)\n"
+              << "  --mini-hud              Show compact top-left FPS counter, model tag, and frame-time graph when UI is hidden [default: on]\n"
+              << "  --no-mini-hud           Disable compact top-left Mini HUD when UI is hidden\n"
               << "  -r, --res <preset>      Resolution preset: 720p, deck (800p), 1080, 1440, 4k, 5k, 8k, dualup, square, or <W>x<H>\n"
               << "  --width <int>           Viewport width in pixels (default: native display, or 3840 in headless)\n"
               << "  --height <int>          Viewport height in pixels (default: native display, or 2160 in headless)\n"
@@ -371,6 +372,7 @@ void Config::printUsage(const char* progName) {
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
+              << "  --upways-model <m>      Upways neural model: 'auto' [default], 'v6', 'v6-fp8', 'v6-int8', or 'deck-lite'\n"
               << "  --upways-precision <m>  Upways v6.3 GenSS-RT WMMA precision: 'auto' [default: FP8->INT8], 'fp8', 'int8' ('fp16' falls back to auto)\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
@@ -469,7 +471,8 @@ void Config::printUsage(const char* progName) {
               << "  --demo-motion <mode>    Demo camera pacing: continuous (default) | hold-glide\n"
               << "  --demo-orbit [deg]      Override standalone object orbit arc angle in degrees (enables --demo-camera)\n"
               << "  --demo-cycle <sec>      Automatically cycle through all discovered scenes every N seconds\n"
-              << "  --mini-hud              Show compact top-left FPS counter and frame time graph even with --no-gui\n\n"
+              << "  --mini-hud              Show compact top-left FPS counter, model tag, and frame time graph when UI is hidden [default: on]\n"
+              << "  --no-mini-hud           Disable compact top-left Mini HUD when UI is hidden\n\n"
               << "Benchmarking & Diagnostics:\n"
               << "  --benchmark             Enable per-frame latency logging and verification\n"
               << "  --frames <int>          Number of frames to execute (default: 0 = infinite, 1 in headless)\n"
@@ -1154,6 +1157,33 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg.starts_with("--upways-precision=")) {
             cfg.upways_precision = parseUpwaysPrecision(arg.substr(arg.find('=') + 1));
+            continue;
+        }
+        auto applyUpwaysModelArg = [&](const std::string& raw) {
+            std::string v = raw;
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (v == "v6" || v == "v6.3" || v == "v6.4" || v == "genss") {
+                cfg.upways_model = UpwaysModel::V6;
+            } else if (v == "v6-fp8" || v == "v6_fp8" || v == "fp8") {
+                cfg.upways_model = UpwaysModel::V6;
+                cfg.upways_precision = UpwaysPrecision::Fp8;
+            } else if (v == "v6-int8" || v == "v6_int8" || v == "int8") {
+                cfg.upways_model = UpwaysModel::V6;
+                cfg.upways_precision = UpwaysPrecision::Int8;
+            } else if (v == "deck" || v == "deck-lite" || v == "deck_lite" || v == "deck-v1" || v == "lite") {
+                cfg.upways_model = UpwaysModel::DeckLite;
+            } else {
+                cfg.upways_model = UpwaysModel::Auto;
+            }
+        };
+        if (arg == "--upways-model" && i + 1 < argc) {
+            applyUpwaysModelArg(argv[++i]);
+            continue;
+        }
+        if (arg.starts_with("--upways-model=")) {
+            applyUpwaysModelArg(arg.substr(arg.find('=') + 1));
             continue;
         }
         // --upways-version was removed with Upways 4.0; handled in the removed-flags reject list below.

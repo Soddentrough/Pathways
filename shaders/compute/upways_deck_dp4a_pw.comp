@@ -1,0 +1,256 @@
+#version 460
+#define UPWAYS_PRECISION_MODE 1
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "upways_deck_common.glsl"
+
+// Optimized Pure-DP4a 1x1 Pointwise Convolution for Upways-Deck Lite INT8.
+// - Optimization #2: Preloads input INT8 words into aCache[32] once per pixel even when SPEC_IN_MODE == 0,
+//   and pipelines inner k loop (no [[dont_unroll]] on k) to match 1.17 TOPS Van Gogh roofline.
+// - Zero LDS, Waves=16.0 (32x2 WG), coalesced X=32, 2-arg dotPacked4x8EXT.
+
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_IN_C = 64u;
+layout(constant_id = 1) const uint SPEC_OUT_C = 64u;
+layout(constant_id = 2) const uint SPEC_ACT_MODE = 1u;  // 0=linear, 1=LeakyReLU(0.125)
+layout(constant_id = 3) const uint SPEC_IN_MODE = 0u;   // 0=I8, 1=pool2x2(F16)->I8, 2=enc_l3, 3=up(F16)+F16->I8, 4=F16->I8
+layout(constant_id = 4) const uint SPEC_OUT_MODE = 0u;  // 0=F16, 1=F16+res, 2=F16+skipCoarseL2, 3=I8
+layout(constant_id = 5) const uint SPEC_C0 = 64u;       // channels of g_inF16a in modes 2/3
+layout(constant_id = 6) const uint SPEC_C1_STRIDE = 16u;// channels per pixel of g_inF16b in mode 3
+
+layout(set = 0, binding = 0) readonly  buffer InI8Buf   { int   v[]; } g_inI8;
+layout(set = 0, binding = 1) readonly  buffer InF16aBuf { uvec2 v[]; } g_inF16a;
+layout(set = 0, binding = 2) readonly  buffer InF16bBuf { uvec2 v[]; } g_inF16b;
+layout(set = 0, binding = 3) readonly  buffer ResF16Buf { uvec2 v[]; } g_res;
+layout(set = 0, binding = 4) readonly  buffer SkipC2Buf { uvec2 v[]; } g_skipC2;
+layout(set = 0, binding = 5, rgba16f) readonly uniform image2D uMvValL2;
+layout(set = 0, binding = 6) readonly  buffer WeightI8  { int   w[]; } g_w8;
+layout(set = 0, binding = 7) readonly  buffer WeightF32 { vec4  w32v[]; } g_w32;
+layout(set = 0, binding = 8) writeonly buffer OutF16Buf { uvec2 v[]; } g_outF16;
+layout(set = 0, binding = 9) writeonly buffer OutI8Buf  { int   v[]; } g_outI8;
+
+float getInMax(uint pwIdx) {
+    vec4 v4 = g_w32.w32v[DECK_V4_IN_MAX_BASE + (pwIdx >> 2u)];
+    uint lane = pwIdx & 3u;
+    float r = (lane == 0u) ? v4.x : ((lane == 1u) ? v4.y : ((lane == 2u) ? v4.z : v4.w));
+    return clamp(r, 0.5, 16.0);
+}
+
+vec4 sampleF16aBilinear(int x0, int x1, float wx, int y0, int y1, float wy, uint inW, uint strideG, uint gIdx) {
+    uint i00 = (uint(y0) * inW + uint(x0)) * strideG + gIdx;
+    uint i10 = (uint(y0) * inW + uint(x1)) * strideG + gIdx;
+    uint i01 = (uint(y1) * inW + uint(x0)) * strideG + gIdx;
+    uint i11 = (uint(y1) * inW + uint(x1)) * strideG + gIdx;
+    vec4 t0 = mix(deckUnpackF16x4(g_inF16a.v[i00]), deckUnpackF16x4(g_inF16a.v[i10]), wx);
+    vec4 t1 = mix(deckUnpackF16x4(g_inF16a.v[i01]), deckUnpackF16x4(g_inF16a.v[i11]), wx);
+    return mix(t0, t1, wy);
+}
+
+vec4 sampleLatPrevBilinear(ivec2 i0, ivec2 i1, vec2 f, uint inW, uint strideG, uint gIdx) {
+    uint b00 = (uint(i0.y) * inW + uint(i0.x)) * strideG + gIdx;
+    uint b10 = (uint(i0.y) * inW + uint(i1.x)) * strideG + gIdx;
+    uint b01 = (uint(i1.y) * inW + uint(i0.x)) * strideG + gIdx;
+    uint b11 = (uint(i1.y) * inW + uint(i1.x)) * strideG + gIdx;
+    vec4 t0 = mix(deckUnpackF16x4(g_inF16b.v[b00]), deckUnpackF16x4(g_inF16b.v[b10]), f.x);
+    vec4 t1 = mix(deckUnpackF16x4(g_inF16b.v[b01]), deckUnpackF16x4(g_inF16b.v[b11]), f.x);
+    return mix(t0, t1, f.y);
+}
+
+void main() {
+    uint outW = pc.outW;
+    uint outH = pc.outH;
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= outW || y >= outH) {
+        return;
+    }
+
+    uint outPx = y * outW + x;
+    uint inWords = SPEC_IN_C >> 2u;
+    uint outGroups = SPEC_OUT_C >> 2u;
+    float inInvScale = 127.0 / getInMax(pc.bandLrY0);
+    vec4 inInvScale4 = vec4(inInvScale);
+
+    // Preload packed INT8 activations into VGPRs once for reuse across all og iterations
+    int aCache[32];
+    if (SPEC_IN_MODE == 0u) {
+        uint baseIn = outPx * inWords;
+        [[unroll]] for (uint k = 0u; k < inWords; ++k) {
+            aCache[k] = g_inI8.v[baseIn + k];
+        }
+    } else if (SPEC_IN_MODE == 1u) {
+        uint inW = pc.inW;
+        uint inH = pc.inH;
+        uint x0 = min(x * 2u, inW - 1u);
+        uint x1 = min(x * 2u + 1u, inW - 1u);
+        uint y0 = min(y * 2u, inH - 1u);
+        uint y1 = min(y * 2u + 1u, inH - 1u);
+        uint b00 = (y0 * inW + x0) * inWords;
+        uint b10 = (y0 * inW + x1) * inWords;
+        uint b01 = (y1 * inW + x0) * inWords;
+        uint b11 = (y1 * inW + x1) * inWords;
+        [[unroll]] for (uint k = 0u; k < inWords; ++k) {
+            vec4 v = 0.25 * (
+                deckUnpackF16x4(g_inF16a.v[b00 + k])
+              + deckUnpackF16x4(g_inF16a.v[b10 + k])
+              + deckUnpackF16x4(g_inF16a.v[b01 + k])
+              + deckUnpackF16x4(g_inF16a.v[b11 + k])
+            );
+            aCache[k] = int(packInt8Vec4Inv(v, inInvScale4));
+        }
+    } else if (SPEC_IN_MODE == 2u) {
+        uint inW = pc.inW;
+        uint inH = pc.inH;
+        uint x0 = min(x * 2u, inW - 1u);
+        uint x1 = min(x * 2u + 1u, inW - 1u);
+        uint y0 = min(y * 2u, inH - 1u);
+        uint y1 = min(y * 2u + 1u, inH - 1u);
+        uint g0 = SPEC_C0 >> 2u; // 12
+        uint b00 = (y0 * inW + x0) * g0;
+        uint b10 = (y0 * inW + x1) * g0;
+        uint b01 = (y1 * inW + x0) * g0;
+        uint b11 = (y1 * inW + x1) * g0;
+        [[unroll]] for (uint k = 0u; k < g0; ++k) {
+            vec4 v = 0.25 * (
+                deckUnpackF16x4(g_inF16a.v[b00 + k])
+              + deckUnpackF16x4(g_inF16a.v[b10 + k])
+              + deckUnpackF16x4(g_inF16a.v[b01 + k])
+              + deckUnpackF16x4(g_inF16a.v[b11 + k])
+            );
+            aCache[k] = int(packInt8Vec4Inv(v, inInvScale4));
+        }
+
+        bool resetH = ((pc.flags & UPWAYS_V6_FLAG_RESET_HISTORY) != 0u) || (pc.frameIndex == 0u);
+        if (resetH) {
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                aCache[g0 + k] = 0;
+            }
+        } else {
+            vec3 mvVal3 = 0.25 * (
+                imageLoad(uMvValL2, ivec2(int(x0), int(y0))).xyz
+              + imageLoad(uMvValL2, ivec2(int(x1), int(y0))).xyz
+              + imageLoad(uMvValL2, ivec2(int(x0), int(y1))).xyz
+              + imageLoad(uMvValL2, ivec2(int(x1), int(y1))).xyz
+            );
+            vec2 outF = vec2(float(outW), float(outH));
+            vec2 jitDelta3 = 0.125 * vec2(
+                sanitizeFloat(pc.jitterX, 0.0) - pc.camMotionParams.z,
+                sanitizeFloat(pc.jitterY, 0.0) - pc.camMotionParams.w
+            );
+            vec2 currUv = (vec2(float(x), float(y)) + vec2(0.5)) / outF;
+            vec2 prevUv = currUv - mvVal3.xy + jitDelta3 / outF;
+            bool inBnd = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThan(prevUv, vec2(1.0)));
+            float validMask = (inBnd ? 1.0 : 0.0) * clamp(mvVal3.z, 0.0, 1.0);
+            vec2 coord = prevUv * outF - vec2(0.5);
+            vec2 fl = floor(coord);
+            vec2 f = clamp(coord - fl, vec2(0.0), vec2(1.0));
+            ivec2 i0 = clamp(ivec2(fl), ivec2(0), ivec2(int(outW) - 1, int(outH) - 1));
+            ivec2 i1 = clamp(ivec2(fl) + ivec2(1), ivec2(0), ivec2(int(outW) - 1, int(outH) - 1));
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                vec4 lv = validMask * sampleLatPrevBilinear(i0, i1, f, outW, 16u, k);
+                aCache[g0 + k] = int(packInt8Vec4Inv(lv, inInvScale4));
+            }
+        }
+    } else if (SPEC_IN_MODE == 3u) {
+        int x0, x1, y0, y1;
+        float wx, wy;
+        deckBilinearAlignFalseCoords(x, y, pc.inW, pc.inH, outW, outH, x0, x1, wx, y0, y1, wy);
+        uint g0 = SPEC_C0 >> 2u;
+        uint g1 = inWords - g0;
+        uint stride1G = SPEC_C1_STRIDE >> 2u;
+        [[unroll]] for (uint k = 0u; k < g0; ++k) {
+            vec4 v = sampleF16aBilinear(x0, x1, wx, y0, y1, wy, pc.inW, g0, k);
+            aCache[k] = int(packInt8Vec4Inv(v, inInvScale4));
+        }
+        uint b1 = outPx * stride1G;
+        [[unroll]] for (uint k = 0u; k < g1; ++k) {
+            vec4 v = deckUnpackF16x4(g_inF16b.v[b1 + k]);
+            aCache[g0 + k] = int(packInt8Vec4Inv(v, inInvScale4));
+        }
+    } else if (SPEC_IN_MODE == 4u) {
+        uint b0 = outPx * inWords;
+        [[unroll]] for (uint k = 0u; k < inWords; ++k) {
+            vec4 v = deckUnpackF16x4(g_inF16a.v[b0 + k]);
+            aCache[k] = int(packInt8Vec4Inv(v, inInvScale4));
+        }
+    }
+
+    float outInvScale = (SPEC_OUT_MODE == 3u) ? (127.0 / getInMax(pc.bandHrY0)) : 1.0;
+    vec4 outInvScale4 = vec4(outInvScale);
+    uint wOff = pc.off0;
+    uint sOff = pc.off1;
+    uint bOff = pc.off1 + outGroups;
+
+    // Keep [[dont_unroll]] on outer og loop for minimal VGPR pressure, pipeline inner k for peak DP4a issue
+    [[dont_unroll]] for (uint og = 0u; og < outGroups; og += 2u) {
+        bool hasSecond = (og + 1u) < outGroups;
+        int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+        int acc0b = 0, acc1b = 0, acc2b = 0, acc3b = 0;
+
+        uint wBase0 = wOff + (og * 4u) * inWords;
+        uint wBase1 = wOff + ((og + 1u) * 4u) * inWords;
+
+        for (uint k = 0u; k < inWords; ++k) {
+            int aVal = aCache[k];
+
+            int w00 = g_w8.w[wBase0 + 0u * inWords + k];
+            int w01 = g_w8.w[wBase0 + 1u * inWords + k];
+            int w02 = g_w8.w[wBase0 + 2u * inWords + k];
+            int w03 = g_w8.w[wBase0 + 3u * inWords + k];
+            acc0 += dotPacked4x8EXT(aVal, w00);
+            acc1 += dotPacked4x8EXT(aVal, w01);
+            acc2 += dotPacked4x8EXT(aVal, w02);
+            acc3 += dotPacked4x8EXT(aVal, w03);
+
+            if (hasSecond) {
+                int w10 = g_w8.w[wBase1 + 0u * inWords + k];
+                int w11 = g_w8.w[wBase1 + 1u * inWords + k];
+                int w12 = g_w8.w[wBase1 + 2u * inWords + k];
+                int w13 = g_w8.w[wBase1 + 3u * inWords + k];
+                acc0b += dotPacked4x8EXT(aVal, w10);
+                acc1b += dotPacked4x8EXT(aVal, w11);
+                acc2b += dotPacked4x8EXT(aVal, w12);
+                acc3b += dotPacked4x8EXT(aVal, w13);
+            }
+        }
+
+        vec4 sc0 = g_w32.w32v[sOff + og];
+        vec4 bi0 = g_w32.w32v[bOff + og];
+        vec4 y0 = vec4(float(acc0), float(acc1), float(acc2), float(acc3)) * sc0 + bi0;
+        if (SPEC_ACT_MODE == 1u) {
+            y0 = mix(0.125 * y0, y0, greaterThanEqual(y0, vec4(0.0)));
+        }
+        if (SPEC_OUT_MODE == 1u) {
+            y0 += deckUnpackF16x4(g_res.v[outPx * outGroups + og]);
+        } else if (SPEC_OUT_MODE == 2u) {
+            y0 += deckUnpackF16x4(g_skipC2.v[outPx * outGroups + og]);
+        }
+
+        if (SPEC_OUT_MODE == 3u) {
+            g_outI8.v[outPx * outGroups + og] = int(packInt8Vec4Inv(y0, outInvScale4));
+        } else {
+            g_outF16.v[outPx * outGroups + og] = deckPackF16x4(y0);
+        }
+
+        if (hasSecond) {
+            vec4 sc1 = g_w32.w32v[sOff + og + 1u];
+            vec4 bi1 = g_w32.w32v[bOff + og + 1u];
+            vec4 y1 = vec4(float(acc0b), float(acc1b), float(acc2b), float(acc3b)) * sc1 + bi1;
+            if (SPEC_ACT_MODE == 1u) {
+                y1 = mix(0.125 * y1, y1, greaterThanEqual(y1, vec4(0.0)));
+            }
+            if (SPEC_OUT_MODE == 1u) {
+                y1 += deckUnpackF16x4(g_res.v[outPx * outGroups + og + 1u]);
+            } else if (SPEC_OUT_MODE == 2u) {
+                y1 += deckUnpackF16x4(g_skipC2.v[outPx * outGroups + og + 1u]);
+            }
+            if (SPEC_OUT_MODE == 3u) {
+                g_outI8.v[outPx * outGroups + og + 1u] = int(packInt8Vec4Inv(y1, outInvScale4));
+            } else {
+                g_outF16.v[outPx * outGroups + og + 1u] = deckPackF16x4(y1);
+            }
+        }
+    }
+}

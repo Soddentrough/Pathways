@@ -49,7 +49,8 @@ public:
                 PostProcessPipeline* postProcess, VkCommandBuffer cmd,
                 FsrVersion fsrVersion = FsrVersion::Auto,
                 UpwaysPrecision upwaysPrecision = UpwaysPrecision::Auto,
-                const std::string& upwaysWeightsPath = "");
+                const std::string& upwaysWeightsPath = "",
+                UpwaysModel upwaysModel = UpwaysModel::Auto);
 
     void updateDescriptors(PostProcessPipeline* postProcess,
                            Image* accumImage, Image* outputImage,

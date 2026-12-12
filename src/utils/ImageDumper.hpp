@@ -91,6 +91,8 @@ struct FrameStats {
     bool has_fp8_coop_matrix = false;
     bool has_fp16_coop_matrix = false;
     bool supports_upways_wmma = false;
+    bool supports_upways_deck = false;
+    bool supports_upways = false;
     bool has_mutable_descriptor_type = false;
     bool supports_fsr3 = false;
     bool supports_fsr4 = false;
@@ -104,6 +106,7 @@ struct FrameStats {
     std::string denoiser_mode_str = "None";
     bool enable_nrc = false;
     std::string upscaler_mode_str = "None";
+    std::string upways_model_str = "none";
     std::string upways_version_str = "none";
     std::string upways_precision_str = "none";
     float render_scale = 1.0f;
@@ -181,6 +184,9 @@ struct FrameStats {
     bool is_animating = false;
     std::string last_screenshot_path = "";
     float screenshot_notification_timer = 0.0f;
+    std::string ab_toast_title = "";
+    std::string ab_toast_detail = "";
+    float ab_toast_timer = 0.0f;
 
     // GPU Timestamp Profiler Breakdown
     double primary_gpu_time_ms = 0.0;

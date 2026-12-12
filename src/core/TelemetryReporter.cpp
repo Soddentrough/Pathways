@@ -426,6 +426,9 @@ FrameStats TelemetryReporter::getStats() const {
     stats.caustic_photons = m_engine->m_config.caustic_photons;
     stats.last_screenshot_path = m_engine->m_lastScreenshotPath;
     stats.screenshot_notification_timer = m_engine->m_screenshotNotificationTimer;
+    stats.ab_toast_title = m_engine->m_abToastTitle;
+    stats.ab_toast_detail = m_engine->m_abToastDetail;
+    stats.ab_toast_timer = m_engine->m_abToastTimer;
 
     stats.is_scene_loading = m_engine->isSceneLoading() || m_engine->m_pendingSceneChange;
     stats.loading_scene_name = m_engine->getLoadingSceneName();
@@ -826,20 +829,36 @@ FrameStats TelemetryReporter::getStats() const {
     stats.has_fp8_coop_matrix = m_engine->m_context->hasFp8CooperativeMatrix();
     stats.has_fp16_coop_matrix = m_engine->m_context->hasFp16CooperativeMatrix();
     stats.supports_upways_wmma = m_engine->m_context->supportsUpwaysWmma();
+    stats.supports_upways_deck = m_engine->m_context->supportsUpwaysDeckDp4a();
+    stats.supports_upways = stats.supports_upways_wmma || stats.supports_upways_deck;
     stats.has_mutable_descriptor_type = m_engine->m_context->hasMutableDescriptorType();
-    if (stats.supports_upways_wmma &&
+    if (stats.supports_upways &&
         (m_engine->m_config.denoiser_mode == DenoiserMode::Upways ||
          m_engine->m_config.upscaler_mode == UpscalerMode::Upways)) {
-        stats.upways_version_str = "6.3";
-        if (const UpwaysPipeline* upw = m_engine->getUpwaysPipeline(); upw && upw->isInitialized()) {
-            stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
+        const UpwaysPipeline* upw = m_engine->getUpwaysPipeline();
+        const UpwaysModel activeModel = (upw && upw->isInitialized())
+            ? upw->getModel()
+            : UpwaysPipeline::selectModel(
+                  m_engine->m_context->getPhysicalDevice(),
+                  m_engine->m_config.upways_model,
+                  m_engine->m_context->getInstance());
+        stats.upways_model_str = upwaysModelName(activeModel);
+        if (activeModel == UpwaysModel::DeckLite) {
+            stats.upways_version_str = "deck-v1";
+            stats.upways_precision_str = "int8-dp4a";
         } else {
-            stats.upways_precision_str = upwaysPrecisionName(UpwaysPipeline::selectPrecision(
-                m_engine->m_context->getPhysicalDevice(),
-                m_engine->m_config.upways_precision,
-                m_engine->m_context->getInstance()));
+            stats.upways_version_str = "6.4";
+            if (upw && upw->isInitialized()) {
+                stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
+            } else {
+                stats.upways_precision_str = upwaysPrecisionName(UpwaysPipeline::selectPrecision(
+                    m_engine->m_context->getPhysicalDevice(),
+                    m_engine->m_config.upways_precision,
+                    m_engine->m_context->getInstance()));
+            }
         }
     } else {
+        stats.upways_model_str = "none";
         stats.upways_version_str = "none";
         stats.upways_precision_str = "none";
     }
@@ -874,7 +893,7 @@ FrameStats TelemetryReporter::getStats() const {
     // 5. Engine Settings & State
     stats.visualize_mgpu_split = m_engine->m_config.visualize_mgpu_split;
     switch (m_engine->m_config.denoiser_mode) {
-        case DenoiserMode::Upways: stats.denoiser_mode_str = stats.supports_upways_wmma ? "Upways" : "None"; break;
+        case DenoiserMode::Upways: stats.denoiser_mode_str = stats.supports_upways ? "Upways" : "None"; break;
         case DenoiserMode::FfxRayRegeneration:
             stats.denoiser_mode_str = stats.supports_fsr_rr ? "FFX Ray Regeneration" : "None";
             break;
@@ -902,7 +921,7 @@ FrameStats TelemetryReporter::getStats() const {
             }
             break;
         }
-        case UpscalerMode::Upways: stats.upscaler_mode_str = stats.supports_upways_wmma ? "Upways" : "None"; break;
+        case UpscalerMode::Upways: stats.upscaler_mode_str = stats.supports_upways ? "Upways" : "None"; break;
         case UpscalerMode::None: default: stats.upscaler_mode_str = "None"; break;
     }
     stats.render_scale = m_engine->m_config.render_scale;

@@ -662,13 +662,13 @@ int main(int argc, char** argv) {
                    "topFraction clamps safely to [0.25, 0.75]");
     }
 
-    // 3. Upways v6.3 GenSS-RT Weight Contract, Pyramid Dimensions & Stage Counts
-    std::cout << "[TEST 3] Upways v6.3 GenSS-RT Weight Contract (862,992 B / 738,340 params)..." << std::endl;
+    // 3. Upways v6.4 GenSS-RT Weight Contract, Pyramid Dimensions & Stage Counts
+    std::cout << "[TEST 3] Upways v6.4 GenSS-RT Weight Contract (866,112 B / 739,120 params)..." << std::endl;
     check_true(upways_v6::Q8_WEIGHT_BYTES == 644608u, "upways_v6::Q8_WEIGHT_BYTES == 644608");
-    check_true(upways_v6::FP32_WEIGHT_BYTES == 61840u, "upways_v6::FP32_WEIGHT_BYTES == 61840");
+    check_true(upways_v6::FP32_WEIGHT_BYTES == 64960u, "upways_v6::FP32_WEIGHT_BYTES == 64960");
     check_true(upways_v6::ADALN_FP16_BYTES == 156544u, "upways_v6::ADALN_FP16_BYTES == 156544");
-    check_true(upways_v6::TOTAL_WEIGHT_BYTES == 862992u, "upways_v6::TOTAL_WEIGHT_BYTES == 862992");
-    check_true(upways_v6::ACTIVE_PARAMETER_COUNT == 738340u, "upways_v6::ACTIVE_PARAMETER_COUNT == 738340");
+    check_true(upways_v6::TOTAL_WEIGHT_BYTES == 866112u, "upways_v6::TOTAL_WEIGHT_BYTES == 866112");
+    check_true(upways_v6::ACTIVE_PARAMETER_COUNT == 739120u, "upways_v6::ACTIVE_PARAMETER_COUNT == 739120");
     {
         const UpwaysV6Dims v6_1080 = computeUpwaysV6Dims(1920u, 1080u);
         check_true(v6_1080.l2Downshift == 0u && v6_1080.w1 == 960u && v6_1080.h1 == 540u &&
@@ -1438,6 +1438,83 @@ int main(int argc, char** argv) {
                         std::cout << "    -> Verified V6 Phase G precision=" << upwaysPrecisionName(prec) << " on live GPU." << std::endl;
                     }
                 }
+                // Deck Lite INT8 DP4a verification
+                if (UpwaysPipeline::supportsDeckDp4a(vkCtx.getPhysicalDevice())) {
+                    check_true(
+                        UpwaysPipeline::selectModel(
+                            vkCtx.getPhysicalDevice(), UpwaysModel::DeckLite, vkCtx.getInstance()
+                        ) == UpwaysModel::DeckLite,
+                        "selectModel(DeckLite) selects DeckLite when DP4a is supported"
+                    );
+
+                    const auto dpPrep = loadSpv("upways_deck_prep.comp.spv");
+                    const auto dpPw   = loadSpv("upways_deck_dp4a_pw.comp.spv");
+                    const auto dpDw   = loadSpv("upways_deck_partial_dw.comp.spv");
+                    const auto dpL0   = loadSpv("upways_deck_l0_resolve.comp.spv");
+                    const auto dpS4   = loadSpv("upways_deck_s4_aniso_hr.comp.spv");
+                    check_true(!dpPrep.empty() && !dpPw.empty() && !dpDw.empty() && !dpL0.empty() && !dpS4.empty(),
+                               "Upways-Deck SPIR-V binaries loaded for live GPU verification");
+
+                    vkResetCommandBuffer(cmd, 0);
+                    vkBeginCommandBuffer(cmd, &beginInfo);
+                    GpuGbufferSet g64Deck = createPopulatedGbufferSet(device, allocator, cmd, 64u, 64u, stagingKeepAlive, true);
+                    {
+                        VkMemoryBarrier2 tb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                        tb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        tb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        tb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        tb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+                        VkDependencyInfo tdep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                        tdep.memoryBarrierCount = 1; tdep.pMemoryBarriers = &tb;
+                        vkCmdPipelineBarrier2(cmd, &tdep);
+                    }
+                    vkEndCommandBuffer(cmd);
+                    VkSubmitInfo dsub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    dsub.commandBufferCount = 1; dsub.pCommandBuffers = &cmd;
+                    check_true(vkQueueSubmit(queue, 1, &dsub, VK_NULL_HANDLE) == VK_SUCCESS, "Upload Deck Lite G-buffer");
+                    vkQueueWaitIdle(queue);
+                    stagingKeepAlive.clear();
+
+                    UpwaysPipeline deckPipe(
+                        device, vkCtx.getPhysicalDevice(), allocator,
+                        64u, 64u, 128u, 128u,
+                        dpPrep, dpPw, dpDw, dpL0, dpS4,
+                        "", true, VK_FORMAT_R16G16B16A16_SFLOAT, 128u
+                    );
+                    check_true(deckPipe.isInitialized(), "Deck Lite UpwaysPipeline initialized");
+                    check_true(deckPipe.getModel() == UpwaysModel::DeckLite, "Deck Lite getModel() returns DeckLite");
+                    bindGbuf(deckPipe, g64Deck);
+                    submitFrame(deckPipe, 0u, true,  {  0.25f, -0.25f }, false, false);
+                    submitFrame(deckPipe, 1u, false, { -0.25f,  0.25f }, false, false);
+                    submitFrame(deckPipe, 2u, false, {  0.0f,   0.0f  }, false, true);
+
+                    readbackBuf.invalidate();
+                    const uint16_t* dkHr = static_cast<const uint16_t*>(readbackBuf.map());
+                    check_true(dkHr != nullptr, "Map Deck Lite 2x SR readback");
+                    if (dkHr) {
+                        bool allFiniteNonNeg = true;
+                        float maxRgb = 0.0f;
+                        for (size_t i = 0; i < 128ULL * 128ULL; ++i) {
+                            for (int c = 0; c < 3; ++c) {
+                                const float v = glm::unpackHalf1x16(dkHr[i * 4u + c]);
+                                if (!std::isfinite(v) || v < 0.0f) {
+                                    allFiniteNonNeg = false;
+                                }
+                                if (std::isfinite(v)) maxRgb = std::max(maxRgb, v);
+                            }
+                        }
+                        readbackBuf.unmap();
+                        check_true(allFiniteNonNeg && maxRgb > 1e-4f, "Deck Lite 2x SR output is finite, non-negative, and non-black");
+                    }
+
+                    // 1x Native denoiser mode
+                    deckPipe.resize(64u, 64u, 64u, 64u, false, 64u);
+                    bindGbuf(deckPipe, g64Deck);
+                    submitFrame(deckPipe, 3u, true,  { 0.0f, 0.0f }, false, false);
+                    submitFrame(deckPipe, 4u, false, { 0.0f, 0.0f }, false, true);
+                    std::cout << "    -> Verified Deck Lite INT8 DP4a (1x Native + 2x SR) on live GPU." << std::endl;
+                }
+
                 if (tmPipeline) vkDestroyPipeline(device, tmPipeline, nullptr);
                 if (tmPipeLayout) vkDestroyPipelineLayout(device, tmPipeLayout, nullptr);
                 if (tmPool) vkDestroyDescriptorPool(device, tmPool, nullptr);

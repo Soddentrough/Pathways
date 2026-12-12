@@ -20,6 +20,7 @@ namespace pathways {
 
 class Image;
 class UpwaysV6Engine;
+class UpwaysDeckEngine;
 
 inline constexpr uint32_t UPWAYS_FLAG_RESET_HISTORY      = 1u;
 inline constexpr uint32_t UPWAYS_FLAG_ENABLE_SUPERRES    = 2u;
@@ -166,6 +167,24 @@ inline constexpr const char* upwaysPrecisionDisplayName(UpwaysComputePrecision p
     return "FP8 E4M3fn";
 }
 
+inline constexpr const char* upwaysModelName(UpwaysModel model) noexcept {
+    switch (model) {
+        case UpwaysModel::V6:       return "v6.4";
+        case UpwaysModel::DeckLite: return "deck-v1";
+        case UpwaysModel::Auto:     return "auto";
+    }
+    return "v6.4";
+}
+
+inline constexpr const char* upwaysModelDisplayName(UpwaysModel model) noexcept {
+    switch (model) {
+        case UpwaysModel::V6:       return "v6.4 GenSS-RT";
+        case UpwaysModel::DeckLite: return "Deck Lite v1";
+        case UpwaysModel::Auto:     return "Auto";
+    }
+    return "v6.4 GenSS-RT";
+}
+
 /**
  * Upways v6.3 ("GenSS-RT-v6.3", 738,340 params, 862,992 B FP8/INT8)
  * Pure Wave32 Cooperative Matrix WMMA + Sana Linear-Attention Flow Denoiser & SR Pipeline.
@@ -175,6 +194,12 @@ public:
     static bool supportsFp8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
     static bool supportsInt8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
     static bool supportsFp16CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
+    static bool supportsDeckDp4a(VkPhysicalDevice physicalDevice);
+    static UpwaysModel selectModel(
+        VkPhysicalDevice physicalDevice,
+        UpwaysModel requested = UpwaysModel::Auto,
+        VkInstance instance = VK_NULL_HANDLE
+    );
     static UpwaysComputePrecision selectPrecision(
         VkPhysicalDevice physicalDevice,
         UpwaysPrecision requested = UpwaysPrecision::Auto,
@@ -201,6 +226,24 @@ public:
         bool enableSuperRes = false,
         VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
         UpwaysComputePrecision precision = UpwaysComputePrecision::Fp8,
+        uint32_t outputFullHeight = 0u
+    );
+    UpwaysPipeline(
+        VkDevice device,
+        VkPhysicalDevice physicalDevice,
+        VmaAllocator allocator,
+        uint32_t inputWidth,
+        uint32_t inputHeight,
+        uint32_t outputWidth,
+        uint32_t outputHeight,
+        const std::vector<char>& deckPrepSpv,
+        const std::vector<char>& deckPwSpv,
+        const std::vector<char>& deckDwSpv,
+        const std::vector<char>& deckL0ResolveSpv,
+        const std::vector<char>& deckS4HrResolveSpv,
+        const std::string& weightsPath = "",
+        bool enableSuperRes = false,
+        VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
         uint32_t outputFullHeight = 0u
     );
     ~UpwaysPipeline();
@@ -256,8 +299,9 @@ public:
     [[nodiscard]] uint32_t getOutputFullHeight() const;
     [[nodiscard]] bool isSuperResEnabled() const;
     [[nodiscard]] bool isHistoryValid() const;
+    [[nodiscard]] UpwaysModel getModel() const;
     [[nodiscard]] UpwaysComputePrecision getPrecision() const;
-    [[nodiscard]] bool usesFp8CoopMatrix() const { return getPrecision() == UpwaysComputePrecision::Fp8; }
+    [[nodiscard]] bool usesFp8CoopMatrix() const { return getModel() == UpwaysModel::V6 && getPrecision() == UpwaysComputePrecision::Fp8; }
     [[nodiscard]] bool isInitialized() const;
 
     [[nodiscard]] const UpwaysPassTimings& getLastPassTimings() const;
@@ -272,7 +316,8 @@ public:
     }
 
 private:
-    std::unique_ptr<UpwaysV6Engine> m_v6Engine;
+    std::unique_ptr<UpwaysV6Engine>   m_v6Engine;
+    std::unique_ptr<UpwaysDeckEngine> m_deckEngine;
 };
 
 } // namespace pathways

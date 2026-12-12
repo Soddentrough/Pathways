@@ -1,0 +1,145 @@
+#version 460
+#define UPWAYS_PRECISION_MODE 1
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "upways_deck_common.glsl"
+
+// FasterNet Partial 3x3 Depthwise Convolution in Packed FP16 (`Waves=16.0`, `LDS <= 7,680 B`).
+// Processes leading `SPEC_DW_C` channels in chunks of 16 via shared-memory halo tile;
+// passes trailing `SPEC_C - SPEC_DW_C` channels through cleanly (zero convolution FLOPs).
+// - pc.off0     = dw_w vec4 offset into g_w32.w32v ([9][SPEC_DW_C])
+// - pc.off1     = dw_b vec4 offset into g_w32.w32v ([SPEC_DW_C])
+// - pc.bandLrY0 = target pw_idx when SPEC_OUT_INT8 == 1
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_C = 64u;
+layout(constant_id = 1) const uint SPEC_DW_C = 32u;
+layout(constant_id = 2) const uint SPEC_DILATION = 1u;
+layout(constant_id = 3) const uint SPEC_UP_ADD = 0u;   // 1 = g_in(inW,inH) upsampled + g_add(outW,outH) -> g_upOut & DW
+layout(constant_id = 4) const uint SPEC_OUT_INT8 = 0u; // 1 = quantize output to g_outI8 with in_max[bandLrY0]
+
+layout(set = 0, binding = 0) readonly  buffer InF16Buf  { uvec2 v[]; } g_in;
+layout(set = 0, binding = 1) readonly  buffer AddF16Buf { uvec2 v[]; } g_add;
+layout(set = 0, binding = 2) readonly  buffer WeightF32 { vec4  w32v[]; } g_w32;
+layout(set = 0, binding = 3) writeonly buffer UpOutBuf  { uvec2 v[]; } g_upOut;
+layout(set = 0, binding = 4) writeonly buffer OutF16Buf { uvec2 v[]; } g_outF16;
+layout(set = 0, binding = 5) writeonly buffer OutI8Buf  { int   v[]; } g_outI8;
+
+shared f16vec4 s_tile[240][4]; // Max 20x12 (dil=2) x 16ch (4x f16vec4 = 32 B/px) -> 7,680 B <= 8,192 B
+
+float getInMax(uint pwIdx) {
+    vec4 v4 = g_w32.w32v[DECK_V4_IN_MAX_BASE + (pwIdx >> 2u)];
+    uint lane = pwIdx & 3u;
+    float r = (lane == 0u) ? v4.x : ((lane == 1u) ? v4.y : ((lane == 2u) ? v4.z : v4.w));
+    return clamp(r, 0.5, 16.0);
+}
+
+vec4 loadSrcGroup(int qx, int qy, int W, int H, uint strideG, uint gIdx) {
+    int cx = clamp(qx, 0, W - 1);
+    int cy = clamp(qy, 0, H - 1);
+    if (SPEC_UP_ADD == 0u) {
+        return deckUnpackF16x4(g_in.v[(uint(cy) * uint(W) + uint(cx)) * strideG + gIdx]);
+    }
+    int x0, x1, y0, y1;
+    float wx, wy;
+    deckBilinearAlignFalseCoords(uint(cx), uint(cy), pc.inW, pc.inH, uint(W), uint(H), x0, x1, wx, y0, y1, wy);
+    uint inW = pc.inW;
+    uint i00 = (uint(y0) * inW + uint(x0)) * strideG + gIdx;
+    uint i10 = (uint(y0) * inW + uint(x1)) * strideG + gIdx;
+    uint i01 = (uint(y1) * inW + uint(x0)) * strideG + gIdx;
+    uint i11 = (uint(y1) * inW + uint(x1)) * strideG + gIdx;
+    vec4 t0 = mix(deckUnpackF16x4(g_in.v[i00]), deckUnpackF16x4(g_in.v[i10]), wx);
+    vec4 t1 = mix(deckUnpackF16x4(g_in.v[i01]), deckUnpackF16x4(g_in.v[i11]), wx);
+    vec4 upVal = mix(t0, t1, wy);
+    vec4 addVal = deckUnpackF16x4(g_add.v[(uint(cy) * uint(W) + uint(cx)) * strideG + gIdx]);
+    return upVal + addVal;
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex; // 0..127
+    int lx = int(t & 15u);
+    int ly = int(t >> 4u);
+    int W = int(pc.outW);
+    int H = int(pc.outH);
+    int wgX = int(gl_WorkGroupID.x * 16u);
+    int wgY = int(gl_WorkGroupID.y * 8u);
+    int dil = int(SPEC_DILATION);
+    int tileW = 16 + 2 * dil;
+    int tileH = 8 + 2 * dil;
+    int numTile = tileW * tileH;
+
+    uint strideG = SPEC_C >> 2u;
+    uint dwGroups = SPEC_DW_C >> 2u;
+    float invScale = (SPEC_OUT_INT8 != 0u) ? (127.0 / getInMax(pc.bandLrY0)) : 1.0;
+    vec4 invScale4 = vec4(invScale);
+
+    bool inBounds = ((wgX + lx) < W) && ((wgY + ly) < H);
+    uint outPx = uint(min(wgY + ly, H - 1)) * uint(W) + uint(min(wgX + lx, W - 1));
+
+    // Process leading DW channels in 16-channel chunks (max 4 groups/chunk)
+    [[dont_unroll]] for (uint gBase = 0u; gBase < dwGroups; gBase += 4u) {
+        uint chunkG = min(4u, dwGroups - gBase);
+        for (int pass = 0; pass < 2; ++pass) {
+            int ap = pass * 128 + int(t);
+            if (ap < numTile) {
+                int ty = ap / tileW;
+                int tx = ap - ty * tileW;
+                int qx = wgX - dil + tx;
+                int qy = wgY - dil + ty;
+                [[dont_unroll]] for (uint gg = 0u; gg < chunkG; ++gg) {
+                    s_tile[ap][gg] = f16vec4(loadSrcGroup(qx, qy, W, H, strideG, gBase + gg));
+                }
+            }
+        }
+        barrier();
+
+        if (inBounds) {
+            int lcX = lx + dil;
+            int lcY = ly + dil;
+            [[dont_unroll]] for (uint gg = 0u; gg < chunkG; ++gg) {
+                uint g = gBase + gg;
+                if (SPEC_UP_ADD != 0u) {
+                    // Store x_up_l3 (pre-DW) to residual buffer for pw_contract
+                    g_upOut.v[outPx * strideG + g] = deckPackF16x4(vec4(s_tile[lcY * tileW + lcX][gg]));
+                }
+                f16vec4 acc = f16vec4(g_w32.w32v[pc.off1 + g]);
+                uint kTap = 0u;
+                [[unroll]] for (int ky = -1; ky <= 1; ++ky) {
+                    int rowBase = (lcY + ky * dil) * tileW;
+                    [[unroll]] for (int kx = -1; kx <= 1; ++kx) {
+                        f16vec4 tap = s_tile[rowBase + (lcX + kx * dil)][gg];
+                        f16vec4 wt = f16vec4(g_w32.w32v[pc.off0 + kTap * dwGroups + g]);
+                        acc = fma(tap, wt, acc);
+                        ++kTap;
+                    }
+                }
+                if (SPEC_OUT_INT8 != 0u) {
+                    g_outI8.v[outPx * strideG + g] = int(packInt8Vec4Inv(vec4(acc), invScale4));
+                } else {
+                    g_outF16.v[outPx * strideG + g] = deckPackF16x4(vec4(acc));
+                }
+            }
+        }
+        if (gBase + 4u < dwGroups) {
+            barrier();
+        }
+    }
+
+    // Pass through trailing identity channels (SPEC_DW_C .. SPEC_C - 1) without LDS
+    if (inBounds && SPEC_DW_C < SPEC_C) {
+        int pxX = wgX + lx;
+        int pxY = wgY + ly;
+        for (uint g = dwGroups; g < strideG; ++g) {
+            vec4 v = loadSrcGroup(pxX, pxY, W, H, strideG, g);
+            if (SPEC_UP_ADD != 0u) {
+                g_upOut.v[outPx * strideG + g] = deckPackF16x4(v);
+            }
+            if (SPEC_OUT_INT8 != 0u) {
+                g_outI8.v[outPx * strideG + g] = int(packInt8Vec4Inv(v, invScale4));
+            } else {
+                g_outF16.v[outPx * strideG + g] = deckPackF16x4(v);
+            }
+        }
+    }
+}

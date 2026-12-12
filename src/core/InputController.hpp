@@ -41,6 +41,9 @@ public:
     void setGuiToggleCallback(std::function<void()> cb) { m_onToggleGui = std::move(cb); }
     void setNextSceneCallback(std::function<void()> cb) { m_onNextScene = std::move(cb); }
     void setPrevSceneCallback(std::function<void()> cb) { m_onPrevScene = std::move(cb); }
+    void setNextUpwaysModelCallback(std::function<void()> cb) { m_onNextUpwaysModel = std::move(cb); }
+    void setPrevUpwaysModelCallback(std::function<void()> cb) { m_onPrevUpwaysModel = std::move(cb); }
+    void setFlipUpwaysModelABCallback(std::function<void()> cb) { m_onFlipUpwaysModelAB = std::move(cb); }
     void setSaveStaticCameraCallback(std::function<void()> cb) { m_onSaveStaticCamera = std::move(cb); }
     void setAddDemoKeyframeCallback(std::function<void()> cb) { m_onAddDemoKeyframe = std::move(cb); }
     void setWriteCameraPresetCallback(std::function<void()> cb) { m_onWriteCameraPreset = std::move(cb); }
@@ -96,6 +99,9 @@ private:
     std::function<void()> m_onToggleGui;
     std::function<void()> m_onNextScene;
     std::function<void()> m_onPrevScene;
+    std::function<void()> m_onNextUpwaysModel;
+    std::function<void()> m_onPrevUpwaysModel;
+    std::function<void()> m_onFlipUpwaysModelAB;
     std::function<void()> m_onSaveStaticCamera;
     std::function<void()> m_onAddDemoKeyframe;
     std::function<void()> m_onWriteCameraPreset;
