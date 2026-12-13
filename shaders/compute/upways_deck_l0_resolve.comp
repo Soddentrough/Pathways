@@ -192,11 +192,13 @@ void main() {
 
     float rD = upwaysSigmoid(mOut0.x) * (inBndD ? 1.0 : 0.0);
     float rS = upwaysSigmoid(mOut0.y) * (inBndS ? 1.0 : 0.0);
+    float alphaHistD = rD * (wPrevND / (wPrevND + 1.0));
+    float alphaHistS = rS * (wPrevNS / (wPrevNS + 1.0));
     float nD = clamp(rD * wPrevND + 1.0, 1.0, 64.0);
     float nS = clamp(rS * wPrevNS + 1.0, 1.0, 64.0);
 
-    vec3 accD = clampFp16Rgb(mix(wPrevD, rawD, 1.0 / nD));
-    vec3 accS = clampFp16Rgb(mix(wPrevS, rawS, 1.0 / nS));
+    vec3 accD = clampFp16Rgb(mix(wPrevD, rawD, 1.0 - alphaHistD));
+    vec3 accS = clampFp16Rgb(mix(wPrevS, rawS, 1.0 - alphaHistS));
 
     imageStore(uCurrDiffL0, p, vec4(accD, nD));
     imageStore(uCurrSpecL0, p, vec4(accS, nS));
@@ -222,16 +224,15 @@ void main() {
     float lxx = upwaysSoftplus(hd[2].x) + 0.25;
     float lyy = upwaysSoftplus(hd[2].y) + 0.25;
     float lxy = 2.0 * tanh(hd[2].z);
-    float pZ  = hd[2].w;
+    float pZ  = hd[2].w + 0.25 * mOut2.w;
     float pL  = hd[3].x;
-    float auxR2 = hd[3].y + mOut2.w;
 
     uint pxIdx = uint(p.y) * W + uint(p.x);
     g_srGuide.g4[pxIdx] = uvec4(
         packHalf2x16(vec2(lxx, lyy)),
         packHalf2x16(vec2(lxy, pZ)),
-        packHalf2x16(vec2(pL, auxR2)),
-        packHalf2x16(vec2(0.0, confL0))
+        packHalf2x16(vec2(pL, dz)),
+        packHalf2x16(vec2(dn, confL0))
     );
 
     if ((pc.flags & UPWAYS_V6_FLAG_ENABLE_SUPERRES) == 0u) {

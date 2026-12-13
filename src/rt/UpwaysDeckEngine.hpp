@@ -18,7 +18,7 @@ class Buffer;
 class Image;
 
 /**
- * Upways-Deck Lite INT8 ("GenSS-Deck-v1", 80,688 runtime params, 95,936 B DECK).
+ * Upways-Deck Lite INT8 ("GenSS-Deck-v2", 80,704 runtime params, 96,000 B DECK).
  * Pure Vulkan 1.3 + VK_KHR_shader_integer_dot_product (DP4a) + FP16 compute engine.
  * Requires zero VK_KHR_cooperative_matrix (runs natively on Steam Deck RDNA 2 Van Gogh and RDNA 3/4).
  */
@@ -28,11 +28,11 @@ public:
     static constexpr uint32_t QUERIES_PER_SLOT = 5u;
 
     static constexpr uint32_t kDeckMagic       = 0x4B434544u; // "DECK"
-    static constexpr uint32_t kDeckVersion     = 1u;
+    static constexpr uint32_t kDeckVersion     = 2u;
     static constexpr uint32_t kDeckHeaderBytes = 64u;
     static constexpr uint32_t kDeckQ8Bytes     = 75648u;
-    static constexpr uint32_t kDeckFp32Bytes   = 20224u;
-    static constexpr uint32_t kDeckTotalBytes  = 95936u;
+    static constexpr uint32_t kDeckFp32Bytes   = 20288u;
+    static constexpr uint32_t kDeckTotalBytes  = 96000u;
 
     static constexpr uint32_t NUM_PW_LAYERS = 14u;
     static constexpr uint32_t NUM_DW_LAYERS = 7u;

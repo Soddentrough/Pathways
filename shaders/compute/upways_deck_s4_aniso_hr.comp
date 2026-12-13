@@ -25,22 +25,14 @@ shared f16vec4   s_lrRad[209];
 shared f16vec4   s_lrGeo[209];
 shared f16vec4   s_lrGuide0[209];
 shared f16vec4   s_lrGuide1[209];
-shared uint      s_lrGeomL0[209];
 shared f16vec4   s_w[81];
 
-vec3 loadLrNrm(uint ap) {
-    vec3 tmpN;
-    float tmpPkZ;
-    unpackGeomL0V6(s_lrGeomL0[ap], tmpN, tmpPkZ);
-    return vec3(f16vec3(tmpN));
-}
-
-float16_t evalHrRow16(uint wb, f16vec4 hx0, f16vec4 hx1, f16vec4 hx2, f16vec4 hx3) {
+float16_t evalHrRow16(uint wb, float b1s, f16vec4 hx0, f16vec4 hx1, f16vec4 hx2, f16vec4 hx3) {
     f16vec2 v2 = s_w[wb + 0u].xy * hx0.xy + s_w[wb + 0u].zw * hx0.zw;
     v2 = fma(s_w[wb + 1u].xy, hx1.xy, v2); v2 = fma(s_w[wb + 1u].zw, hx1.zw, v2);
     v2 = fma(s_w[wb + 2u].xy, hx2.xy, v2); v2 = fma(s_w[wb + 2u].zw, hx2.zw, v2);
     v2 = fma(s_w[wb + 3u].xy, hx3.xy, v2); v2 = fma(s_w[wb + 3u].zw, hx3.zw, v2);
-    float16_t v = v2.x + v2.y;
+    float16_t v = v2.x + v2.y + float16_t(b1s);
     return (v >= float16_t(0.0)) ? v : (float16_t(0.125) * v);
 }
 
@@ -103,7 +95,6 @@ void main() {
 
             s_lrRad[ap]    = f16vec4(float16_t(rad.r), float16_t(rad.g), float16_t(rad.b), float16_t(pxSky ? -1.0 : clamp(rad.a, 0.0, 1.0)));
             s_lrGeo[ap]    = f16vec4(float16_t(dep), float16_t(mv.x), float16_t(mv.y), float16_t(rough));
-            s_lrGeomL0[ap] = rawGeom;
 
             uint px = uint(q.y * lrW + q.x);
             uvec4 g4 = g_srGuide.g4[px];
@@ -158,7 +149,6 @@ void main() {
     float ls[9];
     float sumL    = 0.0;
     float minZ    = 1e30;
-    uint  minZAp  = cAp;
     vec2  dilMv   = vec2(0.0);
     float minR2   = 10.0;
 
@@ -172,7 +162,6 @@ void main() {
             vec4 tg = vec4(s_lrGeo[ap]);
             if (tg.x < minZ) {
                 minZ   = tg.x;
-                minZAp = ap;
                 dilMv  = tg.yz;
             }
             float dx = lrCoord.x - (float(lrC.x + ox) + 0.5 + jx);
@@ -188,8 +177,6 @@ void main() {
             ++tapIdx;
         }
     }
-    vec3 cNrm    = loadLrNrm(cAp);
-    vec3 minZNrm = (minZAp == cAp) ? cNrm : loadLrNrm(minZAp);
 
     float meanL = (1.0 / 9.0) * sumL;
     float maxL  = -16.0;
@@ -266,26 +253,35 @@ void main() {
     vec3  wPrev = inBnd ? clampFp16Rgb(sanitizeRgb(wPrev4.rgb)) : vec3(0.0);
     float wNHr  = inBnd ? clamp(sanitizeFloat(wPrev4.a, 0.0), 0.0, 64.0) : 0.0;
 
-    float logAtt     = upwaysLog1pLuma(iAtt);
-    float logPrv     = inBnd ? upwaysLog1pLuma(wPrev) : 0.0;
     const float invLog65 = 0.23955613756;
     float logPrevNHr = inBnd ? (safeLog1pF(wNHr) * invLog65) : 0.0;
     float dxC = lrCoord.x - (float(lrC.x) + 0.5 + jx);
     float dyC = lrCoord.y - (float(lrC.y) + 0.5 + jy);
     float log2Sx = log2(max(float(hrW) / float(max(lrW, 1)), 1e-4));
-    float log2Sy = log2(max(float(fullHrH) / float(max(fullLrH, 1)), 1e-4));
-    float dzCenter = clamp((minZ - cD) / max(cD, 1e-2), -2.0, 2.0);
-    float dnMinZ   = clamp(1.0 - dot(minZNrm, cNrm), 0.0, 2.0);
 
-    f16vec4 hx0 = f16vec4(logAtt, inBnd ? clamp(logPrv - logAtt, -4.0, 4.0) : 0.0, logPrevNHr, minR2);
-    f16vec4 hx1 = f16vec4(dxC, dyC, log2Sx, log2Sy);
-    f16vec4 hx2 = f16vec4(abs(cLog - logAtt), safeLog1pF(mvHrL1), confL0, dzCenter);
-    f16vec4 hx3 = f16vec4(dnMinZ, gC.w, cReact, inBnd ? 1.0 : 0.0);
+    vec3 okAtt   = hdrLogOklab(iAtt);
+    vec3 okPrev  = inBnd ? hdrLogOklab(wPrev) : okAtt;
+    vec3 okInnov = inBnd ? clamp(okPrev - okAtt, vec3(-4.0), vec3(4.0)) : vec3(0.0);
+    float cOkL   = hdrLogOklab(cRad).x;
+    float dzTemp = inBnd ? float(g1C.y) : 0.0;
+    float dnTemp = inBnd ? unpackHalf2x16(g_srGuide.g4[uint(lrC.y * lrW + lrC.x)].w).x : 0.0;
+    vec2 mvDiff  = dilMv - gC.yz;
+    float mvDiffHrL1 = abs(mvDiff.x) * fullHrSizeF.x + abs(mvDiff.y) * fullHrSizeF.y;
 
-    f16vec4 hd0 = f16vec4(evalHrRow16(0u, hx0, hx1, hx2, hx3), evalHrRow16(4u, hx0, hx1, hx2, hx3), evalHrRow16(8u, hx0, hx1, hx2, hx3), evalHrRow16(12u, hx0, hx1, hx2, hx3));
-    f16vec4 hd1 = f16vec4(evalHrRow16(16u, hx0, hx1, hx2, hx3), evalHrRow16(20u, hx0, hx1, hx2, hx3), evalHrRow16(24u, hx0, hx1, hx2, hx3), evalHrRow16(28u, hx0, hx1, hx2, hx3));
-    f16vec4 hd2 = f16vec4(evalHrRow16(32u, hx0, hx1, hx2, hx3), evalHrRow16(36u, hx0, hx1, hx2, hx3), evalHrRow16(40u, hx0, hx1, hx2, hx3), evalHrRow16(44u, hx0, hx1, hx2, hx3));
-    f16vec4 hd3 = f16vec4(evalHrRow16(48u, hx0, hx1, hx2, hx3), evalHrRow16(52u, hx0, hx1, hx2, hx3), evalHrRow16(56u, hx0, hx1, hx2, hx3), evalHrRow16(60u, hx0, hx1, hx2, hx3));
+    f16vec4 hx0 = f16vec4(okAtt.x, okInnov.x, okInnov.y, okInnov.z);
+    f16vec4 hx1 = f16vec4(logPrevNHr, dzTemp, dnTemp, safeLog1pF(mvHrL1));
+    f16vec4 hx2 = f16vec4(dxC, dyC, minR2, log2Sx);
+    f16vec4 hx3 = f16vec4(abs(cOkL - okAtt.x), safeLog1pF(mvDiffHrL1), confL0, cReact);
+
+    vec4 b1_0 = g_w32.w32v[DECK_V4_S4_MLP_BASE + 81u];
+    vec4 b1_1 = g_w32.w32v[DECK_V4_S4_MLP_BASE + 82u];
+    vec4 b1_2 = g_w32.w32v[DECK_V4_S4_MLP_BASE + 83u];
+    vec4 b1_3 = g_w32.w32v[DECK_V4_S4_MLP_BASE + 84u];
+
+    f16vec4 hd0 = f16vec4(evalHrRow16(0u,  b1_0.x, hx0, hx1, hx2, hx3), evalHrRow16(4u,  b1_0.y, hx0, hx1, hx2, hx3), evalHrRow16(8u,  b1_0.z, hx0, hx1, hx2, hx3), evalHrRow16(12u, b1_0.w, hx0, hx1, hx2, hx3));
+    f16vec4 hd1 = f16vec4(evalHrRow16(16u, b1_1.x, hx0, hx1, hx2, hx3), evalHrRow16(20u, b1_1.y, hx0, hx1, hx2, hx3), evalHrRow16(24u, b1_1.z, hx0, hx1, hx2, hx3), evalHrRow16(28u, b1_1.w, hx0, hx1, hx2, hx3));
+    f16vec4 hd2 = f16vec4(evalHrRow16(32u, b1_2.x, hx0, hx1, hx2, hx3), evalHrRow16(36u, b1_2.y, hx0, hx1, hx2, hx3), evalHrRow16(40u, b1_2.z, hx0, hx1, hx2, hx3), evalHrRow16(44u, b1_2.w, hx0, hx1, hx2, hx3));
+    f16vec4 hd3 = f16vec4(evalHrRow16(48u, b1_3.x, hx0, hx1, hx2, hx3), evalHrRow16(52u, b1_3.y, hx0, hx1, hx2, hx3), evalHrRow16(56u, b1_3.z, hx0, hx1, hx2, hx3), evalHrRow16(60u, b1_3.w, hx0, hx1, hx2, hx3));
     vec4 outLogits = vec4(
         evalHrOut16(64u, hd0, hd1, hd2, hd3),
         evalHrOut16(68u, hd0, hd1, hd2, hd3),
@@ -296,12 +292,13 @@ void main() {
     float gateSr    = upwaysSigmoid(outLogits.x);
     float detailBst = tanh(outLogits.y);
     float rHr       = inBnd ? upwaysSigmoid(outLogits.z) : 0.0;
-    float wSample   = max(upwaysSigmoid(outLogits.w), 1e-3);
+    float wSample   = exp2(1.0098865286 * tanh(outLogits.w));
 
     vec3  iDetail = clampFp16Rgb(iAtt + detailBst * (iAtt - cRad));
     vec3  iSr     = clampFp16Rgb(mix(cRad, iDetail, gateSr));
+    float alphaHistHr = rHr * (wNHr / max(wNHr + wSample, 1e-6));
     float nHrNext = clamp(rHr * wNHr + wSample, 0.0, 64.0);
-    float alphaNew = wSample / max(nHrNext, 1e-6);
+    float alphaNew = 1.0 - alphaHistHr;
     vec3  finalHr = clampFp16Rgb(mix(wPrev, iSr, alphaNew));
 
     imageStore(uCurrColorHr, hrPos, vec4(finalHr, nHrNext));

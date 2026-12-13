@@ -225,7 +225,7 @@ UpwaysDeckEngine::UpwaysDeckEngine(
     createPipelines(prepSpv, pwSpv, dwSpv, l0ResolveSpv, s4HrResolveSpv);
 
     Logger::info(
-        "Upways-Deck Lite INT8 (GenSS-Deck-v1) initialized: LR {}x{} -> HR {}x{} (SuperRes: {}, L1 {}x{}, L2 {}x{}, L3 {}x{}, L4 {}x{}).",
+        "Upways-Deck Lite INT8 (GenSS-Deck-v2) initialized: LR {}x{} -> HR {}x{} (SuperRes: {}, L1 {}x{}, L2 {}x{}, L3 {}x{}, L4 {}x{}).",
         m_inputWidth, m_inputHeight,
         m_outputWidth, m_outputHeight,
         m_enableSuperRes ? "ON" : "OFF",
@@ -1021,7 +1021,7 @@ void UpwaysDeckEngine::createPipelines(
         std::filesystem::create_directories(cacheDir, ec);
         if (!ec) {
             cachePath = cacheDir / std::format(
-                "upways_deck_v1_vk_pipeline_cache_{:04x}_{:04x}.bin",
+                "upways_deck_v2_vk_pipeline_cache_{:04x}_{:04x}.bin",
                 props.vendorID, props.deviceID
             );
         }
@@ -1143,7 +1143,7 @@ void UpwaysDeckEngine::createPipelines(
             std::vector<uint8_t> outCache(cacheBytes);
             if (vkGetPipelineCacheData(m_device, m_pipelineCache, &cacheBytes, outCache.data()) == VK_SUCCESS) {
                 std::filesystem::path tmpPath = cacheDir / std::format(
-                    "upways_deck_v1_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
+                    "upways_deck_v2_vk_pipeline_cache_{:04x}_{:04x}.tmp.{}",
                     props.vendorID,
                     props.deviceID,
                     static_cast<unsigned long>(std::chrono::steady_clock::now().time_since_epoch().count())
