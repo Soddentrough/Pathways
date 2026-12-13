@@ -1,6 +1,7 @@
 #include "core/Config.hpp"
 #include "core/Logger.hpp"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <cstring>
 #include <cctype>
@@ -305,16 +306,9 @@ void Config::printUsage(const char* progName) {
     std::cout << "Usage: " << progName << " [options]\n\n"
               << "General & Display:\n"
               << "  --headless              Run in headless offscreen mode (no window)\n"
-              << "  --fullscreen            Run in fullscreen borderless windowed mode [default]\n"
-              << "  --windowed              Run in windowed / non-fullscreen mode\n"
-              << "  --exclusive-fullscreen  Acquire hardware exclusive display scanout (bypasses DWM; may interrupt HDMI/DP audio)\n"
+              << "  --display <mode>        Display mode: 'auto' (fullscreen native, windowed if --res set [default]),\n"
+              << "                          'fullscreen', 'windowed', or 'exclusive' (hardware exclusive scanout)\n"
               << "  --no-gui                Disable Dear ImGui HUD and control panel overlay\n"
-              << "  --demo-cycle <sec>      Auto-cycle through all discovered scenes every N seconds (default: 0 = off)\n"
-              << "  --demo-camera           Enable per-scene curated or geometry-aware demo camera (auto-discovers *_camera/*_flight.json)\n"
-              << "  --demo-motion <mode>    Demo camera pacing: 'hold-glide' (Pure MC friendly [default]) or 'continuous'\n"
-              << "  --demo-orbit [deg]      Override subject orbit arc in degrees (default: 45 deg; enables --demo-camera)\n"
-              << "  --mini-hud              Show compact top-left FPS counter, model tag, and frame-time graph when UI is hidden [default: on]\n"
-              << "  --no-mini-hud           Disable compact top-left Mini HUD when UI is hidden\n"
               << "  -r, --res <preset>      Resolution preset: 720p, deck (800p), 1080, 1440, 4k, 5k, 8k, dualup, square, or <W>x<H>\n"
               << "  --width <int>           Viewport width in pixels (default: native display, or 3840 in headless)\n"
               << "  --height <int>          Viewport height in pixels (default: native display, or 2160 in headless)\n"
@@ -328,21 +322,18 @@ void Config::printUsage(const char* progName) {
               << "  --dump-hdr <path.exr>   Save linear HDR radiance buffer to OpenEXR\n"
               << "  --dump-stats <path.json> Export per-frame telemetry breakdown to JSON\n\n"
               << "Rendering & Path Tracing:\n"
-              << "  --pipeline <type>       Path tracing pipeline: 'wavefront' (Wavefront Ray Queues & DGC [default])\n"
               << "  --spp <int>             Samples per pixel to accumulate (default: 1)\n"
               << "  --max-bounces <int>     Maximum ray bounces / depth (or --bounces, default: 4)\n"
               << "  --scene-bounces         Adopt scene metadata default max bounces if present [default: disabled]\n"
-              << "  --no-scene-bounces      Disable adopting scene metadata default max bounces [default: enabled]\n"
-              << "  --early-bounce-cutoff   Terminate remaining ray bounces when active rays fall below threshold [default: enabled]\n"
               << "  --no-early-bounce-cutoff Disable early bounce cutoff (force all bounces to completion)\n"
               << "  --early-bounce-threshold <val> Ray fraction threshold for early bounce cutoff (default: 0.5% / 0.005)\n"
               << "  --scene <target>        Scene to load: cornell-box [default], many-lights, cyber-city,\n"
               << "                          infinity-mirror, mineshaft, open-world, bvh-stress-churn, bvh-stress-sah,\n"
               << "                          <file.glb|.gltf|.usd*>, or <cooked_world_dir>\n"
               << "  --hdri <path>           Path to HDR/EXR environment map (supports ~/ expansion; defaults to grounded dome)\n"
-              << "  --hdri-ground           Enable Ground-Projected HDRI dome floor + shadow catcher\n"
-              << "  --no-hdri-ground        Disable Ground-Projected HDRI dome (infinite sphere backdrop)\n"
-              << "  --keep-backdrop         Keep authored studio backdrop/cyclorama meshes when using --hdri-ground\n"
+              << "  --hdri-projection <m>   HDRI backdrop mode: 'auto' [default: ground dome for --hdri/hangar, sphere otherwise],\n"
+              << "                          'ground' (dome floor + shadow catcher), or 'sphere' (infinite sky dome)\n"
+              << "  --keep-backdrop         Keep authored studio backdrop/cyclorama meshes when using ground-projected HDRI\n"
               << "  --hdri-rotation <deg>   Rotate HDRI environment horizontally in degrees (default: 0.0)\n"
               << "  --hdri-intensity <val>  HDRI environment intensity multiplier (default: 1.0)\n"
               << "  --hdri-height <m>       Ground-projected HDRI camera/tripod height in meters (0 = auto)\n"
@@ -353,16 +344,15 @@ void Config::printUsage(const char* progName) {
               << "  --no-indirect           Disable indirect illumination (direct-only path tracing, alias: --direct-only)\n"
               << "  --reference             Ground-truth mode: BSDF sampling only for hittable lights, NEE only for unhittable\n"
               << "                          (delta / NEE-only) lights; no clamps/ReSTIR/approximations, FP32 accumulation.\n"
-              << "  --transparent-shadows   Fast (biased) mode: dielectric surfaces do not occlude shadow rays\n"
               << "  --seed <0-4095>         RNG stream offset for statistically independent runs (default: 0)\n"
               << "  --render-scale <float>  Continuous internal render scale factor (e.g. 0.6667 for 1.5x, 0.5 for 2.0x)\n"
-              << "  --no-light-tree         Disable Hierarchical Light Tree importance sampling (fallback to flat Vose alias table)\n"
               << "  --nrc                   Enable Neural Radiance Caching (experimental) with Wave32 WMMA.\n"
               << "                            Uses an 8-level multi-resolution hash grid + 3-layer MLP with shadowed\n"
               << "                            Bellman self-training (docs/NRC.md) [default: disabled]\n"
               << "  --nrc-bounce <int>      Path bounce depth where NRC terminates tracing (default: 2)\n"
               << "  --nrc-train-ratio <float> Ratio of paths continuing to ground truth for training (default: 0.04)\n"
-              << "  --caustics              Enable real-time forward ray-traced caustics [default: disabled]\n"
+              << "  --caustics [on|off|auto] Forward ray-traced caustics: bare/--caustics on enables, off disables,\n"
+              << "                          auto [default] enables on interactive caustics showcase scenes\n"
               << "  --caustic-photons <int> Number of caustic photons traced per frame (default: 1048576)\n"
               << "  --restir                Enable ReSTIR PT: unified spatiotemporal path-space reservoir resampling [default: disabled]\n"
               << "  --restir-m-cap <int>    ReSTIR PT temporal reuse M-cap (default: 60)\n"
@@ -373,13 +363,11 @@ void Config::printUsage(const char* progName) {
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
               << "  --upways-model <m>      Upways neural model: 'auto' [default], 'v6', 'v6-fp8', 'v6-int8', or 'deck-lite'\n"
-              << "  --upways-precision <m>  Upways v6.3 GenSS-RT WMMA precision: 'auto' [default: FP8->INT8], 'fp8', 'int8' ('fp16' falls back to auto)\n"
-              << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
-              << "  --upways-band-balance   Enable dynamic top/bottom band load balancing for mGPU Upways [default: enabled]\n"
-              << "  --no-upways-band-balance Disable dynamic band load balancing (fixed 50/50 split)\n\n"
+              << "  --upways-precision <m>  Upways v6.4 GenSS-RT WMMA precision: 'auto' [default: FP8->INT8], 'fp8', 'int8'\n"
+              << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n\n"
               << "Frame Pacing & Dynamic Governor:\n"
               << "  --target-fps <int>      Target frame rate limit (e.g. 30, 60, 90, 120, 240; 0 = uncapped [default])\n"
-              << "  --target-frame-time <float> Target frame time budget in ms (default: 8.3)\n"
+              << "  --target-frame-time <float> Target frame time budget in ms (default: 8.3; derives target FPS when --adaptive-spp is set)\n"
               << "  --adaptive-spp          Enable dynamic 3-axis sample rate governor to track target FPS\n"
               << "  --min-spp <int>         Minimum dynamic SPP floor (default: 1)\n"
               << "  --max-spp <int>         Maximum dynamic SPP ceiling (default: 16)\n"
@@ -392,36 +380,24 @@ void Config::printUsage(const char* progName) {
               << "  --mgpu-transfer <mode>  Multi-GPU transfer mode: 'p2p' (Direct BAR via Linux DMA-BUF), 'host' (Zero-Copy Host Memory) [default: auto-detects Resizable BAR vs small-BAR fallback]\n"
               << "  --accum-format <fmt>    Accumulation & inter-GPU transfer precision: 'fp16' [default], 'fp32', or 'r11g11b10' (bandwidth-optimized packed float)\n"
               << "  --tile-size <int>       Tile size for tile mode: 16, 32, 64, or 128 (default: 64)\n"
-              << "  --no-double-buffer      Disable double-buffering for inter-GPU shared host memory\n"
               << "  --visualize-split       Visualize real-time workload split between Dual GPUs (overlay)\n\n"
               << "Wavefront Architecture:\n"
               << "  --wavefront-sort <mode> Wavefront material sorting mode: 'auto' [default], 'dual' (D), 'none', or 'archetype' (A & B)\n"
               << "  --use-morton            Enable 2D Morton Z-curve mapping for wavefront classification (default: disabled / linear raster)\n"
               << "  --sec-sort <mode>       Secondary ray coherency mode: 'coherent-k8' (Xiang 2023, K=8) [default], 'direct'/'coherent' (K=4), 'directional'/'octant' (On-chip 8-bin Directional DGC), or 'none'\n"
-              << "  --macro-blas            Merge static instance clusters into spatial Macro-BLASes (cuts 35-50% ray-box tests) [default: disabled, opt-in]\n"
-              << "  --no-macro-blas         Disable Macro-BLAS merging (fine-grained TLAS prototype instancing) [default]\n"
-              << "  --macro-blas-max-tris <N> Maximum geometry expansion budget for Macro-BLAS merging (default: 250000)\n"
-              << "  --macro-blas-max-prop-tris <N> Maximum prototype triangle count to consider for merging (default: 800)\n"
               << "  --no-streamlined-secondary Disable streamlined secondary bounce shading (keep primary shading math on all bounces)\n"
               << "  --no-distance-clamping  Disable scene-scale intelligent secondary ray distance clamping\n"
               << "  --sec-max-dist <float>  Override maximum secondary ray distance in world units (default: 0 = auto)\n"
               << "  --indirect-clamp <float> Maximum indirect / secondary bounce radiance luminance (default: 35.0, 0 = disabled)\n"
-              << "  --delta-unroll [N]      Enable inline rayQuery delta-chain unrolling for smooth dielectrics (default: enabled, N=6)\n"
-              << "  --no-delta-unroll       Disable inline rayQuery delta-chain unrolling (pure Wavefront bounces)\n"
+              << "  --delta-unroll <0..4>   Inline rayQuery delta-chain unrolling depth for smooth dielectrics (default: 4, 0 disables)\n"
               << "  --no-dgc-preprocess     Disable explicit DGC preprocessing and unordered flags (fallback to baseline implicit DGC)\n"
-              << "  --no-dgc-batch-preprocess Disable batched DGC preprocessing (fallback to sequential stop-and-wait preprocessing)\n"
               << "  --batches <int|auto>    Number of coarse 2D batches / tiles (default: auto, 1 = monolithic, alias: --macro-tiles)\n"
               << "  --macro-tiles <int|auto> Alias for --batches\n"
               << "  --batch-size <int|auto> Coarse batch pixel budget (e.g. 1000000, 2000000; default: auto)\n"
               << "  --batch-pixels <int>    Alias for --batch-size\n"
               << "  --dgc-execset           Force-enable DGC Execution Sets for material archetypes.\n"
-              << "                            What it is: Uses VK_EXT_device_generated_commands Indirect Execution\n"
-              << "                            Sets (VkIndirectExecutionSetEXT) to dynamically bind specialized\n"
-              << "                            compute material pipelines on the GPU via indirect token streams\n"
-              << "                            in a single vkCmdExecuteGeneratedCommandsEXT call.\n"
               << "                            Default: DISABLED (multi-dispatch indirect queues are the default\n"
-              << "                            reliable path; avoids driver dynamic switching stalls on Mesa RADV).\n"
-              << "  --no-dgc-execset        Disable DGC Execution Sets (force GPU multi-dispatch indirect queues) [default]\n\n"
+              << "                            reliable path; avoids driver dynamic switching stalls on Mesa RADV).\n\n"
               << "Asset Ingestion & Point Instancing:\n"
               << "  --instance-density <float> Scale factor for point instancing (default: 1.0, alias: --density)\n"
               << "  --cull-distance <float> Max camera distance in meters to cull instances (default: 0 = disabled, alias: --cull-dist)\n\n"
@@ -435,8 +411,6 @@ void Config::printUsage(const char* progName) {
               << "  --no-world-stochastic-lod Disable 6-bit stochastic RT LOD cross-fade in streaming worlds\n"
               << "  --world-lod-error <px>  Target GPU Cluster-DAG screen-space error threshold in px (default: 1.0)\n"
               << "  --world-cluster-debug <0|1|2> Cluster visualization: 0=off, 1=DAG LOD levels, 2=cluster IDs\n"
-              << "  --no-world-proxy-bvh    Disable Dual-TLAS Detail/Proxy BVH split in streaming worlds\n"
-              << "  --no-world-cell-bvh     Disable Partitioned Spatial Cell Forest BLASes in streaming worlds\n"
               << "  --world-dynamic-swarm <N> Spawn N GPU-animated opaque pure-geometry instances per LOD 0 sector (default: 0)\n"
               << "  --world-deform-meshes <N> Spawn N unique GPU-deforming ALLOW_UPDATE BLAS meshes (0..512, default: 0)\n"
               << "  --world-deform-rebuild-cadence <K> Periodic full BLAS rebuild cadence for deforming meshes (0 = pure refit)\n"
@@ -447,41 +421,34 @@ void Config::printUsage(const char* progName) {
               << "  --bvh-tlas-fast-build-threshold <N> Auto TLAS switch threshold in instance capacity (default: 65536)\n"
               << "  --bvh-force-tlas-rebuild Force per-frame streaming TLAS rebuild for steady-state profiling\n\n"
               << "Camera & Navigation:\n"
-              << "  --adaptive-speed        Enable distance-adaptive camera speed (smooth approach) [default: enabled]\n"
               << "  --no-adaptive-speed     Disable distance-adaptive camera speed (constant velocity)\n"
               << "  --camera-motion         Simulate continuous camera motion\n"
               << "  --camera-path <file>    Follow space/time camera trajectory JSON (waypoints/Catmull-Rom/Bezier)\n"
               << "  --camera-path-loop      Loop camera trajectory continuously\n"
               << "  --camera-path-speed <float> Speed multiplier for camera path playback (default: 1.0)\n"
               << "  --camera-path-time <sec> Freeze the camera path at time <sec> (static pose; reference renders)\n"
-              << "  --animate               Enable dynamic scene object animations [default: enabled]\n"
               << "  --no-animate            Disable scene object animations (freeze pose)\n"
               << "  --anim-speed <float>    Animation playback speed multiplier (default: 1.0)\n"
               << "  --gamepad-deadzone <float> Analog stick deadzone threshold [0.01 - 0.50] (default: 0.15)\n"
               << "  --gamepad-sensitivity <float> Analog look sensitivity multiplier [0.1 - 5.0] (default: 1.0)\n"
               << "  --gamepad-invert-y      Invert vertical look axis for gamepad\n"
-              << "  --no-gamepad-invert-y   Do not invert vertical look axis for gamepad (default)\n"
               << "  --camera <px,py,pz,tx,ty,tz[,fov]> Set camera position, target look-at, and optional FOV\n"
               << "  --camera-pos <x,y,z>    Set camera position (or --cam-pos, space or comma separated)\n"
               << "  --camera-target <x,y,z> Set camera target look-at point (or --cam-target)\n"
               << "  --camera-up <x,y,z>     Set camera world up vector (default: 0,1,0)\n"
               << "  --camera-fov <degrees>  Set camera vertical field of view in degrees (or --fov)\n"
-              << "  --demo [sec]            Shorthand for --fullscreen --no-gui --mini-hud --demo-cycle <sec> --demo-camera (default: 20s)\n"
+              << "  --demo [sec]            Shorthand for --display fullscreen --no-gui --demo-cycle <sec> --demo-camera (default: 20s)\n"
               << "  --demo-camera           Use per-scene authored or geometry-aware animated demo camera\n"
               << "  --demo-motion <mode>    Demo camera pacing: continuous (default) | hold-glide\n"
               << "  --demo-orbit [deg]      Override standalone object orbit arc angle in degrees (enables --demo-camera)\n"
               << "  --demo-cycle <sec>      Automatically cycle through all discovered scenes every N seconds\n"
-              << "  --mini-hud              Show compact top-left FPS counter, model tag, and frame time graph when UI is hidden [default: on]\n"
               << "  --no-mini-hud           Disable compact top-left Mini HUD when UI is hidden\n\n"
               << "Benchmarking & Diagnostics:\n"
               << "  --benchmark             Enable per-frame latency logging and verification\n"
               << "  --frames <int>          Number of frames to execute (default: 0 = infinite, 1 in headless)\n"
               << "  --warmup-frames <int>   Initial frames to exclude from benchmark stats (default: 0)\n"
               << "  --log-interval <float>  Console frame stats log interval in seconds (default: 0 = disabled)\n"
-              << "  --inline-shadows        Enable hybrid inline hardware shadow queries on primary bounce (default: enabled)\n"
               << "  --no-inline-shadows     Enforce detached shadow queue evaluation\n"
-              << "  --diagnostic-half-tiles Benchmark diagnostic: trace only even 64x64 checkerboard tiles on single GPU\n"
-              << "  --test-scene-switching  Run headless dynamic scene switching verification test\n"
               << "  --no-validation         Disable Vulkan validation layers\n"
               << "  --debug                 Enable verbose debug logging\n"
               << "  -h, --help              Show this help message\n";
@@ -492,12 +459,116 @@ Config Config::parse(int argc, char* argv[]) {
 
     bool fullscreen_explicit = false;
     bool frame_time_explicit = false;
+    bool explicit_accum_format = false;
     bool gui_explicit = false;
-    bool mini_hud_explicit = false;
     bool demo_cycle_explicit = false;
     bool demo_camera_explicit = false;
     bool demo_preset = false;
     float demo_preset_cycle = 20.0f;
+
+    auto applyDisplayMode = [&](std::string_view rawMode) {
+        std::string mode(rawMode);
+        std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (mode == "auto") {
+            cfg.fullscreen = true;
+            cfg.exclusive_fullscreen = false;
+            fullscreen_explicit = false;
+        } else if (mode == "fullscreen") {
+            cfg.fullscreen = true;
+            cfg.exclusive_fullscreen = false;
+            fullscreen_explicit = true;
+        } else if (mode == "windowed") {
+            cfg.fullscreen = false;
+            cfg.exclusive_fullscreen = false;
+            fullscreen_explicit = true;
+        } else if (mode == "exclusive") {
+            cfg.fullscreen = true;
+            cfg.exclusive_fullscreen = true;
+            fullscreen_explicit = true;
+        } else {
+            throw std::runtime_error("Unsupported --display mode '" + mode + "' (expected auto, fullscreen, windowed, or exclusive).");
+        }
+    };
+
+    auto applyHdriProjection = [&](std::string_view rawProj) {
+        std::string proj(rawProj);
+        std::transform(proj.begin(), proj.end(), proj.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (proj == "auto") {
+            cfg.hdri_ground_projection = false;
+            cfg.hdri_ground_explicit = false;
+        } else if (proj == "ground" || proj == "dome") {
+            cfg.hdri_ground_projection = true;
+            cfg.hdri_ground_explicit = true;
+        } else if (proj == "sphere" || proj == "sky" || proj == "off") {
+            cfg.hdri_ground_projection = false;
+            cfg.hdri_ground_explicit = true;
+        } else {
+            throw std::runtime_error("Unsupported --hdri-projection mode '" + proj + "' (expected auto, ground, or sphere).");
+        }
+    };
+
+    auto applyCausticsMode = [&](std::string_view rawMode) {
+        std::string mode(rawMode);
+        std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (mode == "on" || mode == "true" || mode == "1") {
+            cfg.enable_caustics = true;
+            cfg.caustics_explicit = true;
+        } else if (mode == "off" || mode == "false" || mode == "none" || mode == "0") {
+            cfg.enable_caustics = false;
+            cfg.caustics_explicit = true;
+        } else if (mode == "auto") {
+            cfg.enable_caustics = false;
+            cfg.caustics_explicit = false;
+        } else {
+            throw std::runtime_error("Unsupported --caustics mode '" + mode + "' (expected on, off, or auto).");
+        }
+    };
+
+    auto applyMgpuMode = [&](std::string_view rawMode) {
+        std::string mode(rawMode);
+        std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (mode == "off" || mode == "none") {
+            cfg.mgpu_mode = MultiGpuMode::Off;
+        } else if (mode == "tile" || mode == "split" || mode == "checkerboard") {
+            cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
+            cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
+        } else if (mode == "sample" || mode == "sample_parallel") {
+            cfg.mgpu_mode = MultiGpuMode::SampleParallel;
+            cfg.mgpu_upscale_mode = MgpuUpscaleMode::SampleBlend;
+        } else if (mode == "auto") {
+            cfg.mgpu_mode = MultiGpuMode::Auto;
+        } else {
+            Logger::warn("Unknown --mgpu mode '{}'; defaulting to off.", mode);
+            cfg.mgpu_mode = MultiGpuMode::Off;
+        }
+    };
+
+    auto parseDeltaUnrollDepth = [](std::string_view raw) -> uint32_t {
+        std::string s(raw);
+        if (s.empty()) {
+            throw std::runtime_error("Option '--delta-unroll' requires an integer depth in [0..4] (0 disables).");
+        }
+        try {
+            size_t idx = 0;
+            int val = std::stoi(s, &idx);
+            if (idx != s.size() || val < 0) {
+                throw std::runtime_error("Invalid --delta-unroll depth '" + s + "' (expected integer in [0..4]).");
+            }
+            return static_cast<uint32_t>(std::clamp(val, 0, 4));
+        } catch (const std::runtime_error&) {
+            throw;
+        } catch (...) {
+            throw std::runtime_error("Invalid --delta-unroll depth '" + s + "' (expected integer in [0..4]).");
+        }
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -506,29 +577,19 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.headless = true;
             continue;
         }
-        if (arg == "--fullscreen") {
-            cfg.fullscreen = true;
-            fullscreen_explicit = true;
+        if (arg == "--display") {
+            if (i + 1 >= argc) {
+                throw std::runtime_error("Option '--display' requires a mode argument (auto, fullscreen, windowed, or exclusive).");
+            }
+            applyDisplayMode(argv[++i]);
             continue;
         }
-        if (arg == "--exclusive-fullscreen") {
-            cfg.exclusive_fullscreen = true;
-            cfg.fullscreen = true;
-            fullscreen_explicit = true;
-            continue;
-        }
-        if (arg == "--windowed" || arg == "--no-fullscreen") {
-            cfg.fullscreen = false;
-            fullscreen_explicit = true;
+        if (arg.starts_with("--display=")) {
+            applyDisplayMode(arg.substr(10));
             continue;
         }
         if (arg == "--no-gui" || arg == "--disable-gui" || arg == "--no-ui" || arg == "--no-overlay") {
             cfg.enable_gui = false;
-            gui_explicit = true;
-            continue;
-        }
-        if (arg == "--gui" || arg == "--enable-gui") {
-            cfg.enable_gui = true;
             gui_explicit = true;
             continue;
         }
@@ -602,15 +663,7 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.adopt_scene_bounces = true;
             continue;
         }
-        if (arg == "--no-scene-bounces") {
-            cfg.adopt_scene_bounces = false;
-            continue;
-        }
-        if (arg == "--early-bounce-cutoff") {
-            cfg.early_bounce_cutoff = true;
-            continue;
-        }
-        if (arg == "--no-early-bounce-cutoff" || arg == "--disable-early-bounce-cutoff") {
+        if (arg == "--no-early-bounce-cutoff") {
             cfg.early_bounce_cutoff = false;
             continue;
         }
@@ -654,14 +707,15 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.custom_hdri = true;
             continue;
         }
-        if (arg == "--hdri-ground") {
-            cfg.hdri_ground_projection = true;
-            cfg.hdri_ground_explicit = true;
+        if (arg == "--hdri-projection") {
+            if (i + 1 >= argc) {
+                throw std::runtime_error("Option '--hdri-projection' requires a mode argument (auto, ground, or sphere).");
+            }
+            applyHdriProjection(argv[++i]);
             continue;
         }
-        if (arg == "--no-hdri-ground") {
-            cfg.hdri_ground_projection = false;
-            cfg.hdri_ground_explicit = true;
+        if (arg.starts_with("--hdri-projection=")) {
+            applyHdriProjection(arg.substr(18));
             continue;
         }
         if (arg == "--keep-backdrop") {
@@ -731,12 +785,6 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--capture-channels" && i + 1 < argc) {
             cfg.capture_channels = static_cast<uint32_t>(std::stoul(argv[++i]));
-            cfg.capture_normals = (cfg.capture_channels >= 19);
-            continue;
-        }
-        if (arg == "--no-capture-normals") {
-            cfg.capture_normals = false;
-            cfg.capture_channels = 16;
             continue;
         }
         if (arg == "--capture-camera-mode" && i + 1 < argc) {
@@ -793,23 +841,7 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--mgpu") {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
-                std::string mode = argv[++i];
-                if (mode == "off" || mode == "none") cfg.mgpu_mode = MultiGpuMode::Off;
-                else if (mode == "interleave" || mode == "interleaved" || mode == "scanline" || mode == "line") {
-                    Logger::info("Interleaved scanline mode deprecated; defaulting to CheckerboardTile.");
-                    cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-                    cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
-                }
-                else if (mode == "tile" || mode == "split" || mode == "checkerboard") {
-                    cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-                    cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
-                }
-                else if (mode == "sample" || mode == "sample_parallel") {
-                    cfg.mgpu_mode = MultiGpuMode::SampleParallel;
-                    cfg.mgpu_upscale_mode = MgpuUpscaleMode::SampleBlend;
-                }
-                else if (mode == "auto") cfg.mgpu_mode = MultiGpuMode::Auto;
-                else cfg.mgpu_mode = MultiGpuMode::Off;
+                applyMgpuMode(argv[++i]);
             } else {
                 cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
                 cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
@@ -817,60 +849,15 @@ Config Config::parse(int argc, char* argv[]) {
             continue;
         }
         if (arg.starts_with("--mgpu=")) {
-            std::string mode = arg.substr(7);
-            if (mode == "off" || mode == "none") cfg.mgpu_mode = MultiGpuMode::Off;
-            else if (mode == "interleave" || mode == "interleaved" || mode == "scanline" || mode == "line") {
-                Logger::info("Interleaved scanline mode deprecated; defaulting to CheckerboardTile.");
-                cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-            }
-            else if (mode == "tile" || mode == "split" || mode == "checkerboard") {
-                cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-                cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
-            }
-            else if (mode == "sample" || mode == "sample_parallel") {
-                cfg.mgpu_mode = MultiGpuMode::SampleParallel;
-                cfg.mgpu_upscale_mode = MgpuUpscaleMode::SampleBlend;
-            }
-            else if (mode == "auto") cfg.mgpu_mode = MultiGpuMode::Auto;
-            else cfg.mgpu_mode = MultiGpuMode::Off;
+            applyMgpuMode(arg.substr(7));
             continue;
         }
         if (arg == "--mgpu-mode" && i + 1 < argc) {
-            std::string mode = argv[++i];
-            if (mode == "off" || mode == "none") cfg.mgpu_mode = MultiGpuMode::Off;
-            else if (mode == "interleave" || mode == "interleaved" || mode == "scanline" || mode == "line") {
-                Logger::info("Interleaved scanline mode deprecated; defaulting to CheckerboardTile.");
-                cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-            }
-            else if (mode == "tile" || mode == "split" || mode == "checkerboard") {
-                cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-                cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
-            }
-            else if (mode == "sample" || mode == "sample_parallel") {
-                cfg.mgpu_mode = MultiGpuMode::SampleParallel;
-                cfg.mgpu_upscale_mode = MgpuUpscaleMode::SampleBlend;
-            }
-            else if (mode == "auto") cfg.mgpu_mode = MultiGpuMode::Auto;
-            else cfg.mgpu_mode = MultiGpuMode::Off;
+            applyMgpuMode(argv[++i]);
             continue;
         }
         if (arg.starts_with("--mgpu-mode=")) {
-            std::string mode = arg.substr(12);
-            if (mode == "off" || mode == "none") cfg.mgpu_mode = MultiGpuMode::Off;
-            else if (mode == "interleave" || mode == "interleaved" || mode == "scanline" || mode == "line") {
-                Logger::info("Interleaved scanline mode deprecated; defaulting to CheckerboardTile.");
-                cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-            }
-            else if (mode == "tile" || mode == "split" || mode == "checkerboard") {
-                cfg.mgpu_mode = MultiGpuMode::CheckerboardTile;
-                cfg.mgpu_upscale_mode = MgpuUpscaleMode::PostMerge;
-            }
-            else if (mode == "sample" || mode == "sample_parallel") {
-                cfg.mgpu_mode = MultiGpuMode::SampleParallel;
-                cfg.mgpu_upscale_mode = MgpuUpscaleMode::SampleBlend;
-            }
-            else if (mode == "auto") cfg.mgpu_mode = MultiGpuMode::Auto;
-            else cfg.mgpu_mode = MultiGpuMode::Off;
+            applyMgpuMode(arg.substr(12));
             continue;
         }
         if (arg == "--mgpu-transfer" && i + 1 < argc) {
@@ -895,14 +882,6 @@ Config Config::parse(int argc, char* argv[]) {
             } else {
                 cfg.mgpu_transfer_mode = Config::MgpuTransferMode::Host;
             }
-            continue;
-        }
-        if ((arg == "--macro-tile" || arg == "--macro-tile-size") && i + 1 < argc) {
-            cfg.macro_tile_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-            continue;
-        }
-        if (arg.starts_with("--macro-tile=") || arg.starts_with("--macro-tile-size=")) {
-            cfg.macro_tile_size = static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1)));
             continue;
         }
         if ((arg == "--batches" || arg == "--macro-tiles") && i + 1 < argc) {
@@ -1076,10 +1055,6 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.denoiser_mode = DenoiserMode::Upways;
             continue;
         }
-        if (arg == "--upways-heuristic") {
-            cfg.upways_heuristic_fallback = true;
-            continue;
-        }
         if (arg == "--ray-regeneration" || arg == "--ffx-denoiser" || arg == "--fsr-ray-regeneration" || arg == "--ffx-rr") {
             cfg.denoiser_mode = DenoiserMode::FfxRayRegeneration;
             continue;
@@ -1148,7 +1123,9 @@ Config Config::parse(int argc, char* argv[]) {
             });
             if (v == "fp8") return UpwaysPrecision::Fp8;
             if (v == "int8") return UpwaysPrecision::Int8;
-            if (v == "fp16") return UpwaysPrecision::Fp16;
+            if (v == "fp16") {
+                throw std::runtime_error("Unsupported --upways-precision 'fp16': Upways v6.4 supports only 'auto', 'fp8', or 'int8'.");
+            }
             return UpwaysPrecision::Auto;
         };
         if (arg == "--upways-precision" && i + 1 < argc) {
@@ -1202,22 +1179,6 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg.starts_with("--upways-band-halo=")) {
             cfg.upways_band_halo = parseUpwaysBandHalo(arg.substr(arg.find('=') + 1), cfg.upways_band_halo);
-            continue;
-        }
-        if (arg == "--upways-band-balance") {
-            cfg.upways_dynamic_band_balance = true;
-            continue;
-        }
-        if (arg == "--no-upways-band-balance") {
-            cfg.upways_dynamic_band_balance = false;
-            continue;
-        }
-        if (arg == "--light-tree") {
-            cfg.enable_light_tree = true;
-            continue;
-        }
-        if (arg == "--no-light-tree") {
-            cfg.enable_light_tree = false;
             continue;
         }
         if (arg == "--nrc" || arg == "--radiance-cache") {
@@ -1284,13 +1245,25 @@ Config Config::parse(int argc, char* argv[]) {
             continue;
         }
         if (arg == "--caustics") {
+            if (i + 1 < argc) {
+                std::string next = argv[i + 1];
+                std::transform(next.begin(), next.end(), next.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (next == "on" || next == "true" || next == "1" ||
+                    next == "off" || next == "false" || next == "none" || next == "0" ||
+                    next == "auto") {
+                    applyCausticsMode(next);
+                    ++i;
+                    continue;
+                }
+            }
             cfg.enable_caustics = true;
             cfg.caustics_explicit = true;
             continue;
         }
-        if (arg == "--no-caustics") {
-            cfg.enable_caustics = false;
-            cfg.caustics_explicit = true;
+        if (arg.starts_with("--caustics=")) {
+            applyCausticsMode(arg.substr(11));
             continue;
         }
         if (arg == "--caustic-photons" && i + 1 < argc) {
@@ -1313,13 +1286,6 @@ Config Config::parse(int argc, char* argv[]) {
         if (arg.starts_with("--restir-m-cap=")) {
             cfg.restir_m_cap = static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1)));
             continue;
-        }
-        if (arg == "--restir-min-lights" && i + 1 < argc) {
-            ++i; // Deprecated, ignore
-            continue;
-        }
-        if (arg.starts_with("--restir-min-lights=")) {
-            continue; // Deprecated, ignore
         }
         if (arg == "--debug-view" || arg.starts_with("--debug-view=")) {
             std::string v = (arg == "--debug-view") ? (i + 1 < argc ? argv[++i] : "none")
@@ -1380,30 +1346,6 @@ Config Config::parse(int argc, char* argv[]) {
             else cfg.secondary_sort_mode = SecondarySortMode::None;
             continue;
         }
-        if (arg == "--macro-blas" || arg == "--enable-macro-blas") {
-            cfg.enable_macro_blas = true;
-            continue;
-        }
-        if (arg == "--no-macro-blas" || arg == "--disable-macro-blas") {
-            cfg.enable_macro_blas = false;
-            continue;
-        }
-        if ((arg == "--macro-blas-max-tris" || arg == "--macro-max-tris") && i + 1 < argc) {
-            cfg.macro_blas_max_tris = std::stoul(argv[++i]);
-            continue;
-        }
-        if (arg.starts_with("--macro-blas-max-tris=") || arg.starts_with("--macro-max-tris=")) {
-            cfg.macro_blas_max_tris = std::stoul(arg.substr(arg.find('=') + 1));
-            continue;
-        }
-        if ((arg == "--macro-blas-max-prop-tris" || arg == "--macro-max-prop-tris") && i + 1 < argc) {
-            cfg.macro_blas_max_prop_tris = std::stoul(argv[++i]);
-            continue;
-        }
-        if (arg.starts_with("--macro-blas-max-prop-tris=") || arg.starts_with("--macro-max-prop-tris=")) {
-            cfg.macro_blas_max_prop_tris = std::stoul(arg.substr(arg.find('=') + 1));
-            continue;
-        }
         if ((arg == "--instance-density" || arg == "--density") && i + 1 < argc) {
             cfg.instance_density = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
             continue;
@@ -1428,10 +1370,6 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.emissive_geometry_lights = false;
             continue;
         }
-        if (arg == "--emissive-geometry-lights") {
-            cfg.emissive_geometry_lights = true;
-            continue;
-        }
         if (arg == "--no-distance-clamping" || arg == "--no-ray-clamping") {
             cfg.distance_clamping = false;
             continue;
@@ -1452,30 +1390,21 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.indirect_clamp = std::max(0.0f, std::stof(arg.substr(arg.find('=') + 1)));
             continue;
         }
-        if ((arg == "--delta-unroll" || arg == "-du") && i + 1 < argc && argv[i + 1][0] != '-') {
-            cfg.delta_unroll = std::stoul(argv[++i]);
-            cfg.enable_delta_unroll = (cfg.delta_unroll > 0);
-            continue;
-        }
         if (arg == "--delta-unroll" || arg == "-du") {
-            cfg.enable_delta_unroll = true;
-            if (cfg.delta_unroll == 0) cfg.delta_unroll = 4;
+            if (i + 1 >= argc) {
+                throw std::runtime_error("Option '--delta-unroll' requires an integer depth in [0..4] (0 disables).");
+            }
+            cfg.delta_unroll = parseDeltaUnrollDepth(argv[++i]);
             continue;
         }
         if (arg.starts_with("--delta-unroll=") || arg.starts_with("-du=")) {
-            cfg.delta_unroll = std::stoul(arg.substr(arg.find('=') + 1));
-            cfg.enable_delta_unroll = (cfg.delta_unroll > 0);
-            continue;
-        }
-        if (arg == "--no-delta-unroll" || arg == "--disable-delta-unroll") {
-            cfg.enable_delta_unroll = false;
-            cfg.delta_unroll = 0;
+            cfg.delta_unroll = parseDeltaUnrollDepth(arg.substr(arg.find('=') + 1));
             continue;
         }
         if ((arg == "--accum-format" || arg == "--format") && i + 1 < argc) {
             std::string fmt = argv[++i];
             std::transform(fmt.begin(), fmt.end(), fmt.begin(), ::tolower);
-            cfg.explicit_accum_format = true;
+            explicit_accum_format = true;
             if (fmt == "rgba32" || fmt == "fp32" || fmt == "r32g32b32a32_sfloat" || fmt == "32") {
                 cfg.accum_format = AccumFormat::RGBA32_SFLOAT;
             } else if (fmt == "r11g11b10" || fmt == "r11g11b10f" || fmt == "b10g11r11" || fmt == "rg11" || fmt == "rg11b10" || fmt == "r11" || fmt == "compact" || fmt == "fp11") {
@@ -1491,7 +1420,7 @@ Config Config::parse(int argc, char* argv[]) {
         if (arg.starts_with("--accum-format=") || arg.starts_with("--format=")) {
             std::string fmt = arg.substr(arg.find('=') + 1);
             std::transform(fmt.begin(), fmt.end(), fmt.begin(), ::tolower);
-            cfg.explicit_accum_format = true;
+            explicit_accum_format = true;
             if (fmt == "rgba32" || fmt == "fp32" || fmt == "r32g32b32a32_sfloat" || fmt == "32") {
                 cfg.accum_format = AccumFormat::RGBA32_SFLOAT;
             } else if (fmt == "r11g11b10" || fmt == "r11g11b10f" || fmt == "b10g11r11" || fmt == "rg11" || fmt == "rg11b10" || fmt == "r11" || fmt == "compact" || fmt == "fp11") {
@@ -1504,35 +1433,18 @@ Config Config::parse(int argc, char* argv[]) {
             }
             continue;
         }
-        if (arg == "--no-dgc-preprocess" || arg == "--no-dgc-tier1") {
+        if (arg == "--no-dgc-preprocess") {
             cfg.dgc_preprocess = false;
             setEnvVar("PATHWAYS_DISABLE_DGC_PREPROCESS", "1");
-            continue;
-        }
-        if (arg == "--no-dgc-batch-preprocess" || arg == "--no-dgc-tier2-batch") {
-            cfg.dgc_batch_preprocess = false;
-            setEnvVar("PATHWAYS_DISABLE_DGC_BATCH_PREPROCESS", "1");
             continue;
         }
         if (arg == "--no-inline-shadows") {
             cfg.inline_primary_shadows = false;
             continue;
         }
-        if (arg == "--inline-shadows") {
-            cfg.inline_primary_shadows = true;
-            continue;
-        }
-        if (arg == "--dgc-execset" || arg == "--dgc-tier2-execset") {
+        if (arg == "--dgc-execset") {
             setEnvVar("PATHWAYS_DGC_EXECSET", "1");
             Logger::info("--dgc-execset: DGC compute execution sets force-enabled (if supported by the driver).");
-            continue;
-        }
-        if (arg == "--no-dgc-execset" || arg == "--no-dgc-tier2-execset") {
-            setEnvVar("PATHWAYS_DGC_EXECSET", "0");
-            continue;
-        }
-        if (arg == "--no-double-buffer" || arg == "--no-double-buffer-shared" || arg == "--single-buffer-shared") {
-            cfg.double_buffered_shared_mem = false;
             continue;
         }
         if (arg == "--camera-motion") {
@@ -1567,10 +1479,6 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.camera_path_freeze_time = std::stof(arg.substr(arg.find('=') + 1));
             continue;
         }
-        if (arg == "--animate") {
-            cfg.animate_objects = true;
-            continue;
-        }
         if (arg == "--no-animate") {
             cfg.animate_objects = false;
             continue;
@@ -1583,11 +1491,7 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.animation_speed = std::max(0.0f, std::stof(arg.substr(arg.find('=') + 1)));
             continue;
         }
-        if (arg == "--adaptive-speed" || arg == "--distance-adaptive-speed") {
-            cfg.adaptive_speed = true;
-            continue;
-        }
-        if (arg == "--no-adaptive-speed" || arg == "--no-distance-adaptive-speed") {
+        if (arg == "--no-adaptive-speed") {
             cfg.adaptive_speed = false;
             continue;
         }
@@ -1609,10 +1513,6 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--gamepad-invert-y") {
             cfg.gamepad_invert_y = true;
-            continue;
-        }
-        if (arg == "--no-gamepad-invert-y") {
-            cfg.gamepad_invert_y = false;
             continue;
         }
         if ((arg == "--camera" || arg == "-c") && i + 1 < argc) {
@@ -1776,32 +1676,8 @@ Config Config::parse(int argc, char* argv[]) {
             }
             continue;
         }
-        if ((arg == "--pipeline" || arg == "-p") && i + 1 < argc) {
-            std::string pipeStr = argv[++i];
-            std::transform(pipeStr.begin(), pipeStr.end(), pipeStr.begin(), ::tolower);
-            if (pipeStr == "wavefront") {
-                cfg.pipeline_type = PipelineType::Wavefront;
-            } else {
-                throw std::runtime_error("Unsupported pipeline '" + pipeStr + "'. Only 'wavefront' is supported.");
-            }
-            continue;
-        }
-        if (arg.starts_with("--pipeline=")) {
-            std::string pipeStr = arg.substr(arg.find('=') + 1);
-            std::transform(pipeStr.begin(), pipeStr.end(), pipeStr.begin(), ::tolower);
-            if (pipeStr == "wavefront") {
-                cfg.pipeline_type = PipelineType::Wavefront;
-            } else {
-                throw std::runtime_error("Unsupported pipeline '" + pipeStr + "'. Only 'wavefront' is supported.");
-            }
-            continue;
-        }
         if (arg == "--visualize-split" || arg == "--show-split") {
             cfg.visualize_mgpu_split = true;
-            continue;
-        }
-        if (arg == "--diagnostic-half-tiles" || arg == "--single-gpu-half-tiles") {
-            cfg.diagnostic_half_tiles = true;
             continue;
         }
         if (arg == "--log-interval") {
@@ -1814,16 +1690,6 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--benchmark") {
             cfg.benchmark = true;
-            continue;
-        }
-        if (arg == "--test-scene-switching") {
-            cfg.test_scene_switching = true;
-            cfg.headless = true;
-            continue;
-        }
-        if (arg == "--test-dynamic-options") {
-            cfg.test_dynamic_options = true;
-            cfg.headless = true;
             continue;
         }
         if (arg == "--demo") {
@@ -1866,11 +1732,6 @@ Config Config::parse(int argc, char* argv[]) {
             demo_camera_explicit = true;
             continue;
         }
-        if (arg == "--no-demo-camera") {
-            cfg.demo_camera = false;
-            demo_camera_explicit = true;
-            continue;
-        }
         if (arg == "--demo-motion" && i + 1 < argc) {
             std::string m = argv[++i];
             std::transform(m.begin(), m.end(), m.begin(), ::tolower);
@@ -1905,14 +1766,8 @@ Config Config::parse(int argc, char* argv[]) {
             }
             continue;
         }
-        if (arg == "--mini-hud" || arg == "--fps-hud" || arg == "--fps-overlay") {
-            cfg.mini_hud = true;
-            mini_hud_explicit = true;
-            continue;
-        }
         if (arg == "--no-mini-hud") {
             cfg.mini_hud = false;
-            mini_hud_explicit = true;
             continue;
         }
         if (arg == "--target-fps" && i + 1 < argc) {
@@ -2045,22 +1900,6 @@ Config Config::parse(int argc, char* argv[]) {
                 static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))), 2u);
             continue;
         }
-        if (arg == "--no-world-proxy-bvh") {
-            cfg.world_proxy_bvh = false;
-            continue;
-        }
-        if (arg == "--world-proxy-bvh") {
-            cfg.world_proxy_bvh = true;
-            continue;
-        }
-        if (arg == "--no-world-cell-bvh") {
-            cfg.world_partitioned_cell_bvh = false;
-            continue;
-        }
-        if (arg == "--world-cell-bvh") {
-            cfg.world_partitioned_cell_bvh = true;
-            continue;
-        }
         if (arg == "--world-dynamic-swarm" && i + 1 < argc) {
             cfg.world_dynamic_swarm = std::min<uint32_t>(static_cast<uint32_t>(std::stoul(argv[++i])), 4096u);
             continue;
@@ -2151,10 +1990,6 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.bvh_force_tlas_rebuild = true;
             continue;
         }
-        if (arg == "--transparent-shadows") {
-            cfg.transparent_shadows = true;
-            continue;
-        }
         if (arg == "--seed" && i + 1 < argc) {
             cfg.rng_seed = static_cast<uint32_t>(std::stoul(argv[++i])) & 0xFFFu;
             continue;
@@ -2203,6 +2038,10 @@ Config Config::parse(int argc, char* argv[]) {
             throw std::runtime_error("Removed flag '" + arg + "': use --scene open-world | bvh-stress-churn | bvh-stress-sah | <cooked_dir> | <sector_world.usd>");
         }
 
+        if (arg == "--pipeline" || arg.starts_with("--pipeline=") || arg == "-p") {
+            throw std::runtime_error("Removed flag '--pipeline': Wavefront is the only supported path tracing pipeline.");
+        }
+
         if (arg == "--svgf" || arg == "--esvgf" ||
             arg == "--relax" || arg == "--asvgf" || arg == "--gateway" || arg == "--gateway-sr" ||
             arg == "--fsr1" || arg == "--fsr2" || arg == "--fsr5" || arg == "--taa" ||
@@ -2218,15 +2057,16 @@ Config Config::parse(int argc, char* argv[]) {
         Logger::warn("Unknown command-line argument: {}", arg);
     }
 
+    if (frame_time_explicit && cfg.adaptive_spp && cfg.target_fps == 0 && cfg.target_frame_time_ms > 0.0f) {
+        cfg.target_fps = std::max(1u, static_cast<uint32_t>(std::lround(1000.0f / cfg.target_frame_time_ms)));
+    }
+
     if (demo_preset) {
         if (!fullscreen_explicit && !cfg.custom_resolution) {
             cfg.fullscreen = true;
         }
         if (!gui_explicit) {
             cfg.enable_gui = false;
-        }
-        if (!mini_hud_explicit) {
-            cfg.mini_hud = true;
         }
         if (!demo_camera_explicit) {
             cfg.demo_camera = true;
@@ -2254,12 +2094,12 @@ Config Config::parse(int argc, char* argv[]) {
         cfg.distance_clamping = false;
         cfg.enable_nrc = false;
         cfg.enable_caustics = false;
-        cfg.enable_delta_unroll = false;
+        cfg.delta_unroll = 0;
         cfg.denoiser_mode = DenoiserMode::None;
         cfg.accum_format = AccumFormat::RGBA32_SFLOAT;
-        cfg.explicit_accum_format = true;
+        explicit_accum_format = true;
         Logger::info("Config: --reference ground-truth mode (BSDF-only for hittable lights, NEE only for unhittable lights, no clamps, no ReSTIR, FP32 accumulation)");
-    } else if (!cfg.capture_training_data_dir.empty() && !cfg.explicit_accum_format) {
+    } else if (!cfg.capture_training_data_dir.empty() && !explicit_accum_format) {
         cfg.accum_format = AccumFormat::RGBA32_SFLOAT;
     }
 

@@ -196,12 +196,8 @@ def run_single_benchmark(bin_path, scene_path, width, height, spp, bounces,
         if "fov" in camera and camera["fov"]:
             cmd += ["--fov", str(camera["fov"])]
 
-    if pipeline == "rtp":
-        cmd += ["--pipeline", "rtp"]
-    else:
-        cmd += ["--pipeline", "wavefront"]
-        if sort_mode:
-            cmd += ["--wavefront-sort", sort_mode]
+    if sort_mode:
+        cmd += ["--wavefront-sort", sort_mode]
 
     if dump_frame and png_path:
         cmd += ["--dump-frame", png_path]

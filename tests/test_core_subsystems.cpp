@@ -738,16 +738,15 @@ int main() {
         check_true(ref.reference_mode && ref.indirect_clamp == 0.0f &&
                    !ref.enable_restir &&
                    !ref.enable_nrc && !ref.enable_caustics &&
-                   !ref.enable_delta_unroll && !ref.streamline_secondary_shading &&
+                   ref.delta_unroll == 0u && !ref.streamline_secondary_shading &&
                    !ref.distance_clamping && ref.accum_format == AccumFormat::RGBA32_SFLOAT,
                    "--reference enforces unbiased ground-truth config");
 
         Config flags = parseArgs({
-            "pathways", "--transparent-shadows", "--seed", "5000",
+            "pathways", "--seed", "5000",
             "--camera-path", "tour.json", "--camera-path-loop", "--camera-path-speed", "2.5", "--camera-path-time", "1.25",
             "--early-bounce-threshold", "0.5%"
         });
-        check_true(flags.transparent_shadows, "--transparent-shadows parsed");
         check_true(flags.rng_seed == (5000u & 0xFFFu), "--seed masked to 12 bits");
         check_true(flags.camera_path == "tour.json" && flags.camera_path_loop, "--camera-path & loop parsed");
         assert_near(flags.camera_path_speed, 2.5f, 1e-4f, "--camera-path-speed parsed");
@@ -758,21 +757,19 @@ int main() {
         Config r1080 = parseArgs({ "pathways", "--res", "1080p" });
         check_true(r1080.width == 1920u && r1080.height == 1080u && r1080.custom_resolution && !r1080.fullscreen,
                    "--res 1080p sets 1920x1080 windowed");
-        Config rDualUp = parseArgs({ "pathways", "--res=dualup", "--fullscreen" });
+        Config rDualUp = parseArgs({ "pathways", "--res=dualup", "--display", "fullscreen" });
         check_true(rDualUp.width == 1280u && rDualUp.height == 2048u && rDualUp.fullscreen,
-                   "--res=dualup --fullscreen preserves fullscreen");
+                   "--res=dualup --display fullscreen preserves fullscreen");
         Config rCustom = parseArgs({ "pathways", "-r", "1600x900" });
         check_true(rCustom.width == 1600u && rCustom.height == 900u, "-r 1600x900 parsed");
         Config rNative = parseArgs({ "pathways", "--res", "1080", "--res", "native" });
         check_true(!rNative.custom_resolution && rNative.fullscreen, "--res native resets custom_resolution");
 
-        // --dgc-execset / --no-dgc-execset env policy
+        // --dgc-execset env policy
         {
             ScopedEnvVarRestore envGuard("PATHWAYS_DGC_EXECSET");
             (void)parseArgs({ "pathways", "--dgc-execset" });
             check_true(Config::dgcExecSetRequested(), "--dgc-execset activates dgcExecSetRequested()");
-            (void)parseArgs({ "pathways", "--no-dgc-execset" });
-            check_true(!Config::dgcExecSetRequested(), "--no-dgc-execset clears dgcExecSetRequested()");
         }
 
         // Rejection tests

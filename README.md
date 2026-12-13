@@ -115,10 +115,10 @@ Pathways delivers high-throughput real-time path tracing across diverse geometri
 - **Fine-Grained 2D Checkerboard Tiling & Horizontal Band-Parallel**: Distributes screen space across $64\times 64$ alternating tiles (`tile` mode) or sample division (`sample` mode). When **Upways v6.3** or **ReBLUR v2** is active with `--mgpu`, switches automatically to **Horizontal Band-Parallel** with shared halo overlap (`--upways-band-halo`), dynamic EMA `topFraction` load balancing, and fused `RGB9E5` pack/stitch.
 
 ### 3. Open-World Virtualized Geometry, Lighting & Scene Formats
-- **Open-World Virtualized Streaming (`--open-world`, `--usd-world`, `--cook-world`)**: Streams continuous procedural worlds or OpenUSD `/World/Sector_<x>_<z>` payloads (`UsdPayloadSectorSource`) and compressed `world.pwmanifest` + `.pwchunk` cooked archives (`CookedBinarySectorSource`). Features double-precision floating-origin rebasing, Garland–Heckbert QEM Cluster-DAGs, nested `LOD 1..8` quadtree horizon cascades, Dual-TLAS Detail (`binding 6`) vs. apothem-inscribed Proxy (`binding 56`) BVH split, `GpuBlasSlabPool` sub-allocation, Track 6 indirect TLAS compaction (`vkCmdBuildAccelerationStructuresIndirectKHR`), batched GPU deforming BLAS (`--world-deform-meshes`), and non-destructive texture mip-demotion + zero-hole LRU VRAM budget enforcement.
-- **OpenUSD & glTF 2.0 Ingestion**: Full support for OpenUSD stages (`.usd`, `.usdc`, `.usda`) with `UsdGeomPointInstancer` prototype BLAS deduplication, optional static-subset Macro-BLAS clustering (`--macro-blas`), and glTF 2.0 PBR models (`KHR_materials_transmission`, `KHR_materials_clearcoat`, `KHR_materials_ior`, `KHR_materials_volume`, `KHR_materials_diffuse_transmission`, `KHR_materials_iridescence`, `KHR_materials_sheen`, alpha MASK/BLEND).
+- **Open-World Virtualized Streaming (`--scene open-world`, `--scene <sector_world.usd>`, `--cook-world`)**: Streams continuous procedural worlds or OpenUSD `/World/Sector_<x>_<z>` payloads (`UsdPayloadSectorSource`) and compressed `world.pwmanifest` + `.pwchunk` cooked archives (`CookedBinarySectorSource`). Features double-precision floating-origin rebasing, Garland–Heckbert QEM Cluster-DAGs, nested `LOD 1..8` quadtree horizon cascades, Dual-TLAS Detail (`binding 6`) vs. apothem-inscribed Proxy (`binding 56`) BVH split, `GpuBlasSlabPool` sub-allocation, Track 6 indirect TLAS compaction (`vkCmdBuildAccelerationStructuresIndirectKHR`), batched GPU deforming BLAS (`--world-deform-meshes`), and non-destructive texture mip-demotion + zero-hole LRU VRAM budget enforcement.
+- **OpenUSD & glTF 2.0 Ingestion**: Full support for OpenUSD stages (`.usd`, `.usdc`, `.usda`) with `UsdGeomPointInstancer` prototype BLAS deduplication and glTF 2.0 PBR models (`KHR_materials_transmission`, `KHR_materials_clearcoat`, `KHR_materials_ior`, `KHR_materials_volume`, `KHR_materials_diffuse_transmission`, `KHR_materials_iridescence`, `KHR_materials_sheen`, alpha MASK/BLEND).
 - **Animated Video Billboards**: Optional FFmpeg-decoded video textures (`VideoDecoder`) staged over async transfer-queue timeline semaphores (`VideoBillboardManager`) and mirrored across dual GPUs.
-- **4-Ary Light Tree, Spatial Light Grid & Caustics**: 4-ary BFS Light Tree with $K \le 8$ Vose alias leaves (`--no-light-tree` disables), camera-centered `32×16×32` Spatial Light Grid (`SpatialLightGridPipeline`, binding 57) for $O(1)$ open-world local lighting, and forward ray-traced caustics (`--caustics`).
+- **4-Ary Light Tree, Spatial Light Grid & Caustics**: 4-ary BFS Light Tree with $K \le 8$ Vose alias leaves, camera-centered `32×16×32` Spatial Light Grid (`SpatialLightGridPipeline`, binding 57) for $O(1)$ open-world local lighting, and forward ray-traced caustics (`--caustics`).
 - **Reconstruction, Denoising & Super-Resolution**:
   - **ReBLUR v2 (`--denoiser reblur`)**: 3-dispatch compact analytical spatiotemporal denoiser (`41 B/px` ML G-buffer).
   - **Upways v6.3 GenSS-RT (`--denoiser upways` / `--upscaler upways`)**: `738,340`-param Wave32 Cooperative Matrix WMMA + Sana linear-attention flow reconstructor (`FP8 E4M3fn` / `INT8 QAT`, 5-tap bicubic HR warp).
@@ -230,7 +230,7 @@ ctest --preset linux-test
 ./build/linux-release/bin/pathways --scene scenes/cornell-caustic/cornell_caustic_extended.glb --caustics
 
 # Launch in windowed mode with target frame pacing at 1440p
-./build/linux-release/bin/pathways --scene scenes/coffee-maker/coffee_maker.usda --windowed --res 1440p --target-fps 120
+./build/linux-release/bin/pathways --scene scenes/coffee-maker/coffee_maker.usda --display windowed --res 1440p --target-fps 120
 ```
 
 For complete Linux toolchain configuration, CMake presets, and multi-GPU setup, see [BUILD_LINUX.md](docs/BUILD_LINUX.md).
@@ -264,12 +264,10 @@ For complete Windows toolchain configuration and presets, see [BUILD_WINDOWS.md]
 
 | Flag | Argument | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `--scene` | `<path>` | Path to glTF 2.0 (`.glb`/`.gltf`) or OpenUSD (`.usd`/`.usdc`/`.usda`) stage | Procedural Cornell Box |
-| `--pipeline` | `wavefront` | Path tracing architecture (`wavefront` only; `rtp` retired) | `wavefront` |
+| `--scene` | `<target>` | Path to glTF 2.0 (`.glb`/`.gltf`), OpenUSD (`.usd*`), cooked world dir, or `cornell-box` / `many-lights` / `cyber-city` / `open-world` / `bvh-stress-*` | `cornell-box` |
 | `--res`, `-r` | `720p` \| `1080` \| `1440` \| `4k` \| `5k` \| `8k` \| `dualup` \| `square` \| `WxH` | Viewport resolution preset or custom dimensions | Display native (3840×2160 headless) |
 | `--width`, `--height` | `<int>` | Explicit viewport dimensions in pixels | Native display |
-| `--fullscreen` | *(flag)* | Launch in fullscreen mode | Fullscreen (default) |
-| `--windowed` | *(flag)* | Launch in windowed mode (`--no-fullscreen`) | Fullscreen |
+| `--display` | `auto` \| `fullscreen` \| `windowed` \| `exclusive` | Display scanout mode (`auto` = fullscreen native, windowed if `--res` set) | `auto` |
 | `--no-gui` | *(flag)* | Disable Dear ImGui HUD and control panel overlay | Overlay enabled |
 | `--spp` | `<int>` | Samples per pixel accumulated per frame | `1` |
 | `--max-bounces` | `<int>` | Maximum path depth / ray bounces (or `--bounces`) | `4` |
@@ -280,8 +278,7 @@ For complete Windows toolchain configuration and presets, see [BUILD_WINDOWS.md]
 | `--macro-tiles`, `--batches` | `<int>` | 2D macro-tile batch count for wavefront queue partitioning (0 = auto based on budget) | `0` (Auto) |
 | `--dgc-execset` | *(flag)* | Force-enable DGC Execution Sets (`VkIndirectExecutionSetEXT`) for material microkernels. Multi-dispatch indirect is the default; opt-in via `--dgc-execset` | Disabled (multi-dispatch default) |
 
-| `--caustics` | *(flag)* | Enable real-time forward ray-traced caustics via hardware `rayQueryEXT` | Disabled |
-| `--no-light-tree` | *(flag)* | Disable Hierarchical 4-ary BFS Light Tree importance sampling (fallback to flat Vose alias table) | Light Tree enabled |
+| `--caustics` | `[on\|off\|auto]` | Forward ray-traced caustics via hardware `rayQueryEXT` (`--caustics` / `--caustics on` enables) | `auto` |
 | `--nrc` | *(flag)* | Enable Neural Radiance Caching with Wave32 WMMA 8-level spatial hash grid + shadowed Bellman self-training 3-layer MLP (`docs/NRC.md`) | Disabled |
 | `--nrc-bounce` | `<int>` | Path bounce depth at which NRC terminates tracing | `2` |
 | `--nrc-train-ratio` | `<float>` | Fraction of paths continuing for NRC self-training | `0.04` |
@@ -292,28 +289,22 @@ For complete Windows toolchain configuration and presets, see [BUILD_WINDOWS.md]
 | `--denoiser` | `none` \| `reblur` \| `upways` \| `rayregen` | Real-time spatiotemporal denoiser: Pure MC (`none`), ReBLUR v2 3-dispatch (`reblur`), Upways v6.3 GenSS-RT (`upways`), or FFX Ray Regeneration stub slot (`rayregen`) | `none` |
 | `--upscaler` | `none` \| `fsr` \| `fsr3` \| `fsr4` \| `upways` | Super-resolution mode (or `--scaler <fsr3\|fsr4\|upways> <native\|quality\|balanced\|performance\|ultraperf>`) | `none` |
 | `--render-scale` | `<float>` | Internal render resolution scale factor in `[0.25, 1.0]` when upscaling is active | `1.0` (`0.67` FSR / `0.50` Upways) |
-| `--upways-heuristic` | *(flag)* | Debug toggle: bypass Upways trained neural weights with analytical fallback | Disabled |
-| `--upways-precision` | `auto` \| `fp8` \| `int8` \| `fp16` | Upways v6.3 WMMA compute precision tier (`auto` prefers FP8 → INT8; `fp16` falls back to `auto`) | `auto` |
+| `--upways-precision` | `auto` \| `fp8` \| `int8` | Upways v6.4 WMMA compute precision tier (`auto` prefers FP8 → INT8) | `auto` |
 | `--upways-band-halo` | `<int>` | LR halo overlap rows per side in mGPU Upways Band-Parallel (`8..64`, rounded to a multiple of `4`) | `24` |
-| `--upways-band-balance` / `--no-upways-band-balance` | *(flag)* | Enable or disable dynamic top/bottom band load balancing for mGPU Upways Band-Parallel | Enabled |
 | `--mgpu` | *(flag)* | Enable Multi-GPU load balancing | Disabled |
 | `--mgpu-mode` | `tile` \| `sample` \| `auto` | Multi-GPU strategy: Checkerboard 2D tile (`tile`), sample parallelism (`sample`), or adaptive (`auto`) | `tile` |
 | `--mgpu-transfer` | `host` \| `p2p` | Inter-GPU transfer mechanism: zero-copy pinned host memory (`host`, default on Linux) or push-DMA P2P into primary VRAM (`p2p`, auto-fallback to `host` on small BAR / no DMA-BUF). `staging`/`cpu` throw an error. | `host` (Linux) / `p2p` (other) |
 | `--tile-size` | `16` \| `32` \| `64` \| `128` | Checkerboard tile dimensions in pixels | `64` |
-| `--no-double-buffer` | *(flag)* | Disable double-buffering for inter-GPU shared host memory | Double-buffered |
 | `--visualize-split` | *(flag)* | Show colored overlay indicating GPU workload assignment | Off |
 | `--target-fps` | `<int>` | Target frame rate limit (0 = uncapped) | `0` |
 | `--target-frame-time` | `<float>` | Target frame time budget in ms (e.g. 8.3 ms for 120 FPS) | `8.3` |
 | `--adaptive-spp` | *(flag)* | Enable dynamic 3-axis quality governor to track target FPS | Disabled |
 | `--min-spp` / `--max-spp` | `<int>` | SPP floor / ceiling for the quality governor and accumulation | `1` / `16` |
 | `--accum-format` | `fp16` \| `fp32` \| `rg11` | Progressive accumulation buffer format (`fp16` default; `fp32`/`rgba32` for high-SPP precision; `rg11` for `R11G11B10_UFLOAT`) | `fp16` |
-| `--macro-blas` | *(flag)* | Merge static instance subsets into spatial Macro-BLASes | Disabled |
-| `--delta-unroll` | `<int>` | Delta-chain unroll depth for smooth dielectrics (`0` or `--no-delta-unroll` disables) | `6` |
-| `--open-world` | *(flag)* | Launch interactive procedural open-world virtualized sector streaming | Disabled |
-| `--usd-world` / `--cook-world` / `--cooked-world` | `<path>` | OpenUSD `/World/Sector_*` streaming stage / cook world archive / stream cooked `.pwmanifest`+`.pwchunk` directory | None |
+| `--delta-unroll` | `<0..4>` | Delta-chain unroll depth for smooth dielectrics (`0` disables) | `4` |
+| `--cook-world` | `<dir>` | Cook streaming world sectors & horizon cascades to `.pwchunk`/`.pwmanifest` | None |
 | `--world-vram-budget-mb` / `--world-time` / `--world-lights` | `<int>` / `day\|dusk\|night` / `<int>` | Open-world VRAM budget (triggers mip-demotion + zero-hole LRU eviction), procedural time-of-day sky, and lights per sector | `0` / `day` / `-1` (auto) |
-| `--world-proxy-bvh` / `--world-cell-bvh` | *(flag)* | Enable Dual-TLAS proxy BVH and partitioned sub-cell forest BLASes (disable with `--no-world-*`) | Enabled |
-| `--world-deform-meshes` / `--world-dynamic-swarm` / `--world-stress` | `<int>` / `<int>` / `<mode>` | Batched GPU deforming BLAS meshes, animated swarm count, and BVH stress generator | `0` / `0` / None |
+| `--world-deform-meshes` / `--world-dynamic-swarm` | `<int>` / `<int>` | Batched GPU deforming BLAS meshes and animated swarm instance count per sector | `0` / `0` |
 | `--bvh-blas-policy` / `--bvh-tlas-policy` | `fast-trace\|fast-build` / `auto\|fast-trace\|fast-build` | BLAS/TLAS build optimization preference (auto switches TLAS at `--bvh-tlas-fast-build-threshold`, default `65536`) | `fast-trace` / `auto` |
 | `--camera-path` | `<path.json>` | Cinematic camera trajectory (waypoints, Catmull-Rom, Bézier) | None |
 | `--no-hdr` | *(flag)* | Disable HDR display auto-negotiation (force SDR sRGB) | HDR on |
@@ -417,7 +408,7 @@ RADV_PROFILE_PSTATE=standard ./build/linux-release/bin/pathways --headless --ben
 
 ```bash
 # Print detailed compiler statistics (VGPRs, SGPRs, LDS usage, and code size per microkernel)
-RADV_DEBUG=shaderstats ./build/linux-release/bin/pathways --pipeline wavefront
+RADV_DEBUG=shaderstats ./build/linux-release/bin/pathways
 
 # Force synchronous shader compilation (prevents background hitching)
 RADV_DEBUG=syncshaders ./build/linux-release/bin/pathways

@@ -87,10 +87,9 @@ int main() {
         check_true(cFsr3.fsr_version == FsrVersion::Fsr3, "--scaler fsr3 sets FsrVersion::Fsr3");
         assert_near(cFsr3.render_scale, 0.5f, 1e-3f, "--scaler fsr3 performance sets 0.5 render_scale");
 
-        const char* argvRg11[] = { "pathways", "--accum-format", "rg11", "--upways-heuristic" };
-        Config cRg11 = Config::parse(4, const_cast<char**>(argvRg11));
+        const char* argvRg11[] = { "pathways", "--accum-format", "rg11" };
+        Config cRg11 = Config::parse(3, const_cast<char**>(argvRg11));
         check_true(cRg11.accum_format == AccumFormat::R11G11B10_UFLOAT, "--accum-format rg11 sets R11G11B10_UFLOAT");
-        check_true(cRg11.upways_heuristic_fallback, "--upways-heuristic sets upways_heuristic_fallback");
 
         // Verify FidelityFX recommended Halton jitter phase count scaling: max(8, floor(8 * (displayW / renderW)^2))
         check_true(getFsrJitterPhaseCount(1920, 1920) == 8u, "FSR 1.0x native jitter phase count = 8");

@@ -690,7 +690,7 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
     ScopedGpuDebugLabel lblUpways(cmd, "UpwaysV6::Execute", 0.40f, 0.85f, 0.45f);
     m_upwaysPipeline->recordFrame(
         cmd, frameIndex, resetHistory, jitter,
-        coupledWithExternalUpscaler, config.upways_heuristic_fallback, 1.0f, bandParams, cameraMotion
+        coupledWithExternalUpscaler, false, 1.0f, bandParams, cameraMotion
     );
     return true;
 }

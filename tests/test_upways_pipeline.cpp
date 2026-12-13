@@ -452,7 +452,6 @@ int runV5ParityCli(int argc, char** argv) {
     UpwaysPrecision reqPrec = UpwaysPrecision::Auto;
     if (precStr == "fp8") reqPrec = UpwaysPrecision::Fp8;
     else if (precStr == "int8") reqPrec = UpwaysPrecision::Int8;
-    else if (precStr == "fp16") reqPrec = UpwaysPrecision::Fp16;
     const UpwaysComputePrecision prec = UpwaysPipeline::selectPrecision(
         vkCtx.getPhysicalDevice(), reqPrec, vkCtx.getInstance()
     );
@@ -718,7 +717,7 @@ int main(int argc, char** argv) {
         check_true(defCfg.upways_precision == UpwaysPrecision::Auto, "Default UpwaysPrecision == Auto");
         check_true(defCfg.upways_band_halo == 24u, "Default upways_band_halo == 24");
         check_true(defCfg.upways_dynamic_band_balance, "Default upways_dynamic_band_balance == true");
-        check_true(!defCfg.upways_superres && !defCfg.upways_heuristic_fallback, "Default Upways SR/heuristic disabled");
+        check_true(!defCfg.upways_superres, "Default Upways SR disabled");
 
         const char* argv1[] = { "pathways", "--denoiser", "upways", "--capture-channels", "32", "--upways-precision", "auto", "--upways-band-halo", "16" };
         Config c1 = Config::parse(9, const_cast<char**>(argv1));
@@ -728,23 +727,27 @@ int main(int argc, char** argv) {
         check_true(!c1.upways_superres, "--denoiser upways leaves upways_superres false");
         check_true(c1.capture_channels == 32u, "--capture-channels 32 accepted");
 
-        const char* argv2[] = { "pathways", "--scaler", "upways", "--upways-heuristic", "--upways-precision", "fp8", "--upways-band-halo=18", "--no-upways-band-balance" };
-        Config c2 = Config::parse(8, const_cast<char**>(argv2));
+        const char* argv2[] = { "pathways", "--scaler", "upways", "--upways-precision", "fp8", "--upways-band-halo=18" };
+        Config c2 = Config::parse(6, const_cast<char**>(argv2));
         check_true(c2.denoiser_mode == DenoiserMode::Upways, "--scaler upways enables Upways denoiser");
         check_true(c2.upscaler_mode == UpscalerMode::Upways, "--scaler upways selects UpscalerMode::Upways");
         check_true(c2.upways_superres, "--scaler upways sets upways_superres true");
-        check_true(c2.upways_heuristic_fallback, "--upways-heuristic enables fallback flag");
         check_true(c2.upways_precision == UpwaysPrecision::Fp8, "--upways-precision fp8 selects Fp8");
         check_true(c2.upways_band_halo == 20u, "--upways-band-halo=18 aligns to 20");
-        check_true(!c2.upways_dynamic_band_balance, "--no-upways-band-balance disables dynamic balance");
+        check_true(c2.upways_dynamic_band_balance, "upways_dynamic_band_balance remains enabled");
 
         const char* argv3[] = { "pathways", "--upways-precision", "int8" };
         Config c3 = Config::parse(3, const_cast<char**>(argv3));
         check_true(c3.upways_precision == UpwaysPrecision::Int8, "--upways-precision int8 selects Int8");
 
-        const char* argv4[] = { "pathways", "--upways-precision", "fp16" };
-        Config c4 = Config::parse(3, const_cast<char**>(argv4));
-        check_true(c4.upways_precision == UpwaysPrecision::Fp16, "--upways-precision fp16 selects Fp16");
+        bool fp16Rejected = false;
+        try {
+            const char* argv4[] = { "pathways", "--upways-precision", "fp16" };
+            (void)Config::parse(3, const_cast<char**>(argv4));
+        } catch (const std::exception&) {
+            fp16Rejected = true;
+        }
+        check_true(fp16Rejected, "--upways-precision fp16 throws std::runtime_error");
 
         const char* argv5[] = { "pathways", "--upways-precision=int8" };
         Config c5 = Config::parse(2, const_cast<char**>(argv5));
@@ -1142,12 +1145,6 @@ int main(int argc, char** argv) {
                                 vkCtx.getPhysicalDevice(), UpwaysPrecision::Auto, vkCtx.getInstance()
                             ) == expectedAuto,
                             "Upways v6.2 selectPrecision(Auto) selects FP8->INT8 priority"
-                        );
-                        check_true(
-                            UpwaysPipeline::selectPrecision(
-                                vkCtx.getPhysicalDevice(), UpwaysPrecision::Fp16, vkCtx.getInstance()
-                            ) == expectedAuto,
-                            "Upways v6.2 selectPrecision(Fp16) falls back to Auto tier"
                         );
                         if (supInt8) {
                             check_true(

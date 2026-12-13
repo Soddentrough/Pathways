@@ -1,5 +1,7 @@
 #include "rt/FfxSdkRuntime.hpp"
 #include "core/Config.hpp"
+#include "core/Engine.hpp"
+#include "core/Logger.hpp"
 #include "utils/ImageDumper.hpp"
 #include "utils/MiniJson.hpp"
 
@@ -1035,12 +1037,185 @@ int main(int argc, char** argv) {
     // TEST 8: Dynamic Runtime Option Toggling (All Quick-Access GUI Options)
     // -------------------------------------------------------------------------
     std::cout << "[TEST 8] Dynamic Runtime Option Toggling (Upscalers, Presets, Denoisers, NRC, ReSTIR, Caustics)..." << std::endl;
-    FeatureRunResult dynRun = runFeatureConfig(
-        "08_dynamic_options", "Dynamic GUI Option Toggling", "--test-dynamic-options --spp 1", &refPixels, refW, refH);
-    check_true(dynRun.visual.width == 1280 && dynRun.visual.height == 720 && dynRun.visual.nonBlackRatio > 0.75,
-               "Dynamic GUI option toggling final frame must be valid 1280x720 non-black output");
-    check_true(dynRun.visual.psnrVsRefDb >= 21.0,
-               "Dynamic GUI option toggling final frame must achieve PSNR >= 21.0 dB vs Reference MC (got " + std::to_string(dynRun.visual.psnrVsRefDb) + " dB)");
+    {
+        std::filesystem::path dynPngPath = outDir / "08_dynamic_options.png";
+        std::filesystem::path dynJsonPath = outDir / "08_dynamic_options.json";
+        std::filesystem::remove(dynPngPath, ec);
+        std::filesystem::remove(dynJsonPath, ec);
+
+        Config dynCfg{};
+        dynCfg.headless = true;
+        dynCfg.gpu_index = targetGpuIdx;
+        dynCfg.width = 1280;
+        dynCfg.height = 720;
+        dynCfg.spp = 1;
+        dynCfg.max_bounces = 4;
+        dynCfg.dump_frame_path = dynPngPath.string();
+        dynCfg.dump_stats_path = dynJsonPath.string();
+
+        Engine engine(dynCfg);
+        auto& cfg = engine.getMutableConfig();
+
+        auto stepAndVerify = [&](const char* stepName, int frames,
+                                 const std::string& expectedUpscaler,
+                                 const std::string& expectedDenoiser) {
+            engine.requestAccumulationReset();
+            for (int i = 0; i < frames; ++i) {
+                engine.renderFrame();
+            }
+            auto st = engine.getStats();
+            check_true(st.validation_errors == 0, std::string(stepName) + " produced Vulkan validation errors");
+            if (!expectedUpscaler.empty()) {
+                check_true(st.upscaler_mode_str == expectedUpscaler,
+                           std::string(stepName) + " expected upscaler='" + expectedUpscaler + "', got '" + st.upscaler_mode_str + "'");
+            }
+            if (!expectedDenoiser.empty()) {
+                check_true(st.denoiser_mode_str == expectedDenoiser,
+                           std::string(stepName) + " expected denoiser='" + expectedDenoiser + "', got '" + st.denoiser_mode_str + "'");
+            }
+        };
+
+        const auto initStats = engine.getStats();
+        const std::string expectedFsr3 = initStats.supports_fsr3 ? "FSR 3.1" : "None";
+        const std::string expectedFsr4 = initStats.supports_fsr4 ? "FSR 4.1 ML" : "None";
+        const std::string expectedRayRegen = initStats.supports_fsr_rr ? "FFX Ray Regeneration" : "None";
+
+        // 1. Baseline Native 1.0x + Off (MC)
+        cfg.upscaler_mode = UpscalerMode::None;
+        cfg.render_scale = 1.0f;
+        cfg.denoiser_mode = DenoiserMode::None;
+        stepAndVerify("1. Native 1.0x + Off (MC)", 4, "None", "None");
+
+        // 2. Switch to FSR 3.1 across all 4 Quality Presets (0.67x, 0.59x, 0.50x, 0.33x)
+        cfg.upscaler_mode = UpscalerMode::FSR;
+        cfg.fsr_version = FsrVersion::Fsr3;
+        cfg.render_scale = 0.6666667f;
+        stepAndVerify("2a. FSR 3.1 Quality (0.67x)", 4, expectedFsr3, "None");
+
+        if (initStats.supports_fsr3) {
+            cfg.render_scale = 0.5882353f;
+            stepAndVerify("2b. FSR 3.1 Balanced (0.59x)", 4, expectedFsr3, "None");
+
+            cfg.render_scale = 0.5f;
+            stepAndVerify("2c. FSR 3.1 Performance (0.50x)", 4, expectedFsr3, "None");
+
+            cfg.render_scale = 0.3333333f;
+            stepAndVerify("2d. FSR 3.1 UltraPerf (0.33x)", 4, expectedFsr3, "None");
+        }
+
+        // 3. Request FSR 4.1 ML at runtime (verifies strict capability gating: never falls back to FSR 3.1)
+        cfg.upscaler_mode = UpscalerMode::FSR;
+        cfg.fsr_version = FsrVersion::Fsr4;
+        cfg.render_scale = 0.6666667f;
+        stepAndVerify("3. FSR 4.1 ML Request (Runtime Gating)", 4, expectedFsr4, "None");
+
+        // 4. Switch to Upways SR, then back to FSR 3.1 and Native 1.0x
+        if (initStats.supports_upways_wmma) {
+            cfg.upscaler_mode = UpscalerMode::Upways;
+            cfg.upways_superres = true;
+            cfg.render_scale = 0.6666667f;
+            stepAndVerify("4a. Upways SR Neural (0.67x)", 4, "Upways", "None");
+        }
+
+        cfg.upscaler_mode = UpscalerMode::FSR;
+        cfg.fsr_version = FsrVersion::Fsr3;
+        cfg.upways_superres = false;
+        cfg.render_scale = 0.6666667f;
+        stepAndVerify("4c. Switch Upways SR -> FSR 3.1 (0.67x)", 4, expectedFsr3, "None");
+
+        cfg.upscaler_mode = UpscalerMode::None;
+        cfg.render_scale = 1.0f;
+        stepAndVerify("4d. Switch FSR 3.1 -> Native 1.0x", 4, "None", "None");
+
+        // 5. Cycle through Denoisers at Native 1.0x
+        cfg.denoiser_mode = DenoiserMode::FfxRayRegeneration;
+        stepAndVerify("5b. Native 1.0x + Ray Regen Request (Runtime Gating)", 4, "None", expectedRayRegen);
+
+        if (initStats.supports_upways_wmma) {
+            cfg.denoiser_mode = DenoiserMode::Upways;
+            stepAndVerify("5c. Native 1.0x + Upways Denoiser", 4, "None", "Upways");
+        }
+
+        cfg.denoiser_mode = DenoiserMode::None;
+        stepAndVerify("5d. Native 1.0x + Off (MC)", 4, "None", "None");
+
+        // 6. Combined FSR 3.1 / FSR 4.1 ML (0.67x) + Denoisers + GI & Caching
+        cfg.upscaler_mode = UpscalerMode::FSR;
+        cfg.fsr_version = FsrVersion::Fsr3;
+        cfg.render_scale = 0.6666667f;
+
+        if (initStats.supports_upways_wmma) {
+            cfg.denoiser_mode = DenoiserMode::Upways;
+            stepAndVerify("6b. FSR 3.1 (0.67x) + Upways Denoiser", 4, expectedFsr3, "Upways");
+
+            if (initStats.supports_fsr4) {
+                cfg.fsr_version = FsrVersion::Fsr4;
+                cfg.denoiser_mode = DenoiserMode::Upways;
+                stepAndVerify("6c. FSR 4.1 ML (0.67x) + Upways Denoiser", 4, expectedFsr4, "Upways");
+            }
+
+            cfg.upscaler_mode = UpscalerMode::Upways;
+            cfg.upways_superres = true;
+            cfg.render_scale = 0.6666667f;
+            cfg.denoiser_mode = DenoiserMode::Upways;
+            stepAndVerify("6e. Switch -> Upways SR (0.67x) + Upways Denoiser", 4, "Upways", "Upways");
+
+            cfg.upscaler_mode = UpscalerMode::None;
+            cfg.upways_superres = false;
+            cfg.render_scale = 1.0f;
+            cfg.denoiser_mode = DenoiserMode::Upways;
+            stepAndVerify("6f. Switch Upways SR -> Native Upways Denoiser (1.0x)", 4, "None", "Upways");
+        }
+
+        cfg.upscaler_mode = UpscalerMode::FSR;
+        cfg.fsr_version = FsrVersion::Fsr3;
+        cfg.render_scale = 0.6666667f;
+        cfg.denoiser_mode = DenoiserMode::None;
+        cfg.enable_nrc = true;
+        cfg.nrc_backend = NrcBackend::FfxRadianceCache;
+        stepAndVerify("7a. Request FfxRadianceCache live (Runtime Gating)", 4, expectedFsr3, "None");
+        if (!initStats.supports_fsr_rc) {
+            check_true(!cfg.enable_nrc, "Unsupported FfxRadianceCache must disable enable_nrc");
+        }
+        const DenoiserMode activeDenoiserMode =
+            initStats.supports_upways_wmma ? DenoiserMode::Upways : DenoiserMode::None;
+        const std::string expectedActiveDenoiser =
+            initStats.supports_upways_wmma ? "Upways" : "None";
+        cfg.denoiser_mode = activeDenoiserMode;
+
+        if (initStats.has_cooperative_matrix) {
+            cfg.enable_nrc = true;
+            cfg.nrc_backend = NrcBackend::NativeWave32;
+            stepAndVerify("7a-ii. Enable NativeWave32 NRC live", 4, expectedFsr3, expectedActiveDenoiser);
+            check_true(cfg.enable_nrc, "Supported NativeWave32 NRC must stay enabled");
+        }
+
+        cfg.enable_restir = true;
+        stepAndVerify("7b. Enable ReSTIR PT live", 4, expectedFsr3, expectedActiveDenoiser);
+
+        cfg.enable_caustics = true;
+        stepAndVerify("7c. Enable Real-Time Caustics live", 4, expectedFsr3, expectedActiveDenoiser);
+
+        // 8. Disable GI options & return to clean FSR 3.1 + active denoiser for final frame dump
+        cfg.enable_caustics = false;
+        cfg.enable_restir = false;
+        cfg.enable_nrc = false;
+        const std::string step8Label = initStats.has_cooperative_matrix
+            ? "8. Return to FSR 3.1 (0.67x) + Upways Denoiser"
+            : "8. Return to FSR 3.1 (0.67x) + Off";
+        stepAndVerify(step8Label.c_str(), 6, expectedFsr3, expectedActiveDenoiser);
+
+        engine.dumpOutputFiles();
+        engine.printExecutionSummary();
+        auto finalStats = engine.getStats();
+        check_true(finalStats.validation_errors == 0, "Dynamic GUI option toggling must finish with 0 validation errors");
+
+        ImageMetrics dynVisual = evaluateImageQuality(dynPngPath.string(), &refPixels, refW, refH);
+        check_true(dynVisual.width == 1280 && dynVisual.height == 720 && dynVisual.nonBlackRatio > 0.75,
+                   "Dynamic GUI option toggling final frame must be valid 1280x720 non-black output");
+        check_true(dynVisual.psnrVsRefDb >= 21.0,
+                   "Dynamic GUI option toggling final frame must achieve PSNR >= 21.0 dB vs Reference MC (got " + std::to_string(dynVisual.psnrVsRefDb) + " dB)");
+    }
 
     if (!keepTestOutput) {
         std::filesystem::remove_all(outDir, ec);

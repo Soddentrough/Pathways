@@ -13,7 +13,6 @@ namespace pathways {
 
 struct ConfigKey {
     std::string scene_name = "Cornell Box";
-    PipelineType pipeline_type = PipelineType::Wavefront;
     MultiGpuMode mgpu_mode = MultiGpuMode::Off;
     uint32_t width = 3840;
     uint32_t height = 2160;
@@ -30,7 +29,6 @@ struct ConfigKey {
 
     bool operator==(const ConfigKey& o) const {
         if (scene_name != o.scene_name) return false;
-        if (pipeline_type != o.pipeline_type) return false;
         if (mgpu_mode != o.mgpu_mode) return false;
         if (denoiser != o.denoiser) return false;
         if (upscaler != o.upscaler) return false;

@@ -26,10 +26,6 @@ enum class AccumFormat {
     R11G11B10_UFLOAT // 32-bit Packed Float HDR (Maximum PCIe bandwidth efficiency, 50% transfer payload vs RGBA16)
 };
 
-enum class PipelineType {
-    Wavefront  // Wavefront Path Tracing with Ray Queues & DGC
-};
-
 enum class WavefrontSortMode {
     None = 0,      // Monolithic shade kernel, no material partitioning
     Archetype = 1, // Multi-queue wave-ballot partitioning with DGC Execution Sets
@@ -72,10 +68,9 @@ enum class UpscalerMode {
 };
 
 enum class UpwaysPrecision : uint8_t {
-    Auto = 0, // Highest-speed supported tier: FP8 -> INT8 QAT -> FP16
+    Auto = 0, // Highest-speed supported tier: FP8 -> INT8 QAT
     Fp8  = 1, // RDNA 4 FP8 E4M3fn WMMA
-    Int8 = 2, // RDNA 3/3.5/4 INT8 QAT WMMA
-    Fp16 = 3  // Legacy IEEE FP16 WMMA enum (unsupported in Upways v6.3; falls back to Auto FP8 -> INT8)
+    Int8 = 2  // RDNA 3/3.5/4 INT8 QAT WMMA
 };
 
 enum class UpwaysModel : uint8_t {
@@ -111,14 +106,12 @@ enum class CaptureCameraMode {
 };
 
 struct Config {
-    PipelineType pipeline_type = PipelineType::Wavefront; // Default: Wavefront Path Tracing
     WavefrontSortMode wavefront_sort_mode = WavefrontSortMode::Auto; // Default: Scene & hardware adaptive sorting
     bool use_morton = false; // 2D Morton Z-curve mapping for wavefront classification (default: false / linear raster)
-    uint32_t macro_tile_size = 0; // Legacy macro-tile cache panning (deprecated in favor of coarse batches)
     uint32_t batch_count = 0;    // Coarse batch count (0 = auto-detect based on GPU profile, 1 = monolithic, 2, 4, 8, etc.)
     uint32_t batch_pixels = 0;   // Coarse batch ray budget in pixels (0 = auto-detect based on GPU profile)
     SecondarySortMode secondary_sort_mode = SecondarySortMode::DirectCoherentK8; // Direct Coherent Ray Generation via Tangent Space Reuse (Xiang et al. 2023, K=8) [Default: 100% coalesced SIMD reads]
-    bool enable_macro_blas = false;        // Merge static instance clusters into spatial Macro-BLASes [Default: false on APU to preserve L2 cache locality, opt-in via --macro-blas]
+    bool enable_macro_blas = false;        // Merge static instance clusters into spatial Macro-BLASes [Default: false on APU to preserve L2 cache locality]
     uint32_t macro_blas_max_tris = 250000; // Maximum geometry expansion budget for Macro-BLAS merging (250k tris ~ 32 MB VRAM)
     uint32_t macro_blas_max_prop_tris = 800; // Maximum prototype triangle count to be considered a prop candidate for merging
     uint32_t macro_blas_target_cluster = 64; // Target instances per spatial cluster cell
@@ -126,11 +119,11 @@ struct Config {
     bool distance_clamping = true;            // Scene-scale invariant secondary ray distance clamping [Default: true]
     float max_secondary_distance = 0.0f;      // Override maximum secondary ray distance in world units (0 = automatic scene diameter * 1.25)
     float indirect_clamp = 35.0f;             // Maximum indirect / secondary bounce radiance luminance (0.0 = unlimited / unclamped, default: 35.0)
-    uint32_t delta_unroll = 6;                // Max delta-chain unroll depth for smooth dielectrics [Default: 6, 0 = Pure Wavefront]
+    uint32_t delta_unroll = 4;                // Max delta-chain unroll depth for smooth dielectrics [Default: 4, 0 = Pure Wavefront]
     uint32_t width = 3840;
     uint32_t height = 2160;
     bool custom_resolution = false; // Set to true when --width or --height is passed explicitly on CLI
-    bool fullscreen = true;         // Default: true (fullscreen borderless windowed mode, disable with --windowed)
+    bool fullscreen = true;         // Default: true (fullscreen borderless windowed mode, override with --display)
     bool exclusive_fullscreen = false; // Opt-in hardware exclusive scanout (VK_EXT_full_screen_exclusive); disallows DWM composition and may interrupt HDMI/DP audio
     uint32_t spp = 1;
     uint32_t max_bounces = 4;
@@ -205,14 +198,10 @@ struct Config {
     bool inline_primary_shadows = true;  // Hybrid direct shadow evaluation via hardware rayQueryEXT (Default: true)
     bool enable_direct_light = true;
     bool reference_mode = false;   // --reference: ground-truth integrator (UBO flag bit 25)
-    bool transparent_shadows = false; // --transparent-shadows: dielectrics don't occlude NEE (biased fast mode, UBO bit 26)
     uint32_t rng_seed = 0;         // --seed: RNG frame-counter offset (seed << 20) for independent runs
     bool emissive_geometry_lights = true; // Register emissive instanced geometry as MIS area lights (disable via --no-emissive-geometry-lights)
     bool enable_light_tree = true;       // Hierarchical Light Tree importance sampling for many-light scenes [Default: true]
-    bool enable_delta_unroll = true;     // Collapse dielectric transmission via inline rayQuery delta unrolling [Default: true]
-    uint32_t max_delta_events = 6;       // Maximum internal delta events to unroll per dielectric vertex (default: 6)
     bool dgc_preprocess = true;          // DGC explicit preprocessing enabled by default (disable via --no-dgc-preprocess)
-    bool dgc_batch_preprocess = true;    // Batched DGC preprocessing enabled by default (disable via --no-dgc-batch-preprocess)
     // Denoiser Defaults & Rationale:
     // IMPORTANT: Default is Pure Monte Carlo (DenoiserMode::None).
     // Keeping Pure Monte Carlo as default ensures unbiased, perfectly isotropic 1-SPP noise
@@ -220,10 +209,9 @@ struct Config {
     // when stationary. Real-time reconstruction is provided via Upways v6.3, ReBLUR v2, or FSR 3.1/4.1.
     DenoiserMode denoiser_mode = DenoiserMode::None;     // Default: Pure Monte Carlo
     bool upways_superres = false;         // Upways Continuous Super-Resolution (e.g. 1080p -> 4K)
-    bool upways_heuristic_fallback = false; // Debug bypass: force analytical temporal/spatial heuristic instead of WMMA U-Net + KPN
     std::string upways_weights_path = ""; // Custom path to upways_weights.bin
     UpwaysModel upways_model = UpwaysModel::Auto; // Model architecture: Auto, V6 (WMMA), DeckLite (DP4a)
-    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8), Fp8, Int8 (Fp16 falls back to Auto)
+    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8), Fp8, Int8
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]
     UpscalerMode upscaler_mode = UpscalerMode::None; // Super-resolution upscaler [Default: None, opt-in via --upscaler]
@@ -242,7 +230,7 @@ struct Config {
 
     // Caustics & Forward Photon Injection (Vulkan 1.4 hardware rayQueryEXT)
     bool enable_caustics = false;         // Enable real-time forward ray-traced caustics [Default: disabled, opt-in via --caustics]
-    bool caustics_explicit = false;       // Set to true when --caustics / --no-caustics or UI toggle is explicitly set
+    bool caustics_explicit = false;       // Set to true when --caustics on|off or UI toggle is explicitly set
     uint32_t caustic_photons = 1048576;   // Number of caustic photons traced per frame (default: 1048576 = 1024x1024)
 
     // ReSTIR PT Spatio-Temporal Reservoir Resampling
@@ -260,10 +248,8 @@ struct Config {
     MgpuTransferMode mgpu_transfer_mode = MgpuTransferMode::P2P; // Default: P2P Direct BAR (auto-fallback to Host if unsupported or small-BAR)
     bool mgpu_transfer_explicit = false; // Set to true if --mgpu-transfer is explicitly passed on CLI
     AccumFormat accum_format = AccumFormat::RGBA16_SFLOAT; // Default: RGBA16_SFLOAT (Preserve FP16 bandwidth and performance)
-    bool explicit_accum_format = false; // Set to true if --accum-format is passed explicitly on CLI
     bool double_buffered_shared_mem = true; // Double-buffered inter-GPU host memory for pipelined DMA transfers
     bool visualize_mgpu_split = false; // Visualize real-time load distribution across Dual GPUs
-    bool diagnostic_half_tiles = false; // Benchmark diagnostic: trace only even 64x64 checkerboard tiles on single GPU
     uint32_t tile_size = 64;
     float log_interval_sec = 0.0f; // 0.0 = disabled by default (no console spam); >0.0 logs every N seconds
     bool camera_motion = false;    // Simulate continuous camera motion (e.g. for testing interactive motion artifacts)
@@ -277,8 +263,6 @@ struct Config {
     float gamepad_sensitivity = 1.0f; // Analog look sensitivity multiplier [0.1 - 5.0] (default: 1.0)
     bool gamepad_invert_y = false;  // Invert vertical (pitch) look axis for gamepads (default: false)
     bool adaptive_speed = true;    // Distance-adaptive camera movement speed (smooth approach to focus) [Default: true]
-    bool test_scene_switching = false; // Run headless dynamic scene switching verification test
-    bool test_dynamic_options = false; // Run headless dynamic runtime GUI option toggling verification test
     float demo_cycle_seconds = 0.0f;   // >0: automatically cycle through all discovered scenes every N seconds
     bool demo_camera = false;          // Use per-scene authored or geometry-aware animated demo camera
     float demo_orbit_degrees = 0.0f;   // >0: override orbit arc angle (deg) for standalone subjects (also enables demo_camera)
@@ -314,7 +298,6 @@ struct Config {
     uint32_t capture_frames = 0;
     uint32_t capture_input_spp = 1;
     uint32_t capture_reference_spp = 256;
-    bool capture_normals = true;
     uint32_t capture_channels = 24; // 16, 19, 20, 23, 24 (PTTD v3), 32 (v4), or 44 (PTTD v5)
     CaptureCameraMode capture_camera_mode = CaptureCameraMode::Gaming;
     uint32_t capture_input_width = 0;   // 0 = inherit config.width * render_scale
@@ -356,11 +339,9 @@ struct Config {
     static Config parse(int argc, char* argv[]);
     static void printUsage(const char* progName);
 
-    // Single source of truth for the DGC compute execution-set kill-switch policy.
-    // Set via --dgc-execset / --no-dgc-execset (which export PATHWAYS_DGC_EXECSET);
-    // default policy is disabled (multi-dispatch indirect), opt-in via --dgc-execset.
-    // Also honors legacy kill-switches PATHWAYS_DISABLE_MATERIAL_DGC and
-    // PATHWAYS_DISABLE_DGC_EXECSET.
+    // Single source of truth for the DGC compute execution-set policy.
+    // Default policy is disabled (multi-dispatch indirect); opt-in via
+    // --dgc-execset or PATHWAYS_DGC_EXECSET=1.
     static bool dgcExecSetRequested();
 };
 

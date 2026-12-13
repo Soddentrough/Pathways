@@ -28,6 +28,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 def run_command(cmd, env_extra=None):
     env = os.environ.copy()
+    env.pop("PATHWAYS_DGC_EXECSET", None)
     if env_extra:
         env.update(env_extra)
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=PATHWAYS_ROOT, env=env)
@@ -116,8 +117,8 @@ def audit_scene(scene_path, scene_name, scene_bounces=False, spp=2, frames=64, r
     print(f"========================================================")
 
     # 1. Run Baseline (Multi-Dispatch Indirect)
-    print(f"[*] Running Baseline (Multi-Dispatch Indirect, --no-dgc-execset)...")
-    cmd_base = cmd_common + ["--no-dgc-execset", "--dump-frame", out_base_png]
+    print(f"[*] Running Baseline (Multi-Dispatch Indirect)...")
+    cmd_base = cmd_common + ["--dump-frame", out_base_png]
     rc_base, out_base, err_base = run_command(cmd_base)
     if rc_base != 0:
         print(f"[ERROR] Baseline run failed: {err_base}")

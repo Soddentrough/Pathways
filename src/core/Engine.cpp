@@ -873,7 +873,7 @@ void Engine::initScene() {
             m_config.hdri_strip_backdrop = envDefaults.stripBackdrop;
         }
     }
-    if (!m_config.caustics_explicit && !m_config.reference_mode) {
+    if (!m_config.caustics_explicit && !m_config.reference_mode && !m_config.headless) {
         m_config.enable_caustics = (SceneCameraPresets::canonicalSceneKey(resolvedScene) == "cornell_caustic");
     }
 
@@ -1002,7 +1002,7 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
             m_config.hdri_strip_backdrop = envDefaults.stripBackdrop;
         }
     }
-    if (!m_config.caustics_explicit && !m_config.reference_mode) {
+    if (!m_config.caustics_explicit && !m_config.reference_mode && !m_config.headless) {
         m_config.enable_caustics = (SceneCameraPresets::canonicalSceneKey(filepath) == "cornell_caustic");
     }
     if (m_mgpu) {
@@ -1054,7 +1054,7 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         m_causticsPipeline.reset();
     }
     updateSceneDescriptors();
-    if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics)) {
+    if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow) {
         ensureWavefrontAlphaPipeline();
     }
 
@@ -1464,7 +1464,7 @@ void Engine::initPipelines() {
         initBatchPixels,
         wfShadeDielectricSecCode
     );
-    const bool needAlphaTraversal = m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics);
+    const bool needAlphaTraversal = m_sceneHasAlphaMask || m_sceneHasAlphaShadow;
     if (needAlphaTraversal && isRestirActive()) {
         m_rtOrchestrator->initWavefrontSpecializedVariants(
             loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),
@@ -3298,7 +3298,7 @@ void Engine::renderFrame() {
                 );
             }
 
-            if (m_config.pipeline_type == PipelineType::Wavefront && m_wavefrontPipeline) {
+            if (m_wavefrontPipeline) {
                 if (m_totalFramesRendered >= MAX_FRAMES_IN_FLIGHT) {
                     m_lastWavefrontProfile = m_wavefrontPipeline->getProfilingData(m_currentFrame, m_timestampPeriod, m_config.max_bounces);
                     if (m_lastWavefrontProfile.valid && !m_lastWavefrontProfile.bounces.empty()) {
@@ -3328,7 +3328,7 @@ void Engine::renderFrame() {
                         m_frameTimesMs.erase(m_frameTimesMs.begin());
                     }
                     WavefrontStageSample wfSample;
-                    if (m_lastWavefrontProfile.valid && m_config.pipeline_type == PipelineType::Wavefront) {
+                    if (m_lastWavefrontProfile.valid) {
                         wfSample.classifyMs = m_lastWavefrontProfile.classifyMs;
                         uint32_t traceW = (m_config.render_scale < 1.0f && m_config.upscaler_mode != UpscalerMode::None) ?
                             static_cast<uint32_t>(m_config.width * m_config.render_scale) : m_config.width;
@@ -3589,7 +3589,7 @@ void Engine::renderFrame() {
     bool batchingChanged = (m_config.batch_count != m_lastBatchCount) ||
                            (m_config.batch_pixels != m_lastBatchPixels);
 
-    if (m_pendingMgpuModeChange || m_pendingMgpuUpscaleModeChange || m_pendingAccumFormatChange ||
+    if (m_pendingMgpuModeChange || m_pendingAccumFormatChange ||
         m_pendingDoubleBufferChange || m_pendingTileSizeChange || scalingOrUpscalerChanged || batchingChanged) {
         if (m_mgpu) {
             m_mgpu->waitWorkerIdle();
@@ -3615,11 +3615,6 @@ void Engine::renderFrame() {
         m_lastTileSize = m_config.tile_size;
         m_lastBatchCount = m_config.batch_count;
         m_lastBatchPixels = m_config.batch_pixels;
-
-        if (m_pendingMgpuUpscaleModeChange) {
-            m_config.mgpu_upscale_mode = m_newMgpuUpscaleMode;
-            m_pendingMgpuUpscaleModeChange = false;
-        }
 
         if (m_pendingAccumFormatChange) {
             m_config.accum_format = m_newAccumFormat;
@@ -4002,7 +3997,7 @@ void Engine::renderFrame() {
     uint32_t activeSpp = m_config.spp;
     float activeFractionalSpp = 0.0f;
     uint32_t activeBounces = m_config.max_bounces;
-    if (m_config.early_bounce_cutoff && !m_config.enable_nrc && m_config.pipeline_type == PipelineType::Wavefront && m_dynamicWavefrontBounces > 0 && m_totalFramesRendered >= m_config.warmup_frames) {
+    if (m_config.early_bounce_cutoff && !m_config.enable_nrc && m_dynamicWavefrontBounces > 0 && m_totalFramesRendered >= m_config.warmup_frames) {
         activeBounces = std::clamp(m_dynamicWavefrontBounces + 1u, std::min(1u, m_config.max_bounces), m_config.max_bounces);
     }
     if (m_governor && (m_config.adaptive_spp || m_config.target_fps > 0) && m_governor->getState().active) {
@@ -4067,8 +4062,6 @@ void Engine::renderFrame() {
     }
     if (isRestirActive()) flags |= (1 << 9); // ReSTIR PT (path-space reservoir resampling)
     if (m_config.reference_mode) flags |= (1 << 25); // Ground truth: NEE weight 0 on hittable (MIS) lights
-    if (m_config.transparent_shadows && !m_config.reference_mode) flags |= (1 << 26); // Fast mode: dielectrics do not occlude NEE
-    if (m_config.enable_delta_unroll) flags |= (1 << 11);
     {
         // Diagnostics only: PATHWAYS_DEBUG_STRATEGY=no-bsdf-emit|no-nee suppresses one light-transport
         // estimator (see shaders/compute/mis_common.glsl) to measure per-strategy energy and variance.
@@ -4164,7 +4157,7 @@ void Engine::renderFrame() {
         updateMergeDescriptors();
     }
 
-    if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow || (m_config.transparent_shadows && m_config.enable_caustics)) {
+    if (m_sceneHasAlphaMask || m_sceneHasAlphaShadow) {
         ensureWavefrontAlphaPipeline();
     }
     if (isRestirActive()) {
@@ -4406,7 +4399,6 @@ void Engine::renderFrame() {
             rtParams.skipRayTracing = false;
             rtParams.frameIndex = m_frameIndex;
             rtParams.cameraMovedLastFrame = m_cameraMovedLastFrame;
-            rtParams.diagnosticHalfTiles = m_config.diagnostic_half_tiles;
             rtParams.isRestirActive = isRestirActive();
             rtParams.envNeeEnabled = m_envNeeEnabled;
 
@@ -5185,10 +5177,6 @@ void Engine::renderFrame() {
         if (guiActions.mgpuModeChanged) {
             m_pendingMgpuModeChange = true;
             m_newMgpuMode = guiActions.newMgpuMode;
-        }
-        if (guiActions.mgpuUpscaleModeChanged) {
-            m_pendingMgpuUpscaleModeChange = true;
-            m_newMgpuUpscaleMode = guiActions.newMgpuUpscaleMode;
         }
         if (guiActions.accumFormatChanged) {
             m_pendingAccumFormatChange = true;

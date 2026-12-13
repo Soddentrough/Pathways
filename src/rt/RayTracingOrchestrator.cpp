@@ -571,7 +571,6 @@ void RayTracingOrchestrator::recordRayTracing(
                 m_currentBatchPixels = activeBatchPixels;
                 m_wavefrontPipeline->resize(params.dispatchWidth, params.dispatchHeight, activeBatchPixels);
             }
-            wfSceneData.macroTileSize = config.macro_tile_size;
             wfSceneData.batchCount = activeBatchCount;
             wfSceneData.batchPixels = activeBatchPixels;
             wfSceneData.fullWidth = params.dispatchWidth;
@@ -618,21 +617,8 @@ void RayTracingOrchestrator::recordRayTracing(
             );
         }
 
-        if (params.diagnosticHalfTiles && !params.isMultiGpu) {
-            uint32_t tileSize = (config.tile_size == 0u) ? 64u : config.tile_size;
-            uint32_t numTilesX = (params.dispatchWidth + tileSize - 1u) / tileSize;
-            uint32_t maxTilesPerGpuX = (numTilesX + 1u) / 2u;
-            uint32_t halfDispatchWidth = maxTilesPerGpuX * tileSize;
-            wfSceneData.tileOffsetX = 1u;
-            wfSceneData.tileOffsetY = tileSize;
-            wfSceneData.fullWidth = params.dispatchWidth;
-            wfSceneData.fullHeight = params.dispatchHeight;
-            m_wavefrontPipeline->recordFrame(cmd, params.frameSlot, halfDispatchWidth, params.dispatchHeight,
-                                             activeDispatchSpp, params.bounces, wfSceneData);
-        } else {
-            m_wavefrontPipeline->recordFrame(cmd, params.frameSlot, params.dispatchWidth, params.dispatchHeight,
-                                             activeDispatchSpp, params.bounces, wfSceneData);
-        }
+        m_wavefrontPipeline->recordFrame(cmd, params.frameSlot, params.dispatchWidth, params.dispatchHeight,
+                                         activeDispatchSpp, params.bounces, wfSceneData);
 
         const bool isBandParallel = (params.isMultiGpu && params.tileOffsetX == 3u);
         if (enableNrcThisFrame && m_nrcManager) {

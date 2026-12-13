@@ -422,8 +422,6 @@ private:
     std::string m_pendingScenePath = "";
     bool m_pendingMgpuModeChange = false;
     MultiGpuMode m_newMgpuMode = MultiGpuMode::Off;
-    bool m_pendingMgpuUpscaleModeChange = false;
-    MgpuUpscaleMode m_newMgpuUpscaleMode = MgpuUpscaleMode::PostMerge;
     bool m_pendingAccumFormatChange = false;
     AccumFormat m_newAccumFormat = AccumFormat::RGBA16_SFLOAT;
     bool m_pendingDoubleBufferChange = false;

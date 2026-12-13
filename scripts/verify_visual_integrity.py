@@ -1179,26 +1179,6 @@ def test_caustics_differential_energy_and_stability():
     if mean_diff < 1.0:
         result.fail(f"Caustic energy injection absent: mean difference {mean_diff:.3f} < 1.0")
 
-    # 3. Hardware RTP Mode Verification
-    out_rtp_plain = os.path.join(OUTPUT_DIR, "caustics_rtp_off.png")
-    rc, _, _ = run_pathways(common + ["--pipeline", "rtp", "--dump-frame", out_rtp_plain])
-    out_rtp_on = os.path.join(OUTPUT_DIR, "caustics_rtp_on.png")
-    rc2, _, stderr2 = run_pathways(common + ["--pipeline", "rtp", "--caustics", "--dump-frame", out_rtp_on])
-    if rc == 0 and rc2 == 0:
-        img_rtp_plain = cv2.imread(out_rtp_plain, cv2.IMREAD_UNCHANGED)
-        img_rtp_on = cv2.imread(out_rtp_on, cv2.IMREAD_UNCHANGED)
-        if img_rtp_plain is not None and img_rtp_on is not None:
-            diff_rtp = np.abs(img_rtp_on.astype(np.float64) - img_rtp_plain.astype(np.float64))
-            rtp_max_diff = float(np.max(diff_rtp))
-            rtp_mean_diff = float(np.mean(diff_rtp))
-            result.record("rtp_max_diff", rtp_max_diff)
-            result.record("rtp_mean_diff", rtp_mean_diff)
-            print(f"  Hardware RTP Diff: Max={rtp_max_diff:.1f}, Mean={rtp_mean_diff:.3f}")
-            if rtp_max_diff < 40.0:
-                result.fail(f"Hardware RTP caustics absent: max difference {rtp_max_diff:.1f} < 40.0")
-    else:
-        result.fail(f"Hardware RTP execution failed: {stderr2.strip()[:200]}")
-
     return result
 
 def main():

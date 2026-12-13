@@ -685,7 +685,7 @@ class CameraMotionTestSuite:
     def test_t3_10_motion_light_tree(self):
         """T3-10: Motion with Hierarchical Light Tree Importance Sampling"""
         stats_out = os.path.join(self.output_dir, "t3_10_lt.json")
-        rc, _, _, _ = run_pathways(["--headless", "--camera-motion", "--light-tree", "--frames", "15", "--width", "1280", "--height", "720", "--spp", "1", "--dump-stats", stats_out])
+        rc, _, _, _ = run_pathways(["--headless", "--camera-motion", "--frames", "15", "--width", "1280", "--height", "720", "--spp", "1", "--dump-stats", stats_out])
         if rc != 0:
             return self.log_test("Tier 3", "T3-10", "Motion + Light Tree", False, "Execution failed")
 

@@ -40,7 +40,6 @@ struct RayTracingDispatchParams {
     bool skipRayTracing = false;
     uint32_t frameIndex = 0;
     bool cameraMovedLastFrame = false;
-    bool diagnosticHalfTiles = false;
     bool isRestirActive = false;
     bool envNeeEnabled = false;
 };

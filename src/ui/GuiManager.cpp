@@ -1970,23 +1970,20 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::Unindent();
             }
 
-            if (ImGui::Checkbox("Dielectric Delta Unrolling", &config.enable_delta_unroll)) {
-                if (config.enable_delta_unroll && config.delta_unroll == 0) {
-                    config.delta_unroll = 4;
-                } else if (!config.enable_delta_unroll) {
-                    config.delta_unroll = 0;
-                }
+            bool deltaUnrollEnabled = (config.delta_unroll > 0u);
+            if (ImGui::Checkbox("Dielectric Delta Unrolling", &deltaUnrollEnabled)) {
+                config.delta_unroll = deltaUnrollEnabled ? 4u : 0u;
                 settingsChanged = true;
                 if (actions) actions->resetAccumulation = true;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Trace up to N consecutive smooth dielectric (glass/mirror) bounces inline in registers without writing back to global Wavefront queues.");
             }
-            if (config.enable_delta_unroll) {
+            if (config.delta_unroll > 0u) {
                 ImGui::Indent();
-                int unrollSteps = static_cast<int>(config.delta_unroll > 0 ? config.delta_unroll : 4);
-                if (ImGui::SliderInt("Unroll Depth", &unrollSteps, 1, 8, "%d Bounces")) {
-                    config.delta_unroll = static_cast<uint32_t>(std::clamp(unrollSteps, 1, 8));
+                int unrollSteps = static_cast<int>(std::clamp(config.delta_unroll, 2u, 4u));
+                if (ImGui::SliderInt("Unroll Depth", &unrollSteps, 2, 4, "%d Bounces")) {
+                    config.delta_unroll = static_cast<uint32_t>(std::clamp(unrollSteps, 2, 4));
                     settingsChanged = true;
                     if (actions) actions->resetAccumulation = true;
                 }
@@ -2339,7 +2336,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 if (actions) actions->resetAccumulation = true;
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("O(log N) hierarchical 3D BVH importance sampling for many-light scenes. Opt-in via --light-tree.");
+                ImGui::SetTooltip("O(log N) hierarchical 3D BVH importance sampling for many-light scenes (enabled by default).");
             }
 
             ImGui::Separator();
@@ -2865,8 +2862,6 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                       "Native FP8 E4M3fn cooperative matrix WMMA (primary RDNA 4 tier for Upways v6.4 GenSS-RT)." },
                     { UpwaysPrecision::Int8, "INT8 QAT", stats.has_int8_coop_matrix,
                       "Dedicated QAT-trained INT8 cooperative matrix WMMA (RDNA 3/3.5 & RDNA 4 fallback tier)." },
-                    { UpwaysPrecision::Fp16, "FP16 (Unsupported in v6.4)", false,
-                      "Unavailable in Upways v6.4 GenSS-RT (FP8 E4M3fn and INT8 QAT only; falls back to Auto)." },
                 };
                 const char* previewLabel = options[0].label;
                 for (const auto& opt : options) {
@@ -2894,7 +2889,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                             ImGui::EndDisabled();
                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                                 ImGui::SetTooltip("%s",
-                                    (opt.mode == UpwaysPrecision::Fp8 || opt.mode == UpwaysPrecision::Fp16)
+                                    (opt.mode == UpwaysPrecision::Fp8)
                                         ? opt.tooltip
                                         : "Unavailable on this GPU.");
                             }

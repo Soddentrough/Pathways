@@ -76,33 +76,29 @@ int main() {
 
         // Default pipeline configuration
         Config cfgDef;
-        check_true(cfgDef.pipeline_type == PipelineType::Wavefront, "Default pipeline is Wavefront");
         check_true(cfgDef.wavefront_sort_mode == WavefrontSortMode::Auto, "Default sort mode is Auto");
 
-        // Removed legacy --pipeline rtp must be rejected
+        // Removed legacy --pipeline flag (both rtp and wavefront) must be rejected
         check_true(parseRejected({ "pathways", "--pipeline", "rtp" }),
                    "Removed --pipeline rtp must throw std::runtime_error");
-
-        // Explicit --pipeline wavefront
-        const char* argv2[] = { "pathways", "--pipeline", "wavefront" };
-        Config c2 = Config::parse(3, const_cast<char**>(argv2));
-        check_true(c2.pipeline_type == PipelineType::Wavefront, "--pipeline wavefront sets Wavefront");
+        check_true(parseRejected({ "pathways", "--pipeline", "wavefront" }),
+                   "Removed --pipeline wavefront must throw std::runtime_error");
 
         // Wavefront sort modes: auto, none, archetype, dual
-        const char* argvSortAuto[] = { "pathways", "--pipeline", "wavefront", "--wavefront-sort", "auto" };
-        Config cSortAuto = Config::parse(5, const_cast<char**>(argvSortAuto));
+        const char* argvSortAuto[] = { "pathways", "--wavefront-sort", "auto" };
+        Config cSortAuto = Config::parse(3, const_cast<char**>(argvSortAuto));
         check_true(cSortAuto.wavefront_sort_mode == WavefrontSortMode::Auto, "Sort mode Auto parsed correctly");
 
-        const char* argvSortNone[] = { "pathways", "--pipeline", "wavefront", "--wavefront-sort", "none" };
-        Config cSortNone = Config::parse(5, const_cast<char**>(argvSortNone));
+        const char* argvSortNone[] = { "pathways", "--wavefront-sort", "none" };
+        Config cSortNone = Config::parse(3, const_cast<char**>(argvSortNone));
         check_true(cSortNone.wavefront_sort_mode == WavefrontSortMode::None, "Sort mode None parsed correctly");
 
-        const char* argvSortArch[] = { "pathways", "--pipeline", "wavefront", "--wavefront-sort", "archetype" };
-        Config cSortArch = Config::parse(5, const_cast<char**>(argvSortArch));
+        const char* argvSortArch[] = { "pathways", "--wavefront-sort", "archetype" };
+        Config cSortArch = Config::parse(3, const_cast<char**>(argvSortArch));
         check_true(cSortArch.wavefront_sort_mode == WavefrontSortMode::Archetype, "Sort mode Archetype parsed correctly");
 
-        const char* argvSortDual[] = { "pathways", "--pipeline", "wavefront", "--wavefront-sort", "dual" };
-        Config cSortDual = Config::parse(5, const_cast<char**>(argvSortDual));
+        const char* argvSortDual[] = { "pathways", "--wavefront-sort", "dual" };
+        Config cSortDual = Config::parse(3, const_cast<char**>(argvSortDual));
         check_true(cSortDual.wavefront_sort_mode == WavefrontSortMode::Dual, "Sort mode Dual parsed correctly");
 
         // Indirect / secondary bounce radiance clamping
@@ -143,6 +139,10 @@ int main() {
         Config cBudget2 = Config::parse(2, const_cast<char**>(argvBudget2));
         assert_near(cBudget2.target_frame_time_ms, 6.9f, 0.001f, "--frame-budget=val sets custom budget");
 
+        const char* argvBudgetAdapt[] = { "pathways", "--target-frame-time", "10.0", "--adaptive-spp" };
+        Config cBudgetAdapt = Config::parse(4, const_cast<char**>(argvBudgetAdapt));
+        check_true(cBudgetAdapt.target_fps == 100u, "--target-frame-time 10.0 --adaptive-spp derives target_fps == 100");
+
         const char* argvFps1[] = { "pathways", "--target-fps", "60" };
         Config cFps1 = Config::parse(3, const_cast<char**>(argvFps1));
         assert_near(cFps1.target_frame_time_ms, 16.6667f, 0.01f, "--target-fps auto-derives frame budget");
@@ -174,10 +174,6 @@ int main() {
         const char* argvNoOverlay[] = { "pathways", "--no-overlay" };
         Config cNoOverlay = Config::parse(2, const_cast<char**>(argvNoOverlay));
         check_true(!cNoOverlay.enable_gui, "--no-overlay disables GUI overlay");
-
-        const char* argvGui[] = { "pathways", "--no-gui", "--gui" };
-        Config cGui = Config::parse(3, const_cast<char**>(argvGui));
-        check_true(cGui.enable_gui, "--gui re-enables GUI overlay");
 
         const char* argvDbgView[] = { "pathways", "--debug-view", "restir-m" };
         Config cDbgView = Config::parse(3, const_cast<char**>(argvDbgView));
@@ -242,15 +238,11 @@ int main() {
         check_true(cSceneBnc.adopt_scene_bounces, "--scene-bounces enables adopt_scene_bounces");
 
         check_true(cfgDef.enable_light_tree, "Default enable_light_tree must be true");
-        const char* argvNoLt[] = { "pathways", "--no-light-tree" };
-        Config cNoLt = Config::parse(2, const_cast<char**>(argvNoLt));
-        check_true(!cNoLt.enable_light_tree, "--no-light-tree disables enable_light_tree");
 
         check_true(!Config::dgcExecSetRequested(), "Default DGC execution set policy must be disabled (multi-dispatch default)");
 
         // Tier 1 default alignment checks
-        check_true(cfgDef.delta_unroll == 6u, "Default delta_unroll must be 6");
-        check_true(cfgDef.max_delta_events == 6u, "Default max_delta_events must be 6");
+        check_true(cfgDef.delta_unroll == 4u, "Default delta_unroll must be 4");
         check_true(cfgDef.secondary_sort_mode == SecondarySortMode::DirectCoherentK8,
                    "Default secondary_sort_mode must be DirectCoherentK8");
 
@@ -259,6 +251,54 @@ int main() {
         check_true(cTier1Ov.delta_unroll == 2u, "--delta-unroll 2 overrides default");
         check_true(cTier1Ov.secondary_sort_mode == SecondarySortMode::DirectCoherent,
                    "--sec-sort direct overrides default");
+
+        const char* argvUnrollOff[] = { "pathways", "--delta-unroll", "0" };
+        Config cUnrollOff = Config::parse(3, const_cast<char**>(argvUnrollOff));
+        check_true(cUnrollOff.delta_unroll == 0u, "--delta-unroll 0 disables delta unrolling");
+
+        check_true(parseRejected({ "pathways", "--delta-unroll" }),
+                   "Bare --delta-unroll without depth must throw std::runtime_error");
+
+        // Display, HDRI projection, and caustics auto/on/off options
+        const char* argvDispWin[] = { "pathways", "--display", "windowed" };
+        Config cDispWin = Config::parse(3, const_cast<char**>(argvDispWin));
+        check_true(!cDispWin.fullscreen && !cDispWin.exclusive_fullscreen, "--display windowed disables fullscreen");
+
+        const char* argvDispExcl[] = { "pathways", "--display=exclusive" };
+        Config cDispExcl = Config::parse(2, const_cast<char**>(argvDispExcl));
+        check_true(cDispExcl.fullscreen && cDispExcl.exclusive_fullscreen, "--display=exclusive enables exclusive fullscreen");
+
+        const char* argvDispAuto[] = { "pathways", "--display", "windowed", "--display", "auto" };
+        Config cDispAuto = Config::parse(5, const_cast<char**>(argvDispAuto));
+        check_true(cDispAuto.fullscreen && !cDispAuto.exclusive_fullscreen, "--display auto restores default borderless fullscreen");
+
+        const char* argvHdriGround[] = { "pathways", "--hdri-projection", "ground" };
+        Config cHdriGround = Config::parse(3, const_cast<char**>(argvHdriGround));
+        check_true(cHdriGround.hdri_ground_projection && cHdriGround.hdri_ground_explicit,
+                   "--hdri-projection ground forces ground projection");
+
+        const char* argvHdriSphere[] = { "pathways", "--hdri-projection=sphere" };
+        Config cHdriSphere = Config::parse(2, const_cast<char**>(argvHdriSphere));
+        check_true(!cHdriSphere.hdri_ground_projection && cHdriSphere.hdri_ground_explicit,
+                   "--hdri-projection=sphere forces infinite sphere");
+
+        const char* argvHdriAuto[] = { "pathways", "--hdri-projection", "ground", "--hdri-projection", "auto" };
+        Config cHdriAuto = Config::parse(5, const_cast<char**>(argvHdriAuto));
+        check_true(!cHdriAuto.hdri_ground_explicit, "--hdri-projection auto clears explicit override");
+
+        const char* argvCausticsBare[] = { "pathways", "--caustics", "--spp", "2" };
+        Config cCausticsBare = Config::parse(4, const_cast<char**>(argvCausticsBare));
+        check_true(cCausticsBare.enable_caustics && cCausticsBare.caustics_explicit && cCausticsBare.spp == 2u,
+                   "Bare --caustics enables caustics without stealing subsequent flag");
+
+        const char* argvCausticsOff[] = { "pathways", "--caustics", "off" };
+        Config cCausticsOff = Config::parse(3, const_cast<char**>(argvCausticsOff));
+        check_true(!cCausticsOff.enable_caustics && cCausticsOff.caustics_explicit,
+                   "--caustics off explicitly disables caustics");
+
+        const char* argvCausticsAuto[] = { "pathways", "--caustics=off", "--caustics=auto" };
+        Config cCausticsAuto = Config::parse(3, const_cast<char**>(argvCausticsAuto));
+        check_true(!cCausticsAuto.caustics_explicit, "--caustics=auto restores auto mode");
 
         std::cout << "  -> Pipeline CLI flags, sort modes, indirect clamp, and frame budget successfully verified." << std::endl;
     }

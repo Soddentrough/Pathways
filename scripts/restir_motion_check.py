@@ -44,8 +44,6 @@ CONFIGS = {
     "base": [],
     "restir": ["--restir"],
     "upways": ["--denoiser", "upways"],
-    "upways_v4": ["--denoiser", "upways", "--upways-version", "4"],
-    "upways_v5": ["--denoiser", "upways", "--upways-version", "5"],
     "restir_upways": ["--restir", "--denoiser", "upways"],
     "restir_nrc": ["--restir", "--nrc"],
     "nrc": ["--nrc"],

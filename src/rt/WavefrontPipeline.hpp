@@ -47,7 +47,6 @@ struct WavefrontSceneData {
     uint32_t gbufferFlags = 0;            // Bit 0: needNormals, Bit 1: needNdStore, Bit 2: needMvStore
     float indirectClamp = 35.0f;          // Maximum indirect / secondary bounce radiance luminance (0 = disabled)
     bool inlineShadows = false;           // Detached shadow queue evaluation (Default: false for max occupancy & 0 LDS)
-    uint32_t macroTileSize = 0;           // Legacy macro-tile cache panning (deprecated in favor of coarse batches)
     uint32_t batchCount = 0;              // Coarse batch count (0 = auto-detect, 1 = monolithic, 2, 4, 8...)
     uint32_t batchPixels = 0;             // Coarse batch ray budget in pixels (0 = auto-detect)
     uint32_t deltaUnroll = 0;             // Max delta-chain unroll depth for smooth dielectrics (default: 0 = Pure Wavefront)

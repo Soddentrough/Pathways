@@ -525,7 +525,6 @@ void MultiGpuCoordinator::recordPrimaryRayTracing(
         rtParams.skipRayTracing = false;
         rtParams.frameIndex = params.frameIndex;
         rtParams.cameraMovedLastFrame = params.cameraMovedThisFrame || params.cameraMovedLastFrame;
-        rtParams.diagnosticHalfTiles = false;
         rtParams.isRestirActive = params.config.enable_restir;
         rtParams.envNeeEnabled = params.envNeeEnabled;
 

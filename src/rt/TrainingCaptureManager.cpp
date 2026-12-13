@@ -125,10 +125,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
     if (m_engine->m_config.inline_primary_shadows) flags |= (1 << 6);
     if ((m_engine->m_config.enable_light_tree || useCaptureRestir) && !m_engine->m_sceneData.lightTreeNodes.empty()) flags |= (1 << 7);
     if (useCaptureRestir) flags |= (1 << 9);
-    if (m_engine->m_config.enable_delta_unroll) flags |= (1 << 11);
     if (m_engine->m_videoBillboard && m_engine->m_videoBillboard->hasNewFrame()) flags |= (1u << 12);
     if (m_engine->m_config.animate_objects && (m_engine->m_config.animation_speed > 0.0001f)) flags |= (1u << 13);
-    if (m_engine->m_config.transparent_shadows && !m_engine->m_config.reference_mode) flags |= (1 << 26);
 
     VkClearColorValue clearZero{};
     clearZero.float32[0] = 0.0f; clearZero.float32[1] = 0.0f; clearZero.float32[2] = 0.0f; clearZero.float32[3] = 0.0f;
@@ -1472,7 +1470,7 @@ void TrainingCaptureManager::run() {
     Logger::info("  Reference SPP    : {}", m_engine->m_config.capture_reference_spp);
     Logger::info("  Capture Channels : {} (PTTD v{})", m_engine->m_config.capture_channels,
                  m_engine->m_config.capture_channels >= 44 ? 5 : (m_engine->m_config.capture_channels >= 32 ? 4 : (m_engine->m_config.capture_channels >= 23 ? 3 : (m_engine->m_config.capture_channels == 20 ? 2 : 1))));
-    Logger::info("  Capture Normals  : {}", m_engine->m_config.capture_normals ? "YES" : "NO");
+    Logger::info("  Capture Normals  : {}", (m_engine->m_config.capture_channels >= 19u) ? "YES" : "NO");
     Logger::info("  Camera Mode      : {}",
                  m_engine->m_config.capture_camera_mode == CaptureCameraMode::Static ? "Static (Stationary)" :
                  (m_engine->m_config.capture_camera_mode == CaptureCameraMode::Rotate ? "Rotate (Pure Angular)" :

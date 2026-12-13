@@ -850,6 +850,10 @@ target_link_libraries(test_fidelityfx_features PRIVATE pathways_engine_core)
 add_dependencies(test_fidelityfx_features pathways)
 add_test(NAME FidelityFxFeatures COMMAND test_fidelityfx_features WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# Standalone Headless Dynamic Scene & Multi-GPU Mode Switching Verification Binary
+add_executable(test_scene_switching tests/test_scene_switching.cpp)
+target_link_libraries(test_scene_switching PRIVATE pathways_engine_core)
+
 # OpenUSD Native Scene Ingestion Unit Test Target
 if(pxr_FOUND)
     add_executable(test_usd_loader tests/test_usd_loader.cpp)

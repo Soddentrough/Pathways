@@ -244,7 +244,6 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
         static std::atomic<uint32_t> s_warnedMask{ 0u };
         const uint32_t reqIdx = (requested == UpwaysPrecision::Fp8) ? 1u
                               : (requested == UpwaysPrecision::Int8) ? 2u
-                              : (requested == UpwaysPrecision::Fp16) ? 3u
                               : 0u;
         const uint32_t fbIdx = (fallback == UpwaysComputePrecision::Fp8) ? 0u
                              : (fallback == UpwaysComputePrecision::Int8) ? 1u
@@ -274,14 +273,6 @@ UpwaysComputePrecision UpwaysPipeline::selectPrecision(
                 }
                 return fallback;
             }
-        case UpwaysPrecision::Fp16: {
-            const UpwaysComputePrecision fallback = pickAuto();
-            if (shouldWarnFallback(fallback)) {
-                Logger::warn("UpwaysPipeline v6.3: Requested precision 'fp16' is not supported by v6.3 shaders; falling back to '{}'.",
-                             upwaysPrecisionDisplayName(fallback));
-            }
-            return fallback;
-        }
         case UpwaysPrecision::Auto:
         default:
             return pickAuto();

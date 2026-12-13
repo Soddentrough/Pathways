@@ -65,7 +65,7 @@ def run_pathways(
     dump_stats: Path | None = None,
     timeout_sec: int = 180,
 ) -> RunResult:
-    cmd = [str(exe_path), "--headless", "--open-world", *extra_args]
+    cmd = [str(exe_path), "--headless", "--scene", "open-world", *extra_args]
     if GPU_INDEX is not None and "--gpu" not in extra_args:
         cmd.extend(["--gpu", str(GPU_INDEX)])
     if dump_frame is not None:

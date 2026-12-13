@@ -434,14 +434,13 @@ int main() {
         assert_near(testCam.getFov(), 60.0f, 0.001f, "testCam fov");
         std::cout << "[PASS] Camera view override application verified." << std::endl;
 
-        // 19e. Adaptive speed CLI configuration flag parsing
+        // 19e. Adaptive speed default & CLI disable parsing
         const char* argvAdaptiveOff[] = { "pathways", "--no-adaptive-speed" };
         Config cfgAdaptiveOff = Config::parse(2, const_cast<char**>(argvAdaptiveOff));
         check_true(!cfgAdaptiveOff.adaptive_speed, "Config parses --no-adaptive-speed");
 
-        const char* argvAdaptiveOn[] = { "pathways", "--adaptive-speed" };
-        Config cfgAdaptiveOn = Config::parse(2, const_cast<char**>(argvAdaptiveOn));
-        check_true(cfgAdaptiveOn.adaptive_speed, "Config parses --adaptive-speed");
+        Config cfgAdaptiveDef;
+        check_true(cfgAdaptiveDef.adaptive_speed, "Default adaptive_speed is true");
         std::cout << "[PASS] Adaptive speed CLI flag parsing verified." << std::endl;
     }
 
@@ -629,10 +628,10 @@ int main() {
         assert_near(cfgSens.gamepad_sensitivity, 1.75f, 0.001f, "Config parses --gamepad-sensitivity");
         check_true(cfgSens.gamepad_invert_y, "Config parses --gamepad-invert-y");
 
-        const char* argvSensEq[] = { "pathways", "--gamepad-sensitivity=2.50", "--no-gamepad-invert-y" };
-        Config cfgSensEq = Config::parse(3, const_cast<char**>(argvSensEq));
+        const char* argvSensEq[] = { "pathways", "--gamepad-sensitivity=2.50" };
+        Config cfgSensEq = Config::parse(2, const_cast<char**>(argvSensEq));
         assert_near(cfgSensEq.gamepad_sensitivity, 2.50f, 0.001f, "Config parses --gamepad-sensitivity=");
-        check_true(!cfgSensEq.gamepad_invert_y, "Config parses --no-gamepad-invert-y");
+        check_true(!cfgSensEq.gamepad_invert_y, "Default gamepad_invert_y is false");
 
         constexpr float BASE_GAMEPAD_YAW_SPEED = 400.0f;   // direct turning rate (deg/s)
         constexpr float BASE_GAMEPAD_PITCH_SPEED = 240.0f; // smooth vertical look rate (deg/s)

@@ -72,7 +72,7 @@ ctest --test-dir "${BUILD_DIR}" --output-on-failure
 # 2c. Run Dynamic Scene Switching Tests
 echo ""
 echo "[2c] Running Dynamic Scene Switching Tests..."
-"${PATHWAYS_BIN}" --test-scene-switching
+"./${BUILD_DIR}/bin/test_scene_switching"
 
 # 3. Test Suite 1: 1080p 16 SPP Full Quality Verification
 echo ""
@@ -340,22 +340,6 @@ echo "[6d] Running Test Suite 6d: Many-Lights Scene (64 Lights, Hierarchical Lig
     --dump-stats output/stats_many_lights_tree.json
 
 python3 scripts/verify_frame.py output/test_many_lights_tree.png output/stats_many_lights_tree.json 1920 1080 40.0
-
-# 9c. Test Suite 6e: Vose Alias Table Fallback (--no-light-tree) Many-Lights Verification
-echo ""
-echo "[6e] Running Test Suite 6e: Many-Lights Scene with Alias Table Fallback (--no-light-tree)..."
-"${PATHWAYS_BIN}" \
-    --headless \
-    --width 1920 \
-    --height 1080 \
-    --spp 4 \
-    --max-bounces 4 \
-    --scene many-lights \
-    --no-light-tree \
-    --dump-frame output/test_many_lights.png \
-    --dump-stats output/stats_many_lights.json
-
-python3 scripts/verify_frame.py output/test_many_lights.png output/stats_many_lights.json 1920 1080 40.0
 
 # 9d. Test Suite 6f: OpenUSD Scene Ingestion & Regression Verification (Buick Riviera)
 if [ -f "scenes/BuickRiviera/BuickRiviera.usdc" ]; then

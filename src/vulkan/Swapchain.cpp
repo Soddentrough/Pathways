@@ -60,7 +60,7 @@ Swapchain::Swapchain(VkDevice device, VkPhysicalDevice physicalDevice, VkSurface
     if (enableHdr) {
         // Evaluate whether HDR output can be engaged:
         // 1. If desktop is in HDR mode (Windows HDR ON), both windowed and fullscreen windowed use HDR seamlessly via DWM.
-        // 2. If desktop is in SDR, only explicit hardware exclusive fullscreen (--exclusive-fullscreen) can drive direct HDR10 scanout.
+        // 2. If desktop is in SDR, only explicit hardware exclusive fullscreen (--display exclusive) can drive direct HDR10 scanout.
         // 3. Otherwise fall back to SDR sRGB to avoid washed-out PQ clipping on an SDR desktop.
         bool isDesktopHdr = displayInfo ? displayInfo->isDesktopHdr : false;
         bool isDisplayCapable = displayInfo ? displayInfo->isDisplayHdrCapable : true;
@@ -69,7 +69,7 @@ Swapchain::Swapchain(VkDevice device, VkPhysicalDevice physicalDevice, VkSurface
             Logger::info("Connected display does not report HDR capabilities. Using SDR sRGB.");
             allowHdr = false;
         } else if (!isDesktopHdr && !exclusiveFullscreen && displayInfo) {
-            Logger::info("Windows Desktop HDR is currently disabled. Using SDR sRGB. (Enable HDR in Windows Settings via Win+Alt+B or pass --exclusive-fullscreen to force direct HDR).");
+            Logger::info("Windows Desktop HDR is currently disabled. Using SDR sRGB. (Enable HDR in Windows Settings via Win+Alt+B or pass --display exclusive to force direct HDR).");
             allowHdr = false;
         }
     }
@@ -121,7 +121,7 @@ Swapchain::Swapchain(VkDevice device, VkPhysicalDevice physicalDevice, VkSurface
                 }
             }
         } else {
-            // Hardware Exclusive Fullscreen Mode (--exclusive-fullscreen):
+            // Hardware Exclusive Fullscreen Mode (--display exclusive):
             // Priority 1: Direct scanout 10-bit A2B10G10R10_UNORM_PACK32 (Rec.2020 SMPTE ST 2084 PQ)
             for (const auto& f : formats) {
                 if (f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&

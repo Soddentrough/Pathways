@@ -2006,7 +2006,7 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
                 secNode->context->getPipelineCache(),
                 wfShadeDielectricSecCode
             );
-            const bool secNeedAlpha = sceneHasAlphaMaterials(scene) || (config.transparent_shadows && config.enable_caustics);
+            const bool secNeedAlpha = sceneHasAlphaMaterials(scene);
             const bool secNeedRestir = config.enable_restir;
             if (secNeedAlpha && secNeedRestir) {
                 secNode->wavefrontPipeline->initSpecializedVariants(
@@ -3292,7 +3292,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             packet.upwaysResetHistory,
             glm::vec2(packet.jitterX, packet.jitterY),
             false,
-            m_config.upways_heuristic_fallback,
+            false,
             packet.upwaysExposureScale,
             botBand,
             packet.upwaysCameraMotion
@@ -4611,7 +4611,7 @@ bool MultiGpuManager::loadScene(const SceneData& scene, const std::string& scene
         }
     }
     if (secNode->wavefrontPipeline) {
-        if ((sceneHasAlphaMaterials(scene) || (m_config.transparent_shadows && m_config.enable_caustics)) &&
+        if (sceneHasAlphaMaterials(scene) &&
             !secNode->wavefrontPipeline->hasAlphaTraversalPipelines()) {
             secNode->wavefrontPipeline->initAlphaIntersectPipeline(
                 loadShaderSPIRV("wavefront_intersect_alpha.comp.spv"),

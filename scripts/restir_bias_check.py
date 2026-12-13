@@ -49,7 +49,7 @@ CONFIGS = {
     # reference); "base-streamlined" additionally measures the deliberate
     # streamlined-secondary-shading approximation (informational).
     "base": ["--no-streamlined-secondary"],
-    "base-no-unroll": ["--no-streamlined-secondary", "--no-delta-unroll"],
+    "base-no-unroll": ["--no-streamlined-secondary", "--delta-unroll", "0"],
     "base-streamlined": [],
     "restir": ["--restir"],
 }

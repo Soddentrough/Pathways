@@ -126,7 +126,7 @@ void TelemetryReporter::dumpOutputFiles() {
         uint32_t lastCompletedSlot = (m_engine->m_totalFramesRendered - 1) % Engine::MAX_FRAMES_IN_FLIGHT;
         bool lastSlotSkipped = m_engine->m_slotSkippedRayTracing[lastCompletedSlot];
 
-        if (m_engine->m_config.pipeline_type == PipelineType::Wavefront && m_engine->m_wavefrontPipeline && m_engine->m_totalFramesRendered > 0) {
+        if (m_engine->m_wavefrontPipeline && m_engine->m_totalFramesRendered > 0) {
             m_engine->m_lastWavefrontProfile = m_engine->m_wavefrontPipeline->getProfilingData(lastCompletedSlot, m_engine->m_timestampPeriod, m_engine->m_config.max_bounces);
         }
 
@@ -140,7 +140,7 @@ void TelemetryReporter::dumpOutputFiles() {
             m_engine->m_frameTimesMs.push_back(m_engine->m_lastFrameTimeMs);
 
             WavefrontStageSample wfSample;
-            if (m_engine->m_lastWavefrontProfile.valid && m_engine->m_config.pipeline_type == PipelineType::Wavefront) {
+            if (m_engine->m_lastWavefrontProfile.valid) {
                 wfSample.classifyMs = m_engine->m_lastWavefrontProfile.classifyMs;
                 wfSample.diReuseMs = m_engine->m_lastWavefrontProfile.diReuseMs;
                 wfSample.giReuseMs = m_engine->m_lastWavefrontProfile.giReuseMs;
@@ -499,9 +499,9 @@ FrameStats TelemetryReporter::getStats() const {
         stats.mgpu_transfer_mode_str = m_engine->m_mgpu->getTransferModeString();
     }
 
-    stats.pipeline_type_str = (m_engine->m_config.pipeline_type == PipelineType::Wavefront) ? "wavefront" : "rtp";
+    stats.pipeline_type_str = "wavefront";
 
-    if (m_engine->m_config.pipeline_type == PipelineType::Wavefront) {
+    {
         WavefrontSortMode effectiveSort = m_engine->getEffectiveWavefrontSortMode();
         switch (m_engine->m_config.wavefront_sort_mode) {
             case WavefrontSortMode::Archetype: stats.wavefront_stats.sort_mode_str = "archetype"; break;
@@ -1303,7 +1303,6 @@ void TelemetryReporter::recordFrameTally(double frameTimeMs, double primRtMs, do
     if (!m_engine) return;
     ConfigKey key;
     key.scene_name = m_engine->getActiveSceneName();
-    key.pipeline_type = m_engine->m_config.pipeline_type;
     key.mgpu_mode = (m_engine->m_mgpu && m_engine->m_mgpu->isMultiGpuActive() && m_engine->m_config.mgpu_mode != MultiGpuMode::Off) ? m_engine->m_config.mgpu_mode : MultiGpuMode::Off;
     key.denoiser = m_engine->m_config.denoiser_mode;
     key.enable_nrc = m_engine->m_config.enable_nrc;
@@ -1481,7 +1480,6 @@ void TelemetryReporter::printExecutionSummary() const {
             double baselineMs = 0.0;
             for (const auto* other : activeTallies) {
                 if (other->key.scene_name == tally.key.scene_name &&
-                    other->key.pipeline_type == tally.key.pipeline_type &&
                     other->key.mgpu_mode == MultiGpuMode::Off &&
                     other->key.width == tally.key.width &&
                     other->key.height == tally.key.height &&

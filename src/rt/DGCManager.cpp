@@ -316,8 +316,8 @@ void DGCManager::initMaterialExecutionSets(const std::vector<VkPipeline>& primar
 }
 
 void DGCManager::initMaterialExecutionSets(const std::vector<std::vector<VkPipeline>>& pipelineSets) {
-    // Kill-switch policy centralized in Config::dgcExecSetRequested():
-    // --dgc-execset / --no-dgc-execset, PATHWAYS_DGC_EXECSET, and legacy overrides.
+    // Policy centralized in Config::dgcExecSetRequested():
+    // --dgc-execset or PATHWAYS_DGC_EXECSET=1.
     const bool enableMaterialDGC = Config::dgcExecSetRequested();
     const bool hasPrimary = !pipelineSets.empty() && !pipelineSets[0].empty();
     if (!enableMaterialDGC || !m_supported || !m_materialIndirectLayout || !hasPrimary) {
@@ -382,7 +382,7 @@ void DGCManager::initMaterialExecutionSets(const std::vector<std::vector<VkPipel
 
     Logger::info("Initialized {} VkIndirectExecutionSetEXT material sets ({} pipelines per set).",
                  createdSets, pipelineSets[0].size());
-    Logger::info("DGC Material Execution Set active (enabled via --dgc-execset / PATHWAYS_DGC_EXECSET). Use --no-dgc-execset to return to default multi-dispatch indirect.");
+    Logger::info("DGC Material Execution Set active (enabled via --dgc-execset / PATHWAYS_DGC_EXECSET).");
 
     ensureMaterialPreprocessBuffer(static_cast<uint32_t>(pipelineSets[0].size()));
 }
