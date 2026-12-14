@@ -381,6 +381,8 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
         m_scene->getProxyTlasHandle()
     );
 
+    m_wavefront->setAdaptiveRayBudgetView(params.adaptiveRayBudgetView, static_cast<int32_t>(slot));
+
     WavefrontSceneData sceneData{};
     sceneData.numTriangles = m_scene->getTotalTriangleCount();
     sceneData.numMaterials = m_scene->getMaterialSlotCount();
@@ -397,6 +399,8 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
     sceneData.boundsMax = glm::vec3(500.0f);
     sceneData.sceneBoundsMin = glm::vec3(-500.0f);
     sceneData.sceneBoundsMax = glm::vec3(500.0f);
+    sceneData.displayHeight = params.displayHeight;
+    sceneData.adaptiveMaxExtraRays = params.adaptiveMaxExtraRays;
 
     m_wavefront->recordFrame(cmd, slot, m_width, m_height, camUbo.spp, camUbo.maxBounces, sceneData);
 }

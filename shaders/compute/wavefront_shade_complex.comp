@@ -236,16 +236,17 @@ void main() {
         uint bounce = (WF_SPEC_PRIMARY_ONLY != 0u) ? 0u : pc.currentBounce;
 #endif
         bool sampledSpecularLobe = false;
-        float invSpp = (ubo.spp > 0u) ? (1.0 / float(ubo.spp)) : 1.0;
+        ivec2 pixelCoordInit = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+        float invSpp = wfPixelInvSpp(pixelCoordInit, ubo.spp, pc.adaptiveMaxExtraRays);
 
 #if ENABLE_RESTIR_PT
         // ReSTIR PT bookkeeping: complex primary surfaces stay in pure MC + DI;
         // complex secondary hits from diffuse X1 surfaces trigger GI reuse on
         // the complementary domain (M = 1, w_self = 0).
 #if IS_PRIMARY_BOUNCE_ONLY
-        const bool enableRestirFlag = true;
+        bool enableRestirFlag = (pc.adaptiveMaxExtraRays == 0u) || (pc.sppSampleIndex == 0u);
 #else
-        bool enableRestirFlag = ((ubo.flags & (1u << 9)) != 0u);
+        bool enableRestirFlag = ((ubo.flags & (1u << 9)) != 0u) && (pc.adaptiveMaxExtraRays == 0u || pc.sppSampleIndex == 0u);
 #endif
 #if IS_SECONDARY_BOUNCE
         uvec2 x1Nw = (enableRestirFlag && bounce == 1u) ? x1Contexts[pixelIndex].data.xw : uvec2(0u);
@@ -411,9 +412,10 @@ void main() {
 #endif
             uint inPdfCode = unpackRayPdfCode(state);
             float rayConeBaseLod = hasSampledTex
-                ? computeRayConeBaseLod(hitLodHalf, hitT, rayDir, hitNormal,
-                                        2.0 * abs(ubo.projInverse[1][1]) / float(max(pc.height, 1u)),
-                                        bounce, inPdfCode)
+                ? computeRayConeBaseLod(
+                      hitLodHalf, hitT, rayDir, hitNormal,
+                      computeBouncePixelSpreadAngle(abs(ubo.projInverse[1][1]), pc.height, pc.displayHeight, bounce, inPdfCode),
+                      bounce, inPdfCode)
                 : -16.0;
 #if !IS_SECONDARY_BOUNCE
             if (bounce == 0u && mat.normalTex > 0u && mat.normalTex <= PATHWAYS_MAX_SCENE_TEXTURES) {

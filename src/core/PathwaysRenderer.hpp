@@ -62,6 +62,9 @@ struct RenderFrameParams {
     float lodErrorThresholdPx = 1.0f;
     uint32_t clusterDebugMode = 0u; // 0 = Off, 1 = DAG LOD Levels, 2 = Cluster IDs
     bool enableProxyBvh = true;
+    uint32_t displayHeight = 0u;
+    uint32_t adaptiveMaxExtraRays = 0u;
+    VkImageView adaptiveRayBudgetView = VK_NULL_HANDLE;
     RenderCameraParams camera{};
 };
 

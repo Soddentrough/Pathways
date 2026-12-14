@@ -53,6 +53,8 @@ struct WavefrontSceneData {
     uint32_t restirMCap = 30;             // ReSTIR PT temporal reuse M-cap (spatial taps additionally capped at 8 in-shader)
     bool earlyBounceCutoff = true;        // Terminate ray passes when remaining active rays fall below threshold
     float earlyBounceCutoffThreshold = 0.005f; // Fraction of ray pool for cutoff termination (0.005 = 0.5%)
+    uint32_t displayHeight = 0;           // Target display height for primary & PSR delta-unrolled ray-cone MIP bias (0 = fullHeight)
+    uint32_t adaptiveMaxExtraRays = 0;    // Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0 = disabled)
 };
 
 class WavefrontPipeline {
@@ -138,6 +140,12 @@ public:
     /// Updates a single bindless scene texture slot live using UPDATE_AFTER_BIND.
     /// When frameSlot < 0, updates both per-frame bindless sets; otherwise updates only frameSlot (0 or 1).
     void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot = -1);
+
+    /// Binds the closed-loop R8_UNORM adaptive ray demand image view (or VK_NULL_HANDLE to revert to 1x1 zeroed dummy).
+    void setAdaptiveRayBudgetView(VkImageView adaptiveBudgetView, int32_t frameSlot = -1);
+
+    /// Returns the total hardware bounce-0 active surface ray count summed across all sample/adaptive passes of the last recorded frame.
+    [[nodiscard]] uint64_t getLastTotalBounce0ActiveRays(uint32_t frameSlot) const;
 
     void resize(uint32_t width, uint32_t height, uint32_t maxBatchPixels = 0);
     uint32_t getMaxCapacity() const { return m_maxCapacity; }
@@ -450,6 +458,8 @@ private:
     std::array<bool, 2> m_hasRecordedSlot = { false, false };
     std::array<uint32_t, 2> m_slotBounces = { 0, 0 };
     std::array<uint32_t, 2> m_slotBatches = { 1, 1 };
+    std::array<uint32_t, 2> m_slotSamplePasses = { 1, 1 };
+    std::array<VkImageView, 2> m_adaptiveRayBudgetViews = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 
     std::unique_ptr<DGCManager> m_dgcManager;
     std::unique_ptr<Image> m_dummyStorageImage;

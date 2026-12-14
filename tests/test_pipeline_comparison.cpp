@@ -311,9 +311,9 @@ int main() {
 
         // Verify shared C++/GLSL push-constant & counter ABI sizes from wavefront_shared.glsl
         check_true(sizeof(QueueCountersBuffer) == 256, "QueueCountersBuffer must be 256 bytes");
-        check_true(sizeof(WavefrontClassifyPC) == 80, "WavefrontClassifyPC must be 80 bytes");
-        check_true(sizeof(WavefrontShadePC) == 96, "WavefrontShadePC must be 96 bytes");
-        check_true(sizeof(WavefrontShadowPC) == 44, "WavefrontShadowPC must be 44 bytes");
+        check_true(sizeof(WavefrontClassifyPC) == 88, "WavefrontClassifyPC must be 88 bytes");
+        check_true(sizeof(WavefrontShadePC) == 104, "WavefrontShadePC must be 104 bytes");
+        check_true(sizeof(WavefrontShadowPC) == 48, "WavefrontShadowPC must be 48 bytes");
         check_true(sizeof(WavefrontIntersectPC) == 96, "WavefrontIntersectPC must be 96 bytes");
         check_true(sizeof(WavefrontCoherenceSortPC) == 56, "WavefrontCoherenceSortPC must be 56 bytes");
 
@@ -504,6 +504,24 @@ int main() {
         std::error_code ec;
         std::filesystem::remove(pttdPath, ec);
         std::cout << "  -> 44-channel PTTD v5 header & payload verified." << std::endl;
+
+        // 5b. Test 48-Channel PTTD v7 Header & Payload Serialization
+        const uint32_t ch7 = 48u;
+        std::vector<uint16_t> payload7(static_cast<size_t>(w) * h * ch7, glm::packHalf1x16(0.5f));
+        const std::string pttdV7Path = (tempOutDir / "pw_pttd_v7_test.pttd").string();
+        check_true(ImageDumper::savePTTD(pttdV7Path, w, h, ch7, /*dataType=*/0, /*frameIndex=*/3, /*spp=*/1,
+                                         payload7.data(), payload7.size() * sizeof(uint16_t),
+                                         45.0f, 16.0f / 9.0f, camPos, jitter),
+                   "ImageDumper::savePTTD(48ch) must succeed");
+        std::ifstream in7(pttdV7Path, std::ios::binary);
+        HeaderRead hdr7{};
+        in7.read(reinterpret_cast<char*>(&hdr7), sizeof(hdr7));
+        check_true(in7.good() && hdr7.version == 7u && hdr7.channels == 48u &&
+                   hdr7.payload_byte_size == payload7.size() * sizeof(uint16_t),
+                   "48-channel PTTD v7 must serialize version == 7 and exact payload_byte_size");
+        in7.close();
+        std::filesystem::remove(pttdV7Path, ec);
+        std::cout << "  -> 48-channel PTTD v7 header & payload verified." << std::endl;
     }
 
     // Probe Vulkan 1.4 device capabilities once for live GPU tests

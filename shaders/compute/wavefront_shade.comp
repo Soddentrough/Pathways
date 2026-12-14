@@ -141,7 +141,8 @@ void main() {
         vec3 throughput = vec3(throughputHalf);
         uint bounce = pc.currentBounce;
         bool sampledSpecularLobe = false;
-        float invSpp = (ubo.spp > 0u) ? (1.0 / float(ubo.spp)) : 1.0;
+        ivec2 pixelCoordInit = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+        float invSpp = wfPixelInvSpp(pixelCoordInit, ubo.spp, pc.adaptiveMaxExtraRays);
 
         // 0. Check if secondary ray hit sky / environment (Miss)
         if (isMiss) {

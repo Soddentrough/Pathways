@@ -829,8 +829,7 @@ FrameStats TelemetryReporter::getStats() const {
     stats.has_fp8_coop_matrix = m_engine->m_context->hasFp8CooperativeMatrix();
     stats.has_fp16_coop_matrix = m_engine->m_context->hasFp16CooperativeMatrix();
     stats.supports_upways_wmma = m_engine->m_context->supportsUpwaysWmma();
-    stats.supports_upways_deck = m_engine->m_context->supportsUpwaysDeckDp4a();
-    stats.supports_upways = stats.supports_upways_wmma || stats.supports_upways_deck;
+    stats.supports_upways = stats.supports_upways_wmma;
     stats.has_mutable_descriptor_type = m_engine->m_context->hasMutableDescriptorType();
     if (stats.supports_upways &&
         (m_engine->m_config.denoiser_mode == DenoiserMode::Upways ||
@@ -843,19 +842,14 @@ FrameStats TelemetryReporter::getStats() const {
                   m_engine->m_config.upways_model,
                   m_engine->m_context->getInstance());
         stats.upways_model_str = upwaysModelName(activeModel);
-        if (activeModel == UpwaysModel::DeckLite) {
-            stats.upways_version_str = "deck-v1";
-            stats.upways_precision_str = "int8-dp4a";
+        stats.upways_version_str = "passthrough";
+        if (upw && upw->isInitialized()) {
+            stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
         } else {
-            stats.upways_version_str = "6.4";
-            if (upw && upw->isInitialized()) {
-                stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
-            } else {
-                stats.upways_precision_str = upwaysPrecisionName(UpwaysPipeline::selectPrecision(
-                    m_engine->m_context->getPhysicalDevice(),
-                    m_engine->m_config.upways_precision,
-                    m_engine->m_context->getInstance()));
-            }
+            stats.upways_precision_str = upwaysPrecisionName(UpwaysPipeline::selectPrecision(
+                m_engine->m_context->getPhysicalDevice(),
+                m_engine->m_config.upways_precision,
+                m_engine->m_context->getInstance()));
         }
     } else {
         stats.upways_model_str = "none";

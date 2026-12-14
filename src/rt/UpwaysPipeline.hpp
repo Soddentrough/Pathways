@@ -18,29 +18,23 @@
 
 namespace pathways {
 
+class Buffer;
 class Image;
-class UpwaysV6Engine;
-class UpwaysDeckEngine;
 
-inline constexpr uint32_t UPWAYS_FLAG_RESET_HISTORY      = 1u;
-inline constexpr uint32_t UPWAYS_FLAG_ENABLE_SUPERRES    = 2u;
-inline constexpr uint32_t UPWAYS_FLAG_ZERO_RESIDUAL_MODE = 4u;
-inline constexpr uint32_t UPWAYS_FLAG_FUSED_BAND_PACK    = 8u;
-inline constexpr uint32_t UPWAYS_FLAG_RUN_STABILIZE      = 16u;
+inline constexpr uint32_t UPWAYS_FLAG_RESET_HISTORY         = 1u;
+inline constexpr uint32_t UPWAYS_FLAG_ENABLE_SUPERRES       = 2u;
+inline constexpr uint32_t UPWAYS_FLAG_ZERO_RESIDUAL_MODE    = 4u;
+inline constexpr uint32_t UPWAYS_FLAG_FUSED_BAND_PACK       = 8u;
+inline constexpr uint32_t UPWAYS_FLAG_SKIP_DISPLAY_IMG      = 16u;
+inline constexpr uint32_t UPWAYS_FLAG_WRITE_ADAPTIVE_BUDGET = 32u;
 
 inline constexpr uint32_t UPWAYS_DEFAULT_BAND_HALO_LR     = 24u;
 inline constexpr float    UPWAYS_DEFAULT_BAND_TOP_FRACTION = 0.50f;
 
-/**
- * Optional camera-motion payload for rotation-compensated prev-view normals
- * and affine prev-depth prediction in Upways v6.3 prep passes.
- * Default-constructed state has identity rotation and camMotionValid = 0.0f
- * so synthetic/offline callers and unit tests stay 100% bit-exact.
- */
 struct UpwaysCameraMotion {
-    glm::vec4 prevToCurrViewQuat{ 0.0f, 0.0f, 0.0f, 1.0f };  // xyzw unit quat rotating prev view -> curr view
-    glm::vec4 currToPrevTransView{ 0.0f, 0.0f, 0.0f, 0.0f }; // xyz = (prevView * inverse(currView))[3].xyz, w = tanHalfFovY
-    glm::vec4 camMotionParams{ 1.0f, 0.0f, 0.0f, 0.0f };     // x = aspectRatio, y = camMotionValid (1.0 live), z = prevJitterX, w = prevJitterY (LR pixels)
+    glm::vec4 prevToCurrViewQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+    glm::vec4 currToPrevTransView{ 0.0f, 0.0f, 0.0f, 0.0f };
+    glm::vec4 camMotionParams{ 1.0f, 0.0f, 0.0f, 0.0f };
 };
 
 inline UpwaysCameraMotion makeUpwaysCameraMotion(
@@ -161,40 +155,62 @@ inline constexpr const char* upwaysPrecisionName(UpwaysComputePrecision precisio
 inline constexpr const char* upwaysPrecisionDisplayName(UpwaysComputePrecision precision) noexcept {
     switch (precision) {
         case UpwaysComputePrecision::Fp8:  return "FP8 E4M3fn";
-        case UpwaysComputePrecision::Int8: return "INT8 QAT";
-        case UpwaysComputePrecision::Fp16: return "FP16";
+        case UpwaysComputePrecision::Int8: return "INT8 WMMA";
+        case UpwaysComputePrecision::Fp16: return "FP16 WMMA";
     }
     return "FP8 E4M3fn";
 }
 
 inline constexpr const char* upwaysModelName(UpwaysModel model) noexcept {
     switch (model) {
-        case UpwaysModel::V6:       return "v6.4";
-        case UpwaysModel::DeckLite: return "deck-v1";
-        case UpwaysModel::Auto:     return "auto";
+        case UpwaysModel::Passthrough: return "passthrough";
+        case UpwaysModel::Auto:        return "passthrough";
     }
-    return "v6.4";
+    return "passthrough";
 }
 
 inline constexpr const char* upwaysModelDisplayName(UpwaysModel model) noexcept {
     switch (model) {
-        case UpwaysModel::V6:       return "v6.4 GenSS-RT";
-        case UpwaysModel::DeckLite: return "Deck Lite v1";
-        case UpwaysModel::Auto:     return "Auto";
+        case UpwaysModel::Passthrough: return "Passthrough Stub (Wave32 WMMA)";
+        case UpwaysModel::Auto:        return "Passthrough Stub (Wave32 WMMA)";
     }
-    return "v6.4 GenSS-RT";
+    return "Passthrough Stub (Wave32 WMMA)";
 }
 
+struct alignas(16) UpwaysPassthroughPushConstants {
+    uint32_t lrWidth;
+    uint32_t lrHeight;
+    uint32_t hrWidth;
+    uint32_t hrHeight;
+    float    jitterX;
+    float    jitterY;
+    uint32_t frameIndex;
+    uint32_t flags;
+    uint32_t bandLrY0;
+    uint32_t bandHrY0;
+    uint32_t fullLrHeight;
+    uint32_t fullHrHeight;
+    uint32_t keepHrYStart;
+    uint32_t keepHrYEnd;
+    float    exposureScale;
+    uint32_t pad0;
+};
+static_assert(sizeof(UpwaysPassthroughPushConstants) == 64, "UpwaysPassthroughPushConstants must be 64 bytes");
+
 /**
- * Upways v6.3 ("GenSS-RT-v6.3", 738,340 params, 862,992 B FP8/INT8)
- * Pure Wave32 Cooperative Matrix WMMA + Sana Linear-Attention Flow Denoiser & SR Pipeline.
+ * Clean Vulkan 1.4+ / RDNA 3-4 (`VK_KHR_cooperative_matrix`, Wave32) interface hook
+ * for Upways renderer-reconstructor co-design.
+ * Owns the HR HDR output target, LR clean radiance target, and closed-loop
+ * `VK_FORMAT_R8_UNORM` `adaptive_ray_budget` demand map consumed by `WavefrontPipeline`.
  */
 class UpwaysPipeline {
 public:
+    static constexpr uint32_t MAX_QUERY_SLOTS = 2u;
+    static constexpr uint32_t QUERIES_PER_SLOT = 2u;
+
     static bool supportsFp8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
     static bool supportsInt8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
     static bool supportsFp16CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
-    static bool supportsDeckDp4a(VkPhysicalDevice physicalDevice);
     static UpwaysModel selectModel(
         VkPhysicalDevice physicalDevice,
         UpwaysModel requested = UpwaysModel::Auto,
@@ -214,36 +230,11 @@ public:
         uint32_t inputHeight,
         uint32_t outputWidth,
         uint32_t outputHeight,
-        const std::vector<char>& v6PrepSpv,
-        const std::vector<char>& v6S1IllumSpv,
-        const std::vector<char>& v6S2EncSpv,
-        const std::vector<char>& v6S3SanaFlowSpv,
-        const std::vector<char>& v6S2DecSpv,
-        const std::vector<char>& v6S2HeadSpv,
-        const std::vector<char>& v6L0ResolveSpv,
-        const std::vector<char>& v6S4HrResolveSpv,
+        const std::vector<char>& passthroughSpv,
         const std::string& weightsPath = "",
         bool enableSuperRes = false,
         VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
         UpwaysComputePrecision precision = UpwaysComputePrecision::Fp8,
-        uint32_t outputFullHeight = 0u
-    );
-    UpwaysPipeline(
-        VkDevice device,
-        VkPhysicalDevice physicalDevice,
-        VmaAllocator allocator,
-        uint32_t inputWidth,
-        uint32_t inputHeight,
-        uint32_t outputWidth,
-        uint32_t outputHeight,
-        const std::vector<char>& deckPrepSpv,
-        const std::vector<char>& deckPwSpv,
-        const std::vector<char>& deckDwSpv,
-        const std::vector<char>& deckL0ResolveSpv,
-        const std::vector<char>& deckS4HrResolveSpv,
-        const std::string& weightsPath = "",
-        bool enableSuperRes = false,
-        VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
         uint32_t outputFullHeight = 0u
     );
     ~UpwaysPipeline();
@@ -278,6 +269,9 @@ public:
         VkDeviceSize slot1Size = 0u
     );
 
+    void setWriteAdaptiveRayBudget(bool enable) noexcept { m_writeAdaptiveRayBudget = enable; }
+    [[nodiscard]] bool isWriteAdaptiveRayBudgetEnabled() const noexcept { return m_writeAdaptiveRayBudget; }
+
     void recordFrame(
         VkCommandBuffer cmd,
         uint32_t frameIndex,
@@ -290,34 +284,89 @@ public:
         const UpwaysCameraMotion& cameraMotion = {}
     );
 
-    [[nodiscard]] Image* getOutputImage() const;
-    [[nodiscard]] Image* getCleanRadLrImage() const;
-    [[nodiscard]] uint32_t getInputWidth() const;
-    [[nodiscard]] uint32_t getInputHeight() const;
-    [[nodiscard]] uint32_t getOutputWidth() const;
-    [[nodiscard]] uint32_t getOutputHeight() const;
-    [[nodiscard]] uint32_t getOutputFullHeight() const;
-    [[nodiscard]] bool isSuperResEnabled() const;
-    [[nodiscard]] bool isHistoryValid() const;
-    [[nodiscard]] UpwaysModel getModel() const;
-    [[nodiscard]] UpwaysComputePrecision getPrecision() const;
-    [[nodiscard]] bool usesFp8CoopMatrix() const { return getModel() == UpwaysModel::V6 && getPrecision() == UpwaysComputePrecision::Fp8; }
-    [[nodiscard]] bool isInitialized() const;
+    [[nodiscard]] Image* getOutputImage() const noexcept { return m_outputImage.get(); }
+    [[nodiscard]] Image* getCleanRadLrImage() const noexcept { return m_cleanRadLrImage.get(); }
+    [[nodiscard]] Image* getAdaptiveRayBudgetImage() const noexcept { return m_adaptiveRayBudgetImage.get(); }
+    [[nodiscard]] VkImageView getAdaptiveRayBudgetView() const noexcept;
+    [[nodiscard]] uint32_t getInputWidth() const noexcept { return m_inputWidth; }
+    [[nodiscard]] uint32_t getInputHeight() const noexcept { return m_inputHeight; }
+    [[nodiscard]] uint32_t getOutputWidth() const noexcept { return m_outputWidth; }
+    [[nodiscard]] uint32_t getOutputHeight() const noexcept { return m_outputHeight; }
+    [[nodiscard]] uint32_t getOutputFullHeight() const noexcept { return m_outputFullHeight; }
+    [[nodiscard]] bool isSuperResEnabled() const noexcept { return m_enableSuperRes; }
+    [[nodiscard]] bool isHistoryValid() const noexcept { return m_historyValid; }
+    [[nodiscard]] UpwaysModel getModel() const noexcept { return UpwaysModel::Passthrough; }
+    [[nodiscard]] UpwaysComputePrecision getPrecision() const noexcept { return m_precision; }
+    [[nodiscard]] bool usesFp8CoopMatrix() const noexcept { return m_precision == UpwaysComputePrecision::Fp8; }
+    [[nodiscard]] bool isInitialized() const noexcept { return m_pipeline != VK_NULL_HANDLE && m_outputImage != nullptr; }
 
-    [[nodiscard]] const UpwaysPassTimings& getLastPassTimings() const;
-    [[nodiscard]] std::array<float, 4> getPassTimingsMs() const {
-        const UpwaysPassTimings& t = getLastPassTimings();
+    [[nodiscard]] const UpwaysPassTimings& getLastPassTimings() const noexcept { return m_lastTimings; }
+    [[nodiscard]] std::array<float, 4> getPassTimingsMs() const noexcept {
         return {
-            static_cast<float>(t.prepMs),
-            static_cast<float>(t.denoiserMs),
-            static_cast<float>(t.upscalerMs),
-            static_cast<float>(t.resolveMs)
+            static_cast<float>(m_lastTimings.prepMs),
+            static_cast<float>(m_lastTimings.denoiserMs),
+            static_cast<float>(m_lastTimings.upscalerMs),
+            static_cast<float>(m_lastTimings.resolveMs)
         };
     }
 
 private:
-    std::unique_ptr<UpwaysV6Engine>   m_v6Engine;
-    std::unique_ptr<UpwaysDeckEngine> m_deckEngine;
+    void initRenderResources();
+    void initDisplayResources();
+    void createDescriptorResources();
+    void refreshDescriptors();
+    void createPipeline(const std::vector<char>& passthroughSpv);
+    void collectQueryResults(uint32_t slot);
+
+    VkDevice               m_device = VK_NULL_HANDLE;
+    VkPhysicalDevice       m_physicalDevice = VK_NULL_HANDLE;
+    VmaAllocator           m_allocator = VK_NULL_HANDLE;
+    uint32_t               m_inputWidth = 0u;
+    uint32_t               m_inputHeight = 0u;
+    uint32_t               m_outputWidth = 0u;
+    uint32_t               m_outputHeight = 0u;
+    uint32_t               m_outputFullHeight = 0u;
+    bool                   m_enableSuperRes = false;
+    VkFormat               m_imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    UpwaysComputePrecision m_precision = UpwaysComputePrecision::Fp8;
+    double                 m_timestampPeriodNs = 1.0;
+
+    std::unique_ptr<Image>  m_outputImage;
+    std::unique_ptr<Image>  m_cleanRadLrImage;
+    std::unique_ptr<Image>  m_adaptiveRayBudgetImage;
+    std::unique_ptr<Image>  m_dummyR32ui;
+    std::unique_ptr<Image>  m_dummyRg32ui;
+    std::unique_ptr<Image>  m_dummyRgba32ui;
+    std::unique_ptr<Image>  m_dummyR8;
+    std::unique_ptr<Buffer> m_dummyBandPackBuf;
+
+    bool m_layoutsInitialized = false;
+    bool m_lrLayoutsInitialized = false;
+    bool m_displayLayoutInitialized = false;
+    bool m_adaptiveCleared = false;
+    bool m_writeAdaptiveRayBudget = false;
+    bool m_historyValid = false;
+
+    VkImageView m_mlIrradianceView   = VK_NULL_HANDLE;
+    VkImageView m_mlPrimaryGuideView = VK_NULL_HANDLE;
+    VkImageView m_mlSurfaceMvView    = VK_NULL_HANDLE;
+    VkImageView m_mlDiffHitDistView  = VK_NULL_HANDLE;
+    VkImageView m_mlSpecVmvView      = VK_NULL_HANDLE;
+    VkImageView m_mlSkipCompactView  = VK_NULL_HANDLE;
+
+    std::array<VkBuffer, 2>     m_bandPackBuffers{ VK_NULL_HANDLE, VK_NULL_HANDLE };
+    std::array<VkDeviceSize, 2> m_bandPackSizes{ 0u, 0u };
+
+    VkDescriptorSetLayout          m_descLayout = VK_NULL_HANDLE;
+    VkDescriptorPool               m_descPool = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> m_descSets{ VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkPipelineLayout               m_pipelineLayout = VK_NULL_HANDLE;
+    VkPipeline                     m_pipeline = VK_NULL_HANDLE;
+
+    VkQueryPool                       m_queryPool = VK_NULL_HANDLE;
+    uint32_t                          m_querySlotCursor = 0u;
+    std::array<bool, MAX_QUERY_SLOTS> m_querySlotPending{ false, false };
+    UpwaysPassTimings                 m_lastTimings{};
 };
 
 } // namespace pathways

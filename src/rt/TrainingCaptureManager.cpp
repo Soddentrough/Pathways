@@ -47,19 +47,31 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
     VkDevice device = m_engine->m_context->getDevice();
     VkQueue queue = m_engine->m_context->getGraphicsQueue();
     VmaAllocator allocator = m_engine->m_context->getAllocator();
-    uint32_t width = m_engine->m_config.width;
-    uint32_t height = m_engine->m_config.height;
-    if (isReference) {
-        if (m_engine->m_config.capture_ref_width > 0 && m_engine->m_config.capture_ref_height > 0) {
-            width = std::min(m_engine->m_config.capture_ref_width, m_engine->m_config.width);
-            height = std::min(m_engine->m_config.capture_ref_height, m_engine->m_config.height);
-        }
-    } else {
+    const uint32_t displayWidth = (m_engine->m_config.capture_ref_width > 0 && m_engine->m_config.capture_ref_height > 0)
+        ? std::min(m_engine->m_config.capture_ref_width, m_engine->m_config.width)
+        : m_engine->m_config.width;
+    const uint32_t displayHeight = (m_engine->m_config.capture_ref_width > 0 && m_engine->m_config.capture_ref_height > 0)
+        ? std::min(m_engine->m_config.capture_ref_height, m_engine->m_config.height)
+        : m_engine->m_config.height;
+    uint32_t width = displayWidth;
+    uint32_t height = displayHeight;
+    if (!isReference) {
         if (m_engine->m_config.capture_input_width > 0 && m_engine->m_config.capture_input_height > 0) {
             width = std::min(m_engine->m_config.capture_input_width, m_engine->m_config.width);
             height = std::min(m_engine->m_config.capture_input_height, m_engine->m_config.height);
+        } else if (m_engine->m_config.render_scale < 0.999f) {
+            const float normScale = Config::normalizeRenderScale(m_engine->m_config.render_scale);
+            width = std::max(1u, static_cast<uint32_t>(std::round(static_cast<float>(displayWidth) * normScale)));
+            height = std::max(1u, static_cast<uint32_t>(std::round(static_cast<float>(displayHeight) * normScale)));
         }
     }
+
+    const uint32_t effectiveMaxBounces = (m_engine->m_sceneData.hasDielectrics && !m_engine->m_config.custom_bounces)
+        ? std::max(m_engine->m_config.max_bounces, 8u)
+        : m_engine->m_config.max_bounces;
+    const uint32_t effectiveDeltaUnroll = (m_engine->m_sceneData.hasDielectrics && m_engine->m_config.delta_unroll > 0u)
+        ? std::max(m_engine->m_config.delta_unroll, 8u)
+        : m_engine->m_config.delta_unroll;
 
     if (!m_engine->m_wavefrontPipeline || !m_engine->m_accumImage || !m_engine->m_camera) {
         Logger::error("Cannot capture training frame: Wavefront pipeline, accum image, or camera is null!");
@@ -219,15 +231,16 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             wfSceneData.maxSecondaryRayDistance = m_engine->m_config.max_secondary_distance;
             wfSceneData.indirectClamp = m_engine->m_config.indirect_clamp;
             wfSceneData.inlineShadows = m_engine->m_config.inline_primary_shadows;
-            wfSceneData.deltaUnroll = m_engine->m_config.delta_unroll;
+            wfSceneData.deltaUnroll = effectiveDeltaUnroll;
             wfSceneData.restirMCap = m_engine->m_config.restir_m_cap;
             wfSceneData.earlyBounceCutoff = m_engine->m_config.early_bounce_cutoff;
             wfSceneData.earlyBounceCutoffThreshold = m_engine->m_config.early_bounce_cutoff_threshold;
             wfSceneData.fullWidth = width;
             wfSceneData.fullHeight = height;
+            wfSceneData.displayHeight = displayHeight;
             wfSceneData.captureMlData = 0;
 
-            uint32_t activeOfflineBounces = m_engine->m_config.max_bounces;
+            uint32_t activeOfflineBounces = effectiveMaxBounces;
             while (remainingSpp > 0) {
                 uint32_t batchSpp = std::min(remainingSpp, BATCH_SIZE);
                 wfSceneData.frameIndex = seedBase + frameIdx * 10000u + currentSppOffset;
@@ -447,8 +460,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
 
         const uint32_t inputSpp = std::max(1u, spp);
         const bool enableInputJitter = (m_engine->m_config.capture_halton_length > 1u) &&
-                                       (outChannels >= 32u || width < m_engine->m_config.width || height < m_engine->m_config.height);
-        CameraUniform ubo = m_engine->m_camera->getUniformData(frameIdx, inputSpp, m_engine->m_config.max_bounces, flags,
+                                       (outChannels >= 32u || width < displayWidth || height < displayHeight);
+        CameraUniform ubo = m_engine->m_camera->getUniformData(frameIdx, inputSpp, effectiveMaxBounces, flags,
                                                      enableInputJitter, width, height, 0, /*updatePrev=*/true,
                                                      m_engine->m_config.capture_halton_length);
         m_engine->m_cameraUBOs[captureSlot]->copyFrom(&ubo, sizeof(CameraUniform));
@@ -495,21 +508,23 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         wfSceneData.maxSecondaryRayDistance = m_engine->m_config.max_secondary_distance;
         wfSceneData.indirectClamp = m_engine->m_config.indirect_clamp;
         wfSceneData.inlineShadows = m_engine->m_config.inline_primary_shadows;
-        wfSceneData.deltaUnroll = m_engine->m_config.delta_unroll;
+        wfSceneData.deltaUnroll = effectiveDeltaUnroll;
         wfSceneData.restirMCap = m_engine->m_config.restir_m_cap;
         wfSceneData.earlyBounceCutoff = m_engine->m_config.early_bounce_cutoff;
         wfSceneData.earlyBounceCutoffThreshold = m_engine->m_config.early_bounce_cutoff_threshold;
         wfSceneData.fullWidth = width;
         wfSceneData.fullHeight = height;
+        wfSceneData.displayHeight = displayHeight;
         if (useCompactCapture) {
             wfSceneData.captureMlData = (1u | 4u | 16u) | (useCaptureRestir ? 32u : 0u);
             wfSceneData.gbufferFlags = (1u << 31) | 1u | (useCaptureRestir ? (2u | 4u) : 0u);
         } else {
-            wfSceneData.captureMlData = (outChannels >= 44u) ? (1u | 4u | 8u)
-                                      : ((outChannels >= 32u) ? (1u | 4u) : 1u);
+            wfSceneData.captureMlData = (outChannels >= 48u) ? (1u | 4u | 8u | 64u)
+                                      : ((outChannels >= 44u) ? (1u | 4u | 8u)
+                                      : ((outChannels >= 32u) ? (1u | 4u) : 1u));
         }
 
-        m_engine->m_wavefrontPipeline->recordFrame(cmd, captureSlot, width, height, inputSpp, m_engine->m_config.max_bounces, wfSceneData);
+        m_engine->m_wavefrontPipeline->recordFrame(cmd, captureSlot, width, height, inputSpp, effectiveMaxBounces, wfSceneData);
 
         if (wfSceneData.enableNrc && m_engine->m_nrcManager) {
             m_engine->m_nrcManager->setBackend(m_engine->m_config.nrc_backend);
@@ -553,6 +568,9 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         VkDeviceSize offsetRes = 0;
         VkDeviceSize resSize = 0;
         Buffer* resBuffer = nullptr;
+        VkDeviceSize offsetGiRes = 0;
+        VkDeviceSize giResSize = 0;
+        Buffer* giResBuffer = nullptr;
 
         if (useCompactCapture) {
             offsetCompactIrr     = 0;
@@ -585,12 +603,21 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 totalInputStagingSize = offsetIS + rgba16Size;
             }
 
-            if (outChannels >= 23u && outChannels < 32u && m_engine->m_restirManager && m_engine->isRestirActive()) {
+            if ((outChannels >= 23u && (outChannels < 32u || outChannels >= 48u)) &&
+                m_engine->m_restirManager && useCaptureRestir) {
                 resBuffer = m_engine->m_restirManager->getReservoirBuffer(captureSlot);
                 if (resBuffer) {
-                    offsetRes = totalInputStagingSize;
+                    offsetRes = align16(totalInputStagingSize);
                     resSize = numPixels * sizeof(DiReservoirGPU);
-                    totalInputStagingSize += resSize;
+                    totalInputStagingSize = offsetRes + resSize;
+                }
+                if (outChannels >= 48u) {
+                    giResBuffer = m_engine->m_restirManager->getGiReservoirBuffer(captureSlot);
+                    if (giResBuffer) {
+                        offsetGiRes = align16(totalInputStagingSize);
+                        giResSize = numPixels * sizeof(GiReservoirGPU);
+                        totalInputStagingSize = offsetGiRes + giResSize;
+                    }
                 }
             }
         }
@@ -700,6 +727,36 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             vkCmdPipelineBarrier2(cmd, &depInfo);
         }
 
+        if (giResBuffer) {
+            VkBufferMemoryBarrier2 giBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
+            giBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            giBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            giBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            giBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            giBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            giBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            giBarrier.buffer = giResBuffer->getBuffer();
+            giBarrier.offset = 0;
+            giBarrier.size = giResSize;
+
+            VkDependencyInfo depGi{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            depGi.bufferMemoryBarrierCount = 1;
+            depGi.pBufferMemoryBarriers = &giBarrier;
+            vkCmdPipelineBarrier2(cmd, &depGi);
+
+            VkBufferCopy copyGi{};
+            copyGi.srcOffset = 0;
+            copyGi.dstOffset = offsetGiRes;
+            copyGi.size = giResSize;
+            vkCmdCopyBuffer(cmd, giResBuffer->getBuffer(), stagingInput.getBuffer(), 1, &copyGi);
+
+            giBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            giBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            giBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            giBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            vkCmdPipelineBarrier2(cmd, &depGi);
+        }
+
         vkEndCommandBuffer(cmd);
 
         VkCommandBufferSubmitInfo cmdSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
@@ -732,6 +789,12 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         const uint16_t* dsPixels   = (!useCompactCapture && outChannels >= 44u) ? reinterpret_cast<const uint16_t*>(basePtr + offsetDS)   : nullptr;
         const uint16_t* isPixels   = (!useCompactCapture && outChannels >= 44u) ? reinterpret_cast<const uint16_t*>(basePtr + offsetIS)   : nullptr;
         const DiReservoirGPU* resPixels = resBuffer ? reinterpret_cast<const DiReservoirGPU*>(basePtr + offsetRes) : nullptr;
+        const glm::uvec2* giSoaPixels = giResBuffer ? reinterpret_cast<const glm::uvec2*>(basePtr + offsetGiRes) : nullptr;
+        auto bitsToFloat = [](uint32_t b) -> float {
+            float f = 0.0f;
+            std::memcpy(&f, &b, sizeof(float));
+            return std::isfinite(f) ? f : 0.0f;
+        };
 
         auto unpackRGB9E5Cpu = [](uint32_t p) -> glm::vec3 {
             if (p == 0u) return glm::vec3(0.0f);
@@ -858,7 +921,44 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 inputPayload[p * outChannels + 12] = saPixels[p * 4 + 0];
                 inputPayload[p * outChannels + 13] = saPixels[p * 4 + 1];
                 inputPayload[p * outChannels + 14] = saPixels[p * 4 + 2];
-                inputPayload[p * outChannels + 15] = saPixels[p * 4 + 3];
+                float restirMNorm = 0.0f;
+                float restirWNorm = 0.0f;
+                float restirAgeNorm = 0.0f;
+                if (outChannels >= 48u && (resPixels || giSoaPixels)) {
+                    uint32_t mDi = 0u, ageDi = 0u;
+                    float wDi = 0.0f;
+                    if (resPixels) {
+                        const auto& res = resPixels[p];
+                        const bool diValid = ((res.flags >> 8u) & 1u) != 0u;
+                        if (diValid) {
+                            mDi = (res.idxM >> 24u) & 0xFFu;
+                            ageDi = res.flags & 0xFFu;
+                            const float pHat = std::max(bitsToFloat(res.targetCosBits & ~0xFFu), 1e-4f);
+                            const float wSum = std::isfinite(res.wSum) ? std::max(res.wSum, 0.0f) : 0.0f;
+                            wDi = std::clamp(wSum / (std::max(static_cast<float>(mDi), 1.0f) * pHat), 0.0f, 4.0f) * 0.25f;
+                        }
+                    }
+                    uint32_t mGi = 0u, ageGi = 0u;
+                    float wGi = 0.0f;
+                    if (giSoaPixels) {
+                        const uint32_t metaY = giSoaPixels[p].y;
+                        const bool giValid = ((metaY >> 16u) & 1u) != 0u;
+                        if (giValid) {
+                            mGi = (metaY >> 24u) & 0xFFu;
+                            ageGi = (metaY >> 18u) & 0x3Fu;
+                            const glm::uvec2 gw = giSoaPixels[3ULL * static_cast<size_t>(numPixels) + p];
+                            const float wSumGi = std::max(bitsToFloat(gw.x), 0.0f);
+                            const float pHatGi = std::max(bitsToFloat(gw.y & ~0xFFu), 1e-4f);
+                            wGi = std::clamp(wSumGi / (std::max(static_cast<float>(mGi), 1.0f) * pHatGi), 0.0f, 4.0f) * 0.25f;
+                        }
+                    }
+                    restirMNorm = std::clamp(static_cast<float>(std::max(mDi, mGi)) / 64.0f, 0.0f, 1.0f);
+                    restirWNorm = std::clamp(std::max(wDi, wGi), 0.0f, 1.0f);
+                    restirAgeNorm = std::clamp(static_cast<float>(std::max(ageDi, ageGi)) / 32.0f, 0.0f, 1.0f);
+                }
+                inputPayload[p * outChannels + 15] = (outChannels >= 48u)
+                    ? safeToFp16(restirMNorm)
+                    : saPixels[p * 4 + 3];
                 // Group 4 (16..19): Skip (Emissive + Sky) RGB + MatClassNorm
                 inputPayload[p * outChannels + 16] = skipPixels[p * 4 + 0];
                 inputPayload[p * outChannels + 17] = skipPixels[p * 4 + 1];
@@ -874,14 +974,28 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 inputPayload[p * outChannels + 25] = mvPixels[p * 4 + 1];
                 inputPayload[p * outChannels + 26] = smPixels[p * 4 + 0];
                 inputPayload[p * outChannels + 27] = smPixels[p * 4 + 1];
-                // Group 7 (28..31): LinDepthDelta + SpecInvDepthSigned + SpecHitDist + Reserved(0)
+                // Group 7 (28..31): LinDepthDelta + SpecInvDepthSigned + SpecHitDist + CurvTerm(v7)/Reserved(v4-v5)
                 inputPayload[p * outChannels + 28] = mvPixels[p * 4 + 2];
                 inputPayload[p * outChannels + 29] = smPixels[p * 4 + 2];
-                inputPayload[p * outChannels + 30] = smPixels[p * 4 + 3];
-                inputPayload[p * outChannels + 31] = zeroHalf;
+                {
+                    uint16_t specHitHalf = smPixels[p * 4 + 3];
+                    if (outChannels >= 48u && isPixels) {
+                        const float smDist = glm::unpackHalf1x16(specHitHalf);
+                        const float isDist = glm::unpackHalf1x16(isPixels[p * 4 + 3]);
+                        if (!(smDist > 0.0f) && isDist > 0.0f) {
+                            specHitHalf = isPixels[p * 4 + 3];
+                        } else if (!(smDist > 0.0f) && glm::unpackHalf1x16(ndPixels[p * 4 + 3]) >= 9999.0f) {
+                            specHitHalf = safeToFp16(1000.0f);
+                        }
+                    }
+                    inputPayload[p * outChannels + 30] = specHitHalf;
+                }
+                inputPayload[p * outChannels + 31] = (outChannels >= 48u && ddPixels)
+                    ? ddPixels[p * 4 + 3]
+                    : zeroHalf;
 
                 if (outChannels >= 44u) {
-                    // Canonical 4-signal un-demodulated radiance decomposition (PTTD v5, ch 32..43)
+                    // Canonical 4-signal un-demodulated radiance decomposition (ch 32..43)
                     inputPayload[p * outChannels + 32] = ddPixels ? ddPixels[p * 4 + 0] : zeroHalf;
                     inputPayload[p * outChannels + 33] = ddPixels ? ddPixels[p * 4 + 1] : zeroHalf;
                     inputPayload[p * outChannels + 34] = ddPixels ? ddPixels[p * 4 + 2] : zeroHalf;
@@ -894,8 +1008,23 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                     inputPayload[p * outChannels + 41] = isPixels ? isPixels[p * 4 + 0] : zeroHalf;
                     inputPayload[p * outChannels + 42] = isPixels ? isPixels[p * 4 + 1] : zeroHalf;
                     inputPayload[p * outChannels + 43] = isPixels ? isPixels[p * 4 + 2] : zeroHalf;
-                    for (uint32_t c = 44u; c < outChannels; ++c) {
-                        inputPayload[p * outChannels + c] = zeroHalf;
+                    if (outChannels >= 48u) {
+                        // Group 11 (44..47): Metric DiffHitT + ReSTIR_Weight_Norm + ReSTIR_Age_Norm + MaterialFlags
+                        uint16_t diffHitHalf = idPixels ? idPixels[p * 4 + 3] : safeToFp16(1000.0f);
+                        if (!(glm::unpackHalf1x16(diffHitHalf) > 0.0f) && glm::unpackHalf1x16(ndPixels[p * 4 + 3]) >= 9999.0f) {
+                            diffHitHalf = safeToFp16(1000.0f);
+                        }
+                        inputPayload[p * outChannels + 44] = diffHitHalf;
+                        inputPayload[p * outChannels + 45] = safeToFp16(restirWNorm);
+                        inputPayload[p * outChannels + 46] = safeToFp16(restirAgeNorm);
+                        inputPayload[p * outChannels + 47] = dsPixels ? dsPixels[p * 4 + 3] : zeroHalf;
+                        for (uint32_t c = 48u; c < outChannels; ++c) {
+                            inputPayload[p * outChannels + c] = zeroHalf;
+                        }
+                    } else {
+                        for (uint32_t c = 44u; c < outChannels; ++c) {
+                            inputPayload[p * outChannels + c] = zeroHalf;
+                        }
                     }
                 }
             } else if (outChannels >= 20) {
@@ -933,13 +1062,13 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 if (outChannels >= 23) {
                     if (resPixels) {
                         const auto& res = resPixels[p];
-                        uint32_t M = (res.idxM >> 16) & 0xFFFFu;
+                        const bool diValid = ((res.flags >> 8u) & 1u) != 0u;
+                        uint32_t M = diValid ? ((res.idxM >> 24u) & 0xFFu) : 0u;
                         float res_m = std::clamp(static_cast<float>(M) / 64.0f, 0.0f, 1.0f);
-                        uint32_t tBits = res.targetCosBits & ~0xFFu;
-                        float targetPdf = 0.0f;
-                        std::memcpy(&targetPdf, &tBits, sizeof(float));
-                        float pHat = std::max(targetPdf, 1e-4f);
-                        float res_w = std::clamp(res.wSum / (std::max(static_cast<float>(M), 1.0f) * pHat), 0.0f, 4.0f) * 0.25f;
+                        float pHat = std::max(bitsToFloat(res.targetCosBits & ~0xFFu), 1e-4f);
+                        float res_w = diValid
+                            ? std::clamp(res.wSum / (std::max(static_cast<float>(M), 1.0f) * pHat), 0.0f, 4.0f) * 0.25f
+                            : 0.0f;
 
                         inputPayload[p * outChannels + 20] = glm::packHalf1x16(res_m);
                         inputPayload[p * outChannels + 21] = glm::packHalf1x16(res_w);
@@ -1009,11 +1138,23 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             std::ofstream camOut(camPath);
             if (camOut.is_open()) {
                 const bool camMotionValid = (camMotion.camMotionParams.y > 0.5f);
+                const uint32_t camJsonVer = (outChannels >= 48u) ? 7u : 5u;
+                const uint32_t haltonLen = std::max(1u, m_engine->m_config.capture_halton_length);
+                const uint32_t haltonPhase = frameIdx % haltonLen;
+                const float primaryMipBias = (displayHeight > height && height > 0u)
+                    ? static_cast<float>(std::log2(static_cast<double>(height) / static_cast<double>(displayHeight)))
+                    : 0.0f;
                 camOut << "{\n"
-                       << "  \"version\": 5,\n"
+                       << std::format("  \"version\": {},\n", camJsonVer)
                        << std::format("  \"frame_index\": {},\n", frameIdx)
                        << std::format("  \"lr_width\": {},\n", width)
                        << std::format("  \"lr_height\": {},\n", height)
+                       << std::format("  \"display_width\": {},\n", displayWidth)
+                       << std::format("  \"display_height\": {},\n", displayHeight)
+                       << std::format("  \"primary_mip_bias\": {:.9g},\n", finiteOrZero(primaryMipBias))
+                       << std::format("  \"halton_length\": {},\n", haltonLen)
+                       << std::format("  \"halton_phase\": {},\n", haltonPhase)
+                       << std::format("  \"animate_objects\": {},\n", m_engine->m_config.animate_objects ? "true" : "false")
                        << std::format("  \"compact_41b_capture\": {},\n", useCompactCapture ? "true" : "false")
                        << std::format("  \"fov_deg\": {:.9g},\n", finiteOrZero(fov))
                        << std::format("  \"aspect_ratio\": {:.9g},\n", finiteOrZero(aspect))
@@ -1066,12 +1207,12 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 lrScene.enableNrc = false;
                 lrScene.gbufferFlags = 0u;
                 lrScene.accumulateHistory = 0u;
-                lrScene.captureMlData = (1u | 4u);
+                lrScene.captureMlData = (outChannels >= 48u) ? (1u | 4u | 64u) : (1u | 4u);
 
                 while (remaining > 0u) {
                     const uint32_t batchSpp = std::min(remaining, BATCH_SIZE);
                     CameraUniform lrUbo = m_engine->m_camera->getUniformData(
-                        frameIdx, batchSpp, m_engine->m_config.max_bounces, lrFlags,
+                        frameIdx, batchSpp, effectiveMaxBounces, lrFlags,
                         enableInputJitter, width, height, 0, /*updatePrev=*/false,
                         m_engine->m_config.capture_halton_length);
                     lrUbo.frameIndex = seedBase + frameIdx * 1000u + offsetSpp;
@@ -1093,7 +1234,7 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                     clearImage(lrCmd, m_engine->m_mlSpecAlbedoImage);
 
                     m_engine->m_wavefrontPipeline->recordFrame(lrCmd, 0, width, height, batchSpp,
-                                                               m_engine->m_config.max_bounces, lrScene);
+                                                               effectiveMaxBounces, lrScene);
 
                     auto copyLrBuf = [&](Image* img, VkDeviceSize bufOffset) {
                         if (!img) return;
@@ -1469,7 +1610,7 @@ void TrainingCaptureManager::run() {
     Logger::info("  Frames to Capture: {}", m_engine->m_config.capture_frames);
     Logger::info("  Reference SPP    : {}", m_engine->m_config.capture_reference_spp);
     Logger::info("  Capture Channels : {} (PTTD v{})", m_engine->m_config.capture_channels,
-                 m_engine->m_config.capture_channels >= 44 ? 5 : (m_engine->m_config.capture_channels >= 32 ? 4 : (m_engine->m_config.capture_channels >= 23 ? 3 : (m_engine->m_config.capture_channels == 20 ? 2 : 1))));
+                 m_engine->m_config.capture_channels >= 48 ? 7 : (m_engine->m_config.capture_channels >= 44 ? 5 : (m_engine->m_config.capture_channels >= 32 ? 4 : (m_engine->m_config.capture_channels >= 23 ? 3 : (m_engine->m_config.capture_channels == 20 ? 2 : 1)))));
     Logger::info("  Capture Normals  : {}", (m_engine->m_config.capture_channels >= 19u) ? "YES" : "NO");
     Logger::info("  Camera Mode      : {}",
                  m_engine->m_config.capture_camera_mode == CaptureCameraMode::Static ? "Static (Stationary)" :
@@ -1564,10 +1705,14 @@ void TrainingCaptureManager::run() {
                 updateCaptureCamera(m_engine->m_camera.get(), f, m_engine->m_config.capture_frames, m_engine->m_config.scene_path);
             }
 
-            // Step dynamic object animations for frame f if enabled
+            // Step dynamic object & moving light animations for frame f if enabled
             if (m_engine->m_config.animate_objects && !m_engine->m_sceneData.animatedInstances.empty()) {
                 float animDt = (1.0f / 60.0f) * m_engine->m_config.animation_speed;
                 m_engine->updateAnimatedInstances(animDt);
+                if (m_engine->m_dynamicScene) {
+                    m_engine->m_dynamicScene->updateDynamicLights(m_engine->m_sceneData, /*immediateHostCopy=*/true);
+                    m_engine->m_numLights = m_engine->m_dynamicScene->getActiveLightCount();
+                }
                 // Record GPU TLAS update/refit
                 if (m_engine->m_tlasUpdatePipeline && m_engine->m_tlas) {
                     VkCommandBuffer cmd = m_engine->m_commandBuffers[0];

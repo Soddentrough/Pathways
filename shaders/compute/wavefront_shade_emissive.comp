@@ -162,7 +162,8 @@ void main() {
 #endif
         vec3 throughput = vec3(throughputHalf);
         vec3 accumRadiance = vec3(0.0);
-        float invSpp = (ubo.spp > 0u) ? (1.0 / float(ubo.spp)) : 1.0;
+        ivec2 pixelCoordInit = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+        float invSpp = wfPixelInvSpp(pixelCoordInit, ubo.spp, pc.adaptiveMaxExtraRays);
 
         if (isMiss) {
             // Sky miss fallback

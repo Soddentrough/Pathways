@@ -167,18 +167,13 @@ public:
                              (m_vk12Features.storageBuffer8BitAccess == VK_TRUE) &&
                              (m_vk12Features.shaderFloat16 == VK_TRUE) &&
                              m_hasInt8CoopMatrix;
-        return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && (hasFp8 || hasInt8);
-    }
-    bool supportsUpwaysDeckDp4a() const {
-        return (m_vk13Features.shaderIntegerDotProduct == VK_TRUE) &&
-               m_hasSubgroupSizeControl &&
-               (m_vk12Features.shaderInt8 == VK_TRUE) &&
-               (m_vk12Features.storageBuffer8BitAccess == VK_TRUE) &&
-               (m_vk12Features.shaderFloat16 == VK_TRUE) &&
-               (m_vk11Features.storageBuffer16BitAccess == VK_TRUE);
+        const bool hasFp16 = (m_vk12Features.shaderFloat16 == VK_TRUE) &&
+                             (m_vk11Features.storageBuffer16BitAccess == VK_TRUE) &&
+                             m_hasFp16CoopMatrix;
+        return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && (hasFp8 || hasInt8 || hasFp16);
     }
     bool supportsUpways() const {
-        return supportsUpwaysWmma() || supportsUpwaysDeckDp4a();
+        return supportsUpwaysWmma();
     }
     bool supportsNrcWmma() const {
         return m_hasCooperativeMatrix && m_hasSubgroupSizeControl && m_hasFp16CoopMatrix;

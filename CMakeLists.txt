@@ -161,11 +161,7 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/nrc_resolve.comp
     ${SHADER_DIR}/compute/upways_band_pack.comp
     ${SHADER_DIR}/compute/upways_band_stitch.comp
-    ${SHADER_DIR}/compute/upways_deck_prep.comp
-    ${SHADER_DIR}/compute/upways_deck_dp4a_pw.comp
-    ${SHADER_DIR}/compute/upways_deck_partial_dw.comp
-    ${SHADER_DIR}/compute/upways_deck_l0_resolve.comp
-    ${SHADER_DIR}/compute/upways_deck_s4_aniso_hr.comp
+    ${SHADER_DIR}/compute/upways_passthrough.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -303,25 +299,6 @@ add_specialized_wf_shader(wavefront_shade_dielectric_sec_restir_nrc.comp wavefro
 
 add_specialized_wf_shader(deform_mesh_vertices.comp deform_mesh.comp -DDEFORM_PASS=0)
 add_specialized_wf_shader(deform_mesh_normals.comp deform_mesh.comp -DDEFORM_PASS=1)
-
-# Upways v6.3 ("GenSS-RT-v6.3") FP8 & INT8 QAT shaders
-add_specialized_wf_shader(upways_v6_prep.fp8.comp upways_v6_prep.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_s1_illum.fp8.comp upways_v6_s1_illum.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_s2_encoders.fp8.comp upways_v6_s2_encoders.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_s3_sana_flow.fp8.comp upways_v6_s3_sana_flow.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_s2_drad_dec.fp8.comp upways_v6_s2_drad_dec.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_s2_drad_head.fp8.comp upways_v6_s2_drad_head.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_l0_resolve.fp8.comp upways_v6_l0_resolve.comp -DUPWAYS_PRECISION_MODE=0)
-add_specialized_wf_shader(upways_v6_s4_hr_resolve.fp8.comp upways_v6_s4_hr_resolve.comp -DUPWAYS_PRECISION_MODE=0)
-
-add_specialized_wf_shader(upways_v6_prep.int8.comp upways_v6_prep.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_s1_illum.int8.comp upways_v6_s1_illum.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_s2_encoders.int8.comp upways_v6_s2_encoders.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_s3_sana_flow.int8.comp upways_v6_s3_sana_flow.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_s2_drad_dec.int8.comp upways_v6_s2_drad_dec.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_s2_drad_head.int8.comp upways_v6_s2_drad_head.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_l0_resolve.int8.comp upways_v6_l0_resolve.comp -DUPWAYS_PRECISION_MODE=1)
-add_specialized_wf_shader(upways_v6_s4_hr_resolve.int8.comp upways_v6_s4_hr_resolve.comp -DUPWAYS_PRECISION_MODE=1)
 
 add_custom_target(compile_shaders ALL DEPENDS ${SPV_FILES})
 
@@ -649,31 +626,6 @@ if(WIN32)
     endif()
 endif()
 
-# Deploy Upways v6.3 GenSS-RT & Deck Lite neural reconstruction weights to build tree
-foreach(UPWAYS_WEIGHT_FILE upways_v6_weights_fp8.bin upways_v6_weights_int8.bin upways_deck_weights_int8.bin)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}")
-        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/models")
-        file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
-             DESTINATION "${CMAKE_BINARY_DIR}/data/models")
-        if(EXISTS "${CMAKE_BINARY_DIR}/bin")
-            file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/data/models")
-            file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
-                 DESTINATION "${CMAKE_BINARY_DIR}/bin/data/models")
-        endif()
-        add_custom_command(TARGET pathways POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/data/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
-                "${CMAKE_BINARY_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:pathways>/data/models"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/data/models/${UPWAYS_WEIGHT_FILE}"
-                "$<TARGET_FILE_DIR:pathways>/data/models/${UPWAYS_WEIGHT_FILE}"
-            COMMENT "Deploying ${UPWAYS_WEIGHT_FILE} to build tree"
-        )
-    endif()
-endforeach()
-
 # Testing
 option(BUILD_TESTING "Build unit test executables" ON)
 if(BUILD_TESTING)
@@ -944,15 +896,6 @@ if(WIN32)
         install(FILES ${ROOT_HDR_MP4_SCENES} DESTINATION scenes)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin" DESTINATION data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin" DESTINATION data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin" DESTINATION data/models)
-    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico")
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.ico" DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
@@ -1014,15 +957,6 @@ else()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/1024x1024/apps)
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/pathways.png DESTINATION ${CMAKE_INSTALL_DATADIR}/pixmaps)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_fp8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_v6_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin")
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/models/upways_deck_weights_int8.bin" DESTINATION ${CMAKE_INSTALL_DATADIR}/pathways/data/models)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
         install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/pathways)

@@ -51,7 +51,8 @@ struct QueueCountersBuffer {
 #define ML_CAPTURE_SPLIT_4SIG_BIT  8u
 #define ML_CAPTURE_COMPACT_LIVE_BIT 16u
 #define ML_CAPTURE_WRITE_LEGACY_GBUF_BIT 32u
-#define ML_CAPTURE_ML_DENOISER_MASK (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_SPLIT_4SIG_BIT | ML_CAPTURE_COMPACT_LIVE_BIT)
+#define ML_CAPTURE_CLEAN_V7_BIT    64u
+#define ML_CAPTURE_ML_DENOISER_MASK (ML_CAPTURE_UPWAYS_V4_BIT | ML_CAPTURE_SPLIT_4SIG_BIT | ML_CAPTURE_COMPACT_LIVE_BIT | ML_CAPTURE_CLEAN_V7_BIT)
 
 struct WavefrontClassifyPC {
     wf_uint numTriangles;
@@ -74,6 +75,8 @@ struct WavefrontClassifyPC {
     wf_uint fullHeight;
     wf_uint captureMlData;
     wf_uint pad0;
+    wf_uint displayHeight;
+    wf_uint adaptiveMaxExtraRays;
 };
 
 struct WavefrontShadePC {
@@ -101,6 +104,8 @@ struct WavefrontShadePC {
     wf_uint minRayThreshold;
     wf_uint pixelOffsetY;
     float maxRayDistance;
+    wf_uint displayHeight;
+    wf_uint adaptiveMaxExtraRays;
 };
 
 struct WavefrontShadowPC {
@@ -115,6 +120,7 @@ struct WavefrontShadowPC {
     wf_uint captureMlData;
     wf_uint currentBounce;
     wf_uint useCoherenceSort;
+    wf_uint adaptiveMaxExtraRays;
 };
 
 struct WavefrontIntersectPC {
@@ -164,9 +170,9 @@ struct WavefrontCoherenceSortPC {
 #ifdef __cplusplus
 static_assert(sizeof(QueueCountersBuffer) == 256, "QueueCountersBuffer must be 256 bytes");
 static_assert(offsetof(QueueCountersBuffer, activeMaterialSequenceCount) == 172, "activeMaterialSequenceCount offset must be 172");
-static_assert(sizeof(WavefrontClassifyPC) == 80, "WavefrontClassifyPC must be 80 bytes");
-static_assert(sizeof(WavefrontShadePC) == 96, "WavefrontShadePC must be 96 bytes");
-static_assert(sizeof(WavefrontShadowPC) == 44, "WavefrontShadowPC must be 44 bytes");
+static_assert(sizeof(WavefrontClassifyPC) == 88, "WavefrontClassifyPC must be 88 bytes");
+static_assert(sizeof(WavefrontShadePC) == 104, "WavefrontShadePC must be 104 bytes");
+static_assert(sizeof(WavefrontShadowPC) == 48, "WavefrontShadowPC must be 48 bytes");
 static_assert(sizeof(WavefrontIntersectPC) == 96, "WavefrontIntersectPC must be 96 bytes");
 static_assert(sizeof(WavefrontCoherenceSortPC) == 56, "WavefrontCoherenceSortPC must be 56 bytes");
 } // namespace pathways

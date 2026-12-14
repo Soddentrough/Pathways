@@ -129,68 +129,28 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         bool isSuperRes = (inW < outW || inH < outH) ||
                           (config.upscaler_mode == UpscalerMode::Upways && config.upways_superres);
 
-        if (targetModel == UpwaysModel::DeckLite) {
-            auto prepCode = m_shaderLoader("upways_deck_prep.comp.spv");
-            auto pwCode   = m_shaderLoader("upways_deck_dp4a_pw.comp.spv");
-            auto dwCode   = m_shaderLoader("upways_deck_partial_dw.comp.spv");
-            auto l0Code   = m_shaderLoader("upways_deck_l0_resolve.comp.spv");
-            auto s4Code   = m_shaderLoader("upways_deck_s4_aniso_hr.comp.spv");
+        (void)targetModel;
+        const UpwaysComputePrecision prec = UpwaysPipeline::selectPrecision(
+            m_physicalDevice, config.upways_precision, m_instance
+        );
+        auto passthroughCode = m_shaderLoader("upways_passthrough.comp.spv");
 
-            m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
-                m_device,
-                m_physicalDevice,
-                m_allocator,
-                inW,
-                inH,
-                outW,
-                outH,
-                prepCode,
-                pwCode,
-                dwCode,
-                l0Code,
-                s4Code,
-                config.upways_weights_path,
-                isSuperRes,
-                format,
-                outH
-            );
-        } else {
-            const UpwaysComputePrecision prec = UpwaysPipeline::selectPrecision(
-                m_physicalDevice, config.upways_precision, m_instance
-            );
-            const std::string ext = (prec == UpwaysComputePrecision::Fp8) ? ".fp8.comp.spv" : ".int8.comp.spv";
-            auto prepCode      = m_shaderLoader("upways_v6_prep" + ext);
-            auto s1IllumCode   = m_shaderLoader("upways_v6_s1_illum" + ext);
-            auto s2EncCode     = m_shaderLoader("upways_v6_s2_encoders" + ext);
-            auto s3FlowCode    = m_shaderLoader("upways_v6_s3_sana_flow" + ext);
-            auto s2DecCode     = m_shaderLoader("upways_v6_s2_drad_dec" + ext);
-            auto s2HeadCode    = m_shaderLoader("upways_v6_s2_drad_head" + ext);
-            auto l0ResolveCode = m_shaderLoader("upways_v6_l0_resolve" + ext);
-            auto s4ResolveCode = m_shaderLoader("upways_v6_s4_hr_resolve" + ext);
-
-            m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
-                m_device,
-                m_physicalDevice,
-                m_allocator,
-                inW,
-                inH,
-                outW,
-                outH,
-                prepCode,
-                s1IllumCode,
-                s2EncCode,
-                s3FlowCode,
-                s2DecCode,
-                s2HeadCode,
-                l0ResolveCode,
-                s4ResolveCode,
-                config.upways_weights_path,
-                isSuperRes,
-                format,
-                prec,
-                outH
-            );
-        }
+        m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
+            m_device,
+            m_physicalDevice,
+            m_allocator,
+            inW,
+            inH,
+            outW,
+            outH,
+            passthroughCode,
+            config.upways_weights_path,
+            isSuperRes,
+            format,
+            prec,
+            outH
+        );
+        m_upwaysPipeline->setWriteAdaptiveRayBudget(config.adaptive_ray_budget_max > 0u);
 
         if (m_bandStitchPipeline == VK_NULL_HANDLE) {
             std::array<VkDescriptorSetLayoutBinding, 2> stitchBindings{};
@@ -253,11 +213,9 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         }
 
         Logger::info(
-            "Upways {} ({}) Neural Denoiser & Super-Resolution Pipeline initialized on demand.",
+            "Upways {} ({}) Pipeline initialized on demand.",
             upwaysModelName(m_upwaysPipeline->getModel()),
-            (m_upwaysPipeline->getModel() == UpwaysModel::DeckLite)
-                ? "INT8 DP4a"
-                : upwaysPrecisionDisplayName(m_upwaysPipeline->getPrecision())
+            upwaysPrecisionDisplayName(m_upwaysPipeline->getPrecision())
         );
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string("Upways was requested but initialization failed: ") + e.what());
@@ -466,7 +424,7 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
         const UpwaysModel targetModel = UpwaysPipeline::selectModel(
             m_physicalDevice, cfgStub.upways_model, m_instance
         );
-        const bool precMismatch = (targetModel == UpwaysModel::V6) && m_upwaysPipeline &&
+        const bool precMismatch = m_upwaysPipeline &&
                                   (m_upwaysPipeline->getPrecision() != UpwaysPipeline::selectPrecision(
                                       m_physicalDevice, cfgStub.upways_precision, m_instance));
         bool recreated = false;
@@ -596,7 +554,7 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
     const UpwaysModel targetModel = UpwaysPipeline::selectModel(
         m_physicalDevice, config.upways_model, m_instance
     );
-    const bool precMismatch = (targetModel == UpwaysModel::V6) && m_upwaysPipeline &&
+    const bool precMismatch = m_upwaysPipeline &&
                               (m_upwaysPipeline->getPrecision() != UpwaysPipeline::selectPrecision(
                                   m_physicalDevice, config.upways_precision, m_instance));
     if (m_upwaysPipeline && (m_upwaysPipeline->getModel() != targetModel || precMismatch)) {
@@ -687,7 +645,8 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
         bandParams.keepHrYEnd = bandSplit->splitHrY;
     }
 
-    ScopedGpuDebugLabel lblUpways(cmd, "UpwaysV6::Execute", 0.40f, 0.85f, 0.45f);
+    ScopedGpuDebugLabel lblUpways(cmd, "Upways::Execute", 0.40f, 0.85f, 0.45f);
+    m_upwaysPipeline->setWriteAdaptiveRayBudget(config.adaptive_ray_budget_max > 0u);
     m_upwaysPipeline->recordFrame(
         cmd, frameIndex, resetHistory, jitter,
         coupledWithExternalUpscaler, false, 1.0f, bandParams, cameraMotion

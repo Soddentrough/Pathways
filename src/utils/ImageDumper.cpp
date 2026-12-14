@@ -324,7 +324,6 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
         << std::format("      \"wmma_fp8_coop_matrix\": {},\n", stats.has_fp8_coop_matrix ? "true" : "false")
         << std::format("      \"wmma_fp16_coop_matrix\": {},\n", stats.has_fp16_coop_matrix ? "true" : "false")
         << std::format("      \"supports_upways_wmma\": {},\n", stats.supports_upways_wmma ? "true" : "false")
-        << std::format("      \"supports_upways_deck\": {},\n", stats.supports_upways_deck ? "true" : "false")
         << std::format("      \"supports_upways\": {},\n", stats.supports_upways ? "true" : "false")
         << std::format("      \"vk_ext_mutable_descriptor_type\": {},\n", stats.has_mutable_descriptor_type ? "true" : "false")
         << std::format("      \"supports_fsr4_ml\": {}\n", stats.supports_fsr4 ? "true" : "false")
@@ -643,10 +642,7 @@ bool ImageDumper::saveStatsJSON(const std::string& filepath, const FrameStats& s
             out << std::format("          \"denoiser_upscale_ms\": {:.3f},\n", c.pipeline_stages.denoiser_upscale_ms)
                 << std::format("          \"denoiser_mode\": \"{}\",\n", c.pipeline_stages.denoiser_mode);
             if (c.pipeline_stages.denoiser_mode == "upways") {
-                out << std::format("          \"upways_v6_prep_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[0])
-                    << std::format("          \"upways_v6_illum_enc_flow_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[1])
-                    << std::format("          \"upways_v6_dec_head_l0_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[2])
-                    << std::format("          \"upways_v6_hr_resolve_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[3]);
+                out << std::format("          \"upways_passthrough_ms\": {:.3f},\n", c.pipeline_stages.denoise_pass_ms[3]);
             }
         }
         out << std::format("          \"tonemap_ms\": {:.3f}\n", c.pipeline_stages.tonemap_ms);
@@ -728,11 +724,13 @@ bool ImageDumper::savePTTD(const std::string& filepath, uint32_t width, uint32_t
     };
 
     PTTDHeader header;
-    header.version = (channels >= 44u)
-        ? 5u
-        : ((channels == 32u || channels == 12u || channels == 8u)
-            ? 4u
-            : ((channels >= 23u || jitterXY != nullptr) ? 3u : ((channels == 20u) ? 2u : 1u)));
+    header.version = (channels == 48u)
+        ? 7u
+        : ((channels >= 44u)
+            ? 5u
+            : ((channels == 32u || channels == 12u || channels == 8u)
+                ? 4u
+                : ((channels >= 23u || jitterXY != nullptr) ? 3u : ((channels == 20u) ? 2u : 1u))));
     header.width = width;
     header.height = height;
     header.channels = channels;

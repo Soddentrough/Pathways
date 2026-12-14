@@ -1048,12 +1048,11 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::Text("Distance Clamping:  %s", config.distance_clamping ? "Scene-Scale Invariant (D_scene * 1.25)" : "Disabled (10,000m)");
             }
             ImGui::Text("Ray Scheduling:     %s (Wave%u)", stats.ray_accelerator_name.c_str(), stats.subgroup_size > 0 ? stats.subgroup_size : 32u);
-            ImGui::Text("ML Support:         CoopMatrix %s (FP8: %s, INT8: %s, WMMA: %s) | DP4a Deck: %s | FSR4 ML: %s",
+            ImGui::Text("ML Support:         CoopMatrix %s (FP8: %s, INT8: %s, WMMA: %s) | FSR4 ML: %s",
                         stats.has_cooperative_matrix ? "YES" : "NO",
                         stats.has_fp8_coop_matrix ? "YES" : "NO",
                         stats.has_int8_coop_matrix ? "YES" : "NO",
                         stats.supports_upways_wmma ? "YES" : "NO",
-                        stats.supports_upways_deck ? "YES" : "NO",
                         stats.supports_fsr4 ? "SUPPORTED" : "UNSUPPORTED");
             ImGui::Text("Command Execution:  %s", stats.has_dgc ? "GPU-Driven Indirect (VK_EXT_dgc)" : "Host Recorded Dispatch");
             ImGui::Text("Ray Throughput:     %.2f GigaRays/sec", stats.rays_per_second * 1e-9);
@@ -1668,14 +1667,12 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (stats.supports_upways) {
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Upways Model (Live A/B | D-Pad L/R or B):");
-                const float abBtnW = (availW - spacingX * 3.0f) * 0.25f;
+                const float abBtnW = (availW - spacingX * 2.0f) / 3.0f;
                 const bool upwaysOn = (config.denoiser_mode == DenoiserMode::Upways || config.upscaler_mode == UpscalerMode::Upways);
                 const bool fp8Supp = stats.has_shader_float8 && stats.has_fp8_coop_matrix;
                 const bool int8WmmaSupp = stats.has_int8_coop_matrix;
-                const bool deckSupp = stats.supports_upways_deck;
-                const bool activeFp8 = upwaysOn && stats.upways_model_str != "deck-v1" && stats.upways_precision_str == "fp8";
-                const bool activeInt8 = upwaysOn && stats.upways_model_str != "deck-v1" && stats.upways_precision_str == "int8";
-                const bool activeDeck = upwaysOn && stats.upways_model_str == "deck-v1";
+                const bool activeFp8 = upwaysOn && stats.upways_precision_str == "fp8";
+                const bool activeInt8 = upwaysOn && stats.upways_precision_str == "int8";
 
                 auto activateUpwaysModelBtn = [&](const char* lbl, bool active, bool supported, const char* tip, auto applyFn) {
                     if (!supported) {
@@ -1720,24 +1717,18 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     }
                 };
 
-                activateUpwaysModelBtn("v6.4 FP8", activeFp8, fp8Supp,
-                    "Upways v6.4 GenSS-RT FP8 E4M3fn WMMA (RDNA 4 primary tier).", [&]() {
+                activateUpwaysModelBtn("Upways FP8", activeFp8, fp8Supp,
+                    "Upways Vulkan 1.4+ Wave32 FP8 E4M3fn WMMA (RDNA 4 primary tier).", [&]() {
                         ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::V6;
+                        config.upways_model = UpwaysModel::Passthrough;
                         config.upways_precision = UpwaysPrecision::Fp8;
                     });
                 ImGui::SameLine();
-                activateUpwaysModelBtn("v6.4 INT8", activeInt8, int8WmmaSupp,
-                    "Upways v6.4 GenSS-RT INT8 QAT WMMA (RDNA 3/3.5/4 cooperative matrix).", [&]() {
+                activateUpwaysModelBtn("Upways INT8", activeInt8, int8WmmaSupp,
+                    "Upways Vulkan 1.4+ Wave32 INT8 WMMA (RDNA 3/3.5/4 cooperative matrix).", [&]() {
                         ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::V6;
+                        config.upways_model = UpwaysModel::Passthrough;
                         config.upways_precision = UpwaysPrecision::Int8;
-                    });
-                ImGui::SameLine();
-                activateUpwaysModelBtn("Deck Lite", activeDeck, deckSupp,
-                    "Upways-Deck Lite INT8 DP4a (GenSS-Deck-v1, 95 KB pure Vulkan 1.3 DP4a for Steam Deck & all GPUs).", [&]() {
-                        ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::DeckLite;
                     });
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.36f, 0.64f, 1.0f));
@@ -1755,9 +1746,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 uint32_t rW = config.getRenderWidth();
                 uint32_t rH = config.getRenderHeight();
                 const char* activeVer = (stats.upways_version_str.empty() || stats.upways_version_str == "none")
-                    ? "6.4"
+                    ? "passthrough"
                     : stats.upways_version_str.c_str();
-                const char* backendKind = (stats.upways_model_str == "deck-v1") ? "DP4a" : "WMMA";
+                const char* backendKind = "WMMA";
                 if (config.upscaler_mode == UpscalerMode::Upways) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
                                        "Active: Upways %s %s [%s] SR (%ux%u -> %ux%u | %.2f ms)",
@@ -2808,12 +2799,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const char* tooltip;
                 };
                 const ModelOption modelOptions[] = {
-                    { UpwaysModel::Auto, "Auto (v6.4 WMMA -> Deck Lite DP4a)", stats.supports_upways,
-                      "Uses v6.4 GenSS-RT WMMA when supported, automatically selecting Deck Lite INT8 DP4a on GPUs without cooperative matrix." },
-                    { UpwaysModel::V6, "v6.4 GenSS-RT (Wave32 WMMA)", stats.supports_upways_wmma,
-                      "Full 739K-param Sana-Flow + WMMA neural denoiser & upscaler (FP8 E4M3fn / INT8 QAT)." },
-                    { UpwaysModel::DeckLite, "Deck Lite v1 (Pure Vulkan 1.3 DP4a)", stats.supports_upways_deck,
-                      "Compact 80.7K-param INT8 DP4a neural denoiser & upscaler engineered for Steam Deck Van Gogh & all Vulkan 1.3 GPUs." },
+                    { UpwaysModel::Auto, "Auto (Vulkan 1.4+ Wave32 WMMA)", stats.supports_upways,
+                      "Automatically selects the active Vulkan 1.4+ RDNA 3/4 Wave32 cooperative-matrix pipeline." },
+                    { UpwaysModel::Passthrough, "Passthrough Stub (Wave32 WMMA + Adaptive Budget)", stats.supports_upways_wmma,
+                      "Clean Vulkan 1.4+ RDNA 3/4 passthrough & closed-loop R8_UNORM adaptive ray budget hook." },
                 };
                 const char* modelPreview = modelOptions[0].label;
                 for (const auto& mo : modelOptions) {
@@ -2870,9 +2859,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                         break;
                     }
                 }
-                const bool deckOnlySelected = (stats.upways_model_str == "deck-v1");
-                if (deckOnlySelected) ImGui::BeginDisabled(true);
-                if (ImGui::BeginCombo("Upways WMMA Precision", deckOnlySelected ? "INT8 DP4a (Fixed in Deck Lite)" : previewLabel)) {
+                if (ImGui::BeginCombo("Upways WMMA Precision", previewLabel)) {
                     for (const auto& opt : options) {
                         const bool isSelected = (config.upways_precision == opt.mode);
                         if (!opt.supported) ImGui::BeginDisabled(true);
@@ -2899,9 +2886,8 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     }
                     ImGui::EndCombo();
                 }
-                if (deckOnlySelected) ImGui::EndDisabled();
                 ImGui::TextDisabled("Active model: Upways %s [%s] (%.2f ms)",
-                                    (stats.upways_version_str.empty() || stats.upways_version_str == "none") ? "6.4" : stats.upways_version_str.c_str(),
+                                    (stats.upways_version_str.empty() || stats.upways_version_str == "none") ? "passthrough" : stats.upways_version_str.c_str(),
                                     stats.upways_precision_str.c_str(),
                                     stats.upways_time_ms);
             }

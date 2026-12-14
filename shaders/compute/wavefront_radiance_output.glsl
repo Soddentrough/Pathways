@@ -72,6 +72,40 @@ void wfStoreIndirectSpecularHitDist(ivec2 coord, float hitDist, bool isMiss, uin
     imageStore(uIndirectSpecularImage, coord, vec4(prev.rgb, rawHitT));
 }
 
+// Preserves bounce-0 signed surface curvature in uDirectDiffuseImage.a (never clobbered by bounce-1 specular VMV)
+void wfStoreCurvTerm(ivec2 coord, float curvTerm, uint captureMlData, uint sppSampleIndex) {
+    if ((captureMlData & ML_CAPTURE_SPLIT_4SIG_BIT) == 0u || sppSampleIndex != 0u) {
+        return;
+    }
+    vec4 prev = imageLoad(uDirectDiffuseImage, coord);
+    imageStore(uDirectDiffuseImage, coord, vec4(prev.rgb, clamp(curvTerm, -100.0, 100.0)));
+}
+
+// Stores exact material_flags ({0.0, 1.0, 2.0, 3.0}: +1 = is_psr_dielectric, +2 = is_conductor) in uDirectSpecularImage.a
+void wfStoreMaterialFlags(ivec2 coord, float matFlags, uint captureMlData, uint sppSampleIndex) {
+    if ((captureMlData & ML_CAPTURE_SPLIT_4SIG_BIT) == 0u || sppSampleIndex != 0u) {
+        return;
+    }
+    vec4 prev = imageLoad(uDirectSpecularImage, coord);
+    imageStore(uDirectSpecularImage, coord, vec4(prev.rgb, matFlags));
+}
+
+// Closed-loop R8_UNORM per-LR-pixel adaptive ray demand map ([0..1] -> 0..maxExtraRays extra wavefront rays)
+layout(binding = 58, r8) uniform readonly image2D uAdaptiveRayBudgetImage;
+
+uint wfPixelAdaptiveExtraRays(ivec2 coord, uint maxExtraRays) {
+    if (maxExtraRays == 0u) {
+        return 0u;
+    }
+    float demand = clamp(imageLoad(uAdaptiveRayBudgetImage, coord).r, 0.0, 1.0);
+    return uint(round(demand * float(maxExtraRays)));
+}
+
+float wfPixelInvSpp(ivec2 coord, uint baseSpp, uint maxExtraRays) {
+    uint totalSpp = max(baseSpp, 1u) + wfPixelAdaptiveExtraRays(coord, maxExtraRays);
+    return 1.0 / float(totalSpp);
+}
+
 // Compact live ML G-buffer attachments (41 B/px write-stage separated: zero 16-byte RMWs)
 // Note: binding 46 is reserved for EnvImportanceBuffer (env_importance.glsl).
 layout(binding = 47, rg32ui) uniform uimage2D uMlIrradianceImage;

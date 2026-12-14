@@ -273,7 +273,8 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 54, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortKeysBuffer
         { 55, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortedIndicesBuffer
         { 56, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }, // proxyTopLevelAS
-        { 57, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // SpatialLightGridBuffer
+        { 57, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // SpatialLightGridBuffer
+        { 58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // uAdaptiveRayBudgetImage (r8)
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -464,6 +465,11 @@ void WavefrontPipeline::updateQueueDescriptors() {
         VkDescriptorBufferInfo cohKeysInfo{ m_coherenceSortKeys[slot]->getBuffer(), 0, m_coherenceSortKeys[slot]->getSize() };
         VkDescriptorBufferInfo cohIndicesInfo{ m_coherenceSortedIndices[slot]->getBuffer(), 0, m_coherenceSortedIndices[slot]->getSize() };
 
+        VkImageView budgetView = (m_adaptiveRayBudgetViews[slot] != VK_NULL_HANDLE)
+            ? m_adaptiveRayBudgetViews[slot]
+            : (m_dummyR8Image ? m_dummyR8Image->getImageView() : VK_NULL_HANDLE);
+        VkDescriptorImageInfo budgetImgInfo{ VK_NULL_HANDLE, budgetView, VK_IMAGE_LAYOUT_GENERAL };
+
         // Unified descriptor set per frame slot (RayState & RayGeometry ping-pong queues bound as 2-element V# SSBO arrays)
         std::vector<VkWriteDescriptorSet> writes = {
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 9,  0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, stateQueueInfos, nullptr },
@@ -479,9 +485,37 @@ void WavefrontPipeline::updateQueueDescriptors() {
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 19, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &secIndexInfo, nullptr },
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 53, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohMetaInfo, nullptr },
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 54, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohKeysInfo, nullptr },
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 55, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohIndicesInfo, nullptr }
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 55, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohIndicesInfo, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 58, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  &budgetImgInfo, nullptr, nullptr }
         };
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+}
+
+void WavefrontPipeline::setAdaptiveRayBudgetView(VkImageView adaptiveBudgetView, int32_t frameSlot) {
+    const uint32_t startSlot = (frameSlot >= 0 && frameSlot < 2) ? static_cast<uint32_t>(frameSlot) : 0u;
+    const uint32_t endSlot = (frameSlot >= 0 && frameSlot < 2) ? (startSlot + 1u) : 2u;
+    VkImageView fallbackR8 = m_dummyR8Image ? m_dummyR8Image->getImageView() : VK_NULL_HANDLE;
+    VkImageView actualView = (adaptiveBudgetView != VK_NULL_HANDLE) ? adaptiveBudgetView : fallbackR8;
+    if (actualView == VK_NULL_HANDLE) {
+        return;
+    }
+    VkDescriptorImageInfo imgInfo{ VK_NULL_HANDLE, actualView, VK_IMAGE_LAYOUT_GENERAL };
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    uint32_t writeCount = 0;
+    for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+        if (m_adaptiveRayBudgetViews[slot] == adaptiveBudgetView && m_descSetsEven[slot] != VK_NULL_HANDLE && adaptiveBudgetView != VK_NULL_HANDLE) {
+            // Even when unchanged, fall through if explicitly requested or update cheaply
+        }
+        m_adaptiveRayBudgetViews[slot] = adaptiveBudgetView;
+        if (m_descSetsEven[slot] == VK_NULL_HANDLE) continue;
+        writes[writeCount++] = VkWriteDescriptorSet{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot],
+            58, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imgInfo, nullptr, nullptr
+        };
+    }
+    if (writeCount > 0) {
+        vkUpdateDescriptorSets(m_device, writeCount, writes.data(), 0, nullptr);
     }
 }
 
@@ -1457,13 +1491,19 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
     if (!m_dummyImageTransitioned && m_dummyStorageImage) {
+        VkClearColorValue zeroClear{};
+        VkImageSubresourceRange colorRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         m_dummyStorageImage->transitionLayout(cmd, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
         for (Image* intDummy : { m_dummyR32uiImage.get(), m_dummyRg32uiImage.get(), m_dummyRgba32uiImage.get(), m_dummyR8Image.get() }) {
             if (intDummy) {
-                intDummy->transitionLayout(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                intDummy->transitionLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdClearColorImage(cmd, intDummy->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroClear, 1, &colorRange);
+                intDummy->transitionLayout(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
             }
         }
@@ -1501,8 +1541,12 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, static_cast<uint32_t>(wfSets.size()), wfSets.data(), 0, nullptr);
 
     uint32_t effectiveSpp = (m_warmupSppOverride > 0) ? m_warmupSppOverride : spp;
+    uint32_t adaptiveExtraCap = std::min(sceneData.adaptiveMaxExtraRays, 8u);
+    uint32_t totalSamplePasses = effectiveSpp + adaptiveExtraCap;
+    m_slotSamplePasses[frameSlot] = totalSamplePasses;
+    uint32_t effDisplayHeight = (sceneData.displayHeight > 0u) ? sceneData.displayHeight : fh;
     uint32_t dgcMatDispatchOrdinal = 0;
-    for (uint32_t sampleIdx = 0; sampleIdx < effectiveSpp; ++sampleIdx) {
+    for (uint32_t sampleIdx = 0; sampleIdx < totalSamplePasses; ++sampleIdx) {
         for (uint32_t batch = 0; batch < numBatches; ++batch) {
             uint32_t globalBatchIdx = sampleIdx * numBatches + batch;
             bool canProfileBatch = (sampleIdx == 0);
@@ -1572,7 +1616,9 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 .fullWidth = fw,
                 .fullHeight = fh,
                 .captureMlData = sceneData.captureMlData,
-                .pad0 = sceneData.gbufferFlags
+                .pad0 = sceneData.gbufferFlags,
+                .displayHeight = effDisplayHeight,
+                .adaptiveMaxExtraRays = adaptiveExtraCap
             };
             vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(classifyPC), &classifyPC);
             {
@@ -1651,7 +1697,9 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 .restirMCap = sceneData.restirMCap,
                 .minRayThreshold = minRayThreshold,
                 .pixelOffsetY = (sceneData.tileOffsetX == 3u) ? sceneData.tileOffsetY : 0u,
-                .maxRayDistance = maxRayDist
+                .maxRayDistance = maxRayDist,
+                .displayHeight = effDisplayHeight,
+                .adaptiveMaxExtraRays = adaptiveExtraCap
             };
             vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shadePC), &shadePC);
 
@@ -1749,15 +1797,18 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             // Determine if shadow and intersect passes are required
             bool hasInlineShadows = sceneData.inlineShadows && ((sceneData.cameraFlags & (1u << 6)) != 0);
             const bool hasAnyNeeLight = (sceneData.numLights > 0) || sceneData.envNeeEnabled;
+            const bool allowRestirReuseThisSample = (adaptiveExtraCap == 0u) || (sampleIdx == 0u);
             const bool runRestirDiReusePass = (b == 0) && useMaterialSort &&
+                allowRestirReuseThisSample &&
                 ((sceneData.cameraFlags & (1u << 9)) != 0) &&
                 hasAnyNeeLight &&
                 (m_restirDiReusePipeline != VK_NULL_HANDLE);
             const bool runRestirGiReusePass = (b == 1) && useMaterialSort &&
+                allowRestirReuseThisSample &&
                 ((sceneData.cameraFlags & (1u << 9)) != 0) &&
                 (m_restirGiReusePipeline != VK_NULL_HANDLE);
 
-            bool hasRestirPtIndirectShadow = ((sceneData.cameraFlags & (1u << 9)) != 0) && (b == 1);
+            bool hasRestirPtIndirectShadow = allowRestirReuseThisSample && ((sceneData.cameraFlags & (1u << 9)) != 0) && (b == 1);
             bool needShadowDispatch = (hasAnyNeeLight || hasRestirPtIndirectShadow) &&
                 (!hasInlineShadows || b > 0 || hasRestirPtIndirectShadow || runRestirDiReusePass);
 
@@ -1803,7 +1854,8 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                 .numOpaqueTriangles = sceneData.numOpaqueTriangles,
                 .captureMlData = sceneData.captureMlData,
                 .currentBounce = b,
-                .useCoherenceSort = useShadowCoh ? 1u : 0u
+                .useCoherenceSort = useShadowCoh ? 1u : 0u,
+                .adaptiveMaxExtraRays = adaptiveExtraCap
             };
             WavefrontShadowPC shadowPCReuse = shadowPC;
             shadowPCReuse.useCoherenceSort = 0u;
@@ -1986,9 +2038,10 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             }
         } // end multi-bounce loop
 
-            // Copy indirect arguments / ray counts for sample 0 into host-cached readback buffer
-            if (sampleIdx == 0 && m_indirectReadback[frameSlot] &&
-                static_cast<VkDeviceSize>(batch + 1) * 4096 <= m_indirectReadback[frameSlot]->getSize()) {
+            // Copy indirect arguments / ray counts across sample & adaptive passes into host-cached readback buffer
+            const uint32_t rbSliceIdx = sampleIdx * numBatches + batch;
+            if (m_indirectReadback[frameSlot] &&
+                static_cast<VkDeviceSize>(rbSliceIdx + 1u) * 4096 <= m_indirectReadback[frameSlot]->getSize()) {
                 recordMemoryBarrier2(cmd,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1997,7 +2050,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
                 VkBufferCopy copyRegion{};
                 copyRegion.srcOffset = 0;
-                copyRegion.dstOffset = static_cast<VkDeviceSize>(batch) * 4096;
+                copyRegion.dstOffset = static_cast<VkDeviceSize>(rbSliceIdx) * 4096;
                 copyRegion.size = 4096;
                 vkCmdCopyBuffer(cmd, m_indirectArgs[frameSlot]->getBuffer(), m_indirectReadback[frameSlot]->getBuffer(), 1, &copyRegion);
 
@@ -2018,6 +2071,49 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+}
+
+uint64_t WavefrontPipeline::getLastTotalBounce0ActiveRays(uint32_t frameSlot) const {
+    if (frameSlot >= 2 || !m_hasRecordedSlot[frameSlot] || !m_indirectReadback[frameSlot]) {
+        return 0ULL;
+    }
+    const void* pMapped = m_indirectReadback[frameSlot]->map();
+    if (!pMapped) {
+        return 0ULL;
+    }
+    m_indirectReadback[frameSlot]->invalidate(0, VK_WHOLE_SIZE);
+    const bool isMaterialMode = (m_shadeDiffusePipeline != VK_NULL_HANDLE && m_sortMode != 0);
+    const uint32_t numBatches = std::max(1u, m_slotBatches[frameSlot]);
+    const uint32_t samplePasses = std::max(1u, m_slotSamplePasses[frameSlot]);
+
+    struct BounceDispatchRead {
+        uint32_t shadeX, shadeY, shadeZ, activeCount;
+    };
+    struct BounceMaterialRead {
+        uint32_t diffX, diffY, diffZ, diffCount;
+        uint32_t compX, compY, compZ, compCount;
+        uint32_t dielX, dielY, dielZ, dielCount;
+        uint32_t emisX, emisY, emisZ, emisCount;
+    };
+
+    uint64_t totalActive = 0ULL;
+    for (uint32_t s = 0; s < samplePasses; ++s) {
+        for (uint32_t batch = 0; batch < numBatches; ++batch) {
+            const uint32_t slice = s * numBatches + batch;
+            if (static_cast<VkDeviceSize>(slice + 1u) * 4096 > m_indirectReadback[frameSlot]->getSize()) {
+                break;
+            }
+            const char* pSlice = static_cast<const char*>(pMapped) + static_cast<VkDeviceSize>(slice) * 4096;
+            if (isMaterialMode) {
+                const auto* m = reinterpret_cast<const BounceMaterialRead*>(pSlice);
+                totalActive += static_cast<uint64_t>(m->diffCount) + m->compCount + m->dielCount + m->emisCount;
+            } else {
+                const auto* d = reinterpret_cast<const BounceDispatchRead*>(pSlice);
+                totalActive += static_cast<uint64_t>(d->activeCount);
+            }
+        }
+    }
+    return totalActive;
 }
 
 double WavefrontPipeline::getQueueMemoryFootprintMb() const {
@@ -2144,8 +2240,13 @@ WavefrontPipeline::WavefrontProfilingData WavefrontPipeline::getProfilingData(ui
                 bp.gapBeforeIntersectMs += toMs(bTs.intersectStart, preIntersectEnd);
             }
 
-            if (pMapped && static_cast<VkDeviceSize>(batch + 1) * 4096 <= m_indirectReadback[frameSlot]->getSize()) {
-                const char* pSlice = static_cast<const char*>(pMapped) + static_cast<VkDeviceSize>(batch) * 4096;
+            const uint32_t samplePasses = std::max(1u, m_slotSamplePasses[frameSlot]);
+            for (uint32_t s = 0; s < samplePasses; ++s) {
+                const uint32_t slice = s * numBatches + batch;
+                if (!pMapped || static_cast<VkDeviceSize>(slice + 1u) * 4096 > m_indirectReadback[frameSlot]->getSize()) {
+                    continue;
+                }
+                const char* pSlice = static_cast<const char*>(pMapped) + static_cast<VkDeviceSize>(slice) * 4096;
                 if (isMaterialMode) {
                     const BounceMaterialDispatchCPU* matDispatches = reinterpret_cast<const BounceMaterialDispatchCPU*>(pSlice);
                     bp.diffCount += matDispatches[b].diffCount;

@@ -91,7 +91,6 @@ struct FrameStats {
     bool has_fp8_coop_matrix = false;
     bool has_fp16_coop_matrix = false;
     bool supports_upways_wmma = false;
-    bool supports_upways_deck = false;
     bool supports_upways = false;
     bool has_mutable_descriptor_type = false;
     bool supports_fsr3 = false;

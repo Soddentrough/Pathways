@@ -794,17 +794,18 @@ int main() {
         Config sahScene = parseArgs({ "pathways", "--scene", "bvh-stress-sah" });
         check_true(sahScene.scene_path == "bvh-stress-sah", "--scene bvh-stress-sah parsed cleanly");
 
-        // --upways-model CLI parsing
+        // --upways-model & --adaptive-ray-budget CLI parsing (Vulkan 1.4+ Wave32 WMMA only)
         Config umAuto = parseArgs({ "pathways", "--upways-model", "auto" });
         check_true(umAuto.upways_model == UpwaysModel::Auto, "--upways-model auto parsed");
-        Config umV6Fp8 = parseArgs({ "pathways", "--upways-model", "v6-fp8" });
-        check_true(umV6Fp8.upways_model == UpwaysModel::V6 && umV6Fp8.upways_precision == UpwaysPrecision::Fp8,
-                   "--upways-model v6-fp8 selects V6 + FP8");
-        Config umV6Int8 = parseArgs({ "pathways", "--upways-model=v6-int8" });
-        check_true(umV6Int8.upways_model == UpwaysModel::V6 && umV6Int8.upways_precision == UpwaysPrecision::Int8,
-                   "--upways-model=v6-int8 selects V6 + INT8");
-        Config umDeck = parseArgs({ "pathways", "--upways-model", "deck-lite" });
-        check_true(umDeck.upways_model == UpwaysModel::DeckLite, "--upways-model deck-lite selects DeckLite");
+        Config umPass = parseArgs({ "pathways", "--upways-model", "passthrough", "--adaptive-ray-budget", "4" });
+        check_true(umPass.upways_model == UpwaysModel::Passthrough && umPass.adaptive_ray_budget_max == 4u,
+                   "--upways-model passthrough and --adaptive-ray-budget 4 parsed");
+        Config umFp8 = parseArgs({ "pathways", "--upways-model", "fp8" });
+        check_true(umFp8.upways_precision == UpwaysPrecision::Fp8, "--upways-model fp8 selects FP8 precision");
+        Config umInt8 = parseArgs({ "pathways", "--upways-model=int8" });
+        check_true(umInt8.upways_precision == UpwaysPrecision::Int8, "--upways-model=int8 selects INT8 precision");
+        expectThrows({ "pathways", "--upways-model", "deck-lite" }, "--upways-model deck-lite rejected (Vulkan 1.4+ only)");
+        expectThrows({ "pathways", "--upways-model", "v6" }, "--upways-model v6 rejected");
 
         // Malformed camera args warn safely without crashing
         Config badCam = parseArgs({ "pathways", "--camera", "bad", "--camera-fov", "notanumber" });

@@ -457,7 +457,7 @@ void restirGiRunReuse(
                 if (indirectClamp > 0.0) {
                     giW = min(giW, hasGiMotion ? 24.0 : GI_WEIGHT_CLAMP_MAX);
                 }
-                float invSpp = (ubo.spp > 0u) ? (1.0 / float(ubo.spp)) : 1.0;
+                float invSpp = wfPixelInvSpp(giPix, ubo.spp, pc.adaptiveMaxExtraRays);
                 vec3 scaleW = giL2w * giW;
 
                 bool isV4 = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;

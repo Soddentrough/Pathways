@@ -60,12 +60,12 @@ layout(std430, binding = 39) readonly buffer GiHistoryReservoirsBuffer {
     uvec2 giHistoryData[];
 };
 
-#define ENABLE_INLINE_SHADOWS 0
-#include "restir_gi_reuse.glsl"
-
 layout(push_constant) uniform PushConstants {
     WavefrontShadePC pc;
 };
+
+#define ENABLE_INLINE_SHADOWS 0
+#include "restir_gi_reuse.glsl"
 
 void main() {
     ivec2 giPix = ivec2(gl_GlobalInvocationID.xy);

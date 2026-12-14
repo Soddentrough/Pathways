@@ -1760,6 +1760,13 @@ void Engine::updateUpwaysDescriptors() {
             m_mlSpecVmvImage, m_mlSkipCompactImage
         );
     }
+    if (m_wavefrontPipeline) {
+        UpwaysPipeline* upw = m_superResolution ? m_superResolution->getUpwaysPipeline() : nullptr;
+        VkImageView budgetView = (upw && m_config.adaptive_ray_budget_max > 0u)
+            ? upw->getAdaptiveRayBudgetView()
+            : VK_NULL_HANDLE;
+        m_wavefrontPipeline->setAdaptiveRayBudgetView(budgetView);
+    }
 }
 
 void Engine::updateFsrDescriptors() {
@@ -6246,19 +6253,10 @@ void Engine::syncAbModelHistory() {
 void Engine::showAbModelToast() {
     std::string title;
     if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
-        const UpwaysModel resolvedModel = m_context
-            ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
-            : m_config.upways_model;
-        if (resolvedModel == UpwaysModel::DeckLite) {
-            title = "Upways Deck Lite [INT8 DP4a]";
-        } else {
-            const UpwaysComputePrecision prec = m_context
-                ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
-                : UpwaysComputePrecision::Fp8;
-            title = (prec == UpwaysComputePrecision::Fp8)
-                ? "Upways v6.4 [FP8 WMMA]"
-                : "Upways v6.4 [INT8 WMMA]";
-        }
+        const UpwaysComputePrecision prec = m_context
+            ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
+            : UpwaysComputePrecision::Fp8;
+        title = std::string("Upways Passthrough [") + upwaysPrecisionDisplayName(prec) + "]";
         if (m_config.upscaler_mode == UpscalerMode::FSR) {
             title += " + FSR";
         } else if (m_config.upscaler_mode != UpscalerMode::Upways) {
@@ -6299,20 +6297,16 @@ void Engine::cycleUpwaysModel(int delta) {
 
     const bool hasFp8 = m_context && m_context->hasShaderFloat8() && m_context->hasFp8CooperativeMatrix() && m_context->supportsUpwaysWmma();
     const bool hasInt8Wmma = m_context && m_context->hasInt8CooperativeMatrix() && m_context->supportsUpwaysWmma();
-    const bool hasDeck = m_context && m_context->supportsUpwaysDeckDp4a();
     const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
         m_context->getPhysicalDevice(), m_context->getDevice(), 3u
     );
 
     std::vector<Preset> presets;
     if (hasFp8) {
-        presets.push_back({ "v6.4 FP8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::V6, UpwaysPrecision::Fp8, true });
+        presets.push_back({ "Upways FP8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Fp8, true });
     }
     if (hasInt8Wmma) {
-        presets.push_back({ "v6.4 INT8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::V6, UpwaysPrecision::Int8, true });
-    }
-    if (hasDeck) {
-        presets.push_back({ "Deck Lite", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::DeckLite, UpwaysPrecision::Int8, true });
+        presets.push_back({ "Upways INT8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Int8, true });
     }
     if (hasFsr3) {
         presets.push_back({ "FSR 3.1 + ReBLUR", DenoiserMode::Reblur, UpscalerMode::FSR, FsrVersion::Fsr3, UpwaysModel::Auto, UpwaysPrecision::Auto, true });
@@ -6326,10 +6320,7 @@ void Engine::cycleUpwaysModel(int delta) {
     syncAbModelHistory();
     const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
 
-    const UpwaysModel curResolvedModel = m_context
-        ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
-        : m_config.upways_model;
-    const UpwaysComputePrecision curResolvedPrec = (curResolvedModel == UpwaysModel::V6 && m_context)
+    const UpwaysComputePrecision curResolvedPrec = m_context
         ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
         : UpwaysComputePrecision::Int8;
 
@@ -6338,9 +6329,7 @@ void Engine::cycleUpwaysModel(int delta) {
         const auto& p = presets[static_cast<size_t>(i)];
         if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
             if (p.denoiser != DenoiserMode::Upways) continue;
-            if (p.upwaysModel != curResolvedModel) continue;
-            if (p.upwaysModel == UpwaysModel::DeckLite ||
-                (p.upwaysPrecision == UpwaysPrecision::Fp8 && curResolvedPrec == UpwaysComputePrecision::Fp8) ||
+            if ((p.upwaysPrecision == UpwaysPrecision::Fp8 && curResolvedPrec == UpwaysComputePrecision::Fp8) ||
                 (p.upwaysPrecision == UpwaysPrecision::Int8 && curResolvedPrec == UpwaysComputePrecision::Int8)) {
                 curIdx = i;
                 break;
@@ -6392,50 +6381,27 @@ void Engine::flipUpwaysModelAB() {
         return;
     }
 
-    // First-press smart A/B default: v6.4 <-> Deck Lite on workstation; Deck Lite <-> FSR 3.1 + ReBLUR on Steam Deck
+    // First-press smart A/B default: Upways <-> FSR 3.1 + ReBLUR (or Off Pure MC)
     const bool hasWmma = m_context && m_context->supportsUpwaysWmma();
-    const bool hasDeck = m_context && m_context->supportsUpwaysDeckDp4a();
     const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
         m_context->getPhysicalDevice(), m_context->getDevice(), 3u
     );
-    const UpwaysModel curResolved = (m_context && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways))
-        ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
-        : UpwaysModel::Auto;
     const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
 
     AbModelState alt{};
-    if ((m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) &&
-        curResolved == UpwaysModel::V6 && hasDeck) {
-        alt.denoiser = DenoiserMode::Upways;
-        alt.upscaler = UpscalerMode::Upways;
-        alt.upwaysModel = UpwaysModel::DeckLite;
-        alt.upwaysPrecision = UpwaysPrecision::Int8;
-        alt.upwaysSuperRes = true;
-        alt.renderScale = activeScale;
-    } else if ((m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) &&
-               curResolved == UpwaysModel::DeckLite && hasWmma) {
-        alt.denoiser = DenoiserMode::Upways;
-        alt.upscaler = UpscalerMode::Upways;
-        alt.upwaysModel = UpwaysModel::V6;
-        alt.upwaysPrecision = (m_context && m_context->hasFp8CooperativeMatrix()) ? UpwaysPrecision::Fp8 : UpwaysPrecision::Int8;
-        alt.upwaysSuperRes = true;
-        alt.renderScale = activeScale;
-    } else if (m_config.denoiser_mode == DenoiserMode::Upways && hasFsr3) {
+    if ((m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) && hasFsr3) {
         alt.denoiser = DenoiserMode::Reblur;
         alt.upscaler = UpscalerMode::FSR;
         alt.fsrVersion = FsrVersion::Fsr3;
         alt.renderScale = activeScale;
-    } else if (hasDeck) {
-        alt.denoiser = DenoiserMode::Upways;
-        alt.upscaler = UpscalerMode::Upways;
-        alt.upwaysModel = UpwaysModel::DeckLite;
-        alt.upwaysPrecision = UpwaysPrecision::Int8;
-        alt.upwaysSuperRes = true;
-        alt.renderScale = activeScale;
+    } else if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
+        alt.denoiser = DenoiserMode::None;
+        alt.upscaler = UpscalerMode::None;
+        alt.renderScale = 1.0f;
     } else if (hasWmma) {
         alt.denoiser = DenoiserMode::Upways;
         alt.upscaler = UpscalerMode::Upways;
-        alt.upwaysModel = UpwaysModel::V6;
+        alt.upwaysModel = UpwaysModel::Passthrough;
         alt.upwaysPrecision = UpwaysPrecision::Auto;
         alt.upwaysSuperRes = true;
         alt.renderScale = activeScale;

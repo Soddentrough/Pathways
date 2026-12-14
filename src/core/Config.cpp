@@ -362,9 +362,10 @@ void Config::printUsage(const char* progName) {
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
-              << "  --upways-model <m>      Upways neural model: 'auto' [default], 'v6', 'v6-fp8', 'v6-int8', or 'deck-lite'\n"
-              << "  --upways-precision <m>  Upways v6.4 GenSS-RT WMMA precision: 'auto' [default: FP8->INT8], 'fp8', 'int8'\n"
-              << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n\n"
+              << "  --upways-model <m>      Upways Vulkan 1.4+ Wave32 WMMA mode: 'auto' [default] or 'passthrough'\n"
+              << "  --upways-precision <m>  Upways Wave32 WMMA precision: 'auto' [default: FP8->INT8->FP16], 'fp8', 'int8', 'fp16'\n"
+              << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
+              << "  --adaptive-ray-budget <k> Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0..8, default: 0)\n\n"
               << "Frame Pacing & Dynamic Governor:\n"
               << "  --target-fps <int>      Target frame rate limit (e.g. 30, 60, 90, 120, 240; 0 = uncapped [default])\n"
               << "  --target-frame-time <float> Target frame time budget in ms (default: 8.3; derives target FPS when --adaptive-spp is set)\n"
@@ -1123,9 +1124,7 @@ Config Config::parse(int argc, char* argv[]) {
             });
             if (v == "fp8") return UpwaysPrecision::Fp8;
             if (v == "int8") return UpwaysPrecision::Int8;
-            if (v == "fp16") {
-                throw std::runtime_error("Unsupported --upways-precision 'fp16': Upways v6.4 supports only 'auto', 'fp8', or 'int8'.");
-            }
+            if (v == "fp16") return UpwaysPrecision::Fp16;
             return UpwaysPrecision::Auto;
         };
         if (arg == "--upways-precision" && i + 1 < argc) {
@@ -1141,18 +1140,27 @@ Config Config::parse(int argc, char* argv[]) {
             std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
-            if (v == "v6" || v == "v6.3" || v == "v6.4" || v == "genss") {
-                cfg.upways_model = UpwaysModel::V6;
-            } else if (v == "v6-fp8" || v == "v6_fp8" || v == "fp8") {
-                cfg.upways_model = UpwaysModel::V6;
-                cfg.upways_precision = UpwaysPrecision::Fp8;
-            } else if (v == "v6-int8" || v == "v6_int8" || v == "int8") {
-                cfg.upways_model = UpwaysModel::V6;
-                cfg.upways_precision = UpwaysPrecision::Int8;
-            } else if (v == "deck" || v == "deck-lite" || v == "deck_lite" || v == "deck-v1" || v == "lite") {
-                cfg.upways_model = UpwaysModel::DeckLite;
-            } else {
+            if (v == "deck" || v == "deck-lite" || v == "deck_lite" || v == "deck-v1" || v == "lite" || v == "dp4a") {
+                throw std::runtime_error("Unsupported --upways-model '" + raw + "': Vulkan 1.3 DP4a Deck Lite has been removed (Upways targets Vulkan 1.4+ Wave32 WMMA on RDNA 3/4 only).");
+            }
+            if (v == "v6" || v == "v6.3" || v == "v6.4" || v == "genss" || v == "v6-fp8" || v == "v6_fp8" || v == "v6-int8" || v == "v6_int8") {
+                throw std::runtime_error("Unsupported --upways-model '" + raw + "': Legacy v6 SanaFlow has been removed; use 'auto' or 'passthrough'.");
+            }
+            if (v == "fp8") {
                 cfg.upways_model = UpwaysModel::Auto;
+                cfg.upways_precision = UpwaysPrecision::Fp8;
+            } else if (v == "int8") {
+                cfg.upways_model = UpwaysModel::Auto;
+                cfg.upways_precision = UpwaysPrecision::Int8;
+            } else if (v == "fp16") {
+                cfg.upways_model = UpwaysModel::Auto;
+                cfg.upways_precision = UpwaysPrecision::Fp16;
+            } else if (v == "passthrough" || v == "stub") {
+                cfg.upways_model = UpwaysModel::Passthrough;
+            } else if (v == "auto" || v == "wmma") {
+                cfg.upways_model = UpwaysModel::Auto;
+            } else {
+                throw std::runtime_error("Unsupported --upways-model '" + raw + "': expected 'auto' or 'passthrough'.");
             }
         };
         if (arg == "--upways-model" && i + 1 < argc) {
@@ -1161,6 +1169,14 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg.starts_with("--upways-model=")) {
             applyUpwaysModelArg(arg.substr(arg.find('=') + 1));
+            continue;
+        }
+        if (arg == "--adaptive-ray-budget" && i + 1 < argc) {
+            cfg.adaptive_ray_budget_max = std::min(8u, static_cast<uint32_t>(std::stoul(argv[++i])));
+            continue;
+        }
+        if (arg.starts_with("--adaptive-ray-budget=")) {
+            cfg.adaptive_ray_budget_max = std::min(8u, static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))));
             continue;
         }
         // --upways-version was removed with Upways 4.0; handled in the removed-flags reject list below.
@@ -1259,6 +1275,11 @@ Config Config::parse(int argc, char* argv[]) {
                 }
             }
             cfg.enable_caustics = true;
+            cfg.caustics_explicit = true;
+            continue;
+        }
+        if (arg == "--no-caustics") {
+            cfg.enable_caustics = false;
             cfg.caustics_explicit = true;
             continue;
         }
@@ -1477,6 +1498,10 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg.starts_with("--camera-path-time=")) {
             cfg.camera_path_freeze_time = std::stof(arg.substr(arg.find('=') + 1));
+            continue;
+        }
+        if (arg == "--animate") {
+            cfg.animate_objects = true;
             continue;
         }
         if (arg == "--no-animate") {

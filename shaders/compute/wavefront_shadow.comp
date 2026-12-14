@@ -216,7 +216,7 @@ void main() {
         }
         ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
         uint seed = uint(pixelCoord.x * 1973 + pixelCoord.y * 9277 + (pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex) * 26699) | 1u;
-        float invSpp = (ubo.spp > 0u) ? (1.0 / float(ubo.spp)) : 1.0;
+        float invSpp = wfPixelInvSpp(pixelCoord, ubo.spp, pc.adaptiveMaxExtraRays);
         vec3 scaledRadiance = radiance * invSpp;
         if (pc.captureMlData == 0u || (pc.captureMlData & 2u) != 0u) {
             vec4 prev = imageLoad(uAccumImage, pixelCoord);

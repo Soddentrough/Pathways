@@ -68,15 +68,15 @@ enum class UpscalerMode {
 };
 
 enum class UpwaysPrecision : uint8_t {
-    Auto = 0, // Highest-speed supported tier: FP8 -> INT8 QAT
+    Auto = 0, // Highest-speed supported Wave32 WMMA tier: FP8 -> INT8 -> FP16
     Fp8  = 1, // RDNA 4 FP8 E4M3fn WMMA
-    Int8 = 2  // RDNA 3/3.5/4 INT8 QAT WMMA
+    Int8 = 2, // RDNA 3/3.5/4 INT8 WMMA
+    Fp16 = 3  // RDNA 3/3.5/4 FP16 WMMA
 };
 
 enum class UpwaysModel : uint8_t {
-    Auto     = 0, // v6.4 WMMA when supported, otherwise Deck Lite INT8 DP4a
-    V6       = 1, // Upways v6.4 ("GenSS-RT-v6.4", Wave32 WMMA)
-    DeckLite = 2  // Upways-Deck Lite INT8 ("GenSS-Deck-v1", Pure Vulkan 1.3 DP4a)
+    Auto        = 0, // Active Vulkan 1.4+ Wave32 WMMA model / passthrough hook
+    Passthrough = 1  // Clean Vulkan 1.4+ RDNA 3/4 passthrough & adaptive ray budget hook
 };
 
 // Post-mortem visualization overlays written directly over the output image
@@ -210,10 +210,11 @@ struct Config {
     DenoiserMode denoiser_mode = DenoiserMode::None;     // Default: Pure Monte Carlo
     bool upways_superres = false;         // Upways Continuous Super-Resolution (e.g. 1080p -> 4K)
     std::string upways_weights_path = ""; // Custom path to upways_weights.bin
-    UpwaysModel upways_model = UpwaysModel::Auto; // Model architecture: Auto, V6 (WMMA), DeckLite (DP4a)
-    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8), Fp8, Int8
+    UpwaysModel upways_model = UpwaysModel::Auto; // Model architecture: Auto / Passthrough (Vulkan 1.4+ Wave32 WMMA)
+    UpwaysPrecision upways_precision = UpwaysPrecision::Auto; // WMMA precision tier: Auto (FP8->INT8->FP16), Fp8, Int8, Fp16
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]
+    uint32_t adaptive_ray_budget_max = 0u;   // Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0 = disabled, 1..8 = active)
     UpscalerMode upscaler_mode = UpscalerMode::None; // Super-resolution upscaler [Default: None, opt-in via --upscaler]
     FsrVersion fsr_version = FsrVersion::Auto;       // Target FSR version when UpscalerMode::FSR is active [Default: Auto]
     bool upscaler_sharpening = false;                // Enable RCAS sharpening pass [default: false]
@@ -298,7 +299,7 @@ struct Config {
     uint32_t capture_frames = 0;
     uint32_t capture_input_spp = 1;
     uint32_t capture_reference_spp = 256;
-    uint32_t capture_channels = 24; // 16, 19, 20, 23, 24 (PTTD v3), 32 (v4), or 44 (PTTD v5)
+    uint32_t capture_channels = 24; // 16, 19, 20, 23, 24 (PTTD v3), 32 (v4), 44 (v5), or 48 (PTTD v7)
     CaptureCameraMode capture_camera_mode = CaptureCameraMode::Gaming;
     uint32_t capture_input_width = 0;   // 0 = inherit config.width * render_scale
     uint32_t capture_input_height = 0;  // 0 = inherit config.height * render_scale

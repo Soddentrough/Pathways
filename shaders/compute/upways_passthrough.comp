@@ -1,0 +1,180 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+
+#include "rgb9e5.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rg32ui)   readonly  uniform uimage2D uMlIrradiance;
+layout(set = 0, binding = 1, rgba32ui) readonly  uniform uimage2D uMlPrimaryGuide;
+layout(set = 0, binding = 2, r32ui)    readonly  uniform uimage2D uMlSurfaceMv;
+layout(set = 0, binding = 3, r8)       readonly  uniform image2D  uMlDiffHitDist;
+layout(set = 0, binding = 4, rg32ui)   readonly  uniform uimage2D uMlSpecVmv;
+layout(set = 0, binding = 5, r32ui)    readonly  uniform uimage2D uMlSkipCompact;
+layout(set = 0, binding = 6, rgba16f)  writeonly uniform image2D  uOutHdr;
+layout(set = 0, binding = 7, rgba16f)  writeonly uniform image2D  uCleanRadLr;
+layout(set = 0, binding = 8, r8)       writeonly uniform image2D  uAdaptiveRayBudget;
+layout(std430, set = 0, binding = 9)   writeonly buffer BandPackOut {
+    uint dst[];
+} g_bandPackOut;
+
+#define UPWAYS_PASS_FLAG_RESET_HISTORY         1u
+#define UPWAYS_PASS_FLAG_ENABLE_SUPERRES       2u
+#define UPWAYS_PASS_FLAG_FUSED_BAND_PACK       8u
+#define UPWAYS_PASS_FLAG_SKIP_DISPLAY_IMG      16u
+#define UPWAYS_PASS_FLAG_WRITE_ADAPTIVE_BUDGET 32u
+
+layout(push_constant) uniform UpwaysPassthroughPC {
+    uint  lrWidth;
+    uint  lrHeight;
+    uint  hrWidth;
+    uint  hrHeight;
+    float jitterX;
+    float jitterY;
+    uint  frameIndex;
+    uint  flags;
+    uint  bandLrY0;
+    uint  bandHrY0;
+    uint  fullLrHeight;
+    uint  fullHrHeight;
+    uint  keepHrYStart;
+    uint  keepHrYEnd;
+    float exposureScale;
+    uint  pad0;
+} pc;
+
+struct LrSample {
+    vec3  hdr;
+    float depth;
+    bool  isSky;
+    bool  isTransmissive;
+    float roughness;
+    float reactive;
+};
+
+LrSample loadLrSample(ivec2 c) {
+    ivec2 clamped = clamp(c, ivec2(0), ivec2(int(pc.lrWidth) - 1, int(pc.lrHeight) - 1));
+    uvec2 irr  = imageLoad(uMlIrradiance, clamped).xy;
+    uvec4 pg   = imageLoad(uMlPrimaryGuide, clamped);
+    uint  skp  = imageLoad(uMlSkipCompact, clamped).x;
+
+    vec3 modDiff = (irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0);
+    vec3 modSpec = (irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0);
+    vec3 skipRgb = (skp   != 0u) ? unpackRGB9E5(skp)   : vec3(0.0);
+
+    float depth = unpackHalf2x16(pg.y & 0xFFFFu).x;
+    bool isSky = !(depth > 0.0 && depth < 9999.0);
+    bool isTrans = ((pg.y >> 16u) & 1u) != 0u;
+    float react = float((pg.y >> 24u) & 0xFFu) * (1.0 / 255.0);
+    float rough = unpackUnorm4x8(pg.z).w;
+
+    vec3 sum = isSky ? skipRgb : (modDiff + modSpec + skipRgb);
+    bvec3 bad = bvec3(
+        isnan(sum.x) || isinf(sum.x),
+        isnan(sum.y) || isinf(sum.y),
+        isnan(sum.z) || isinf(sum.z)
+    );
+    vec3 safeHdr = clamp(mix(sum, vec3(0.0), bad), vec3(0.0), vec3(65504.0));
+
+    LrSample s;
+    s.hdr = safeHdr;
+    s.depth = isSky ? 65504.0 : depth;
+    s.isSky = isSky;
+    s.isTransmissive = isTrans;
+    s.roughness = rough;
+    s.reactive = react;
+    return s;
+}
+
+void main() {
+    uint hx = gl_GlobalInvocationID.x;
+    uint hy = gl_GlobalInvocationID.y;
+
+    // Also populate LR clean radiance & optional adaptive ray demand for in-bounds LR texels
+    if (hx < pc.lrWidth && hy < pc.lrHeight) {
+        LrSample lr = loadLrSample(ivec2(int(hx), int(hy)));
+        imageStore(uCleanRadLr, ivec2(int(hx), int(hy)), vec4(lr.hdr, 1.0));
+        if ((pc.flags & UPWAYS_PASS_FLAG_WRITE_ADAPTIVE_BUDGET) != 0u) {
+            float demand = 0.0;
+            if (!lr.isSky) {
+                float transBoost = lr.isTransmissive ? 0.65 : 0.0;
+                float glossyBoost = (1.0 - smoothstep(0.05, 0.45, lr.roughness)) * 0.35;
+                demand = clamp(max(lr.reactive, transBoost + glossyBoost), 0.0, 1.0);
+            }
+            imageStore(uAdaptiveRayBudget, ivec2(int(hx), int(hy)), vec4(demand, 0.0, 0.0, 0.0));
+        }
+    }
+
+    if (hx >= pc.hrWidth || hy >= pc.hrHeight) {
+        return;
+    }
+
+    uint effFullLrH = (pc.fullLrHeight > 0u) ? pc.fullLrHeight : pc.lrHeight;
+    uint effFullHrH = (pc.fullHrHeight > 0u) ? pc.fullHrHeight : pc.hrHeight;
+    bool is1x = (pc.lrWidth == pc.hrWidth) && (effFullLrH == effFullHrH) && ((pc.flags & UPWAYS_PASS_FLAG_ENABLE_SUPERRES) == 0u);
+
+    vec3 outRgb = vec3(0.0);
+    if (is1x) {
+        uint hyGlobal = pc.bandHrY0 + hy;
+        int lyLocal = int(hyGlobal) - int(pc.bandLrY0);
+        outRgb = loadLrSample(ivec2(int(hx), lyLocal)).hdr;
+    } else {
+        uint hyGlobal = pc.bandHrY0 + hy;
+        float lxF = ((float(hx) + 0.5) * float(pc.lrWidth) / float(max(pc.hrWidth, 1u))) - 0.5;
+        float lyGlobalF = ((float(hyGlobal) + 0.5) * float(effFullLrH) / float(max(effFullHrH, 1u))) - 0.5;
+        float lyLocalF = lyGlobalF - float(pc.bandLrY0);
+
+        int x0 = int(floor(lxF));
+        int y0 = int(floor(lyLocalF));
+        float fx = clamp(lxF - float(x0), 0.0, 1.0);
+        float fy = clamp(lyLocalF - float(y0), 0.0, 1.0);
+
+        LrSample s00 = loadLrSample(ivec2(x0,     y0));
+        LrSample s10 = loadLrSample(ivec2(x0 + 1, y0));
+        LrSample s01 = loadLrSample(ivec2(x0,     y0 + 1));
+        LrSample s11 = loadLrSample(ivec2(x0 + 1, y0 + 1));
+
+        // Nearest-tap reference depth prevents sky-to-geometry silhouette bleeding during passthrough SR
+        LrSample sRef = (fx < 0.5)
+            ? ((fy < 0.5) ? s00 : s01)
+            : ((fy < 0.5) ? s10 : s11);
+
+        float w00 = (1.0 - fx) * (1.0 - fy);
+        float w10 = fx         * (1.0 - fy);
+        float w01 = (1.0 - fx) * fy;
+        float w11 = fx         * fy;
+
+        if (sRef.isSky) {
+            w00 *= s00.isSky ? 1.0 : 0.0;
+            w10 *= s10.isSky ? 1.0 : 0.0;
+            w01 *= s01.isSky ? 1.0 : 0.0;
+            w11 *= s11.isSky ? 1.0 : 0.0;
+        } else {
+            float invRefD = 1.0 / max(sRef.depth, 1e-3);
+            w00 *= (!s00.isSky && abs(s00.depth - sRef.depth) * invRefD < 0.15) ? 1.0 : 0.0;
+            w10 *= (!s10.isSky && abs(s10.depth - sRef.depth) * invRefD < 0.15) ? 1.0 : 0.0;
+            w01 *= (!s01.isSky && abs(s01.depth - sRef.depth) * invRefD < 0.15) ? 1.0 : 0.0;
+            w11 *= (!s11.isSky && abs(s11.depth - sRef.depth) * invRefD < 0.15) ? 1.0 : 0.0;
+        }
+
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum > 1e-5) {
+            outRgb = (s00.hdr * w00 + s10.hdr * w10 + s01.hdr * w01 + s11.hdr * w11) / wSum;
+        } else {
+            outRgb = sRef.hdr;
+        }
+    }
+
+    outRgb = clamp(outRgb * max(pc.exposureScale, 0.0), vec3(0.0), vec3(65504.0));
+
+    uint keepEnd = (pc.keepHrYEnd > 0u) ? pc.keepHrYEnd : pc.hrHeight;
+    if (hy >= pc.keepHrYStart && hy < keepEnd) {
+        if ((pc.flags & UPWAYS_PASS_FLAG_FUSED_BAND_PACK) != 0u) {
+            uint rowIdx = hy - pc.keepHrYStart;
+            g_bandPackOut.dst[rowIdx * pc.hrWidth + hx] = packRGB9E5(outRgb);
+        }
+        if ((pc.flags & UPWAYS_PASS_FLAG_SKIP_DISPLAY_IMG) == 0u) {
+            imageStore(uOutHdr, ivec2(int(hx), int(hy)), vec4(outRgb, 1.0));
+        }
+    }
+}

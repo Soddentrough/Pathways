@@ -52,15 +52,27 @@ layout(constant_id = 3) const uint WF_SPEC_NO_ML_CAPTURE = 0u;
 float computeRayConeBaseLod(uint packedTriLodHalf, float hitT, vec3 rayDir, vec3 hitNormal, float pixelSpreadAngle, uint bounce, uint pdfCode) {
     if (packedTriLodHalf == 0u) return -16.0;
     float triLod = unpackHalf2x16(packedTriLodHalf).x;
-    float spreadAngle = max(pixelSpreadAngle, 1e-4);
+    float spreadAngle = max(pixelSpreadAngle, 1e-6);
     if (bounce > 0u && pdfCode > 0u) {
         float log2Pdf = float(pdfCode) * (1.0 / 64.0) - 20.0;
         spreadAngle = max(spreadAngle, exp2(-0.826 - 0.5 * log2Pdf));
     }
     float coneWidth = max(hitT * spreadAngle, 1e-6);
     float absNdotV = max(abs(dot(hitNormal, rayDir)), 0.25);
-    float bounceBias = (bounce == 0u) ? -0.5 : 0.0;
+    float bounceBias = (bounce == 0u || pdfCode == 0u) ? -0.5 : 0.0;
     return triLod + 0.5 * log2((coneWidth * coneWidth) / absNdotV) + bounceBias;
+}
+
+// Primary (bounce == 0) and delta-unrolled specular/refraction continuations (pdfCode == 0)
+// scale pixelSpreadAngle by max(displayHeight, renderHeight), applying exact negative MIP bias
+// log2(renderHeight / displayHeight) for super-resolution targets while keeping rough secondary
+// bounce cones (bounce > 0 && pdfCode > 0) anchored to renderHeight + BSDF cone widening.
+float computeBouncePixelSpreadAngle(float absProjInvY, uint renderHeight, uint displayHeight, uint bounce, uint pdfCode) {
+    bool isSharpPrimaryOrDelta = (bounce == 0u) || (pdfCode == 0u);
+    uint effH = (isSharpPrimaryOrDelta && displayHeight > renderHeight)
+        ? displayHeight
+        : max(renderHeight, 1u);
+    return 2.0 * absProjInvY / float(effH);
 }
 
 #define PI 3.14159265358979323846
@@ -288,7 +300,7 @@ vec3 ffxApproximateBRDF(vec3 specularAlbedo, float roughness, vec3 N, vec3 V) {
 vec3 demodulateMlSafe(vec3 rad, vec3 demodFactor) {
     // Sky/emissive/pure-metal/pure-dielectric channels store 0.0 and fall back to identity.
     bool valid = any(greaterThan(demodFactor, vec3(1e-4)));
-    vec3 safeDenom = valid ? max(demodFactor, vec3(0.02)) : vec3(1.0);
+    vec3 safeDenom = valid ? max(demodFactor, vec3(1e-3)) : vec3(1.0);
     return min(rad / safeDenom, vec3(65000.0));
 }
 

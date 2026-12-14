@@ -150,7 +150,7 @@ layout(push_constant) uniform PushConstants {
 #include "shading_core.glsl"
 
 #if !IS_SECONDARY_BOUNCE
-void writeDielectricPsrSkyGuides(ivec2 pixelCoord, vec3 rayDir, uint captureMlData) {
+void writeDielectricPsrSkyGuides(ivec2 pixelCoord, vec3 rayDir, uint captureMlData, vec2 fresnelSpecMv, float fresnelReflDist) {
     vec4 cClip = ubo.unjitteredViewProj * vec4(rayDir, 0.0);
     vec4 pClip = ubo.prevViewProj * vec4(rayDir, 0.0);
     vec2 vSky = (cClip.w > 1e-4 && pClip.w > 1e-2)
@@ -162,6 +162,7 @@ void writeDielectricPsrSkyGuides(ivec2 pixelCoord, vec3 rayDir, uint captureMlDa
         imageStore(uMotionVectorImage, pixelCoord, vec4(vSky, 0.0, 65504.0));
     }
     if (captureMlData != 0u) {
+        wfStoreMaterialFlags(pixelCoord, 1.0, captureMlData, 0u);
         if (isCompact) {
             uint skyZeroDiffBit = ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u) ? (1u << 17u) : 0u;
             imageStore(uMlPrimaryGuideImage, pixelCoord, uvec4(
@@ -174,7 +175,7 @@ void writeDielectricPsrSkyGuides(ivec2 pixelCoord, vec3 rayDir, uint captureMlDa
             imageStore(uMlSpecVmvImage, pixelCoord, uvec4(0u));
         } else {
             imageStore(uMlAlbedoRoughnessImage, pixelCoord, vec4(0.0, 0.0, 0.0, 0.12));
-            imageStore(uMlSpecularMotionImage, pixelCoord, vec4(vSky, -1e-4, 0.0));
+            imageStore(uMlSpecularMotionImage, pixelCoord, vec4(fresnelSpecMv, -1e-4, fresnelReflDist));
             if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
                 imageStore(uMlSpecAlbedoImage, pixelCoord, vec4(0.0));
                 vec4 prevSkip = imageLoad(uMlSkipImage, pixelCoord);
@@ -202,7 +203,11 @@ bool writeDielectricPsrSurfaceGuides(
     vec3 psrThroughput,
     uint captureMlData,
     uint numMaterials,
-    bool allowDiffuseEmissiveFlag
+    bool allowDiffuseEmissiveFlag,
+    uint psrTriLodHalf,
+    float psrPixelSpread,
+    vec2 fresnelSpecMv,
+    float fresnelReflDist
 ) {
     bool forceDiffusePath = false;
     vec3 worldMotion = vec3(0.0);
@@ -244,13 +249,16 @@ bool writeDielectricPsrSurfaceGuides(
         uint repAlbTex = smGetAlbedoTex(repSm);
         uint repEmTex = smGetEmissiveTex(repSm);
         uint repMrTex = smGetMrTex(repSm);
+        float psrLod = computeRayConeBaseLod(
+            psrTriLodHalf, psrPathLength, currDirection, faceN, psrPixelSpread, 0u, 0u
+        );
         vec3 repAlbedo = repSm.albedo.rgb;
         if (repAlbTex > 0u && repAlbTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            repAlbedo *= SAMPLE_SCENE_TEXTURE(repAlbTex, dHitUv).rgb;
+            repAlbedo *= SAMPLE_SCENE_TEXTURE_LOD(repAlbTex, dHitUv, psrLod).rgb;
         }
         vec3 repEmissive = repSm.emissive_spec.rgb;
         if (repEmTex > 0u && repEmTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            repEmissive *= SAMPLE_SCENE_TEXTURE(repEmTex, dHitUv).rgb;
+            repEmissive *= SAMPLE_SCENE_TEXTURE_LOD(repEmTex, dHitUv, psrLod).rgb;
         }
         float repRough = repSm.pbrParams.x;
         float repMetallic = repSm.pbrParams.y;
@@ -258,7 +266,7 @@ bool writeDielectricPsrSurfaceGuides(
                         ((repType & MATERIAL_TYPE_MASK) == 2u) ||
                         (smIsTransmissive(repSm) && (materials[dMatId].transmission >= 0.5));
         if (repMrTex > 0u && repMrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-            vec4 mrSample = SAMPLE_SCENE_TEXTURE(repMrTex, dHitUv);
+            vec4 mrSample = SAMPLE_SCENE_TEXTURE_LOD(repMrTex, dHitUv, psrLod);
             repRough *= mrSample.g;
             repMetallic *= mrSample.b;
         }
@@ -272,23 +280,25 @@ bool writeDielectricPsrSurfaceGuides(
             repCc = clamp(materials[dMatId].clearcoat, 0.0, 1.0);
             uint ccTex = materials[dMatId].clearcoatTex;
             if (ccTex > 0u && ccTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                repCc *= SAMPLE_SCENE_TEXTURE(ccTex, dHitUv).r;
+                repCc *= SAMPLE_SCENE_TEXTURE_LOD(ccTex, dHitUv, psrLod).r;
             }
             repCcRough = clamp(materials[dMatId].clearcoatRoughness, 0.0, 1.0);
             uint ccrTex = materials[dMatId].clearcoatRoughnessTex;
             if (ccrTex > 0u && ccrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                repCcRough *= SAMPLE_SCENE_TEXTURE(ccrTex, dHitUv).g;
+                repCcRough *= SAMPLE_SCENE_TEXTURE_LOD(ccrTex, dHitUv, psrLod).g;
             }
         }
         float physicalRough = clamp(mix(repRough, repCcRough, repCc), 0.0, 1.0);
         bool repIsEmissive = (dArchetype == MATERIAL_ARCHETYPE_EMISSIVE) || ((repType & MATERIAL_TYPE_MASK) == 3u);
+        float psrMatFlags = 1.0 + ((!repIsEmissive && repMetallic >= 0.5) ? 2.0 : 0.0);
+        wfStoreMaterialFlags(psrCoord, psrMatFlags, captureMlData, 0u);
         bool isSplit4Only = ((captureMlData & ML_CAPTURE_SPLIT_4SIG_BIT) != 0u) &&
                             ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) == 0u);
         if (isSplit4Only) {
             if (repIsEmissive) {
                 imageStore(uMlAlbedoRoughnessImage, psrCoord, vec4(0.0, 0.0, 0.0, 0.12));
                 imageStore(uMlSpecAlbedoImage, psrCoord, vec4(0.0));
-                imageStore(uMlSpecularMotionImage, psrCoord, vec4(vPsr, -1.0 / (1.0 + virtDepth), 0.0));
+                imageStore(uMlSpecularMotionImage, psrCoord, vec4(fresnelSpecMv, -1.0 / (1.0 + virtDepth), fresnelReflDist));
                 forceDiffusePath = true;
             } else {
                 vec3 clampedAlbedo = clamp(repAlbedo, vec3(0.0), vec3(1.0));
@@ -298,7 +308,7 @@ bool writeDielectricPsrSurfaceGuides(
                 imageStore(uMlAlbedoRoughnessImage, psrCoord, vec4(diffAlbedo, physicalRough));
                 imageStore(uMlSpecAlbedoImage, psrCoord, vec4(specAlbedo, 0.0));
                 float dSpecVirt = 1.0 / (1.0 + virtDepth);
-                imageStore(uMlSpecularMotionImage, psrCoord, vec4(vPsr, -dSpecVirt, 0.0));
+                imageStore(uMlSpecularMotionImage, psrCoord, vec4(fresnelSpecMv, -dSpecVirt, fresnelReflDist));
                 if (!repTrans && repMetallic < 0.85) {
                     forceDiffusePath = true;
                 }
@@ -322,11 +332,12 @@ bool writeDielectricPsrSurfaceGuides(
             vec3 repDemodSpec = vec3(0.0);
             float psrRough = 0.12;
             const bool isV4Compact = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
+            const bool isCleanV7 = (captureMlData & ML_CAPTURE_CLEAN_V7_BIT) != 0u;
             uint zeroDiffBit = 0u;
             if (repIsEmissive) {
                 forceDiffusePath = true;
                 if (isCompact) {
-                    if (isV4Compact) {
+                    if (isV4Compact && !isCleanV7) {
                         repDemodDiff = vec3(1.0);
                         repDemodSpec = vec3(1.0);
                     } else {
@@ -342,7 +353,7 @@ bool writeDielectricPsrSurfaceGuides(
                 vec3 repRawF0 = mix(vec3(0.04), clampedRepAlb, repMetallic);
                 vec3 repApproxSpec = ffxApproximateBRDF(repRawF0, physicalRough, faceN, -currDirection);
                 vec3 rawRepSpec = clamp(psrThroughput * repApproxSpec, vec3(0.0), vec3(1.0));
-                if (isCompact && !isV4Compact) {
+                if ((isCompact && !isV4Compact) || isCleanV7) {
                     repDemodDiff = rawRepDiff;
                     repDemodSpec = rawRepSpec;
                     psrRough = physicalRough;
@@ -374,7 +385,7 @@ bool writeDielectricPsrSurfaceGuides(
                 imageStore(uMlSpecVmvImage, psrCoord, uvec4(0u));
             } else {
                 imageStore(uMlAlbedoRoughnessImage, psrCoord, vec4(repDemodDiff, psrRough));
-                imageStore(uMlSpecularMotionImage, psrCoord, vec4(vPsr, -dSpecVirt, 0.0));
+                imageStore(uMlSpecularMotionImage, psrCoord, vec4(fresnelSpecMv, -dSpecVirt, fresnelReflDist));
                 if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
                     float prevM = imageLoad(uMlSpecAlbedoImage, psrCoord).a;
                     imageStore(uMlSpecAlbedoImage, psrCoord, vec4(repDemodSpec, prevM));
@@ -434,7 +445,8 @@ void main() {
         vec3 throughput = vec3(throughputHalf);
         uint bounce = pc.currentBounce;
         bool outIsSpecularPath = (bounce == 0u) ? true : isSpecularPath;
-        float invSpp = (ubo.spp > 0u) ? (1.0 / float(ubo.spp)) : 1.0;
+        ivec2 pixelCoordInit = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+        float invSpp = wfPixelInvSpp(pixelCoordInit, ubo.spp, pc.adaptiveMaxExtraRays);
 
 #if ENABLE_RESTIR_PT
         // ReSTIR PT: primary dielectric surfaces invalidate DI/X1/GI; secondary
@@ -578,6 +590,12 @@ void main() {
             }
 
             Material mat = materials[matId];
+            uint inPdfCode = unpackRayPdfCode(state);
+            float dielLod = computeRayConeBaseLod(
+                hitTri.tanSigns >> 16u, hitT, rayDir, hitNormal,
+                computeBouncePixelSpreadAngle(abs(ubo.projInverse[1][1]), pc.height, pc.displayHeight, bounce, inPdfCode),
+                bounce, inPdfCode
+            );
             bool isWater = ((mat.type & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u) || (mat.normalTex == 0xFFFFFF03u);
             if (isWater && frontFace) {
                 float time = float(pc.frameIndex) * 0.01666667;
@@ -587,7 +605,7 @@ void main() {
             }
 #if !IS_SECONDARY_BOUNCE
             else if (bounce == 0u && mat.normalTex > 0u && mat.normalTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                vec3 normalMap = SAMPLE_SCENE_TEXTURE(mat.normalTex, hitUv).rgb * 2.0 - 1.0;
+                vec3 normalMap = SAMPLE_SCENE_TEXTURE_LOD(mat.normalTex, hitUv, dielLod).rgb * 2.0 - 1.0;
                 normalMap.xy *= mat.normalScale;
                 normalMap = normalize(normalMap);
 
@@ -608,14 +626,13 @@ void main() {
 #endif
             vec4 baseColor = mat.albedo;
             if (mat.albedoTex > 0u && mat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                baseColor *= SAMPLE_SCENE_TEXTURE(mat.albedoTex, hitUv);
+                baseColor *= SAMPLE_SCENE_TEXTURE_LOD(mat.albedoTex, hitUv, dielLod);
             }
 
             vec3 emissive = mat.emissive.rgb;
             if (mat.emissiveTex > 0u && mat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                emissive *= SAMPLE_SCENE_TEXTURE(mat.emissiveTex, hitUv).rgb;
+                emissive *= SAMPLE_SCENE_TEXTURE_LOD(mat.emissiveTex, hitUv, dielLod).rgb;
             }
-            uint inPdfCode = unpackRayPdfCode(state);
             float emitLightScale = 1.0;
 #if ENABLE_RESTIR_PT
             if (((ubo.flags & (1u << 9)) != 0u) && bounce == 1u && x1ContextHasDiRestirMis(x1Contexts[pixelIndex])) {
@@ -809,11 +826,59 @@ void main() {
                         // without consuming global Wavefront bounce passes, preserving bounce budget for scene lighting.
                         bool isV4Capture = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
 #if !IS_SECONDARY_BOUNCE
+                        bool isCleanV7 = (captureMlData & ML_CAPTURE_CLEAN_V7_BIT) != 0u;
                         bool isCompact = (captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u;
                         bool isMlDenoiser = (captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
                         bool hasGbufferTargets = (captureMlData != 0u) || ((ubo.flags & ((1u << 9) | (1u << 14))) != 0u);
                         bool domReflect0 = cannotRefract || (reflectProb >= 0.5);
-                        bool enablePsrGuides = (bounce == 0u) && (pc.sppSampleIndex == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact) && hasGbufferTargets;
+                        bool enablePsrGuides = (bounce == 0u) && (pc.sppSampleIndex == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact || isCleanV7) && hasGbufferTargets;
+                        vec2 fresnelSpecMv = vec2(0.0);
+                        float fresnelReflDist = 1000.0;
+                        if (bounce == 0u && pc.sppSampleIndex == 0u && captureMlData != 0u && !isCompact) {
+                            vec4 prevSm0 = imageLoad(uMlSpecularMotionImage, pixelCoordInit);
+                            fresnelSpecMv = prevSm0.xy;
+                            float maxReflDist0 = (pc.maxRayDistance > 0.0) ? pc.maxRayDistance : 10000.0;
+                            vec3 reflDir0 = reflect(rayDir, hitNormal);
+                            vec3 reflOrig0 = offsetRayOrigin(hitPoint, hitNormal);
+                            float rClosestT0 = maxReflDist0;
+                            int rClosestTri0 = -1;
+                            vec2 rBary0 = vec2(0.0);
+                            uint rMatOff0 = 0u;
+                            uint rInstIdx0 = 0u;
+                            traceClosestSceneHitCompact(
+                                reflOrig0, reflDir0, EPSILON, maxReflDist0,
+                                rClosestT0, rClosestTri0, rBary0,
+                                rInstIdx0, rMatOff0
+                            );
+                            fresnelReflDist = (rClosestTri0 < 0) ? 1000.0 : clamp(rClosestT0, 0.0, 10000.0);
+                            uvec2 prevVmv0 = imageLoad(uMlSpecVmvImage, pixelCoordInit).xy;
+                            float curvTerm0 = (prevVmv0.y == 0u) ? unpackHalf2x16(prevVmv0.x).x : 0.0;
+                            float denom0 = 1.0 + fresnelReflDist * curvTerm0;
+                            float dVirt0 = (curvTerm0 >= 0.0)
+                                ? (fresnelReflDist / denom0)
+                                : ((denom0 > 0.25) ? min(fresnelReflDist / denom0, 4.0 * fresnelReflDist) : 0.0);
+                            vec3 xVirt0 = hitPoint + rayDir * dVirt0;
+                            vec3 prevXVirt0 = xVirt0;
+                            if (rClosestTri0 >= 0 && instances[rInstIdx0].transform != instances[rInstIdx0].invTransform) {
+                                vec3 rPt0 = reflOrig0 + reflDir0 * rClosestT0;
+                                vec3 rLocal0 = (inverse(instances[rInstIdx0].transform) * vec4(rPt0, 1.0)).xyz;
+                                vec3 rPrevW0 = (instances[rInstIdx0].invTransform * vec4(rLocal0, 1.0)).xyz;
+                                vec3 rDelta0 = rPt0 - rPrevW0;
+                                vec3 virtDelta0 = rDelta0 - 2.0 * dot(rDelta0, hitNormal) * hitNormal;
+                                prevXVirt0 = xVirt0 - virtDelta0 * (dVirt0 / max(fresnelReflDist, 1e-4));
+                            }
+                            vec4 cClipF = ubo.unjitteredViewProj * vec4(xVirt0, 1.0);
+                            vec4 pClipF = ubo.prevViewProj * vec4(prevXVirt0, 1.0);
+                            if (cClipF.w > 1e-4) {
+                                fresnelSpecMv = (pClipF.w > 1e-2)
+                                    ? clamp((cClipF.xy / cClipF.w - pClipF.xy / pClipF.w) * 0.5, vec2(-2.0), vec2(2.0))
+                                    : vec2(2.0);
+                            }
+                            float primLinZ0 = max(dot(hitPoint - ubo.position.xyz, -ubo.viewInverse[2].xyz), 0.0);
+                            imageStore(uMlSpecularMotionImage, pixelCoordInit, vec4(fresnelSpecMv, -1.0 / (1.0 + primLinZ0), fresnelReflDist));
+                            wfStoreIndirectSpecularHitDist(pixelCoordInit, fresnelReflDist, rClosestTri0 < 0, captureMlData, 0u);
+                            wfStoreMaterialFlags(pixelCoordInit, 1.0, captureMlData, 0u);
+                        }
                         uvec2 currPsrPacked;
                         bool currPsrNegDet;
                         {
@@ -834,13 +899,13 @@ void main() {
                              enablePsrGuides);
                         if (enterDeltaUnroll) {
 #if !IS_SECONDARY_BOUNCE
-                            uint maxDelta = min(pc.deltaUnroll, 4u);
+                            uint maxDelta = min(pc.deltaUnroll, 12u);
                             int psrHitTri = -2; // -2: none, -1: sky, >=0: non-smooth surface
                             float psrClosestT = 0.0;
                             uint psrHitInstIdx = 0xFFFFFFFFu;
                             uint psrHitBaryPacked = 0u;
 #else
-                            uint maxDelta = min(pc.deltaUnroll, 3u);
+                            uint maxDelta = min(pc.deltaUnroll, 8u);
 #endif
                             float maxDeltaRayDist = (pc.maxRayDistance > 0.0) ? pc.maxRayDistance : 10000.0;
                             vec3 currOrigin = nextOrigin;
@@ -1272,7 +1337,10 @@ void main() {
                             }
 #if !IS_SECONDARY_BOUNCE
                             if (psrHitTri == -1) {
-                                writeDielectricPsrSkyGuides(ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)), rayDir, captureMlData);
+                                writeDielectricPsrSkyGuides(
+                                    ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)),
+                                    rayDir, captureMlData, fresnelSpecMv, fresnelReflDist
+                                );
                             } else if (psrHitTri >= 0) {
                                 InstanceGPU pInst = instances[psrHitInstIdx];
                                 vec2 pBary = unpackUnorm2x16(psrHitBaryPacked);
@@ -1284,12 +1352,17 @@ void main() {
                                 vec3 c0 = unpackOct32(currPsrPacked.x);
                                 vec3 c1 = unpackOct32(currPsrPacked.y);
                                 vec3 c2 = normalize(cross(c0, c1)) * (currPsrNegDet ? -1.0 : 1.0);
+                                float psrSpread = computeBouncePixelSpreadAngle(
+                                    abs(ubo.projInverse[1][1]), pc.height, pc.displayHeight, 0u, 0u
+                                );
                                 writeDielectricPsrSurfaceGuides(
                                     ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width)),
                                     currOrigin, currDirection, rayDir, mat3(c0, c1, c2),
                                     psrClosestT, psrPathLength, psrHitInstIdx,
                                     pNorm, pUv, pMatId, pArch, throughput,
-                                    captureMlData, pc.numMaterials, true);
+                                    captureMlData, pc.numMaterials, true,
+                                    pTri.tanSigns >> 16u, psrSpread,
+                                    fresnelSpecMv, fresnelReflDist);
                             }
 #endif
                         }
