@@ -4493,17 +4493,19 @@ void Engine::renderFrame() {
                                              m_config.upscaler_mode != UpscalerMode::Upways;
             const bool useReblurPipeline = (m_config.denoiser_mode == DenoiserMode::Reblur) &&
                                            m_config.upscaler_mode != UpscalerMode::Upways;
+            const bool useUpwaysPipeline =
+                (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways);
             const bool anyDenoiseOrUpscale =
                 (useDenoiserPipeline && m_denoiser && m_denoiser->isInitialized()) ||
                 (useReblurPipeline && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) ||
-                (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) ||
+                useUpwaysPipeline ||
                 (m_config.upscaler_mode == UpscalerMode::FSR && m_superResolution);
 
             if (anyDenoiseOrUpscale) {
                 vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 4);
             }
 
-            if (useDenoiserPipeline && m_denoiser && m_denoiser->isInitialized()) {
+            if (!skipRayTracing && useDenoiserPipeline && m_denoiser && m_denoiser->isInitialized()) {
                 m_denoiser->recordDenoise(
                     cmd, m_currentFrame, resetTemporal,
                     m_normalDepthImage, m_motionVectorImage,
@@ -4514,7 +4516,7 @@ void Engine::renderFrame() {
                     buildDenoiserCameraMatrices(renderW, renderH)
                 );
                 ffxRrRun = true;
-            } else if (useReblurPipeline && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
+            } else if (!skipRayTracing && useReblurPipeline && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
                 ScopedGpuDebugLabel lblReblur(cmd, "ReBLUR::Denoise", 0.65f, 0.45f, 0.90f);
                 const bool coupledWithFsr = (m_config.upscaler_mode == UpscalerMode::FSR);
                 m_reblurDenoiser->recordDenoise(
@@ -4528,7 +4530,7 @@ void Engine::renderFrame() {
 
             // Upways Neural Denoiser & Super-Resolution (Wave32 WMMA)
             bool upwaysRun = false;
-            if (!ffxRrRun && !reblurRun && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways)) {
+            if (!skipRayTracing && !ffxRrRun && !reblurRun && useUpwaysPipeline) {
                 if (m_superResolution) {
                     upwaysRun = m_superResolution->dispatchUpways(
                         cmd, resetTemporal, m_config, m_camera.get(),
@@ -4543,7 +4545,7 @@ void Engine::renderFrame() {
             // Decoupled pipeline: when a render-res denoiser ran first, FSR consumes its denoised image (renderW x renderH)
             // and reconstructs to display resolution (m_config.width x m_config.height).
             bool fsrRun = false;
-            if (m_config.upscaler_mode == UpscalerMode::FSR) {
+            if (!skipRayTracing && m_config.upscaler_mode == UpscalerMode::FSR) {
                 if (m_superResolution) {
                     Image* fsrInputImage = m_accumImage;
                     bool denoisedInput = false;
@@ -4576,18 +4578,31 @@ void Engine::renderFrame() {
                 vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 5);
             }
 
-            // Tonemapping
+            // Tonemapping (preserve last denoised/upscaled output when skipRayTracing is active)
+            const bool useFrozenFsr = skipRayTracing && m_superResolution &&
+                (m_config.upscaler_mode == UpscalerMode::FSR) &&
+                m_superResolution->getFsrUpscaler() &&
+                m_superResolution->getFsrUpscaler()->getOutputImage();
+            const bool useFrozenUpways = skipRayTracing && m_superResolution &&
+                useUpwaysPipeline &&
+                m_superResolution->getUpwaysPipeline() &&
+                m_superResolution->getUpwaysPipeline()->getOutputImage();
+            const bool useFrozenFfxRr = skipRayTracing && useDenoiserPipeline &&
+                m_denoiser && m_denoiser->isInitialized() && m_denoiser->getDenoisedImage();
+            const bool useFrozenReblur = skipRayTracing && useReblurPipeline &&
+                m_reblurDenoiser && m_reblurDenoiser->isInitialized() && m_reblurDenoiser->getDenoisedImage();
+
             VkDescriptorSet tmSet = m_postProcess ? m_postProcess->getTonemapDescSet() : VK_NULL_HANDLE;
-            if (m_superResolution && fsrRun) {
+            if (m_superResolution && (fsrRun || useFrozenFsr)) {
                 tmSet = m_superResolution->getTonemapFsrDescSet();
                 tonemapConstants.totalSamples = 1u;
-            } else if (m_superResolution && (upwaysRun || (m_config.upscaler_mode == UpscalerMode::Upways && m_superResolution->getUpwaysPipeline()))) {
+            } else if (m_superResolution && (upwaysRun || useFrozenUpways || (m_config.upscaler_mode == UpscalerMode::Upways && m_superResolution->getUpwaysPipeline()))) {
                 tmSet = m_superResolution->getTonemapUpwaysDescSet(m_currentFrame);
                 tonemapConstants.totalSamples = 1u;
-            } else if (ffxRrRun) {
+            } else if (ffxRrRun || useFrozenFfxRr) {
                 tmSet = m_denoiser->getTonemapDescSet();
                 tonemapConstants.totalSamples = 1u;
-            } else if (reblurRun) {
+            } else if (reblurRun || useFrozenReblur) {
                 tmSet = m_reblurDenoiser->getTonemapDescSet(m_currentFrame);
                 tonemapConstants.totalSamples = 1u;
             } else if (m_superResolution && m_config.upscaler_mode == UpscalerMode::FSR && m_superResolution->getFsrUpscaler()) {
@@ -4878,7 +4893,7 @@ void Engine::renderFrame() {
             vkCmdWriteTimestamp2(activeCmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 4);
         }
 
-        if (useDenoiserPipeline && m_denoiser && m_denoiser->isInitialized()) {
+        if (!skipRayTracing && useDenoiserPipeline && m_denoiser && m_denoiser->isInitialized()) {
             m_denoiser->recordDenoise(
                 activeCmd, m_currentFrame, resetTemporal,
                 m_normalDepthImage, m_motionVectorImage,
@@ -4889,7 +4904,7 @@ void Engine::renderFrame() {
                 buildDenoiserCameraMatrices(renderW, renderH)
             );
             ffxRrRun = true;
-        } else if (useReblurPipeline && !mgpuPlan.isReblurBandParallel && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
+        } else if (!skipRayTracing && useReblurPipeline && !mgpuPlan.isReblurBandParallel && m_reblurDenoiser && m_reblurDenoiser->isInitialized()) {
             m_reblurDenoiser->recordDenoise(
                 activeCmd, m_currentFrame, resetTemporal,
                 m_mlIrradianceImage, m_mlPrimaryGuideImage, m_mlSurfaceMvImage,
@@ -4989,7 +5004,7 @@ void Engine::renderFrame() {
         } else {
             m_lastFrameWasUpwaysBandParallel = false;
             m_lastFrameWasReblurBandParallel = false;
-            if (!ffxRrRun && !reblurRun && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways)) {
+            if (!skipRayTracing && !ffxRrRun && !reblurRun && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways)) {
                 if (m_superResolution) {
                     upwaysRun = m_superResolution->dispatchUpways(
                         activeCmd, resetTemporal, m_config, m_camera.get(),
@@ -5002,7 +5017,7 @@ void Engine::renderFrame() {
         }
 
         bool fsrRun = false;
-        if (m_config.upscaler_mode == UpscalerMode::FSR) {
+        if (!skipRayTracing && m_config.upscaler_mode == UpscalerMode::FSR) {
             if (m_superResolution) {
                 Image* fsrInputImage = m_accumImage;
                 bool denoisedInput = false;
@@ -5036,17 +5051,32 @@ void Engine::renderFrame() {
             vkCmdWriteTimestamp2(activeCmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 5);
         }
 
+        const bool useUpwaysPipeline =
+            (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways);
+        const bool useFrozenFsr = skipRayTracing && m_superResolution &&
+            (m_config.upscaler_mode == UpscalerMode::FSR) &&
+            m_superResolution->getFsrUpscaler() &&
+            m_superResolution->getFsrUpscaler()->getOutputImage();
+        const bool useFrozenUpways = skipRayTracing && m_superResolution &&
+            useUpwaysPipeline &&
+            m_superResolution->getUpwaysPipeline() &&
+            m_superResolution->getUpwaysPipeline()->getOutputImage();
+        const bool useFrozenFfxRr = skipRayTracing && useDenoiserPipeline &&
+            m_denoiser && m_denoiser->isInitialized() && m_denoiser->getDenoisedImage();
+        const bool useFrozenReblur = skipRayTracing && useReblurPipeline &&
+            m_reblurDenoiser && m_reblurDenoiser->isInitialized() && m_reblurDenoiser->getDenoisedImage();
+
         VkDescriptorSet tmSet = m_postProcess ? m_postProcess->getTonemapDescSet() : VK_NULL_HANDLE;
-        if (m_superResolution && fsrRun) {
+        if (m_superResolution && (fsrRun || useFrozenFsr)) {
             tmSet = m_superResolution->getTonemapFsrDescSet();
             tonemapConstants.totalSamples = 1u;
-        } else if (m_superResolution && (upwaysRun || (m_config.upscaler_mode == UpscalerMode::Upways && m_superResolution->getUpwaysPipeline()))) {
+        } else if (m_superResolution && (upwaysRun || useFrozenUpways || (m_config.upscaler_mode == UpscalerMode::Upways && m_superResolution->getUpwaysPipeline()))) {
             tmSet = m_superResolution->getTonemapUpwaysDescSet(m_currentFrame);
             tonemapConstants.totalSamples = 1u;
-        } else if (ffxRrRun) {
+        } else if (ffxRrRun || useFrozenFfxRr) {
             tmSet = m_denoiser->getTonemapDescSet();
             tonemapConstants.totalSamples = 1u;
-        } else if (reblurRun) {
+        } else if (reblurRun || useFrozenReblur) {
             tmSet = m_reblurDenoiser->getTonemapDescSet(m_currentFrame);
             tonemapConstants.totalSamples = 1u;
         } else if (m_superResolution && m_config.upscaler_mode == UpscalerMode::FSR && m_superResolution->getFsrUpscaler()) {
