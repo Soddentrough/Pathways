@@ -173,12 +173,22 @@ bool UpwaysPipeline::supportsDeckDp4a(VkPhysicalDevice physicalDevice) {
     VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     f2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physicalDevice, &f2);
+
+    VkPhysicalDeviceVulkan13Properties vk13Props{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
+    VkPhysicalDeviceSubgroupProperties subgroupProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    subgroupProps.pNext = &vk13Props;
+    VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    p2.pNext = &subgroupProps;
+    vkGetPhysicalDeviceProperties2(physicalDevice, &p2);
+
     return (vk13.shaderIntegerDotProduct == VK_TRUE) &&
-           (vk13.subgroupSizeControl == VK_TRUE) &&
+           (vk13Props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE) &&
            (vk12.shaderInt8 == VK_TRUE) &&
            (vk12.storageBuffer8BitAccess == VK_TRUE) &&
            (vk12.shaderFloat16 == VK_TRUE) &&
-           (vk11.storageBuffer16BitAccess == VK_TRUE);
+           (vk11.storageBuffer16BitAccess == VK_TRUE) &&
+           ((subgroupProps.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+           ((subgroupProps.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
 }
 
 UpwaysModel UpwaysPipeline::selectModel(

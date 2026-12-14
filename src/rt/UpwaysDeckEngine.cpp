@@ -191,9 +191,50 @@ UpwaysDeckEngine::UpwaysDeckEngine(
         Logger::info("UpwaysDeckEngine: normalizing output format to R16G16B16A16_SFLOAT to match rgba16f shader bindings.");
     }
 
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(m_physDevice, &props);
-    m_timestampPeriodNs = (props.limits.timestampPeriod > 0.0f) ? props.limits.timestampPeriod : 1.0f;
+    VkPhysicalDeviceVulkan13Properties vk13Props{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES
+    };
+    VkPhysicalDeviceSubgroupProperties subgroupProps{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
+    };
+    subgroupProps.pNext = &vk13Props;
+    VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    props2.pNext = &subgroupProps;
+    vkGetPhysicalDeviceProperties2(m_physDevice, &props2);
+    m_timestampPeriodNs = (props2.properties.limits.timestampPeriod > 0.0f)
+        ? props2.properties.limits.timestampPeriod
+        : 1.0f;
+
+    if (vk13Props.integerDotProduct4x8BitPackedSignedAccelerated != VK_TRUE) {
+        Logger::warn("UpwaysDeckEngine: Device lacks hardware-accelerated integerDotProduct4x8BitPackedSigned; DP4a will run software-emulated.");
+    }
+
+    m_canRequireWave32 =
+        m_hasSubgroupSizeControl &&
+        ((vk13Props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+        (vk13Props.minSubgroupSize <= 32u) &&
+        (vk13Props.maxSubgroupSize >= 32u);
+
+    const bool hasSubgroupShuffle =
+        ((subgroupProps.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+        ((subgroupProps.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+
+    const bool guaranteedSubgroupGe32 =
+        m_canRequireWave32 ||
+        (m_hasSubgroupSizeControl ? (vk13Props.minSubgroupSize >= 32u)
+                                  : (subgroupProps.subgroupSize >= 32u));
+
+    m_useSubgroupQuadPrep = hasSubgroupShuffle && guaranteedSubgroupGe32;
+
+    Logger::info(
+        "UpwaysDeckEngine: device='{}', subgroupSize={} (range {}..{}), forceWave32={}, prepQuad={}",
+        props2.properties.deviceName,
+        subgroupProps.subgroupSize,
+        vk13Props.minSubgroupSize,
+        vk13Props.maxSubgroupSize,
+        m_canRequireWave32 ? "true" : "false",
+        m_useSubgroupQuadPrep ? "subgroupShuffleXor" : "ldsFallback"
+    );
 
     initLayerTable();
 
@@ -1089,7 +1130,7 @@ void UpwaysDeckEngine::createPipelines(
         stageInfo.pName = "main";
         stageInfo.pSpecializationInfo = specVals.empty() ? nullptr : &specInfo;
 
-        if (forceWave32 && m_hasSubgroupSizeControl) {
+        if (forceWave32 && m_canRequireWave32) {
             stageInfo.pNext = &subgroup32Info;
             if (requireFullSubgroups && m_hasComputeFullSubgroups) {
                 stageInfo.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
@@ -1108,7 +1149,7 @@ void UpwaysDeckEngine::createPipelines(
     };
 
     try {
-        m_prepPipeline = createComputePipe(prepMod, m_prepPipeLayout, true, false, {});
+        m_prepPipeline = createComputePipe(prepMod, m_prepPipeLayout, true, false, { m_useSubgroupQuadPrep ? 1u : 0u });
         for (size_t i = 0u; i < NUM_PW_LAYERS; ++i) {
             const auto& sp = m_pwSpecs[i];
             m_pwPipelines[i] = createComputePipe(pwMod, m_pwPipeLayout, true, true,

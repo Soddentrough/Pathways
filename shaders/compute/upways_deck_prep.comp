@@ -11,6 +11,7 @@
 // Emits compact 36 B/px L0 intermediate images (uL0Pack0, uL0Pack1, uDzDnL0).
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_SUBGROUP_QUAD = 1u;
 
 layout(set = 0, binding = 0, rg32ui)    readonly  uniform uimage2D  uMlIrradiance;
 layout(set = 0, binding = 1, rgba32ui)  readonly  uniform uimage2D  uMlPrimaryGuide;
@@ -38,12 +39,23 @@ layout(set = 0, binding = 18, rgba16f)  writeonly uniform image2D   uMvValL2;   
 
 shared f16vec4 s_nrm[10][18];  // 18 x 10 x 8B = 1,440 B
 shared float   s_logZ[10][18]; // 18 x 10 x 4B =   720 B
-shared f16vec4 s_l1[32][11];   //  8 x  4 x 11 x 8B = 2,816 B (total = 4,976 B <= 8,192 B)
+shared f16vec4 s_l1[32][11];   //  8 x  4 x 11 x 8B = 2,816 B
+shared vec4    s_quad[128];    // 128 x 16B = 2,048 B (active only when SPEC_SUBGROUP_QUAD == 0u; total = 7,024 B <= 8,192 B)
 
-vec4 quadPool2x2(vec4 v) {
-    v += subgroupShuffleXor(v, 1u);
-    v += subgroupShuffleXor(v, 16u);
-    return 0.25 * v;
+vec4 quadPool2x2(vec4 v, uint t) {
+    if (SPEC_SUBGROUP_QUAD != 0u) {
+        v += subgroupShuffleXor(v, 1u);
+        v += subgroupShuffleXor(v, 16u);
+        return 0.25 * v;
+    }
+    s_quad[t] = v;
+    barrier();
+    vec4 res = vec4(0.0);
+    if ((t & 17u) == 0u) {
+        res = 0.25 * ((v + s_quad[t | 1u]) + (s_quad[t | 16u] + s_quad[t | 17u]));
+    }
+    barrier();
+    return res;
 }
 
 void main() {
@@ -200,17 +212,17 @@ void main() {
     float log2Sx = log2(max(float(pc.hrWidth) / float(max(W, 1)), 1e-4));
     float log2Sy = log2(max(float(fullHrH) / float(max(fullLrH, 1)), 1e-4));
 
-    vec4 p0  = quadPool2x2(vec4(okHistD, okHistS.x));
-    vec4 p1  = quadPool2x2(vec4(okHistS.yz, okRawD.xy));
-    vec4 p2  = quadPool2x2(vec4(okRawD.z, okRawS));
-    vec4 p3  = quadPool2x2(vec4(dhd, logSpecDist, logPrevND, logPrevNS));
-    vec4 p4  = quadPool2x2(vec4(nrm, 0.0));
-    vec4 p5  = quadPool2x2(vec4(gzX, gzY, log1pZ, dz));
-    vec4 p6  = quadPool2x2(vec4(dn, rough, matCls, pxDiel ? 1.0 : 0.0));
-    vec4 p7  = quadPool2x2(vec4(react, pxSky ? 1.0 : 0.0, innovD, innovS));
-    vec4 p8  = quadPool2x2(vec4(aDeff, aSeff.x));
-    vec4 p9  = quadPool2x2(vec4(aSeff.yz, log2Sx, log2Sy));
-    vec4 p10 = quadPool2x2(vec4(surfMv, inD ? 1.0 : 0.0, 0.0));
+    vec4 p0  = quadPool2x2(vec4(okHistD, okHistS.x), t);
+    vec4 p1  = quadPool2x2(vec4(okHistS.yz, okRawD.xy), t);
+    vec4 p2  = quadPool2x2(vec4(okRawD.z, okRawS), t);
+    vec4 p3  = quadPool2x2(vec4(dhd, logSpecDist, logPrevND, logPrevNS), t);
+    vec4 p4  = quadPool2x2(vec4(nrm, 0.0), t);
+    vec4 p5  = quadPool2x2(vec4(gzX, gzY, log1pZ, dz), t);
+    vec4 p6  = quadPool2x2(vec4(dn, rough, matCls, pxDiel ? 1.0 : 0.0), t);
+    vec4 p7  = quadPool2x2(vec4(react, pxSky ? 1.0 : 0.0, innovD, innovS), t);
+    vec4 p8  = quadPool2x2(vec4(aDeff, aSeff.x), t);
+    vec4 p9  = quadPool2x2(vec4(aSeff.yz, log2Sx, log2Sy), t);
+    vec4 p10 = quadPool2x2(vec4(surfMv, inD ? 1.0 : 0.0, 0.0), t);
 
     int W1 = int(pc.inW);
     int H1 = int(pc.inH);

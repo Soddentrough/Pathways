@@ -175,6 +175,8 @@ private:
 
     bool m_hasSubgroupSizeControl = false;
     bool m_hasComputeFullSubgroups = false;
+    bool m_canRequireWave32 = false;
+    bool m_useSubgroupQuadPrep = false;
 
     uint32_t                m_pingPongIndex = 0u;
     bool                    m_historyValid = false;
