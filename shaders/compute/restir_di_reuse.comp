@@ -83,6 +83,12 @@ void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     int bandH = imageSize(uMotionVectorImage).y;
     bool inRange = (px.x < int(pc.width) && px.y < bandH);
+    if (inRange && pc.adaptiveMaxExtraRays > 0u) {
+        uint pixelTotalSpp = max(ubo.spp, 1u) + wfPixelAdaptiveExtraRays(px, pc.adaptiveMaxExtraRays);
+        if (pc.sppSampleIndex >= pixelTotalSpp) {
+            inRange = false;
+        }
+    }
     ivec2 screenPx = ivec2(px.x, px.y + int(pc.pixelOffsetY));
 
     bool hasShadowRay = false;
@@ -246,7 +252,11 @@ void main() {
             }
 
             historyOut.flags &= DI_FLAG_HISTORY_MASK;
-            currentReservoirs[pixelIndex] = historyOut;
+            if (pc.adaptiveMaxExtraRays == 0u || pc.sppSampleIndex == 0u) {
+                currentReservoirs[pixelIndex] = historyOut;
+            } else {
+                currentReservoirs[pixelIndex].flags &= DI_FLAG_HISTORY_MASK;
+            }
 
             if (isV4DiCapture && ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) == 0u) && pc.sppSampleIndex == 0u) {
                 float restirMNorm = float(min(restirGetM(r.idxM), 64u)) / 64.0;

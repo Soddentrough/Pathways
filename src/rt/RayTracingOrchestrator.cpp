@@ -553,7 +553,9 @@ void RayTracingOrchestrator::recordRayTracing(
         wfSceneData.earlyBounceCutoffThreshold = config.early_bounce_cutoff_threshold;
         const bool isUpscaleActive = (config.upscaler_mode != UpscalerMode::None) || config.isUpwaysSuperResActive();
         wfSceneData.displayHeight = isUpscaleActive ? config.height : 0u;
-        wfSceneData.adaptiveMaxExtraRays = (!params.isMultiGpu && isUpwaysActive) ? config.adaptive_ray_budget_max : 0u;
+        wfSceneData.adaptiveMaxExtraRays = (!params.isMultiGpu && (isUpwaysActive || config.adaptive_ray_budget_max > 0u))
+            ? config.adaptive_ray_budget_max
+            : 0u;
 
         if (params.isMultiGpu) {
             wfSceneData.tileOffsetX = params.tileOffsetX;

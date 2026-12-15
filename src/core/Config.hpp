@@ -215,6 +215,8 @@ struct Config {
     uint32_t upways_band_halo = 24u;         // LR halo overlap rows per side in mGPU Upways Band-Parallel (8..64, multiple of 4; default: 24)
     bool upways_dynamic_band_balance = true; // Dynamic topFraction load balancing in mGPU Upways Band-Parallel [Default: true]
     uint32_t adaptive_ray_budget_max = 0u;   // Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0 = disabled, 1..8 = active)
+    std::string adaptive_demand_dir = "";    // Optional directory containing per-frame frame_NNNNN_demand.bin R8/FP16/FP32/PTTD maps
+    uint32_t adaptive_demand_wait_ms = 0u;   // >0: lockstep closed-loop wait timeout (ms) for frame_NNNNN_demand.bin (frame >= 1)
     UpscalerMode upscaler_mode = UpscalerMode::None; // Super-resolution upscaler [Default: None, opt-in via --upscaler]
     FsrVersion fsr_version = FsrVersion::Auto;       // Target FSR version when UpscalerMode::FSR is active [Default: Auto]
     bool upscaler_sharpening = false;                // Enable RCAS sharpening pass [default: false]
@@ -306,6 +308,7 @@ struct Config {
     uint32_t capture_ref_width = 0;     // 0 = inherit config.width
     uint32_t capture_ref_height = 0;    // 0 = inherit config.height
     uint32_t capture_halton_length = 32; // Halton jitter phase cycle length
+    bool capture_skip_reference = false; // Skip lr_ref.bin & reference.bin rendering (fast closed-loop rollout against existing GT)
 
     // Asset Ingestion & Point Instancing
     float instance_density = 1.0f; // Scale factor for point instancing (0.0 to 1.0, default: 1.0)

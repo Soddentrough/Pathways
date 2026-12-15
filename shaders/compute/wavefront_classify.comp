@@ -322,18 +322,19 @@ void main() {
                             }
                         }
                     } else if ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u) {
+                        vec3 skyScaled = skyColor;
                         if (isGroundShadowCatcher) {
                             vec3 gEnvBase = max(texture(environmentMap, envDirToUv(envSampleDir)).rgb * pc.envMapIntensity, vec3(0.0));
                             float gEnvMax = max(gEnvBase.r, max(gEnvBase.g, gEnvBase.b));
                             vec3 gCatcherAlb = (gEnvMax > 1.0)
                                 ? clamp(gEnvBase / gEnvMax, vec3(0.04), vec3(1.0))
                                 : clamp(gEnvBase, vec3(0.04), vec3(1.0));
-                            wfAddSplitDirect(storeCoord, skyColor, vec3(0.0), captureMlData, seed);
+                            wfAddSplitDirect(storeCoord, skyScaled, vec3(0.0), captureMlData, seed);
                             wfStoreIndirectDiffuseHitDist(storeCoord, groundShadowHitDist, groundShadowMissed, captureMlData, pc.sppSampleIndex);
                             wfStoreIndirectSpecularHitDist(storeCoord, 1000.0, true, captureMlData, pc.sppSampleIndex);
                             vec3 outGroundDiff = ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u)
-                                ? demodulateMlSafe(skyColor, gCatcherAlb)
-                                : skyColor;
+                                ? demodulateMlSafe(skyScaled, gCatcherAlb)
+                                : skyScaled;
                             if (pc.sppSampleIndex == 0u) {
                                 float gNormDist = ((captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u)
                                     ? (groundShadowMissed ? 1.0 : clamp(groundShadowHitDist / (1.0 + max(groundShadowHitDist, 0.0)), 0.0, 1.0))
@@ -347,10 +348,10 @@ void main() {
                             wfStoreIndirectDiffuseHitDist(storeCoord, 1000.0, true, captureMlData, pc.sppSampleIndex);
                             wfStoreIndirectSpecularHitDist(storeCoord, 1000.0, true, captureMlData, pc.sppSampleIndex);
                             if (pc.sppSampleIndex == 0u) {
-                                imageStore(uMlSkipImage, storeCoord, vec4(skyColor, 0.0));
+                                imageStore(uMlSkipImage, storeCoord, vec4(skyScaled, 0.0));
                             } else {
                                 vec4 prevSkip = imageLoad(uMlSkipImage, storeCoord);
-                                imageStore(uMlSkipImage, storeCoord, vec4(addFp16Stochastic(prevSkip.rgb, skyColor, seed), 0.0));
+                                imageStore(uMlSkipImage, storeCoord, vec4(addFp16Stochastic(prevSkip.rgb, skyScaled, seed), 0.0));
                             }
                         }
                         wfStoreCurvTerm(storeCoord, 0.0, captureMlData, pc.sppSampleIndex);
@@ -514,6 +515,7 @@ void main() {
                     primaryNormal = normalize(transpose(mat3(ubo.viewInverse)) * shadingNormal);
                 }
 
+                if (pc.sppSampleIndex == 0u) {
                 if (needNdStore || isCenterPixel) {
                     imageStore(uNormalDepthImage, storeCoord, vec4(primaryNormal, primaryDepth));
                 }
@@ -658,6 +660,7 @@ void main() {
                         if (clampedMet > 0.0) imageStore(uMlSpecularImage, storeCoord, vec4(0.0, 0.0, 0.0, clampedMet));
                     }
                 }
+                } // pc.sppSampleIndex == 0u
             }
 
             if (isLocalTile && (ubo.flags & UBO_FLAG_AERIAL_PERSPECTIVE) != 0u && any(greaterThan(aerialInscatter, vec3(1e-6)))) {

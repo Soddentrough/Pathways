@@ -97,9 +97,30 @@ void main() {
         if ((pc.flags & UPWAYS_PASS_FLAG_WRITE_ADAPTIVE_BUDGET) != 0u) {
             float demand = 0.0;
             if (!lr.isSky) {
-                float transBoost = lr.isTransmissive ? 0.65 : 0.0;
-                float glossyBoost = (1.0 - smoothstep(0.05, 0.45, lr.roughness)) * 0.35;
-                demand = clamp(max(lr.reactive, transBoost + glossyBoost), 0.0, 1.0);
+                ivec2 c = ivec2(int(hx), int(hy));
+                ivec2 maxC = ivec2(int(pc.lrWidth) - 1, int(pc.lrHeight) - 1);
+                float hitDistNorm = imageLoad(uMlDiffHitDist, c).x;
+                vec2 surfMv = unpackHalf2x16(imageLoad(uMlSurfaceMv, c).x);
+                uvec2 specVmv = imageLoad(uMlSpecVmv, c).xy;
+                vec2 specMv = unpackHalf2x16(specVmv.x);
+                float mvParallax = length(surfMv - specMv);
+
+                // Neighbor depth discontinuity (disocclusion / silhouette variance proxy)
+                float dzMax = 0.0;
+                dzMax = max(dzMax, abs(loadLrSample(clamp(c + ivec2(1, 0), ivec2(0), maxC)).depth - lr.depth));
+                dzMax = max(dzMax, abs(loadLrSample(clamp(c - ivec2(1, 0), ivec2(0), maxC)).depth - lr.depth));
+                dzMax = max(dzMax, abs(loadLrSample(clamp(c + ivec2(0, 1), ivec2(0), maxC)).depth - lr.depth));
+                dzMax = max(dzMax, abs(loadLrSample(clamp(c - ivec2(0, 1), ivec2(0), maxC)).depth - lr.depth));
+                float relDz = dzMax / max(lr.depth, 0.10);
+                float disoccDemand = clamp((relDz - 0.08) * 2.5, 0.0, 0.85);
+
+                // PSR dielectric / rough-caustic + specular parallax + short diffuse contact variance
+                float psrCaustic = lr.isTransmissive ? clamp(0.65 + 0.35 * lr.roughness, 0.0, 1.0) : 0.0;
+                float glossyParallax = clamp(mvParallax * 14.0 * (1.0 - 0.65 * lr.roughness), 0.0, 0.75);
+                float contactCaustic = (hitDistNorm > 1e-4 && hitDistNorm < 0.20 && lr.roughness < 0.65)
+                    ? clamp((0.20 - hitDistNorm) * 2.0, 0.0, 0.35)
+                    : 0.0;
+                demand = clamp(max(max(lr.reactive, psrCaustic), max(disoccDemand, max(glossyParallax, contactCaustic))), 0.0, 1.0);
             }
             imageStore(uAdaptiveRayBudget, ivec2(int(hx), int(hy)), vec4(demand, 0.0, 0.0, 0.0));
         }

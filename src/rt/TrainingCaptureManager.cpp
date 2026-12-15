@@ -16,6 +16,8 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <algorithm>
 #include <vector>
@@ -39,6 +41,7 @@ void TrainingCaptureManager::resetChoreography() {
     m_hasPrevCapturePose = false;
     m_prevCaptureView = glm::mat4(1.0f);
     m_prevCaptureJitterPx = glm::vec2(0.0f);
+    m_prevFramePhysicalDemandR8.clear();
 }
 
 void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isReference, uint32_t spp) {
@@ -394,9 +397,52 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         }
 
     } else {
-        // --- NOISY INPUT + ML FEATURE EXTRACTION PASS (PTTD v3 / v4) ---
+        // --- NOISY INPUT + ML FEATURE EXTRACTION PASS (PTTD v3 / v4 / v7) ---
         const uint32_t captureSlot = useCaptureRestir ? (frameIdx & 1u) : 0u;
         Image* captureAccumImg = m_engine->m_frameImages[captureSlot] ? m_engine->m_frameImages[captureSlot] : targetAccumImg;
+
+        const uint32_t adaptiveK = std::min(m_engine->m_config.adaptive_ray_budget_max, 8u);
+        std::vector<uint8_t> activeDemandR8;
+        bool hasUploadedDemand = false;
+        UpwaysPipeline* captureUpw = (m_engine->m_superResolution) ? m_engine->m_superResolution->getUpwaysPipeline() : nullptr;
+
+        if (adaptiveK > 0u && captureUpw) {
+            const bool isSr = (width < displayWidth || height < displayHeight);
+            if (captureUpw->getInputWidth() != width || captureUpw->getInputHeight() != height ||
+                captureUpw->getOutputWidth() != displayWidth || captureUpw->getOutputHeight() != displayHeight) {
+                vkDeviceWaitIdle(device);
+                captureUpw->resize(width, height, displayWidth, displayHeight, isSr, displayHeight);
+            }
+
+            if (!m_engine->m_config.adaptive_demand_dir.empty()) {
+                const std::string demandPath = std::format("{}/frame_{:05d}_demand.bin",
+                                                           m_engine->m_config.adaptive_demand_dir, frameIdx);
+                if (frameIdx >= 1u && m_engine->m_config.adaptive_demand_wait_ms > 0u &&
+                    !std::filesystem::exists(demandPath)) {
+                    const auto waitStart = std::chrono::steady_clock::now();
+                    const auto maxWait = std::chrono::milliseconds(m_engine->m_config.adaptive_demand_wait_ms);
+                    Logger::info("  [Closed-Loop Lockstep] Waiting for {} (timeout {} ms)...",
+                                 demandPath, m_engine->m_config.adaptive_demand_wait_ms);
+                    while (std::chrono::steady_clock::now() - waitStart < maxWait) {
+                        if (UpwaysPipeline::parseAdaptiveDemandFile(demandPath, width, height, activeDemandR8)) {
+                            hasUploadedDemand = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    if (!hasUploadedDemand && !UpwaysPipeline::parseAdaptiveDemandFile(demandPath, width, height, activeDemandR8)) {
+                        throw std::runtime_error("Closed-loop lockstep timed out waiting for demand map: " + demandPath);
+                    }
+                    hasUploadedDemand = true;
+                } else if (UpwaysPipeline::parseAdaptiveDemandFile(demandPath, width, height, activeDemandR8)) {
+                    hasUploadedDemand = true;
+                }
+            } else if (frameIdx >= 1u &&
+                       m_prevFramePhysicalDemandR8.size() == static_cast<size_t>(width) * static_cast<size_t>(height)) {
+                activeDemandR8 = m_prevFramePhysicalDemandR8;
+                hasUploadedDemand = true;
+            }
+        }
 
         // 1. Clear captureAccumImg and ML images to zero
         VkCommandBuffer cmd = m_engine->m_commandBuffers[0];
@@ -405,6 +451,20 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cmd, &beginInfo);
+
+        if (adaptiveK > 0u && captureUpw) {
+            if (hasUploadedDemand) {
+                captureUpw->recordUploadAdaptiveRayBudgetBytes(cmd, captureSlot, activeDemandR8.data(), activeDemandR8.size());
+            } else {
+                captureUpw->recordClearAdaptiveRayBudget(cmd);
+            }
+            m_engine->m_wavefrontPipeline->setAdaptiveRayBudgetView(
+                captureUpw->getAdaptiveRayBudgetView(),
+                static_cast<int32_t>(captureSlot)
+            );
+        } else {
+            m_engine->m_wavefrontPipeline->setAdaptiveRayBudgetView(VK_NULL_HANDLE, static_cast<int32_t>(captureSlot));
+        }
 
         clearImage(cmd, captureAccumImg);
         if (useCompactCapture) {
@@ -515,6 +575,7 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
         wfSceneData.fullWidth = width;
         wfSceneData.fullHeight = height;
         wfSceneData.displayHeight = displayHeight;
+        wfSceneData.adaptiveMaxExtraRays = (adaptiveK > 0u && captureUpw != nullptr) ? adaptiveK : 0u;
         if (useCompactCapture) {
             wfSceneData.captureMlData = (1u | 4u | 16u) | (useCaptureRestir ? 32u : 0u);
             wfSceneData.gbufferFlags = (1u << 31) | 1u | (useCaptureRestir ? (2u | 4u) : 0u);
@@ -1118,24 +1179,129 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             h = sanitizeHalf(h);
         }
 
+        // Compute exact surface mean_effective_spp & next-frame physical variance fallback demand
+        double meanEffectiveSpp = static_cast<double>(inputSpp);
+        {
+            const size_t totalPx = static_cast<size_t>(numPixels);
+            uint64_t surfacePxCount = 0ULL;
+            uint64_t surfaceExtraRaysSum = 0ULL;
+            uint64_t allExtraRaysSum = 0ULL;
+            const bool buildFallbackDemand = (adaptiveK > 0u && m_engine->m_config.adaptive_demand_dir.empty());
+            if (buildFallbackDemand) {
+                m_prevFramePhysicalDemandR8.assign(totalPx, 0u);
+            }
+
+            for (size_t p = 0; p < totalPx; ++p) {
+                float linDepth = 10000.0f;
+                float reactive = 0.0f;
+                float roughness = 0.5f;
+                float depthDelta = 0.0f;
+                float specInvZ = 0.0f;
+                float restirM = 0.0f;
+                float restirW = 0.0f;
+                int matFlagsInt = 0;
+                float specAlbMax = 0.0f;
+
+                if (outChannels >= 32u) {
+                    const uint16_t* base = &inputPayload[p * outChannels];
+                    reactive   = glm::detail::toFloat32(base[7]);
+                    roughness  = glm::detail::toFloat32(base[11]);
+                    specAlbMax = std::max({
+                        glm::detail::toFloat32(base[12]),
+                        glm::detail::toFloat32(base[13]),
+                        glm::detail::toFloat32(base[14])
+                    });
+                    restirM    = glm::detail::toFloat32(base[15]);
+                    linDepth   = glm::detail::toFloat32(base[23]);
+                    depthDelta = glm::detail::toFloat32(base[28]);
+                    specInvZ   = glm::detail::toFloat32(base[29]);
+                    if (outChannels >= 48u) {
+                        restirW = glm::detail::toFloat32(base[45]);
+                        matFlagsInt = static_cast<int>(std::lround(glm::detail::toFloat32(base[47])));
+                    }
+                } else if (outChannels >= 20u) {
+                    const uint16_t* base = &inputPayload[p * outChannels];
+                    roughness = glm::detail::toFloat32(base[3]);
+                    linDepth  = glm::detail::toFloat32(base[11]);
+                    if (outChannels >= 23u) {
+                        restirM    = glm::detail::toFloat32(base[20]);
+                        restirW    = glm::detail::toFloat32(base[21]);
+                        depthDelta = glm::detail::toFloat32(base[22]);
+                    }
+                    if (outChannels >= 24u) {
+                        reactive = glm::detail::toFloat32(base[23]);
+                    }
+                }
+
+                const bool isSurface = std::isfinite(linDepth) && (linDepth > 0.0f) && (linDepth < 9999.0f);
+                const uint32_t extraP = (wfSceneData.adaptiveMaxExtraRays > 0u && hasUploadedDemand && p < activeDemandR8.size())
+                    ? static_cast<uint32_t>(std::lround((static_cast<float>(activeDemandR8[p]) / 255.0f) *
+                                                        static_cast<float>(wfSceneData.adaptiveMaxExtraRays)))
+                    : 0u;
+                allExtraRaysSum += extraP;
+                if (isSurface) {
+                    ++surfacePxCount;
+                    surfaceExtraRaysSum += extraP;
+                }
+
+                if (buildFallbackDemand && isSurface) {
+                    const bool isPsr = ((matFlagsInt & 1) != 0) || (specInvZ < -1e-5f);
+                    const float psrCaustic = isPsr
+                        ? std::clamp(0.65f + 0.35f * roughness, 0.0f, 1.0f)
+                        : ((specAlbMax > 0.04f && roughness >= 0.05f && roughness <= 0.55f)
+                            ? std::clamp(0.28f * (1.0f - std::abs(roughness - 0.25f) / 0.30f), 0.0f, 0.28f)
+                            : 0.0f);
+                    const float relDz = std::abs(depthDelta) / std::max(0.08f * linDepth, 0.05f);
+                    const float disoccDemand = std::clamp(
+                        std::max(std::clamp((relDz - 0.35f) * 0.75f, 0.0f, 0.85f), 0.65f * std::clamp(reactive, 0.0f, 1.0f)),
+                        0.0f,
+                        1.0f
+                    );
+                    float restirDemand = 0.0f;
+                    if (useCaptureRestir) {
+                        const float highRisW = std::clamp((restirW - 0.55f) * 2.2f, 0.0f, 1.0f);
+                        const float lowM = std::clamp(1.0f - restirM * 16.0f, 0.0f, 1.0f);
+                        restirDemand = std::clamp(
+                            0.55f * highRisW + 0.45f * lowM * highRisW + ((frameIdx > 0u) ? (0.45f * lowM) : 0.0f),
+                            0.0f,
+                            0.85f
+                        );
+                    }
+                    const float demandF = std::clamp(std::max({ psrCaustic, disoccDemand, restirDemand }), 0.0f, 1.0f);
+                    m_prevFramePhysicalDemandR8[p] = static_cast<uint8_t>(std::lround(demandF * 255.0f));
+                }
+            }
+
+            if (surfacePxCount > 0ULL) {
+                meanEffectiveSpp = static_cast<double>(inputSpp) +
+                                   static_cast<double>(surfaceExtraRaysSum) / static_cast<double>(surfacePxCount);
+            } else if (totalPx > 0u) {
+                meanEffectiveSpp = static_cast<double>(inputSpp) +
+                                   static_cast<double>(allExtraRaysSum) / static_cast<double>(totalPx);
+            }
+        }
+
         glm::vec3 camPos = m_engine->m_camera ? m_engine->m_camera->getPosition() : glm::vec3(0.0f);
         float camPosArr[3] = { camPos.x, camPos.y, camPos.z };
         float jitterArr[2] = { currJitterPx.x, currJitterPx.y };
 
         std::string inpPath = std::format("{}/frame_{:05d}_input.bin", m_engine->m_config.capture_training_data_dir, frameIdx);
-        ImageDumper::savePTTD(inpPath, width, height, outChannels, 0 /* Float16 */,
+        const std::string inpTmpPath = inpPath + ".tmp";
+        ImageDumper::savePTTD(inpTmpPath, width, height, outChannels, 0 /* Float16 */,
                               frameIdx, inputSpp, inputPayload.data(), inputPayload.size() * sizeof(uint16_t),
                               fov, aspect, camPosArr,
                               (outChannels >= 23 || enableInputJitter) ? jitterArr : nullptr);
-        Logger::info("  -> Saved input    : {} ({} channels, {} SPP, jitter=({:.4f}, {:.4f}))",
-                     inpPath, outChannels, inputSpp, jitterArr[0], jitterArr[1]);
+        std::filesystem::rename(inpTmpPath, inpPath);
+        Logger::info("  -> Saved input    : {} ({} channels, {} SPP, effSPP={:.3f}, jitter=({:.4f}, {:.4f}))",
+                     inpPath, outChannels, inputSpp, meanEffectiveSpp, jitterArr[0], jitterArr[1]);
 
         {
             auto finiteOrZero = [](float v) -> float {
                 return std::isfinite(v) ? v : 0.0f;
             };
             const std::string camPath = std::format("{}/frame_{:05d}_cam.json", m_engine->m_config.capture_training_data_dir, frameIdx);
-            std::ofstream camOut(camPath);
+            const std::string camTmpPath = camPath + ".tmp";
+            std::ofstream camOut(camTmpPath);
             if (camOut.is_open()) {
                 const bool camMotionValid = (camMotion.camMotionParams.y > 0.5f);
                 const uint32_t camJsonVer = (outChannels >= 48u) ? 7u : 5u;
@@ -1156,6 +1322,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                        << std::format("  \"halton_phase\": {},\n", haltonPhase)
                        << std::format("  \"animate_objects\": {},\n", m_engine->m_config.animate_objects ? "true" : "false")
                        << std::format("  \"compact_41b_capture\": {},\n", useCompactCapture ? "true" : "false")
+                       << std::format("  \"adaptive_max_extra_rays\": {},\n", wfSceneData.adaptiveMaxExtraRays)
+                       << std::format("  \"mean_effective_spp\": {:.9g},\n", finiteOrZero(static_cast<float>(meanEffectiveSpp)))
                        << std::format("  \"fov_deg\": {:.9g},\n", finiteOrZero(fov))
                        << std::format("  \"aspect_ratio\": {:.9g},\n", finiteOrZero(aspect))
                        << std::format("  \"cam_pos\": [{:.9g}, {:.9g}, {:.9g}],\n",
@@ -1176,18 +1344,21 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                        << std::format("  \"tan_half_fov_y\": {:.9g},\n", finiteOrZero(camMotion.currToPrevTransView.w))
                        << std::format("  \"cam_motion_valid\": {}\n", camMotionValid ? "true" : "false")
                        << "}\n";
+                camOut.flush();
                 camOut.close();
-                Logger::info("  -> Saved cam pose : {} (compact41B={}, motionValid={})",
-                             camPath, useCompactCapture ? "true" : "false", camMotionValid ? "true" : "false");
+                std::filesystem::rename(camTmpPath, camPath);
+                Logger::info("  -> Saved cam pose : {} (compact41B={}, motionValid={}, adaptiveK={}, effSPP={:.3f})",
+                             camPath, useCompactCapture ? "true" : "false", camMotionValid ? "true" : "false",
+                             wfSceneData.adaptiveMaxExtraRays, meanEffectiveSpp);
             } else {
-                Logger::error("Failed to open camera pose JSON for writing: {}", camPath);
+                Logger::error("Failed to open camera pose JSON for writing: {}", camTmpPath);
             }
             m_prevCaptureView = currView;
             m_prevCaptureJitterPx = currJitterPx;
             m_hasPrevCapturePose = true;
         }
 
-        if (outChannels >= 32u) {
+        if (outChannels >= 32u && !m_engine->m_config.capture_skip_reference) {
             // Unbiased dual-seed LR demodulated target (ReSTIR/NRC OFF, exact same Halton jitter & resolution)
             const uint32_t lrFlags = flags & ~((1u << 9) | (1u << 24));
             const uint32_t lrSppPerSeed = std::max(8u, m_engine->m_config.capture_reference_spp / 4u);
@@ -1207,6 +1378,7 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 lrScene.enableNrc = false;
                 lrScene.gbufferFlags = 0u;
                 lrScene.accumulateHistory = 0u;
+                lrScene.adaptiveMaxExtraRays = 0u;
                 lrScene.captureMlData = (outChannels >= 48u) ? (1u | 4u | 64u) : (1u | 4u);
 
                 while (remaining > 0u) {
@@ -1738,7 +1910,9 @@ void TrainingCaptureManager::run() {
         captureTrainingFrame(f, /*isReference=*/false, std::max(1u, m_engine->m_config.capture_input_spp));
 
         // 2. Render Ground Truth Reference Frame SECOND (same instantaneous animation and camera pose)
-        captureTrainingFrame(f, /*isReference=*/true, m_engine->m_config.capture_reference_spp);
+        if (!m_engine->m_config.capture_skip_reference) {
+            captureTrainingFrame(f, /*isReference=*/true, m_engine->m_config.capture_reference_spp);
+        }
     }
 
     Logger::info("========================================================================================");

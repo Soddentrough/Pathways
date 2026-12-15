@@ -14,7 +14,9 @@ namespace {
 bool isUpwaysRequested(const Config& config) {
     return config.denoiser_mode == DenoiserMode::Upways ||
            config.upscaler_mode == UpscalerMode::Upways ||
-           config.upways_superres;
+           config.upways_superres ||
+           config.adaptive_ray_budget_max > 0u ||
+           !config.adaptive_demand_dir.empty();
 }
 
 struct BandStitchPushConstants {
@@ -150,7 +152,7 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
             prec,
             outH
         );
-        m_upwaysPipeline->setWriteAdaptiveRayBudget(config.adaptive_ray_budget_max > 0u);
+        m_upwaysPipeline->setWriteAdaptiveRayBudget(config.adaptive_ray_budget_max > 0u && config.adaptive_demand_dir.empty());
 
         if (m_bandStitchPipeline == VK_NULL_HANDLE) {
             std::array<VkDescriptorSetLayoutBinding, 2> stitchBindings{};

@@ -514,6 +514,82 @@ int main() {
             v6Rejected = true;
         }
         check_true(v6Rejected, "--upways-model v6 is rejected after SanaFlow purge");
+
+        const char* argvCl[] = {
+            "pathways", "--capture-ml-data", "cap_out", "--adaptive-ray-budget=4",
+            "--adaptive-demand-dir", "demand_in", "--adaptive-demand-lockstep",
+            "--capture-skip-reference"
+        };
+        Config cCl = Config::parse(8, const_cast<char**>(argvCl));
+        check_true(cCl.capture_training_data_dir == "cap_out", "--capture-ml-data alias parsed");
+        check_true(cCl.adaptive_ray_budget_max == 4u, "--adaptive-ray-budget=4 parsed");
+        check_true(cCl.adaptive_demand_dir == "demand_in", "--adaptive-demand-dir parsed");
+        check_true(cCl.adaptive_demand_wait_ms == 60000u, "--adaptive-demand-lockstep sets 60000 ms timeout");
+        check_true(cCl.capture_skip_reference, "--capture-skip-reference parsed");
+
+        // Test UpwaysPipeline::parseAdaptiveDemandFile across Raw R8, FP16, FP32, and PTTD 1-ch FP16
+        const auto scratchDir = std::filesystem::current_path() / "build_test_demand_scratch";
+        std::filesystem::create_directories(scratchDir);
+        constexpr uint32_t DW = 4u, DH = 2u;
+        const std::vector<uint8_t> refR8 = { 0u, 64u, 128u, 255u, 255u, 0u, 191u, 128u };
+        {
+            const auto pR8 = (scratchDir / "frame_00001_demand.bin").string();
+            std::ofstream out(pR8, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(refR8.data()), static_cast<std::streamsize>(refR8.size()));
+            out.close();
+            std::vector<uint8_t> loaded;
+            check_true(UpwaysPipeline::parseAdaptiveDemandFile(pR8, DW, DH, loaded) && loaded == refR8,
+                       "parseAdaptiveDemandFile parses raw R8_UNORM uint8 demand map");
+        }
+        {
+            const auto pFp16 = (scratchDir / "demand_fp16.bin").string();
+            std::vector<uint16_t> fp16(DW * DH);
+            for (size_t i = 0; i < fp16.size(); ++i) {
+                fp16[i] = glm::packHalf1x16(static_cast<float>(refR8[i]) / 255.0f);
+            }
+            std::ofstream out(pFp16, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(fp16.data()), static_cast<std::streamsize>(fp16.size() * sizeof(uint16_t)));
+            out.close();
+            std::vector<uint8_t> loaded;
+            check_true(UpwaysPipeline::parseAdaptiveDemandFile(pFp16, DW, DH, loaded) && loaded == refR8,
+                       "parseAdaptiveDemandFile parses raw float16 demand map");
+        }
+        {
+            const auto pFp32 = (scratchDir / "demand_fp32.bin").string();
+            std::vector<float> fp32(DW * DH);
+            for (size_t i = 0; i < fp32.size(); ++i) {
+                fp32[i] = static_cast<float>(refR8[i]) / 255.0f;
+            }
+            std::ofstream out(pFp32, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(fp32.data()), static_cast<std::streamsize>(fp32.size() * sizeof(float)));
+            out.close();
+            std::vector<uint8_t> loaded;
+            check_true(UpwaysPipeline::parseAdaptiveDemandFile(pFp32, DW, DH, loaded) && loaded == refR8,
+                       "parseAdaptiveDemandFile parses raw float32 demand map");
+        }
+        {
+            const auto pPttd = (scratchDir / "demand_pttd.bin").string();
+            uint8_t hdr[64]{};
+            std::memcpy(hdr + 0u, "PTTD", 4u);
+            const uint32_t ver = 7u, w = DW, h = DH, ch = 1u, dt = 0u;
+            std::memcpy(hdr + 4u, &ver, 4u);
+            std::memcpy(hdr + 8u, &w, 4u);
+            std::memcpy(hdr + 12u, &h, 4u);
+            std::memcpy(hdr + 16u, &ch, 4u);
+            std::memcpy(hdr + 20u, &dt, 4u);
+            std::vector<uint16_t> fp16(DW * DH);
+            for (size_t i = 0; i < fp16.size(); ++i) {
+                fp16[i] = glm::packHalf1x16(static_cast<float>(refR8[i]) / 255.0f);
+            }
+            std::ofstream out(pPttd, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(hdr), 64);
+            out.write(reinterpret_cast<const char*>(fp16.data()), static_cast<std::streamsize>(fp16.size() * sizeof(uint16_t)));
+            out.close();
+            std::vector<uint8_t> loaded;
+            check_true(UpwaysPipeline::parseAdaptiveDemandFile(pPttd, DW, DH, loaded) && loaded == refR8,
+                       "parseAdaptiveDemandFile parses PTTD 1-ch FP16 demand map");
+        }
+        std::filesystem::remove_all(scratchDir);
     }
 
     // 4. SPIR-V Shader Validation
@@ -1018,6 +1094,72 @@ int main() {
                        "25% full-demand R8_UNORM budget with K=4 spawns exact +4096 extra wavefront rays (8192 total)");
                 check_true(meanInactive > 0.1f && std::abs(meanQuarterMap - meanInactive) < 0.01f,
                            "Adaptive extra rays preserve 100% unbiased radiance normalization");
+
+                // Closed-loop UpwaysPipeline::recordUploadAdaptiveRayBudgetBytes + parseAdaptiveDemandFile check (frame t -> t+1)
+                const auto passthroughSpv = loadSpv("upways_passthrough.comp.spv");
+                UpwaysPipeline clUpw(dev, renderer.context().getPhysicalDevice(), alloc,
+                                     W_RT, H_RT, W_RT, H_RT, passthroughSpv);
+                const auto clScratch = std::filesystem::current_path() / "build_test_cl_demand";
+                std::filesystem::create_directories(clScratch);
+                const std::string demandFile1 = (clScratch / "frame_00001_demand.bin").string();
+                std::vector<uint8_t> halfFullDemand(W_RT * H_RT, 0u);
+                for (size_t i = 0; i < (W_RT * H_RT) / 2u; ++i) {
+                    halfFullDemand[i] = 255u; // 50% of pixels at 1.0 demand -> +2048 * 4 = +8192 extra rays -> 12288 total
+                }
+                {
+                    std::ofstream out(demandFile1, std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(halfFullDemand.data()),
+                              static_cast<std::streamsize>(halfFullDemand.size()));
+                }
+
+                // Frame t=0: clear UpwaysPipeline budget -> 4096 rays
+                {
+                    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    vkResetCommandBuffer(rtCmd, 0);
+                    vkBeginCommandBuffer(rtCmd, &bi);
+                    clUpw.recordClearAdaptiveRayBudget(rtCmd);
+                    vkEndCommandBuffer(rtCmd);
+                    VkSubmitInfo sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    sub.commandBufferCount = 1;
+                    sub.pCommandBuffers = &rtCmd;
+                    vkQueueSubmit(q, 1, &sub, VK_NULL_HANDLE);
+                    vkQueueWaitIdle(q);
+                }
+                uint64_t raysClT0 = 0ULL;
+                const float meanClT0 = renderAndReadMean(10u, 4u, clUpw.getAdaptiveRayBudgetView(), raysClT0);
+
+                // Frame t=1: load frame_00001_demand.bin -> upload via UpwaysPipeline -> 12288 rays, unbiased radiance
+                std::vector<uint8_t> parsedCl;
+                check_true(UpwaysPipeline::parseAdaptiveDemandFile(demandFile1, W_RT, H_RT, parsedCl),
+                           "Closed-loop frame_00001_demand.bin parsed cleanly");
+                {
+                    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    vkResetCommandBuffer(rtCmd, 0);
+                    vkBeginCommandBuffer(rtCmd, &bi);
+                    clUpw.recordUploadAdaptiveRayBudgetBytes(rtCmd, 1u, parsedCl.data(), parsedCl.size());
+                    vkEndCommandBuffer(rtCmd);
+                    VkSubmitInfo sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    sub.commandBufferCount = 1;
+                    sub.pCommandBuffers = &rtCmd;
+                    vkQueueSubmit(q, 1, &sub, VK_NULL_HANDLE);
+                    vkQueueWaitIdle(q);
+                }
+                uint64_t raysClT1 = 0ULL;
+                const float meanClT1 = renderAndReadMean(11u, 4u, clUpw.getAdaptiveRayBudgetView(), raysClT1);
+                std::filesystem::remove_all(clScratch);
+
+                const uint64_t expectedHalfExtra = basePixels + 4ULL * (basePixels / 2ULL); // 4096 + 8192 = 12288
+                std::cout << "  -> Closed-loop t->t+1 UpwaysPipeline demand: t0_rays=" << raysClT0
+                          << ", t1_rays=" << raysClT1 << " (expected " << expectedHalfExtra << ")"
+                          << " | meanR=(" << meanClT0 << ", " << meanClT1 << ")" << std::endl;
+                check_true(raysClT0 == basePixels, "Closed-loop frame t=0 zero-cleared UpwaysPipeline traces 4096 rays");
+                check_true(raysClT1 == expectedHalfExtra,
+                           "Closed-loop frame t=1 frame_00001_demand.bin traces exact 12288 rays");
+                check_true(std::abs(meanClT1 - meanClT0) < 0.01f,
+                           "Closed-loop frame t->t+1 preserves 100% unbiased radiance");
+
                 renderer.wavefrontPipeline()->setAdaptiveRayBudgetView(VK_NULL_HANDLE);
             }
 

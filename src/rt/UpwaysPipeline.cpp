@@ -5,8 +5,11 @@
 #include "vulkan/Image.hpp"
 
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
+
+#include <glm/gtc/packing.hpp>
 
 namespace pathways {
 
@@ -702,6 +705,221 @@ void UpwaysPipeline::recordFrame(
         m_querySlotPending[qSlot] = true;
     }
     m_historyValid = true;
+}
+
+bool UpwaysPipeline::parseAdaptiveDemandFile(
+    const std::string& filePath,
+    uint32_t expectedWidth,
+    uint32_t expectedHeight,
+    std::vector<uint8_t>& outR8
+) {
+    if (expectedWidth == 0u || expectedHeight == 0u) {
+        return false;
+    }
+    std::ifstream in(filePath, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        return false;
+    }
+    const std::streamsize streamSz = in.tellg();
+    if (streamSz <= 0) {
+        return false;
+    }
+    const size_t fileSize = static_cast<size_t>(streamSz);
+    in.seekg(0, std::ios::beg);
+
+    std::vector<uint8_t> raw(fileSize);
+    if (!in.read(reinterpret_cast<char*>(raw.data()), streamSz)) {
+        return false;
+    }
+
+    auto quantizeUnitFloat = [](float v) -> uint8_t {
+        if (!std::isfinite(v) || v <= 0.0f) {
+            return 0u;
+        }
+        const float clamped = std::clamp(v, 0.0f, 1.0f);
+        return static_cast<uint8_t>(std::lround(clamped * 255.0f));
+    };
+
+    const size_t numPixels = static_cast<size_t>(expectedWidth) * static_cast<size_t>(expectedHeight);
+    const bool hasPttdMagic = (fileSize >= 64u && std::memcmp(raw.data(), "PTTD", 4u) == 0);
+
+    if (hasPttdMagic) {
+        uint32_t pttdWidth = 0u, pttdHeight = 0u, pttdChannels = 0u, pttdDataType = 0u;
+        std::memcpy(&pttdWidth, raw.data() + 8u, sizeof(uint32_t));
+        std::memcpy(&pttdHeight, raw.data() + 12u, sizeof(uint32_t));
+        std::memcpy(&pttdChannels, raw.data() + 16u, sizeof(uint32_t));
+        std::memcpy(&pttdDataType, raw.data() + 20u, sizeof(uint32_t));
+        if (pttdWidth == 0u || pttdHeight == 0u || pttdChannels != 1u || pttdDataType > 1u) {
+            return false;
+        }
+        const size_t elemBytes = (pttdDataType == 0u) ? sizeof(uint16_t) : sizeof(float);
+        const size_t srcPixels = static_cast<size_t>(pttdWidth) * static_cast<size_t>(pttdHeight);
+        if (fileSize < 64u + srcPixels * elemBytes) {
+            return false;
+        }
+        std::vector<float> srcFloats(srcPixels, 0.0f);
+        const uint8_t* payload = raw.data() + 64u;
+        if (pttdDataType == 0u) {
+            for (size_t i = 0; i < srcPixels; ++i) {
+                uint16_t h = 0u;
+                std::memcpy(&h, payload + i * sizeof(uint16_t), sizeof(uint16_t));
+                const float f = glm::unpackHalf1x16(h);
+                srcFloats[i] = std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 0.0f;
+            }
+        } else {
+            for (size_t i = 0; i < srcPixels; ++i) {
+                float f = 0.0f;
+                std::memcpy(&f, payload + i * sizeof(float), sizeof(float));
+                srcFloats[i] = std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 0.0f;
+            }
+        }
+
+        outR8.resize(numPixels);
+        if (pttdWidth == expectedWidth && pttdHeight == expectedHeight) {
+            for (size_t i = 0; i < numPixels; ++i) {
+                outR8[i] = quantizeUnitFloat(srcFloats[i]);
+            }
+        } else {
+            for (uint32_t y = 0u; y < expectedHeight; ++y) {
+                const float sy = ((static_cast<float>(y) + 0.5f) * static_cast<float>(pttdHeight) / static_cast<float>(expectedHeight)) - 0.5f;
+                const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, static_cast<int>(pttdHeight) - 1);
+                const int y1 = std::min(y0 + 1, static_cast<int>(pttdHeight) - 1);
+                const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+                for (uint32_t x = 0u; x < expectedWidth; ++x) {
+                    const float sx = ((static_cast<float>(x) + 0.5f) * static_cast<float>(pttdWidth) / static_cast<float>(expectedWidth)) - 0.5f;
+                    const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, static_cast<int>(pttdWidth) - 1);
+                    const int x1 = std::min(x0 + 1, static_cast<int>(pttdWidth) - 1);
+                    const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+
+                    const float v00 = srcFloats[static_cast<size_t>(y0) * pttdWidth + static_cast<size_t>(x0)];
+                    const float v10 = srcFloats[static_cast<size_t>(y0) * pttdWidth + static_cast<size_t>(x1)];
+                    const float v01 = srcFloats[static_cast<size_t>(y1) * pttdWidth + static_cast<size_t>(x0)];
+                    const float v11 = srcFloats[static_cast<size_t>(y1) * pttdWidth + static_cast<size_t>(x1)];
+                    const float v0 = v00 * (1.0f - fx) + v10 * fx;
+                    const float v1 = v01 * (1.0f - fx) + v11 * fx;
+                    outR8[static_cast<size_t>(y) * expectedWidth + static_cast<size_t>(x)] =
+                        quantizeUnitFloat(v0 * (1.0f - fy) + v1 * fy);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (fileSize == numPixels) {
+        outR8 = std::move(raw);
+        return true;
+    }
+    if (fileSize == numPixels * sizeof(uint16_t)) {
+        outR8.resize(numPixels);
+        for (size_t i = 0; i < numPixels; ++i) {
+            uint16_t h = 0u;
+            std::memcpy(&h, raw.data() + i * sizeof(uint16_t), sizeof(uint16_t));
+            outR8[i] = quantizeUnitFloat(glm::unpackHalf1x16(h));
+        }
+        return true;
+    }
+    if (fileSize == numPixels * sizeof(float)) {
+        outR8.resize(numPixels);
+        for (size_t i = 0; i < numPixels; ++i) {
+            float f = 0.0f;
+            std::memcpy(&f, raw.data() + i * sizeof(float), sizeof(float));
+            outR8[i] = quantizeUnitFloat(f);
+        }
+        return true;
+    }
+    return false;
+}
+
+void UpwaysPipeline::recordClearAdaptiveRayBudget(VkCommandBuffer cmd) {
+    if (!m_adaptiveRayBudgetImage) {
+        return;
+    }
+    transitionInitialLayouts(cmd);
+    VkClearColorValue zeroClear{};
+    VkImageSubresourceRange colorRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    m_adaptiveRayBudgetImage->transitionLayout(
+        cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT
+    );
+    vkCmdClearColorImage(cmd, m_adaptiveRayBudgetImage->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroClear, 1, &colorRange);
+    m_adaptiveRayBudgetImage->transitionLayout(
+        cmd, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    );
+    m_adaptiveCleared = true;
+}
+
+void UpwaysPipeline::recordUploadAdaptiveRayBudget(
+    VkCommandBuffer cmd,
+    const Buffer& stagingBuffer,
+    uint32_t width,
+    uint32_t height
+) {
+    if (!m_adaptiveRayBudgetImage || width != m_inputWidth || height != m_inputHeight) {
+        return;
+    }
+    transitionInitialLayouts(cmd);
+    m_adaptiveRayBudgetImage->transitionLayout(
+        cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT
+    );
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0u;
+    region.bufferRowLength = width;
+    region.bufferImageHeight = height;
+    region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+    region.imageExtent = { width, height, 1u };
+    vkCmdCopyBufferToImage(
+        cmd,
+        stagingBuffer.getBuffer(),
+        m_adaptiveRayBudgetImage->getImage(),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1u,
+        &region
+    );
+
+    m_adaptiveRayBudgetImage->transitionLayout(
+        cmd, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    );
+    m_adaptiveCleared = true;
+}
+
+void UpwaysPipeline::recordUploadAdaptiveRayBudgetBytes(
+    VkCommandBuffer cmd,
+    uint32_t slot,
+    const uint8_t* r8Data,
+    size_t numBytes
+) {
+    const size_t expectedBytes = static_cast<size_t>(m_inputWidth) * static_cast<size_t>(m_inputHeight);
+    if (!m_adaptiveRayBudgetImage || !r8Data || numBytes < expectedBytes || expectedBytes == 0u) {
+        return;
+    }
+    const uint32_t sIdx = slot & 1u;
+    if (!m_demandStagingBuffers[sIdx] || m_demandStagingBuffers[sIdx]->getSize() < expectedBytes) {
+        m_demandStagingBuffers[sIdx] = std::make_unique<Buffer>(
+            m_allocator,
+            static_cast<VkDeviceSize>(expectedBytes),
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VMA_MEMORY_USAGE_AUTO,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+        );
+    }
+    m_demandStagingBuffers[sIdx]->copyFrom(r8Data, expectedBytes);
+    recordUploadAdaptiveRayBudget(cmd, *m_demandStagingBuffers[sIdx], m_inputWidth, m_inputHeight);
 }
 
 } // namespace pathways

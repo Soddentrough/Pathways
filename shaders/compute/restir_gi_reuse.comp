@@ -71,6 +71,12 @@ void main() {
     ivec2 giPix = ivec2(gl_GlobalInvocationID.xy);
     int bandH = imageSize(uMotionVectorImage).y;
     bool inRange = (giPix.x < int(pc.width) && giPix.y < bandH);
+    if (inRange && pc.adaptiveMaxExtraRays > 0u) {
+        uint pixelTotalSpp = max(ubo.spp, 1u) + wfPixelAdaptiveExtraRays(giPix, pc.adaptiveMaxExtraRays);
+        if (pc.sppSampleIndex >= pixelTotalSpp) {
+            inRange = false;
+        }
+    }
     ivec2 screenPx = ivec2(giPix.x, giPix.y + int(pc.pixelOffsetY));
 
     bool hasGiShadowRay = false;
@@ -121,8 +127,9 @@ void main() {
                 giReuseSeed |= 1u;
                 pcg_hash(giReuseSeed);
 
+                uint giSamplePass = (pc.adaptiveMaxExtraRays > 0u) ? pc.sppSampleIndex : 0u;
                 restirGiRunReuse(
-                    pixelIndex, pc.width, pc.height, pc.frameIndex, 0u /* finalize giReservoirs for all samples */,
+                    pixelIndex, pc.width, pc.height, pc.frameIndex, giSamplePass,
                     pc.restirMCap, pc.captureMlData, pc.indirectClamp,
                     false, pc.numOpaqueTriangles,
                     giCtx, mvData, giX1, giWo, linDepth, hasSelfCandidate, selfX2, selfN2, selfHitT, cosRcSelf, giL2,

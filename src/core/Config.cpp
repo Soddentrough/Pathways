@@ -365,7 +365,9 @@ void Config::printUsage(const char* progName) {
               << "  --upways-model <m>      Upways Vulkan 1.4+ Wave32 WMMA mode: 'auto' [default] or 'passthrough'\n"
               << "  --upways-precision <m>  Upways Wave32 WMMA precision: 'auto' [default: FP8->INT8->FP16], 'fp8', 'int8', 'fp16'\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
-              << "  --adaptive-ray-budget <k> Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0..8, default: 0)\n\n"
+              << "  --adaptive-ray-budget <k> Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0..8, default: 0)\n"
+              << "  --adaptive-demand-dir <d> Directory of frame_NNNNN_demand.bin maps for closed-loop R8_UNORM wavefront feedback\n"
+              << "  --adaptive-demand-lockstep Wait up to 60s per frame (t>=1) for frame_NNNNN_demand.bin during closed-loop capture\n\n"
               << "Frame Pacing & Dynamic Governor:\n"
               << "  --target-fps <int>      Target frame rate limit (e.g. 30, 60, 90, 120, 240; 0 = uncapped [default])\n"
               << "  --target-frame-time <float> Target frame time budget in ms (default: 8.3; derives target FPS when --adaptive-spp is set)\n"
@@ -764,8 +766,17 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.dump_stats_path = argv[++i];
             continue;
         }
-        if ((arg == "--capture-training-data" || arg == "--capture-training-data-dir" || arg == "--capture-data") && i + 1 < argc) {
+        if ((arg == "--capture-training-data" || arg == "--capture-training-data-dir" ||
+             arg == "--capture-data" || arg == "--capture-ml-data") && i + 1 < argc) {
             cfg.capture_training_data_dir = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--capture-training-data=") || arg.starts_with("--capture-ml-data=")) {
+            cfg.capture_training_data_dir = arg.substr(arg.find('=') + 1);
+            continue;
+        }
+        if (arg == "--capture-skip-reference" || arg == "--skip-reference") {
+            cfg.capture_skip_reference = true;
             continue;
         }
         if (arg == "--capture-frames" && i + 1 < argc) {
@@ -1177,6 +1188,28 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg.starts_with("--adaptive-ray-budget=")) {
             cfg.adaptive_ray_budget_max = std::min(8u, static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))));
+            continue;
+        }
+        if (arg == "--adaptive-demand-dir" && i + 1 < argc) {
+            cfg.adaptive_demand_dir = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--adaptive-demand-dir=")) {
+            cfg.adaptive_demand_dir = arg.substr(arg.find('=') + 1);
+            continue;
+        }
+        if (arg == "--adaptive-demand-lockstep") {
+            if (cfg.adaptive_demand_wait_ms == 0u) {
+                cfg.adaptive_demand_wait_ms = 60000u;
+            }
+            continue;
+        }
+        if (arg == "--adaptive-demand-wait-ms" && i + 1 < argc) {
+            cfg.adaptive_demand_wait_ms = static_cast<uint32_t>(std::stoul(argv[++i]));
+            continue;
+        }
+        if (arg.starts_with("--adaptive-demand-wait-ms=")) {
+            cfg.adaptive_demand_wait_ms = static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1)));
             continue;
         }
         // --upways-version was removed with Upways 4.0; handled in the removed-flags reject list below.

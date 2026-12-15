@@ -831,7 +831,8 @@ void main() {
                         bool isMlDenoiser = (captureMlData & ML_CAPTURE_ML_DENOISER_MASK) != 0u;
                         bool hasGbufferTargets = (captureMlData != 0u) || ((ubo.flags & ((1u << 9) | (1u << 14))) != 0u);
                         bool domReflect0 = cannotRefract || (reflectProb >= 0.5);
-                        bool enablePsrGuides = (bounce == 0u) && (pc.sppSampleIndex == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact || isCleanV7) && hasGbufferTargets;
+                        bool psrPathActive = (bounce == 0u) && (reflected0 == domReflect0) && (!isV4Capture || isCompact || isCleanV7) && hasGbufferTargets;
+                        bool enablePsrGuides = psrPathActive && (pc.sppSampleIndex == 0u);
                         vec2 fresnelSpecMv = vec2(0.0);
                         float fresnelReflDist = 1000.0;
                         if (bounce == 0u && pc.sppSampleIndex == 0u && captureMlData != 0u && !isCompact) {
@@ -891,12 +892,13 @@ void main() {
                         bool hadInternalReflect = false;
                         float psrPathLength = hitT;
 #else
+                        const bool psrPathActive = false;
                         const bool enablePsrGuides = false;
 #endif
                         bool enterDeltaUnroll = (pc.deltaUnroll > 1u) && (bounce + 1u < pc.maxBounces) &&
                             ((!isThinWalled && frontFace && !reflected0) ||
                              (!reflected0 && isThinWalled && bounce == 0u) ||
-                             enablePsrGuides);
+                             psrPathActive);
                         if (enterDeltaUnroll) {
 #if !IS_SECONDARY_BOUNCE
                             uint maxDelta = min(pc.deltaUnroll, 12u);
@@ -951,7 +953,7 @@ void main() {
                                         if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                                             if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
 #if !IS_SECONDARY_BOUNCE
-                                                if (bounce == 0u && ((!reflected0 && !hadInternalReflect) || enablePsrGuides)) {
+                                                if (bounce == 0u && ((!reflected0 && !hadInternalReflect) || psrPathActive)) {
                                                     wfAddCompactMlSkip(pixelCoord, skyContrib);
                                                 } else
 #endif
@@ -1041,24 +1043,24 @@ void main() {
                                         psrClosestT = closestT;
                                         psrHitInstIdx = hitInstIdx;
                                         psrHitBaryPacked = packUnorm2x16(closestBary);
-                                        if (!reflected0 && !hadInternalReflect && dMatId < pc.numMaterials) {
-                                            ShadeMaterial fSm = shadeMaterials[dMatId];
-                                            uint fType = smGetTypeFlags(fSm);
-                                            bool fIsEmissive = (dArchetype == MATERIAL_ARCHETYPE_EMISSIVE) || ((fType & MATERIAL_TYPE_MASK) == 3u);
-                                            bool fTrans = (dArchetype == MATERIAL_ARCHETYPE_DIELECTRIC) ||
-                                                          ((fType & MATERIAL_TYPE_MASK) == 2u) ||
-                                                          (smIsTransmissive(fSm) && (materials[dMatId].transmission >= 0.5));
-                                            float fMet = fSm.pbrParams.y;
-                                            uint fMrTex = smGetMrTex(fSm);
-                                            if (fMrTex > 0u && fMrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                                                fMet *= SAMPLE_SCENE_TEXTURE(fMrTex, dHitUv).b;
-                                            }
-                                            if ((fType & MATERIAL_TYPE_MASK) == 1u && fMrTex == 0u) {
-                                                fMet = max(fMet, 1.0);
-                                            }
-                                            if (fIsEmissive || (!fTrans && clamp(fMet, 0.0, 1.0) < 0.85)) {
-                                                outIsSpecularPath = false;
-                                            }
+                                    }
+                                    if (psrPathActive && !reflected0 && !hadInternalReflect && dMatId < pc.numMaterials) {
+                                        ShadeMaterial fSm = shadeMaterials[dMatId];
+                                        uint fType = smGetTypeFlags(fSm);
+                                        bool fIsEmissive = (dArchetype == MATERIAL_ARCHETYPE_EMISSIVE) || ((fType & MATERIAL_TYPE_MASK) == 3u);
+                                        bool fTrans = (dArchetype == MATERIAL_ARCHETYPE_DIELECTRIC) ||
+                                                      ((fType & MATERIAL_TYPE_MASK) == 2u) ||
+                                                      (smIsTransmissive(fSm) && (materials[dMatId].transmission >= 0.5));
+                                        float fMet = fSm.pbrParams.y;
+                                        uint fMrTex = smGetMrTex(fSm);
+                                        if (fMrTex > 0u && fMrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                                            fMet *= SAMPLE_SCENE_TEXTURE(fMrTex, dHitUv).b;
+                                        }
+                                        if ((fType & MATERIAL_TYPE_MASK) == 1u && fMrTex == 0u) {
+                                            fMet = max(fMet, 1.0);
+                                        }
+                                        if (fIsEmissive || (!fTrans && clamp(fMet, 0.0, 1.0) < 0.85)) {
+                                            outIsSpecularPath = false;
                                         }
                                     }
                                     if (bounce == 0u) {
@@ -1246,6 +1248,7 @@ void main() {
                                 bool dDoReflect = (dCannotRefract || rFlipD < dReflectProb);
 #if !IS_SECONDARY_BOUNCE
                                 if (dDoReflect != dDomReflect) {
+                                    psrPathActive = false;
                                     enablePsrGuides = false;
                                 }
 #endif
@@ -1299,6 +1302,7 @@ void main() {
                                             // Post-dispersion Total Internal Reflection fallback
 #if !IS_SECONDARY_BOUNCE
                                             hadInternalReflect = true;
+                                            psrPathActive = false;
                                             enablePsrGuides = false;
                                             {
                                                 vec3 c0 = unpackOct32(currPsrPacked.x);
@@ -1331,7 +1335,7 @@ void main() {
                                 survivesToNext = true;
 
                                 // Exited solid dielectric into air: hand off directly to Wavefront Intersect without an extra inline trace
-                                if (!isThinWalledD && !dFrontFace && !dDoReflect && interiorStack == uvec2(0u) && !enablePsrGuides) {
+                                if (!isThinWalledD && !dFrontFace && !dDoReflect && interiorStack == uvec2(0u) && !psrPathActive) {
                                     break;
                                 }
                             }

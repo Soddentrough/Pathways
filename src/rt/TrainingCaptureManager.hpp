@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <memory>
+#include <vector>
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
 
@@ -43,6 +44,7 @@ private:
     bool m_hasPrevCapturePose = false;
     glm::mat4 m_prevCaptureView{1.0f};
     glm::vec2 m_prevCaptureJitterPx{0.0f};
+    std::vector<uint8_t> m_prevFramePhysicalDemandR8;
 };
 
 } // namespace pathways

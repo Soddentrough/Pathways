@@ -4409,6 +4409,24 @@ void Engine::renderFrame() {
             rtParams.isRestirActive = isRestirActive();
             rtParams.envNeeEnabled = m_envNeeEnabled;
 
+            if (!m_config.adaptive_demand_dir.empty() &&
+                m_config.adaptive_ray_budget_max > 0u &&
+                m_config.warmup_frames != 100000u &&
+                m_superResolution &&
+                m_superResolution->getUpwaysPipeline()) {
+                UpwaysPipeline* upw = m_superResolution->getUpwaysPipeline();
+                const std::string demandPath = std::format("{}/frame_{:05d}_demand.bin", m_config.adaptive_demand_dir, m_frameIndex);
+                std::vector<uint8_t> demandR8;
+                if (UpwaysPipeline::parseAdaptiveDemandFile(demandPath, upw->getInputWidth(), upw->getInputHeight(), demandR8)) {
+                    upw->recordUploadAdaptiveRayBudgetBytes(cmd, m_currentFrame, demandR8.data(), demandR8.size());
+                } else if (m_frameIndex == 0u) {
+                    upw->recordClearAdaptiveRayBudget(cmd);
+                }
+                if (m_wavefrontPipeline) {
+                    m_wavefrontPipeline->setAdaptiveRayBudgetView(upw->getAdaptiveRayBudgetView(), static_cast<int32_t>(m_currentFrame));
+                }
+            }
+
             m_rtOrchestrator->recordRayTracing(
                 cmd, rtParams,
                 m_frameImages[m_currentFrame],

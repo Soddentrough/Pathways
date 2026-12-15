@@ -272,6 +272,35 @@ public:
     void setWriteAdaptiveRayBudget(bool enable) noexcept { m_writeAdaptiveRayBudget = enable; }
     [[nodiscard]] bool isWriteAdaptiveRayBudgetEnabled() const noexcept { return m_writeAdaptiveRayBudget; }
 
+    /**
+     * Parses a per-frame adaptive ray demand map (`frame_NNNNN_demand.bin`) into `R8_UNORM` bytes `[expectedHeight * expectedWidth]`.
+     * Supports:
+     *   1. Raw `uint8` (`R8_UNORM`): `expectedWidth * expectedHeight` bytes in `[0..255]`.
+     *   2. Raw `float16`: `expectedWidth * expectedHeight * 2` bytes (`[0.0, 1.0] -> [0..255]`).
+     *   3. Raw `float32`: `expectedWidth * expectedHeight * 4` bytes (`[0.0, 1.0] -> [0..255]`).
+     *   4. `PTTD` 1-channel `.bin` (`64`-byte `PTTD` header + `FP16`/`FP32` payload, auto-resampled if size differs).
+     */
+    static bool parseAdaptiveDemandFile(
+        const std::string& filePath,
+        uint32_t expectedWidth,
+        uint32_t expectedHeight,
+        std::vector<uint8_t>& outR8
+    );
+
+    void recordClearAdaptiveRayBudget(VkCommandBuffer cmd);
+    void recordUploadAdaptiveRayBudget(
+        VkCommandBuffer cmd,
+        const Buffer& stagingBuffer,
+        uint32_t width,
+        uint32_t height
+    );
+    void recordUploadAdaptiveRayBudgetBytes(
+        VkCommandBuffer cmd,
+        uint32_t slot,
+        const uint8_t* r8Data,
+        size_t numBytes
+    );
+
     void recordFrame(
         VkCommandBuffer cmd,
         uint32_t frameIndex,
@@ -339,6 +368,7 @@ private:
     std::unique_ptr<Image>  m_dummyRgba32ui;
     std::unique_ptr<Image>  m_dummyR8;
     std::unique_ptr<Buffer> m_dummyBandPackBuf;
+    std::array<std::unique_ptr<Buffer>, 2> m_demandStagingBuffers;
 
     bool m_layoutsInitialized = false;
     bool m_lrLayoutsInitialized = false;
