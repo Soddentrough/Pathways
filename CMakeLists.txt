@@ -162,6 +162,14 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/upways_band_pack.comp
     ${SHADER_DIR}/compute/upways_band_stitch.comp
     ${SHADER_DIR}/compute/upways_passthrough.comp
+    ${SHADER_DIR}/compute/upways_student_pre.comp
+    ${SHADER_DIR}/compute/upways_student_pw1.comp
+    ${SHADER_DIR}/compute/upways_student_l1_fused.comp
+    ${SHADER_DIR}/compute/upways_student_l0_fused.comp
+    ${SHADER_DIR}/compute/upways_student_atrous1.comp
+    ${SHADER_DIR}/compute/upways_student_lr_update.comp
+    ${SHADER_DIR}/compute/upways_student_lr_okmoments.comp
+    ${SHADER_DIR}/compute/upways_student_hr_resolve.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -283,6 +291,10 @@ add_specialized_wf_shader(wavefront_shade_complex_nrc.comp wavefront_shade_compl
 add_specialized_wf_shader(wavefront_shade_complex_sec_nrc.comp wavefront_shade_complex.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_NRC=1)
 add_specialized_wf_shader(wavefront_shade_dielectric_nrc.comp wavefront_shade_dielectric.comp -DENABLE_NRC=1)
 add_specialized_wf_shader(wavefront_shade_dielectric_sec_nrc.comp wavefront_shade_dielectric.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_NRC=1)
+
+# UpwaysStudent Wave32 depthwise specializations (L0 @ 1x, L1 @ 1/2x avgpool)
+add_specialized_wf_shader(upways_student_dw_l0.comp upways_student_dw.comp -DLVL=0)
+add_specialized_wf_shader(upways_student_dw_l1.comp upways_student_dw.comp -DLVL=1)
 
 add_specialized_wf_shader(wavefront_shade_diffuse_restir.comp wavefront_shade_diffuse.comp -DENABLE_RESTIR_PT=1 -DIS_PRIMARY_BOUNCE_ONLY=1)
 add_specialized_wf_shader(wavefront_shade_diffuse_sec_restir.comp wavefront_shade_diffuse.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1)

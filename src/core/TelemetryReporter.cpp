@@ -842,7 +842,7 @@ FrameStats TelemetryReporter::getStats() const {
                   m_engine->m_config.upways_model,
                   m_engine->m_context->getInstance());
         stats.upways_model_str = upwaysModelName(activeModel);
-        stats.upways_version_str = "passthrough";
+        stats.upways_version_str = (activeModel == UpwaysModel::Student) ? "student-v2" : "passthrough";
         if (upw && upw->isInitialized()) {
             stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
         } else {

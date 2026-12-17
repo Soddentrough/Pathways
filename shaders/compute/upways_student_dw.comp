@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Low-VGPR LDS-tiled vectorized 3x3 depthwise convolution over [H, stride, 16] FP16.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform DwParams {
+    int outW;
+    int outH;
+    int outStride;
+    int inW;
+    int inH;
+    int inStride;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer InFeat { uvec4 src[]; };     // [inH * inStride * 2] uvec4
+layout(set = 0, binding = 1, std430) readonly buffer DwWeights { float16_t dw[]; }; // [16, 9]
+layout(set = 0, binding = 2, std430) readonly buffer DwBias { float bias[]; };       // [16]
+layout(set = 0, binding = 3, std430) writeonly buffer OutFeat { uvec4 dst[]; };   // [outH * outStride * 2] uvec4
+
+shared uvec4 sTile[180 * 2]; // 5760 B packed FP16
+shared vec4 sW[36];          // 9 taps * 4 groups
+shared vec4 sB[4];
+
+void unpackUvec4(uvec4 raw, out vec4 lo, out vec4 hi) {
+    vec2 a = unpackHalf2x16(raw.x);
+    vec2 b = unpackHalf2x16(raw.y);
+    vec2 c = unpackHalf2x16(raw.z);
+    vec2 d = unpackHalf2x16(raw.w);
+    lo = vec4(a.x, a.y, b.x, b.y);
+    hi = vec4(c.x, c.y, d.x, d.y);
+}
+
+uvec4 packUvec4(vec4 lo, vec4 hi) {
+    return uvec4(packHalf2x16(lo.xy), packHalf2x16(lo.zw), packHalf2x16(hi.xy), packHalf2x16(hi.zw));
+}
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    if (li < 4u) {
+        const uint c0 = li * 4u;
+        sB[li] = vec4(bias[c0], bias[c0 + 1u], bias[c0 + 2u], bias[c0 + 3u]);
+    }
+    if (li < 9u) {
+        const uint k = li;
+        for (uint g = 0u; g < 4u; ++g) {
+            const uint c0 = g * 4u;
+            sW[k * 4u + g] = vec4(
+                float(dw[(c0 + 0u) * 9u + k]),
+                float(dw[(c0 + 1u) * 9u + k]),
+                float(dw[(c0 + 2u) * 9u + k]),
+                float(dw[(c0 + 3u) * 9u + k])
+            );
+        }
+    }
+
+    const int gx0 = int(gl_WorkGroupID.x) * 16 - 1;
+    const int gy0 = int(gl_WorkGroupID.y) * 8 - 1;
+
+    for (uint ti = li; ti < 180u; ti += 128u) {
+        const int ix = gx0 + int(ti % 18u);
+        const int iy = gy0 + int(ti / 18u);
+        uvec4 t0 = uvec4(0u), t1 = uvec4(0u);
+#if LVL == 0
+        if (ix >= 0 && ix < pc.inW && iy >= 0 && iy < pc.inH) {
+            const uint p2 = (uint(iy) * uint(pc.inStride) + uint(ix)) * 2u;
+            t0 = src[p2 + 0u];
+            t1 = src[p2 + 1u];
+        }
+#else
+        if (ix >= 0 && ix < pc.outW && iy >= 0 && iy < pc.outH) {
+            const int x0 = clamp(ix * 2, 0, pc.inW - 1);
+            const int x1 = clamp(ix * 2 + 1, 0, pc.inW - 1);
+            const int y0 = clamp(iy * 2, 0, pc.inH - 1);
+            const int y1 = clamp(iy * 2 + 1, 0, pc.inH - 1);
+            vec4 a0, a1, a2, a3, b0, b1, b2, b3;
+            const uint i00 = (uint(y0) * uint(pc.inStride) + uint(x0)) * 2u;
+            const uint i10 = (uint(y0) * uint(pc.inStride) + uint(x1)) * 2u;
+            const uint i01 = (uint(y1) * uint(pc.inStride) + uint(x0)) * 2u;
+            const uint i11 = (uint(y1) * uint(pc.inStride) + uint(x1)) * 2u;
+            unpackUvec4(src[i00 + 0u], a0, a1); unpackUvec4(src[i00 + 1u], a2, a3);
+            unpackUvec4(src[i10 + 0u], b0, b1); unpackUvec4(src[i10 + 1u], b2, b3);
+            a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+            unpackUvec4(src[i01 + 0u], b0, b1); unpackUvec4(src[i01 + 1u], b2, b3);
+            a0 += b0; a1 += b1; a2 += b2; a3 += b3;
+            unpackUvec4(src[i11 + 0u], b0, b1); unpackUvec4(src[i11 + 1u], b2, b3);
+            t0 = packUvec4((a0 + b0) * 0.25, (a1 + b1) * 0.25);
+            t1 = packUvec4((a2 + b2) * 0.25, (a3 + b3) * 0.25);
+        }
+#endif
+        sTile[ti * 2u + 0u] = t0;
+        sTile[ti * 2u + 1u] = t1;
+    }
+    barrier();
+
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.outStride || p.y >= pc.outH) return;
+
+    const uint out2 = (uint(p.y) * uint(pc.outStride) + uint(p.x)) * 2u;
+    if (p.x >= pc.outW) {
+        dst[out2 + 0u] = uvec4(0u);
+        dst[out2 + 1u] = uvec4(0u);
+        return;
+    }
+
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+
+    vec4 prevAcc = vec4(0.0);
+    for (uint g = 0u; g < 4u; ++g) {
+        vec4 acc = sB[g];
+        const uint word = g >> 1u;
+        const bool hiHalf = (g & 1u) != 0u;
+        uint k = 0u;
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                const uvec4 raw = sTile[((ly + ky) * 18u + (lx + kx)) * 2u + word];
+                const vec2 p0 = unpackHalf2x16(hiHalf ? raw.z : raw.x);
+                const vec2 p1 = unpackHalf2x16(hiHalf ? raw.w : raw.y);
+                acc += vec4(p0.x, p0.y, p1.x, p1.y) * sW[k * 4u + g];
+                ++k;
+            }
+        }
+        if (!hiHalf) {
+            prevAcc = acc;
+        } else {
+            dst[out2 + word] = packUvec4(prevAcc, acc);
+        }
+    }
+}

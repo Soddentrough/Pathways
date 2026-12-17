@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -163,19 +164,41 @@ inline constexpr const char* upwaysPrecisionDisplayName(UpwaysComputePrecision p
 
 inline constexpr const char* upwaysModelName(UpwaysModel model) noexcept {
     switch (model) {
+        case UpwaysModel::Student:     return "student";
         case UpwaysModel::Passthrough: return "passthrough";
-        case UpwaysModel::Auto:        return "passthrough";
+        case UpwaysModel::Auto:        return "student";
     }
     return "passthrough";
 }
 
 inline constexpr const char* upwaysModelDisplayName(UpwaysModel model) noexcept {
     switch (model) {
+        case UpwaysModel::Student:     return "UpwaysStudent (Wave32 FP16 WMMA)";
         case UpwaysModel::Passthrough: return "Passthrough Stub (Wave32 WMMA)";
-        case UpwaysModel::Auto:        return "Passthrough Stub (Wave32 WMMA)";
+        case UpwaysModel::Auto:        return "Auto (UpwaysStudent Wave32 WMMA)";
     }
     return "Passthrough Stub (Wave32 WMMA)";
 }
+
+struct UpwaysStudentShaders {
+    std::vector<char> preSpv;
+    std::vector<char> dwL0Spv;
+    std::vector<char> dwL1Spv;
+    std::vector<char> pw1Spv;
+    std::vector<char> l1FusedSpv;
+    std::vector<char> l0FusedSpv;
+    std::vector<char> atrous1Spv;
+    std::vector<char> lrUpdateSpv;
+    std::vector<char> lrOkMomentsSpv;
+    std::vector<char> hrResolveSpv;
+
+    [[nodiscard]] bool valid() const noexcept {
+        auto ok = [](const std::vector<char>& v) { return !v.empty() && (v.size() % 4u) == 0u; };
+        return ok(preSpv) && ok(dwL0Spv) && ok(dwL1Spv) && ok(pw1Spv) &&
+               ok(l1FusedSpv) && ok(l0FusedSpv) && ok(atrous1Spv) &&
+               ok(lrUpdateSpv) && ok(lrOkMomentsSpv) && ok(hrResolveSpv);
+    }
+};
 
 struct alignas(16) UpwaysPassthroughPushConstants {
     uint32_t lrWidth;
@@ -206,7 +229,12 @@ static_assert(sizeof(UpwaysPassthroughPushConstants) == 64, "UpwaysPassthroughPu
 class UpwaysPipeline {
 public:
     static constexpr uint32_t MAX_QUERY_SLOTS = 2u;
-    static constexpr uint32_t QUERIES_PER_SLOT = 2u;
+    static constexpr uint32_t QUERIES_PER_SLOT = 5u;
+
+    static std::string resolveStudentWeightsPath(const std::string& requestedPath);
+    static UpwaysStudentShaders loadStudentShaders(
+        const std::function<std::vector<char>(const std::string&)>& loader
+    );
 
     static bool supportsFp8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
     static bool supportsInt8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance = VK_NULL_HANDLE);
@@ -235,7 +263,9 @@ public:
         bool enableSuperRes = false,
         VkFormat imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
         UpwaysComputePrecision precision = UpwaysComputePrecision::Fp8,
-        uint32_t outputFullHeight = 0u
+        uint32_t outputFullHeight = 0u,
+        const UpwaysStudentShaders& studentShaders = {},
+        UpwaysModel requestedModel = UpwaysModel::Auto
     );
     ~UpwaysPipeline();
 
@@ -324,10 +354,13 @@ public:
     [[nodiscard]] uint32_t getOutputFullHeight() const noexcept { return m_outputFullHeight; }
     [[nodiscard]] bool isSuperResEnabled() const noexcept { return m_enableSuperRes; }
     [[nodiscard]] bool isHistoryValid() const noexcept { return m_historyValid; }
-    [[nodiscard]] UpwaysModel getModel() const noexcept { return UpwaysModel::Passthrough; }
+    [[nodiscard]] UpwaysModel getModel() const noexcept { return m_activeModel; }
     [[nodiscard]] UpwaysComputePrecision getPrecision() const noexcept { return m_precision; }
-    [[nodiscard]] bool usesFp8CoopMatrix() const noexcept { return m_precision == UpwaysComputePrecision::Fp8; }
-    [[nodiscard]] bool isInitialized() const noexcept { return m_pipeline != VK_NULL_HANDLE && m_outputImage != nullptr; }
+    [[nodiscard]] bool usesFp8CoopMatrix() const noexcept { return m_activeModel == UpwaysModel::Passthrough && m_precision == UpwaysComputePrecision::Fp8; }
+    [[nodiscard]] bool isInitialized() const noexcept {
+        return m_outputImage != nullptr &&
+               ((m_activeModel == UpwaysModel::Student) ? (m_stPrePipeline != VK_NULL_HANDLE) : (m_pipeline != VK_NULL_HANDLE));
+    }
 
     [[nodiscard]] const UpwaysPassTimings& getLastPassTimings() const noexcept { return m_lastTimings; }
     [[nodiscard]] std::array<float, 4> getPassTimingsMs() const noexcept {
@@ -347,6 +380,24 @@ private:
     void createPipeline(const std::vector<char>& passthroughSpv);
     void collectQueryResults(uint32_t slot);
 
+    void initStudentStaticResources(const UpwaysStudentShaders& shaders, const std::string& weightsPath);
+    void initStudentLrBuffers();
+    void initStudentHrBuffers();
+    void createStudentPipelines(const UpwaysStudentShaders& shaders);
+    void refreshStudentDescriptors();
+    void destroyStudentResources();
+    void recordStudentFrame(
+        VkCommandBuffer cmd,
+        uint32_t qSlot,
+        uint32_t frameIndex,
+        bool resetHistory,
+        glm::vec2 jitter,
+        float exposureScale,
+        const UpwaysBandParams& band,
+        const UpwaysCameraMotion& cameraMotion,
+        uint32_t flags
+    );
+
     VkDevice               m_device = VK_NULL_HANDLE;
     VkPhysicalDevice       m_physicalDevice = VK_NULL_HANDLE;
     VmaAllocator           m_allocator = VK_NULL_HANDLE;
@@ -358,7 +409,9 @@ private:
     bool                   m_enableSuperRes = false;
     VkFormat               m_imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     UpwaysComputePrecision m_precision = UpwaysComputePrecision::Fp8;
+    UpwaysModel            m_activeModel = UpwaysModel::Passthrough;
     double                 m_timestampPeriodNs = 1.0;
+    VkDeviceSize           m_minStorageOffsetAlign = 64u;
 
     std::unique_ptr<Image>  m_outputImage;
     std::unique_ptr<Image>  m_cleanRadLrImage;
@@ -392,6 +445,82 @@ private:
     std::array<VkDescriptorSet, 2> m_descSets{ VK_NULL_HANDLE, VK_NULL_HANDLE };
     VkPipelineLayout               m_pipelineLayout = VK_NULL_HANDLE;
     VkPipeline                     m_pipeline = VK_NULL_HANDLE;
+
+    // Live 10-pass UpwaysStudent Wave32 FP16 WMMA resources
+    uint32_t m_stLrStride = 0u;
+    uint32_t m_stL1W = 0u;
+    uint32_t m_stL1H = 0u;
+    uint32_t m_stL1Stride = 0u;
+    uint32_t m_stSlot = 0u;
+    glm::vec2 m_stPrevJitter{ 0.0f, 0.0f };
+    bool m_stLrBuffersZeroed = false;
+    bool m_stHrBuffersZeroed = false;
+
+    struct WeightSlice {
+        VkDeviceSize offset = 0u;
+        VkDeviceSize size = 0u;
+    };
+    std::unique_ptr<Buffer> m_stWeightsBuffer;
+    std::array<WeightSlice, 14> m_stWeightSlices{};
+
+    std::array<std::unique_ptr<Buffer>, 2> m_stLrState;
+    std::array<std::unique_ptr<Buffer>, 2> m_stHrState;
+    std::unique_ptr<Buffer> m_stXIn;
+    std::unique_ptr<Buffer> m_stLrAux;
+    std::unique_ptr<Buffer> m_stLrWarp;
+    std::unique_ptr<Buffer> m_stLrGeom;
+    std::unique_ptr<Buffer> m_stTmp0;
+    std::unique_ptr<Buffer> m_stF0;
+    std::unique_ptr<Buffer> m_stTmp1;
+    std::unique_ptr<Buffer> m_stF1;
+    std::unique_ptr<Buffer> m_stAcc;
+    std::unique_ptr<Buffer> m_stRawOut;
+    std::unique_ptr<Buffer> m_stFilt1;
+    std::unique_ptr<Buffer> m_stOkLr;
+    std::unique_ptr<Buffer> m_stMoments;
+    std::unique_ptr<Buffer> m_stResPack;
+
+    VkDescriptorPool m_stDescPool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stPreSl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_st4Sl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stL1Sl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stL0Sl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stAtrSl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stUpdSl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stMomSl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_stHrSl = VK_NULL_HANDLE;
+
+    VkPipelineLayout m_stPrePl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stDwPl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stPw1Pl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stL1Pl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stL0Pl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stAtrPl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stUpdPl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stMomPl = VK_NULL_HANDLE;
+    VkPipelineLayout m_stHrPl = VK_NULL_HANDLE;
+
+    VkPipeline m_stPrePipeline = VK_NULL_HANDLE;
+    VkPipeline m_stDw0Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_stPw1Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_stDw1Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_stL1Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_stL0Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_stAtrPipeline = VK_NULL_HANDLE;
+    VkPipeline m_stUpdPipeline = VK_NULL_HANDLE;
+    VkPipeline m_stMomPipeline = VK_NULL_HANDLE;
+    VkPipeline m_stHrPipeline = VK_NULL_HANDLE;
+
+    std::array<VkDescriptorSet, 2> m_stPreSets{ VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDescriptorSet m_stDw0Set = VK_NULL_HANDLE;
+    VkDescriptorSet m_stPw1Set = VK_NULL_HANDLE;
+    VkDescriptorSet m_stDw1Set = VK_NULL_HANDLE;
+    VkDescriptorSet m_stL1Set = VK_NULL_HANDLE;
+    VkDescriptorSet m_stL0Set = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> m_stAtrSets{ VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDescriptorSet m_stUpdSet = VK_NULL_HANDLE;
+    VkDescriptorSet m_stMomSet = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 4> m_stHrSets{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 
     VkQueryPool                       m_queryPool = VK_NULL_HANDLE;
     uint32_t                          m_querySlotCursor = 0u;

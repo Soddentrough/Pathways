@@ -1168,10 +1168,12 @@ Config Config::parse(int argc, char* argv[]) {
                 cfg.upways_precision = UpwaysPrecision::Fp16;
             } else if (v == "passthrough" || v == "stub") {
                 cfg.upways_model = UpwaysModel::Passthrough;
+            } else if (v == "student" || v == "student-v2" || v == "student-v3") {
+                cfg.upways_model = UpwaysModel::Student;
             } else if (v == "auto" || v == "wmma") {
                 cfg.upways_model = UpwaysModel::Auto;
             } else {
-                throw std::runtime_error("Unsupported --upways-model '" + raw + "': expected 'auto' or 'passthrough'.");
+                throw std::runtime_error("Unsupported --upways-model '" + raw + "': expected 'auto', 'student', or 'passthrough'.");
             }
         };
         if (arg == "--upways-model" && i + 1 < argc) {

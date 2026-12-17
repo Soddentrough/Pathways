@@ -5,6 +5,7 @@
 #include "vulkan/Image.hpp"
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
@@ -149,6 +150,140 @@ CoopMatrixSupport queryCoopMatrixSupport(VkPhysicalDevice physicalDevice, VkInst
     return sup;
 }
 
+struct StPrePc {
+    int32_t w, h, stride, fullW;
+    int32_t fullH;
+    uint32_t bandLrY0;
+    float aspect;
+    uint32_t resetHistory;
+    float jitterX, jitterY;
+    float prevJitterX, prevJitterY;
+    float quat[4];
+    float transFov[4];
+};
+static_assert(sizeof(StPrePc) == 80, "StPrePc size mismatch");
+
+struct StDwPc {
+    int32_t outW, outH, outStride, inW, inH, inStride;
+};
+static_assert(sizeof(StDwPc) == 24, "StDwPc size mismatch");
+
+struct StL0Pc {
+    int32_t lrW, lrH, lrStride, l1W, l1H, l1Stride;
+    uint32_t resetHistory;
+};
+static_assert(sizeof(StL0Pc) == 28, "StL0Pc size mismatch");
+
+struct StLrPc {
+    int32_t w, h, stride;
+};
+static_assert(sizeof(StLrPc) == 12, "StLrPc size mismatch");
+
+struct StUpdPc {
+    int32_t w, h, stride;
+    uint32_t flags;
+};
+static_assert(sizeof(StUpdPc) == 16, "StUpdPc size mismatch");
+
+struct StHrPc {
+    int32_t lrW, lrH, lrStride, hrW, hrH, fullLrH, fullHrW, fullHrH;
+    uint32_t bandLrY0, bandHrY0, keepHrYStart, keepHrYEnd;
+    float jitterX, jitterY;
+    float exposureScale;
+    uint32_t flags;
+};
+static_assert(sizeof(StHrPc) == 64, "StHrPc size mismatch");
+
+VkDescriptorSetLayout makeComputeSetLayout(
+    VkDevice dev,
+    std::initializer_list<VkDescriptorType> types
+) {
+    std::vector<VkDescriptorSetLayoutBinding> b;
+    b.reserve(types.size());
+    uint32_t idx = 0u;
+    for (VkDescriptorType t : types) {
+        b.push_back({ idx++, t, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr });
+    }
+    VkDescriptorSetLayoutCreateInfo dslInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    dslInfo.bindingCount = static_cast<uint32_t>(b.size());
+    dslInfo.pBindings = b.data();
+    VkDescriptorSetLayout sl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorSetLayout(dev, &dslInfo, nullptr, &sl) != VK_SUCCESS) {
+        throw std::runtime_error("UpwaysPipeline: Failed to create student descriptor set layout!");
+    }
+    return sl;
+}
+
+VkPipelineLayout makeComputePipeLayout(VkDevice dev, VkDescriptorSetLayout sl, uint32_t pcSize) {
+    VkPushConstantRange range{ VK_SHADER_STAGE_COMPUTE_BIT, 0u, pcSize };
+    VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    plInfo.setLayoutCount = 1u;
+    plInfo.pSetLayouts = &sl;
+    if (pcSize > 0u) {
+        plInfo.pushConstantRangeCount = 1u;
+        plInfo.pPushConstantRanges = &range;
+    }
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(dev, &plInfo, nullptr, &pl) != VK_SUCCESS) {
+        throw std::runtime_error("UpwaysPipeline: Failed to create student pipeline layout!");
+    }
+    return pl;
+}
+
+VkPipeline makeWave32Pipeline(
+    VkDevice dev,
+    VkPipelineLayout pl,
+    const std::vector<char>& spv,
+    bool requireFullSubgroups
+) {
+    if (spv.empty() || (spv.size() % 4u) != 0u) {
+        throw std::runtime_error("UpwaysPipeline: Invalid SPIR-V byte array for student shader!");
+    }
+    VkShaderModuleCreateInfo smInfo{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    smInfo.codeSize = spv.size();
+    smInfo.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule sm = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &smInfo, nullptr, &sm) != VK_SUCCESS) {
+        throw std::runtime_error("UpwaysPipeline: Failed to create student shader module!");
+    }
+
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo reqSub{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+    };
+    reqSub.requiredSubgroupSize = 32u;
+
+    VkComputePipelineCreateInfo cpInfo{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpInfo.layout = pl;
+    cpInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpInfo.stage.pNext = &reqSub;
+    cpInfo.stage.flags = requireFullSubgroups
+        ? VkPipelineShaderStageCreateFlags(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT)
+        : VkPipelineShaderStageCreateFlags{ 0u };
+    cpInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpInfo.stage.module = sm;
+    cpInfo.stage.pName = "main";
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    const VkResult res = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1u, &cpInfo, nullptr, &pipe);
+    vkDestroyShaderModule(dev, sm, nullptr);
+    if (res != VK_SUCCESS) {
+        throw std::runtime_error("UpwaysPipeline: Failed to create student compute pipeline!");
+    }
+    return pipe;
+}
+
+void cmdComputeBarrier(VkCommandBuffer cmd) {
+    VkMemoryBarrier2 bar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    bar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bar.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &bar;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 } // namespace
 
 bool UpwaysPipeline::supportsFp8CoopMatrix(VkPhysicalDevice physicalDevice, VkInstance instance) {
@@ -163,9 +298,53 @@ bool UpwaysPipeline::supportsFp16CoopMatrix(VkPhysicalDevice physicalDevice, VkI
     return queryCoopMatrixSupport(physicalDevice, instance).fp16;
 }
 
+std::string UpwaysPipeline::resolveStudentWeightsPath(const std::string& requestedPath) {
+    namespace fs = std::filesystem;
+    if (!requestedPath.empty()) {
+        return fs::exists(requestedPath) ? requestedPath : std::string{};
+    }
+    const std::array<const char*, 3> candidates{
+        "data/models/upways_student.bin",
+        "../data/models/upways_student.bin",
+        "../../data/models/upways_student.bin"
+    };
+    for (const char* p : candidates) {
+        std::error_code ec;
+        if (fs::exists(p, ec)) {
+            return std::string(p);
+        }
+    }
+    return {};
+}
+
+UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
+    const std::function<std::vector<char>(const std::string&)>& loader
+) {
+    UpwaysStudentShaders out{};
+    if (!loader) return out;
+    auto tryLoad = [&](const char* name, std::vector<char>& dst) {
+        try {
+            dst = loader(name);
+        } catch (...) {
+            dst.clear();
+        }
+    };
+    tryLoad("upways_student_pre.comp.spv", out.preSpv);
+    tryLoad("upways_student_dw_l0.comp.spv", out.dwL0Spv);
+    tryLoad("upways_student_dw_l1.comp.spv", out.dwL1Spv);
+    tryLoad("upways_student_pw1.comp.spv", out.pw1Spv);
+    tryLoad("upways_student_l1_fused.comp.spv", out.l1FusedSpv);
+    tryLoad("upways_student_l0_fused.comp.spv", out.l0FusedSpv);
+    tryLoad("upways_student_atrous1.comp.spv", out.atrous1Spv);
+    tryLoad("upways_student_lr_update.comp.spv", out.lrUpdateSpv);
+    tryLoad("upways_student_lr_okmoments.comp.spv", out.lrOkMomentsSpv);
+    tryLoad("upways_student_hr_resolve.comp.spv", out.hrResolveSpv);
+    return out;
+}
+
 UpwaysModel UpwaysPipeline::selectModel(
     VkPhysicalDevice physicalDevice,
-    UpwaysModel /*requested*/,
+    UpwaysModel requested,
     VkInstance instance
 ) {
     const CoopMatrixSupport wmma = queryCoopMatrixSupport(physicalDevice, instance);
@@ -173,6 +352,20 @@ UpwaysModel UpwaysPipeline::selectModel(
         throw std::runtime_error(
             "UpwaysPipeline: GPU lacks Vulkan 1.4+ Wave32 16x16x16 VK_KHR_cooperative_matrix (RDNA 3/4 required)."
         );
+    }
+    if (requested == UpwaysModel::Passthrough) {
+        return UpwaysModel::Passthrough;
+    }
+    if (requested == UpwaysModel::Student) {
+        if (!wmma.fp16) {
+            throw std::runtime_error(
+                "UpwaysPipeline: UpwaysStudent requires Wave32 16x16x16 FP16 VK_KHR_cooperative_matrix support."
+            );
+        }
+        return UpwaysModel::Student;
+    }
+    if (wmma.fp16 && !resolveStudentWeightsPath("").empty()) {
+        return UpwaysModel::Student;
     }
     return UpwaysModel::Passthrough;
 }
@@ -217,11 +410,13 @@ UpwaysPipeline::UpwaysPipeline(
     uint32_t outputWidth,
     uint32_t outputHeight,
     const std::vector<char>& passthroughSpv,
-    const std::string& /*weightsPath*/,
+    const std::string& weightsPath,
     bool enableSuperRes,
     VkFormat imageFormat,
     UpwaysComputePrecision precision,
-    uint32_t outputFullHeight
+    uint32_t outputFullHeight,
+    const UpwaysStudentShaders& studentShaders,
+    UpwaysModel requestedModel
 )
     : m_device(device)
     , m_physicalDevice(physicalDevice)
@@ -248,6 +443,29 @@ UpwaysPipeline::UpwaysPipeline(
     m_timestampPeriodNs = (props.limits.timestampPeriod > 0.0f)
         ? static_cast<double>(props.limits.timestampPeriod)
         : 1.0;
+    m_minStorageOffsetAlign = std::max<VkDeviceSize>(64u, props.limits.minStorageBufferOffsetAlignment);
+
+    const std::string resolvedWeights = resolveStudentWeightsPath(weightsPath);
+    if (requestedModel == UpwaysModel::Student) {
+        if (!sup.fp16) {
+            throw std::runtime_error("UpwaysPipeline: UpwaysStudent requires Wave32 FP16 VK_KHR_cooperative_matrix.");
+        }
+        if (!studentShaders.valid()) {
+            throw std::runtime_error("UpwaysPipeline: UpwaysStudent requested but student SPIR-V shaders are incomplete.");
+        }
+        if (resolvedWeights.empty()) {
+            throw std::runtime_error("UpwaysPipeline: UpwaysStudent requested but weights file was not found.");
+        }
+        m_activeModel = UpwaysModel::Student;
+    } else if (requestedModel == UpwaysModel::Auto && sup.fp16 && studentShaders.valid() && !resolvedWeights.empty()) {
+        m_activeModel = UpwaysModel::Student;
+    } else {
+        m_activeModel = UpwaysModel::Passthrough;
+    }
+
+    if (m_activeModel == UpwaysModel::Student) {
+        m_precision = UpwaysComputePrecision::Fp16;
+    }
 
     constexpr VkImageUsageFlags kDummyUsage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -263,9 +481,17 @@ UpwaysPipeline::UpwaysPipeline(
 
     initRenderResources();
     initDisplayResources();
-    createDescriptorResources();
-    refreshDescriptors();
-    createPipeline(passthroughSpv);
+    if (m_activeModel == UpwaysModel::Student) {
+        initStudentStaticResources(studentShaders, resolvedWeights);
+        initStudentLrBuffers();
+        initStudentHrBuffers();
+        createStudentPipelines(studentShaders);
+        refreshStudentDescriptors();
+    } else {
+        createDescriptorResources();
+        refreshDescriptors();
+        createPipeline(passthroughSpv);
+    }
 
     VkQueryPoolCreateInfo qpInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -275,13 +501,15 @@ UpwaysPipeline::UpwaysPipeline(
     }
 
     Logger::info(
-        "UpwaysPipeline initialized: Vulkan 1.4+ Wave32 WMMA passthrough hook ({}x{} -> {}x{}, precision={}, adaptiveRayBudget=R8_UNORM).",
+        "UpwaysPipeline initialized: Vulkan 1.4+ Wave32 WMMA {} ({}x{} -> {}x{}, precision={}, adaptiveRayBudget=R8_UNORM).",
+        (m_activeModel == UpwaysModel::Student) ? "UpwaysStudent" : "passthrough hook",
         m_inputWidth, m_inputHeight, m_outputWidth, m_outputFullHeight,
         upwaysPrecisionName(m_precision)
     );
 }
 
 UpwaysPipeline::~UpwaysPipeline() {
+    destroyStudentResources();
     if (m_device != VK_NULL_HANDLE) {
         if (m_queryPool != VK_NULL_HANDLE) {
             vkDestroyQueryPool(m_device, m_queryPool, nullptr);
@@ -392,6 +620,33 @@ void UpwaysPipeline::transitionInitialLayouts(VkCommandBuffer cmd) {
         );
         m_displayLayoutInitialized = true;
     }
+
+    if (m_activeModel == UpwaysModel::Student) {
+        bool filled = false;
+        if (!m_stLrBuffersZeroed && m_stLrState[0] && m_stLrState[1]) {
+            vkCmdFillBuffer(cmd, m_stLrState[0]->getBuffer(), 0u, VK_WHOLE_SIZE, 0u);
+            vkCmdFillBuffer(cmd, m_stLrState[1]->getBuffer(), 0u, VK_WHOLE_SIZE, 0u);
+            m_stLrBuffersZeroed = true;
+            filled = true;
+        }
+        if (!m_stHrBuffersZeroed && m_stHrState[0] && m_stHrState[1]) {
+            vkCmdFillBuffer(cmd, m_stHrState[0]->getBuffer(), 0u, VK_WHOLE_SIZE, 0u);
+            vkCmdFillBuffer(cmd, m_stHrState[1]->getBuffer(), 0u, VK_WHOLE_SIZE, 0u);
+            m_stHrBuffersZeroed = true;
+            filled = true;
+        }
+        if (filled) {
+            VkMemoryBarrier2 zBar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+            zBar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            zBar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            zBar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            zBar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            VkDependencyInfo zDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            zDep.memoryBarrierCount = 1u;
+            zDep.pMemoryBarriers = &zBar;
+            vkCmdPipelineBarrier2(cmd, &zDep);
+        }
+    }
 }
 
 void UpwaysPipeline::createDescriptorResources() {
@@ -430,6 +685,10 @@ void UpwaysPipeline::createDescriptorResources() {
 }
 
 void UpwaysPipeline::refreshDescriptors() {
+    if (m_activeModel == UpwaysModel::Student) {
+        refreshStudentDescriptors();
+        return;
+    }
     if (m_descSets[0] == VK_NULL_HANDLE || !m_outputImage || !m_cleanRadLrImage || !m_adaptiveRayBudgetImage) {
         return;
     }
@@ -548,10 +807,16 @@ void UpwaysPipeline::resize(
 
     if (lrChanged) {
         initRenderResources();
+        if (m_activeModel == UpwaysModel::Student) {
+            initStudentLrBuffers();
+        }
         m_historyValid = false;
     }
     if (hrChanged) {
         initDisplayResources();
+        if (m_activeModel == UpwaysModel::Student) {
+            initStudentHrBuffers();
+        }
         m_historyValid = false;
     }
     if (lrChanged || hrChanged) {
@@ -594,21 +859,33 @@ void UpwaysPipeline::collectQueryResults(uint32_t slot) {
         return;
     }
     uint64_t ts[QUERIES_PER_SLOT]{};
+    const uint32_t qCount = (m_activeModel == UpwaysModel::Student) ? 5u : 2u;
     const VkResult qr = vkGetQueryPoolResults(
         m_device, m_queryPool,
-        slot * QUERIES_PER_SLOT, QUERIES_PER_SLOT,
-        sizeof(ts), ts, sizeof(uint64_t),
+        slot * QUERIES_PER_SLOT, qCount,
+        qCount * sizeof(uint64_t), ts, sizeof(uint64_t),
         VK_QUERY_RESULT_64_BIT
     );
-    if (qr == VK_SUCCESS && ts[1] >= ts[0]) {
-        const double ms = static_cast<double>(ts[1] - ts[0]) * m_timestampPeriodNs * 1e-6;
-        m_lastTimings.prepMs = 0.0;
-        m_lastTimings.denoiserMs = 0.0;
-        m_lastTimings.upscalerMs = 0.0;
-        m_lastTimings.resolveMs = ms;
-        m_lastTimings.totalMs = ms;
-        m_lastTimings.valid = true;
-        m_querySlotPending[slot] = false;
+    if (qr == VK_SUCCESS) {
+        const double toMs = m_timestampPeriodNs * 1e-6;
+        if (m_activeModel == UpwaysModel::Student && ts[4] >= ts[0]) {
+            m_lastTimings.prepMs     = (ts[1] >= ts[0]) ? static_cast<double>(ts[1] - ts[0]) * toMs : 0.0;
+            m_lastTimings.denoiserMs = (ts[2] >= ts[1]) ? static_cast<double>(ts[2] - ts[1]) * toMs : 0.0;
+            m_lastTimings.upscalerMs = (ts[3] >= ts[2]) ? static_cast<double>(ts[3] - ts[2]) * toMs : 0.0;
+            m_lastTimings.resolveMs  = (ts[4] >= ts[3]) ? static_cast<double>(ts[4] - ts[3]) * toMs : 0.0;
+            m_lastTimings.totalMs    = static_cast<double>(ts[4] - ts[0]) * toMs;
+            m_lastTimings.valid      = true;
+            m_querySlotPending[slot] = false;
+        } else if (m_activeModel == UpwaysModel::Passthrough && ts[1] >= ts[0]) {
+            const double ms = static_cast<double>(ts[1] - ts[0]) * toMs;
+            m_lastTimings.prepMs = 0.0;
+            m_lastTimings.denoiserMs = 0.0;
+            m_lastTimings.upscalerMs = 0.0;
+            m_lastTimings.resolveMs = ms;
+            m_lastTimings.totalMs = ms;
+            m_lastTimings.valid = true;
+            m_querySlotPending[slot] = false;
+        }
     }
 }
 
@@ -621,7 +898,7 @@ void UpwaysPipeline::recordFrame(
     bool zeroResidualMode,
     float exposureScale,
     const UpwaysBandParams& band,
-    const UpwaysCameraMotion& /*cameraMotion*/
+    const UpwaysCameraMotion& cameraMotion
 ) {
     transitionInitialLayouts(cmd);
 
@@ -629,8 +906,9 @@ void UpwaysPipeline::recordFrame(
     m_querySlotCursor = (m_querySlotCursor + 1u) % MAX_QUERY_SLOTS;
     collectQueryResults(qSlot);
 
+    const uint32_t qCount = (m_activeModel == UpwaysModel::Student) ? 5u : 2u;
     if (m_queryPool != VK_NULL_HANDLE) {
-        vkCmdResetQueryPool(cmd, m_queryPool, qSlot * QUERIES_PER_SLOT, QUERIES_PER_SLOT);
+        vkCmdResetQueryPool(cmd, m_queryPool, qSlot * QUERIES_PER_SLOT, qCount);
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 0u);
     }
 
@@ -662,6 +940,12 @@ void UpwaysPipeline::recordFrame(
     }
     if (m_writeAdaptiveRayBudget) {
         flags |= UPWAYS_FLAG_WRITE_ADAPTIVE_BUDGET;
+    }
+
+    if (m_activeModel == UpwaysModel::Student) {
+        recordStudentFrame(cmd, qSlot, frameIndex, (flags & UPWAYS_FLAG_RESET_HISTORY) != 0u, jitter, exposureScale, band, cameraMotion, flags);
+        m_historyValid = true;
+        return;
     }
 
     UpwaysPassthroughPushConstants pc{};
@@ -920,6 +1204,603 @@ void UpwaysPipeline::recordUploadAdaptiveRayBudgetBytes(
     }
     m_demandStagingBuffers[sIdx]->copyFrom(r8Data, expectedBytes);
     recordUploadAdaptiveRayBudget(cmd, *m_demandStagingBuffers[sIdx], m_inputWidth, m_inputHeight);
+}
+
+void UpwaysPipeline::initStudentStaticResources(const UpwaysStudentShaders& /*shaders*/, const std::string& weightsPath) {
+    std::ifstream wf(weightsPath, std::ios::binary | std::ios::ate);
+    if (!wf.is_open()) {
+        throw std::runtime_error("UpwaysPipeline: Failed to open student weights file: " + weightsPath);
+    }
+    const std::streamsize sz = wf.tellg();
+    if (sz != 3596) {
+        throw std::runtime_error("UpwaysPipeline: Invalid UWSW student weights file size (expected 3596 bytes): " + weightsPath);
+    }
+    wf.seekg(0, std::ios::beg);
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    if (!wf.read(reinterpret_cast<char*>(raw.data()), sz)) {
+        throw std::runtime_error("UpwaysPipeline: Failed to read student weights file: " + weightsPath);
+    }
+    uint32_t magic = 0u, version = 0u, channels = 0u;
+    std::memcpy(&magic, raw.data() + 0u, 4u);
+    std::memcpy(&version, raw.data() + 4u, 4u);
+    std::memcpy(&channels, raw.data() + 8u, 4u);
+    if (std::memcmp(raw.data(), "UWSW", 4u) != 0 || version != 1u || channels != 16u) {
+        throw std::runtime_error("UpwaysPipeline: Invalid UWSW header in student weights file: " + weightsPath);
+    }
+
+    const std::array<size_t, 14> sliceBytes{
+        288u, 64u, // l0_dw
+        512u, 64u, // l0_pw1
+        288u, 64u, // l1_dw
+        512u, 64u, // l1_pw1
+        512u, 64u, // l1_pw2
+        512u, 64u, // l0_pw2
+        512u, 64u  // out_pw
+    };
+    const VkDeviceSize align = m_minStorageOffsetAlign;
+    std::vector<uint8_t> alignedBlob;
+    size_t srcOff = 12u;
+    for (size_t i = 0; i < 14u; ++i) {
+        const VkDeviceSize dstOff = ((static_cast<VkDeviceSize>(alignedBlob.size()) + align - 1u) / align) * align;
+        alignedBlob.resize(static_cast<size_t>(dstOff) + sliceBytes[i], 0u);
+        std::memcpy(alignedBlob.data() + dstOff, raw.data() + srcOff, sliceBytes[i]);
+        m_stWeightSlices[i] = { dstOff, static_cast<VkDeviceSize>(sliceBytes[i]) };
+        srcOff += sliceBytes[i];
+    }
+
+    m_stWeightsBuffer = std::make_unique<Buffer>(
+        m_allocator,
+        static_cast<VkDeviceSize>(alignedBlob.size()),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VMA_MEMORY_USAGE_AUTO,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+    );
+    m_stWeightsBuffer->copyFrom(alignedBlob.data(), alignedBlob.size());
+
+    m_stPreSl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+    m_st4Sl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+    m_stL1Sl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+    m_stL0Sl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+    m_stAtrSl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+    m_stUpdSl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+    });
+    m_stMomSl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+    m_stHrSl = makeComputeSetLayout(m_device, {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    });
+
+    m_stPrePl = makeComputePipeLayout(m_device, m_stPreSl, sizeof(StPrePc));
+    m_stDwPl  = makeComputePipeLayout(m_device, m_st4Sl, sizeof(StDwPc));
+    m_stPw1Pl = makeComputePipeLayout(m_device, m_st4Sl, 0u);
+    m_stL1Pl  = makeComputePipeLayout(m_device, m_stL1Sl, 0u);
+    m_stL0Pl  = makeComputePipeLayout(m_device, m_stL0Sl, sizeof(StL0Pc));
+    m_stAtrPl = makeComputePipeLayout(m_device, m_stAtrSl, sizeof(StLrPc));
+    m_stUpdPl = makeComputePipeLayout(m_device, m_stUpdSl, sizeof(StUpdPc));
+    m_stMomPl = makeComputePipeLayout(m_device, m_stMomSl, sizeof(StLrPc));
+    m_stHrPl  = makeComputePipeLayout(m_device, m_stHrSl, sizeof(StHrPc));
+
+    std::array<VkDescriptorPoolSize, 2> poolSizes{
+        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32u },
+        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96u }
+    };
+    VkDescriptorPoolCreateInfo dpInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpInfo.maxSets = 15u;
+    dpInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+    dpInfo.pPoolSizes = poolSizes.data();
+    if (vkCreateDescriptorPool(m_device, &dpInfo, nullptr, &m_stDescPool) != VK_SUCCESS) {
+        throw std::runtime_error("UpwaysPipeline: Failed to create student descriptor pool!");
+    }
+
+    std::array<VkDescriptorSetLayout, 15> allocLayouts{
+        m_stPreSl, m_stPreSl,
+        m_st4Sl, m_st4Sl, m_st4Sl,
+        m_stL1Sl, m_stL0Sl,
+        m_stAtrSl, m_stAtrSl,
+        m_stUpdSl, m_stMomSl,
+        m_stHrSl, m_stHrSl, m_stHrSl, m_stHrSl
+    };
+    std::array<VkDescriptorSet, 15> sets{};
+    VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    allocInfo.descriptorPool = m_stDescPool;
+    allocInfo.descriptorSetCount = static_cast<uint32_t>(allocLayouts.size());
+    allocInfo.pSetLayouts = allocLayouts.data();
+    if (vkAllocateDescriptorSets(m_device, &allocInfo, sets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("UpwaysPipeline: Failed to allocate student descriptor sets!");
+    }
+    m_stPreSets[0] = sets[0];
+    m_stPreSets[1] = sets[1];
+    m_stDw0Set     = sets[2];
+    m_stPw1Set     = sets[3];
+    m_stDw1Set     = sets[4];
+    m_stL1Set      = sets[5];
+    m_stL0Set      = sets[6];
+    m_stAtrSets[0] = sets[7];
+    m_stAtrSets[1] = sets[8];
+    m_stUpdSet     = sets[9];
+    m_stMomSet     = sets[10];
+    m_stHrSets[0]  = sets[11];
+    m_stHrSets[1]  = sets[12];
+    m_stHrSets[2]  = sets[13];
+    m_stHrSets[3]  = sets[14];
+}
+
+void UpwaysPipeline::initStudentLrBuffers() {
+    m_stLrStride = (m_inputWidth + 15u) & ~15u;
+    m_stL1W      = (m_inputWidth + 1u) / 2u;
+    m_stL1H      = (m_inputHeight + 1u) / 2u;
+    m_stL1Stride = (m_stL1W + 15u) & ~15u;
+
+    const VkDeviceSize lrCells = static_cast<VkDeviceSize>(m_stLrStride) * m_inputHeight;
+    const VkDeviceSize l1Cells = static_cast<VkDeviceSize>(m_stL1Stride) * m_stL1H;
+    const VkDeviceSize lr16Bytes = lrCells * 32u;
+    const VkDeviceSize lr8Bytes  = lrCells * 16u;
+    const VkDeviceSize l116Bytes = l1Cells * 32u;
+    const auto ssboUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+    m_stLrState[0] = std::make_unique<Buffer>(m_allocator, lr16Bytes, ssboUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stLrState[1] = std::make_unique<Buffer>(m_allocator, lr16Bytes, ssboUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stXIn        = std::make_unique<Buffer>(m_allocator, lr16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stLrAux      = std::make_unique<Buffer>(m_allocator, lr16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stLrWarp     = std::make_unique<Buffer>(m_allocator, lr8Bytes,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stLrGeom     = std::make_unique<Buffer>(m_allocator, lr8Bytes,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stTmp0       = std::make_unique<Buffer>(m_allocator, lr16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stF0         = std::make_unique<Buffer>(m_allocator, lr16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stTmp1       = std::make_unique<Buffer>(m_allocator, l116Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stF1         = std::make_unique<Buffer>(m_allocator, l116Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stAcc        = std::make_unique<Buffer>(m_allocator, lr8Bytes,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stRawOut     = std::make_unique<Buffer>(m_allocator, lr16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stFilt1      = std::make_unique<Buffer>(m_allocator, lr8Bytes,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stOkLr       = std::make_unique<Buffer>(m_allocator, lrCells * 8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stMoments    = std::make_unique<Buffer>(m_allocator, lr8Bytes,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stResPack    = std::make_unique<Buffer>(m_allocator, lr16Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stLrBuffersZeroed = false;
+}
+
+void UpwaysPipeline::initStudentHrBuffers() {
+    const VkDeviceSize hrStateBytes = static_cast<VkDeviceSize>(m_outputWidth) * m_outputHeight * 8u;
+    const auto ssboUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    m_stHrState[0] = std::make_unique<Buffer>(m_allocator, hrStateBytes, ssboUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stHrState[1] = std::make_unique<Buffer>(m_allocator, hrStateBytes, ssboUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_stHrBuffersZeroed = false;
+}
+
+void UpwaysPipeline::createStudentPipelines(const UpwaysStudentShaders& shaders) {
+    m_stPrePipeline = makeWave32Pipeline(m_device, m_stPrePl, shaders.preSpv, false);
+    m_stDw0Pipeline = makeWave32Pipeline(m_device, m_stDwPl,  shaders.dwL0Spv, false);
+    m_stPw1Pipeline = makeWave32Pipeline(m_device, m_stPw1Pl, shaders.pw1Spv, true);
+    m_stDw1Pipeline = makeWave32Pipeline(m_device, m_stDwPl,  shaders.dwL1Spv, false);
+    m_stL1Pipeline  = makeWave32Pipeline(m_device, m_stL1Pl,  shaders.l1FusedSpv, true);
+    m_stL0Pipeline  = makeWave32Pipeline(m_device, m_stL0Pl,  shaders.l0FusedSpv, true);
+    m_stAtrPipeline = makeWave32Pipeline(m_device, m_stAtrPl, shaders.atrous1Spv, false);
+    m_stUpdPipeline = makeWave32Pipeline(m_device, m_stUpdPl, shaders.lrUpdateSpv, false);
+    m_stMomPipeline = makeWave32Pipeline(m_device, m_stMomPl, shaders.lrOkMomentsSpv, false);
+    m_stHrPipeline  = makeWave32Pipeline(m_device, m_stHrPl,  shaders.hrResolveSpv, false);
+}
+
+void UpwaysPipeline::refreshStudentDescriptors() {
+    if (m_stDescPool == VK_NULL_HANDLE || !m_outputImage || !m_cleanRadLrImage || !m_adaptiveRayBudgetImage ||
+        !m_stLrState[0] || !m_stHrState[0]) {
+        return;
+    }
+
+    const VkImageView irrView  = (m_mlIrradianceView   != VK_NULL_HANDLE) ? m_mlIrradianceView   : m_dummyRg32ui->getImageView();
+    const VkImageView pgView   = (m_mlPrimaryGuideView != VK_NULL_HANDLE) ? m_mlPrimaryGuideView : m_dummyRgba32ui->getImageView();
+    const VkImageView mvView   = (m_mlSurfaceMvView    != VK_NULL_HANDLE) ? m_mlSurfaceMvView    : m_dummyR32ui->getImageView();
+    const VkImageView dhdView  = (m_mlDiffHitDistView  != VK_NULL_HANDLE) ? m_mlDiffHitDistView  : m_dummyR8->getImageView();
+    const VkImageView vmvView  = (m_mlSpecVmvView      != VK_NULL_HANDLE) ? m_mlSpecVmvView      : m_dummyRg32ui->getImageView();
+    const VkImageView skipView = (m_mlSkipCompactView  != VK_NULL_HANDLE) ? m_mlSkipCompactView  : m_dummyR32ui->getImageView();
+
+    std::vector<VkWriteDescriptorSet> writes;
+    writes.reserve(96);
+    std::vector<VkDescriptorImageInfo> imgInfos;
+    imgInfos.reserve(32);
+    std::vector<VkDescriptorBufferInfo> bufInfos;
+    bufInfos.reserve(96);
+
+    auto addImg = [&](VkDescriptorSet set, uint32_t binding, VkImageView view) {
+        imgInfos.push_back({ VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL });
+        writes.push_back({
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            set, binding, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            &imgInfos.back(), nullptr, nullptr
+        });
+    };
+    auto addBuf = [&](VkDescriptorSet set, uint32_t binding, VkBuffer buf, VkDeviceSize off, VkDeviceSize range) {
+        bufInfos.push_back({ buf, off, range });
+        writes.push_back({
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+            set, binding, 0u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            nullptr, &bufInfos.back(), nullptr
+        });
+    };
+    auto addWhole = [&](VkDescriptorSet set, uint32_t binding, const Buffer& b) {
+        addBuf(set, binding, b.getBuffer(), 0u, VK_WHOLE_SIZE);
+    };
+    auto addWeight = [&](VkDescriptorSet set, uint32_t binding, size_t sliceIdx) {
+        const auto& sl = m_stWeightSlices[sliceIdx];
+        addBuf(set, binding, m_stWeightsBuffer->getBuffer(), sl.offset, sl.size);
+    };
+
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        addImg(m_stPreSets[s], 0u, irrView);
+        addImg(m_stPreSets[s], 1u, pgView);
+        addImg(m_stPreSets[s], 2u, mvView);
+        addImg(m_stPreSets[s], 3u, dhdView);
+        addImg(m_stPreSets[s], 4u, vmvView);
+        addImg(m_stPreSets[s], 5u, skipView);
+        addWhole(m_stPreSets[s], 6u, *m_stLrState[s]);
+        addWhole(m_stPreSets[s], 7u, *m_stXIn);
+        addWhole(m_stPreSets[s], 8u, *m_stLrAux);
+        addWhole(m_stPreSets[s], 9u, *m_stLrWarp);
+        addWhole(m_stPreSets[s], 10u, *m_stLrGeom);
+    }
+
+    addWhole(m_stDw0Set, 0u, *m_stXIn);
+    addWeight(m_stDw0Set, 1u, 0u);
+    addWeight(m_stDw0Set, 2u, 1u);
+    addWhole(m_stDw0Set, 3u, *m_stTmp0);
+
+    addWhole(m_stPw1Set, 0u, *m_stTmp0);
+    addWeight(m_stPw1Set, 1u, 2u);
+    addWeight(m_stPw1Set, 2u, 3u);
+    addWhole(m_stPw1Set, 3u, *m_stF0);
+
+    addWhole(m_stDw1Set, 0u, *m_stF0);
+    addWeight(m_stDw1Set, 1u, 4u);
+    addWeight(m_stDw1Set, 2u, 5u);
+    addWhole(m_stDw1Set, 3u, *m_stTmp1);
+
+    addWhole(m_stL1Set, 0u, *m_stTmp1);
+    addWeight(m_stL1Set, 1u, 6u);
+    addWeight(m_stL1Set, 2u, 7u);
+    addWeight(m_stL1Set, 3u, 8u);
+    addWeight(m_stL1Set, 4u, 9u);
+    addWhole(m_stL1Set, 5u, *m_stF1);
+
+    addWhole(m_stL0Set, 0u, *m_stF0);
+    addWhole(m_stL0Set, 1u, *m_stF1);
+    addWhole(m_stL0Set, 2u, *m_stLrAux);
+    addWhole(m_stL0Set, 3u, *m_stLrWarp);
+    addWeight(m_stL0Set, 4u, 10u);
+    addWeight(m_stL0Set, 5u, 11u);
+    addWeight(m_stL0Set, 6u, 12u);
+    addWeight(m_stL0Set, 7u, 13u);
+    addWhole(m_stL0Set, 8u, *m_stAcc);
+    addWhole(m_stL0Set, 9u, *m_stRawOut);
+
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        addWhole(m_stAtrSets[s], 0u, *m_stAcc);
+        addWhole(m_stAtrSets[s], 1u, *m_stLrGeom);
+        addWhole(m_stAtrSets[s], 2u, *m_stLrAux);
+        addWhole(m_stAtrSets[s], 3u, *m_stLrWarp);
+        addWhole(m_stAtrSets[s], 4u, *m_stFilt1);
+        addWhole(m_stAtrSets[s], 5u, *m_stLrState[1u - s]);
+    }
+
+    addWhole(m_stUpdSet, 0u, *m_stAcc);
+    addWhole(m_stUpdSet, 1u, *m_stFilt1);
+    addWhole(m_stUpdSet, 2u, *m_stRawOut);
+    addWhole(m_stUpdSet, 3u, *m_stLrAux);
+    addWhole(m_stUpdSet, 4u, *m_stLrWarp);
+    addWhole(m_stUpdSet, 5u, *m_stLrGeom);
+    addWhole(m_stUpdSet, 6u, *m_stResPack);
+    addWhole(m_stUpdSet, 7u, *m_stOkLr);
+    addImg(m_stUpdSet, 8u, m_cleanRadLrImage->getImageView());
+    addImg(m_stUpdSet, 9u, m_adaptiveRayBudgetImage->getImageView());
+
+    addWhole(m_stMomSet, 0u, *m_stOkLr);
+    addWhole(m_stMomSet, 1u, *m_stMoments);
+
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            const VkDescriptorSet hs = m_stHrSets[s * 2u + p];
+            const VkBuffer packBuf = (m_bandPackBuffers[p] != VK_NULL_HANDLE)
+                ? m_bandPackBuffers[p]
+                : m_dummyBandPackBuf->getBuffer();
+            const VkDeviceSize packSz = (m_bandPackBuffers[p] != VK_NULL_HANDLE && m_bandPackSizes[p] > 0u)
+                ? m_bandPackSizes[p]
+                : m_dummyBandPackBuf->getSize();
+            addWhole(hs, 0u, *m_stResPack);
+            addWhole(hs, 1u, *m_stHrState[s]);
+            addWhole(hs, 2u, *m_stHrState[1u - s]);
+            addWhole(hs, 3u, *m_stMoments);
+            addImg(hs, 4u, m_outputImage->getImageView());
+            addBuf(hs, 5u, packBuf, 0u, packSz);
+        }
+    }
+
+    vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
+}
+
+void UpwaysPipeline::destroyStudentResources() {
+    if (m_device != VK_NULL_HANDLE) {
+        auto destroyPipe = [&](VkPipeline& p) {
+            if (p != VK_NULL_HANDLE) { vkDestroyPipeline(m_device, p, nullptr); p = VK_NULL_HANDLE; }
+        };
+        auto destroyPl = [&](VkPipelineLayout& pl) {
+            if (pl != VK_NULL_HANDLE) { vkDestroyPipelineLayout(m_device, pl, nullptr); pl = VK_NULL_HANDLE; }
+        };
+        auto destroySl = [&](VkDescriptorSetLayout& sl) {
+            if (sl != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(m_device, sl, nullptr); sl = VK_NULL_HANDLE; }
+        };
+        destroyPipe(m_stPrePipeline);
+        destroyPipe(m_stDw0Pipeline);
+        destroyPipe(m_stPw1Pipeline);
+        destroyPipe(m_stDw1Pipeline);
+        destroyPipe(m_stL1Pipeline);
+        destroyPipe(m_stL0Pipeline);
+        destroyPipe(m_stAtrPipeline);
+        destroyPipe(m_stUpdPipeline);
+        destroyPipe(m_stMomPipeline);
+        destroyPipe(m_stHrPipeline);
+
+        destroyPl(m_stPrePl);
+        destroyPl(m_stDwPl);
+        destroyPl(m_stPw1Pl);
+        destroyPl(m_stL1Pl);
+        destroyPl(m_stL0Pl);
+        destroyPl(m_stAtrPl);
+        destroyPl(m_stUpdPl);
+        destroyPl(m_stMomPl);
+        destroyPl(m_stHrPl);
+
+        if (m_stDescPool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(m_device, m_stDescPool, nullptr);
+            m_stDescPool = VK_NULL_HANDLE;
+        }
+        destroySl(m_stPreSl);
+        destroySl(m_st4Sl);
+        destroySl(m_stL1Sl);
+        destroySl(m_stL0Sl);
+        destroySl(m_stAtrSl);
+        destroySl(m_stUpdSl);
+        destroySl(m_stMomSl);
+        destroySl(m_stHrSl);
+    }
+    m_stLrState[0].reset();
+    m_stLrState[1].reset();
+    m_stHrState[0].reset();
+    m_stHrState[1].reset();
+    m_stWeightsBuffer.reset();
+    m_stXIn.reset();
+    m_stLrAux.reset();
+    m_stLrWarp.reset();
+    m_stLrGeom.reset();
+    m_stTmp0.reset();
+    m_stF0.reset();
+    m_stTmp1.reset();
+    m_stF1.reset();
+    m_stAcc.reset();
+    m_stRawOut.reset();
+    m_stFilt1.reset();
+    m_stOkLr.reset();
+    m_stMoments.reset();
+    m_stResPack.reset();
+}
+
+void UpwaysPipeline::recordStudentFrame(
+    VkCommandBuffer cmd,
+    uint32_t qSlot,
+    uint32_t /*frameIndex*/,
+    bool resetHistory,
+    glm::vec2 jitter,
+    float exposureScale,
+    const UpwaysBandParams& band,
+    const UpwaysCameraMotion& cameraMotion,
+    uint32_t flags
+) {
+    const uint32_t stSlot = m_stSlot & 1u;
+    const uint32_t packSlot = band.bandPackSlot % 2u;
+    const uint32_t fullLrH = (band.fullLrHeight > 0u) ? band.fullLrHeight : m_inputHeight;
+    const uint32_t fullHrH = (band.fullHrHeight > 0u) ? band.fullHrHeight : m_outputFullHeight;
+    const float aspect = (cameraMotion.camMotionParams.x > 1e-4f)
+        ? cameraMotion.camMotionParams.x
+        : (static_cast<float>(m_inputWidth) / static_cast<float>(std::max(fullLrH, 1u)));
+    const glm::vec2 prevJit = (cameraMotion.camMotionParams.y > 0.5f)
+        ? glm::vec2(cameraMotion.camMotionParams.z, cameraMotion.camMotionParams.w)
+        : (resetHistory ? jitter : m_stPrevJitter);
+
+    // 1. Pre: live G-buffer unpack + demodulation + reprojection + LR input pack
+    {
+        StPrePc pc{};
+        pc.w = static_cast<int32_t>(m_inputWidth);
+        pc.h = static_cast<int32_t>(m_inputHeight);
+        pc.stride = static_cast<int32_t>(m_stLrStride);
+        pc.fullW = static_cast<int32_t>(m_inputWidth);
+        pc.fullH = static_cast<int32_t>(fullLrH);
+        pc.bandLrY0 = band.bandLrY0;
+        pc.jitterX = jitter.x;
+        pc.jitterY = jitter.y;
+        pc.prevJitterX = prevJit.x;
+        pc.prevJitterY = prevJit.y;
+        pc.quat[0] = cameraMotion.prevToCurrViewQuat.x;
+        pc.quat[1] = cameraMotion.prevToCurrViewQuat.y;
+        pc.quat[2] = cameraMotion.prevToCurrViewQuat.z;
+        pc.quat[3] = cameraMotion.prevToCurrViewQuat.w;
+        pc.transFov[0] = cameraMotion.currToPrevTransView.x;
+        pc.transFov[1] = cameraMotion.currToPrevTransView.y;
+        pc.transFov[2] = cameraMotion.currToPrevTransView.z;
+        pc.transFov[3] = cameraMotion.currToPrevTransView.w;
+        pc.aspect = aspect;
+        pc.resetHistory = resetHistory ? 1u : 0u;
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stPrePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stPrePl, 0u, 1u, &m_stPreSets[stSlot], 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stPrePl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, m_stLrStride / 16u, (m_inputHeight + 7u) / 8u, 1u);
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 1u);
+        }
+        cmdComputeBarrier(cmd);
+    }
+
+    // 2. L0 depthwise 3x3
+    {
+        const StDwPc pc{
+            static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride),
+            static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride)
+        };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stDw0Pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stDwPl, 0u, 1u, &m_stDw0Set, 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stDwPl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, m_stLrStride / 16u, (m_inputHeight + 7u) / 8u, 1u);
+        cmdComputeBarrier(cmd);
+    }
+
+    // 3. L0 pointwise Wave32 FP16 WMMA
+    {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stPw1Pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stPw1Pl, 0u, 1u, &m_stPw1Set, 0u, nullptr);
+        vkCmdDispatch(cmd, m_stLrStride / 16u, m_inputHeight, 1u);
+        cmdComputeBarrier(cmd);
+    }
+
+    // 4. L1 avgpool 2x2 + depthwise 3x3
+    {
+        const StDwPc pc{
+            static_cast<int32_t>(m_stL1W), static_cast<int32_t>(m_stL1H), static_cast<int32_t>(m_stL1Stride),
+            static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride)
+        };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stDw1Pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stDwPl, 0u, 1u, &m_stDw1Set, 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stDwPl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, m_stL1Stride / 16u, (m_stL1H + 7u) / 8u, 1u);
+        cmdComputeBarrier(cmd);
+    }
+
+    // 5. L1 fused Wave32 FP16 WMMA chain
+    {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stL1Pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stL1Pl, 0u, 1u, &m_stL1Set, 0u, nullptr);
+        vkCmdDispatch(cmd, m_stL1Stride / 16u, m_stL1H, 1u);
+        cmdComputeBarrier(cmd);
+    }
+
+    // 6. L0 fused Wave32 FP16 WMMA decoder + EMA
+    {
+        const StL0Pc pc{
+            static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride),
+            static_cast<int32_t>(m_stL1W), static_cast<int32_t>(m_stL1H), static_cast<int32_t>(m_stL1Stride),
+            resetHistory ? 1u : 0u
+        };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stL0Pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stL0Pl, 0u, 1u, &m_stL0Set, 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stL0Pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, m_stLrStride / 16u, m_inputHeight, 1u);
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 2u);
+        }
+        cmdComputeBarrier(cmd);
+    }
+
+    // 7. LR dilation-1 bilateral + state commit
+    {
+        const StLrPc pc{ static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride) };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stAtrPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stAtrPl, 0u, 1u, &m_stAtrSets[stSlot], 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stAtrPl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (m_inputWidth + 15u) / 16u, (m_inputHeight + 7u) / 8u, 1u);
+        cmdComputeBarrier(cmd);
+    }
+
+    // 8. LR multiscale bilateral + remodulation + uCleanRadLr + uAdaptiveRayBudget
+    {
+        const StUpdPc pc{ static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride), flags };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stUpdPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stUpdPl, 0u, 1u, &m_stUpdSet, 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stUpdPl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (m_inputWidth + 15u) / 16u, (m_inputHeight + 7u) / 8u, 1u);
+        cmdComputeBarrier(cmd);
+    }
+
+    // 9. LR 3x3 Oklab moments
+    {
+        const StLrPc pc{ static_cast<int32_t>(m_inputWidth), static_cast<int32_t>(m_inputHeight), static_cast<int32_t>(m_stLrStride) };
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stMomPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stMomPl, 0u, 1u, &m_stMomSet, 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stMomPl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (m_inputWidth + 15u) / 16u, (m_inputHeight + 7u) / 8u, 1u);
+        if (m_queryPool != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 3u);
+        }
+        cmdComputeBarrier(cmd);
+    }
+
+    // 10. Compact 4-ch HR resolve + uOutHdr / mGPU band pack
+    {
+        StHrPc pc{};
+        pc.lrW = static_cast<int32_t>(m_inputWidth);
+        pc.lrH = static_cast<int32_t>(m_inputHeight);
+        pc.lrStride = static_cast<int32_t>(m_stLrStride);
+        pc.hrW = static_cast<int32_t>(m_outputWidth);
+        pc.hrH = static_cast<int32_t>(m_outputHeight);
+        pc.fullLrH = static_cast<int32_t>(fullLrH);
+        pc.fullHrW = static_cast<int32_t>(m_outputWidth);
+        pc.fullHrH = static_cast<int32_t>(fullHrH);
+        pc.bandLrY0 = band.bandLrY0;
+        pc.bandHrY0 = band.bandHrY0;
+        pc.keepHrYStart = band.keepHrYStart;
+        pc.keepHrYEnd = (band.keepHrYEnd > 0u) ? band.keepHrYEnd : m_outputHeight;
+        pc.jitterX = jitter.x;
+        pc.jitterY = jitter.y;
+        pc.exposureScale = exposureScale;
+        pc.flags = flags;
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stHrPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_stHrPl, 0u, 1u, &m_stHrSets[stSlot * 2u + packSlot], 0u, nullptr);
+        vkCmdPushConstants(cmd, m_stHrPl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (m_outputWidth + 15u) / 16u, (m_outputHeight + 7u) / 8u, 1u);
+    }
+
+    VkMemoryBarrier2 outBar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    outBar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    outBar.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    outBar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    outBar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    VkDependencyInfo outDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    outDep.memoryBarrierCount = 1u;
+    outDep.pMemoryBarriers = &outBar;
+    vkCmdPipelineBarrier2(cmd, &outDep);
+
+    if (m_queryPool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 4u);
+        m_querySlotPending[qSlot] = true;
+    }
+    m_stPrevJitter = jitter;
+    m_stSlot ^= 1u;
 }
 
 } // namespace pathways

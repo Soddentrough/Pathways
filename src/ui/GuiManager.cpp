@@ -1720,14 +1720,14 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 activateUpwaysModelBtn("Upways FP8", activeFp8, fp8Supp,
                     "Upways Vulkan 1.4+ Wave32 FP8 E4M3fn WMMA (RDNA 4 primary tier).", [&]() {
                         ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::Passthrough;
+                        config.upways_model = UpwaysModel::Auto;
                         config.upways_precision = UpwaysPrecision::Fp8;
                     });
                 ImGui::SameLine();
                 activateUpwaysModelBtn("Upways INT8", activeInt8, int8WmmaSupp,
                     "Upways Vulkan 1.4+ Wave32 INT8 WMMA (RDNA 3/3.5/4 cooperative matrix).", [&]() {
                         ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::Passthrough;
+                        config.upways_model = UpwaysModel::Auto;
                         config.upways_precision = UpwaysPrecision::Int8;
                     });
                 ImGui::SameLine();
@@ -2799,8 +2799,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const char* tooltip;
                 };
                 const ModelOption modelOptions[] = {
-                    { UpwaysModel::Auto, "Auto (Vulkan 1.4+ Wave32 WMMA)", stats.supports_upways,
-                      "Automatically selects the active Vulkan 1.4+ RDNA 3/4 Wave32 cooperative-matrix pipeline." },
+                    { UpwaysModel::Auto, "Auto (UpwaysStudent Wave32 WMMA)", stats.supports_upways,
+                      "Automatically selects UpwaysStudent Wave32 FP16 WMMA when weights are available, falling back to Passthrough." },
+                    { UpwaysModel::Student, "UpwaysStudent (Wave32 FP16 WMMA)", stats.supports_upways && stats.has_fp16_coop_matrix,
+                      "Compact 16-ch Wave32 FP16 WMMA denoiser + super-resolution + adaptive ray demand." },
                     { UpwaysModel::Passthrough, "Passthrough Stub (Wave32 WMMA + Adaptive Budget)", stats.supports_upways_wmma,
                       "Clean Vulkan 1.4+ RDNA 3/4 passthrough & closed-loop R8_UNORM adaptive ray budget hook." },
                 };

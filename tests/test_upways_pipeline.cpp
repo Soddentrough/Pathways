@@ -599,6 +599,16 @@ int main() {
             "upways_passthrough.comp.spv",
             "upways_band_pack.comp.spv",
             "upways_band_stitch.comp.spv",
+            "upways_student_pre.comp.spv",
+            "upways_student_dw_l0.comp.spv",
+            "upways_student_dw_l1.comp.spv",
+            "upways_student_pw1.comp.spv",
+            "upways_student_l1_fused.comp.spv",
+            "upways_student_l0_fused.comp.spv",
+            "upways_student_atrous1.comp.spv",
+            "upways_student_lr_update.comp.spv",
+            "upways_student_lr_okmoments.comp.spv",
+            "upways_student_hr_resolve.comp.spv",
             "tonemap_aces.comp.spv",
         };
         for (const char* sname : upwaysShaders) {
@@ -918,6 +928,129 @@ int main() {
                 if (fullH) readbackBuf.unmap();
                 if (topH) bandReadbackBuf.unmap();
                 if (botPacked) packedHost.unmap();
+            }
+
+            // 5c. Live 10-pass UpwaysStudent Wave32 FP16 WMMA + DRS Resize + Adaptive Ray Budget
+            {
+                const auto stShaders = UpwaysPipeline::loadStudentShaders(loadSpv);
+                const std::string weightsPath = UpwaysPipeline::resolveStudentWeightsPath("");
+                check_true(stShaders.valid(), "All 10 UpwaysStudent SPIR-V binaries loaded");
+                check_true(!weightsPath.empty(), "Standalone UWSW student weights located");
+                if (stShaders.valid() && !weightsPath.empty()) {
+                    UpwaysPipeline stPipe(
+                        device, vkCtx.getPhysicalDevice(), allocator,
+                        64u, 64u, 128u, 128u,
+                        passSpv, weightsPath, true,
+                        VK_FORMAT_R16G16B16A16_SFLOAT, prec, 128u,
+                        stShaders, UpwaysModel::Student
+                    );
+                    check_true(stPipe.isInitialized(), "UpwaysStudent pipeline initialized");
+                    check_true(stPipe.getModel() == UpwaysModel::Student, "UpwaysPipeline reports UpwaysModel::Student");
+                    check_true(stPipe.getPrecision() == UpwaysComputePrecision::Fp16, "UpwaysStudent uses Wave32 FP16 precision");
+
+                    bindGbuf(stPipe, g64Tex);
+                    stPipe.setWriteAdaptiveRayBudget(true);
+
+                    Buffer stHrRb(allocator, 128ULL * 128ULL * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    Buffer stLrRb(allocator, 64ULL * 64ULL * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    Buffer stBudRb(allocator, 64ULL * 64ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+
+                    const glm::mat4 v0(1.0f);
+                    glm::mat4 v1(1.0f);
+                    v1[3] = glm::vec4(0.05f, 0.0f, 0.0f, 1.0f);
+                    const UpwaysCameraMotion cam0 = makeUpwaysCameraMotion(v0, v0, 0.5f, 1.0f, { 0.0f, 0.0f });
+                    const UpwaysCameraMotion cam1 = makeUpwaysCameraMotion(v1, v0, 0.5f, 1.0f, { 0.25f, -0.25f });
+
+                    for (uint32_t f = 0u; f < 3u; ++f) {
+                        vkResetCommandBuffer(cmd, 0);
+                        vkBeginCommandBuffer(cmd, &beginInfo);
+                        const glm::vec2 jit = (f == 0u) ? glm::vec2(0.0f) : ((f == 1u) ? glm::vec2(0.25f, -0.25f) : glm::vec2(-0.25f, 0.25f));
+                        stPipe.recordFrame(cmd, f, f == 0u, jit, false, false, 1.0f, {}, (f == 0u) ? cam0 : cam1);
+                        if (f == 2u) {
+                            VkBufferImageCopy rHr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 128u, 128u, 1u } };
+                            vkCmdCopyImageToBuffer(cmd, stPipe.getOutputImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, stHrRb.getBuffer(), 1u, &rHr);
+                            VkBufferImageCopy rLr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 64u, 64u, 1u } };
+                            vkCmdCopyImageToBuffer(cmd, stPipe.getCleanRadLrImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, stLrRb.getBuffer(), 1u, &rLr);
+                            vkCmdCopyImageToBuffer(cmd, stPipe.getAdaptiveRayBudgetImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, stBudRb.getBuffer(), 1u, &rLr);
+                        }
+                        vkEndCommandBuffer(cmd);
+                        VkSubmitInfo sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                        sub.commandBufferCount = 1u;
+                        sub.pCommandBuffers = &cmd;
+                        check_true(vkQueueSubmit(queue, 1u, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit UpwaysStudent frame");
+                        vkQueueWaitIdle(queue);
+                    }
+                    check_true(stPipe.getLastPassTimings().valid, "UpwaysStudent VkQueryPool timings valid");
+
+                    stHrRb.invalidate();
+                    stLrRb.invalidate();
+                    stBudRb.invalidate();
+                    const uint16_t* hrP = static_cast<const uint16_t*>(stHrRb.map());
+                    const uint16_t* lrP = static_cast<const uint16_t*>(stLrRb.map());
+                    const uint8_t*  bdP = static_cast<const uint8_t*>(stBudRb.map());
+                    bool hrOk = (hrP != nullptr), lrOk = (lrP != nullptr), budOk = (bdP != nullptr);
+                    double hrSum = 0.0;
+                    if (hrP) {
+                        for (size_t i = 0; i < 128ULL * 128ULL * 4ULL; ++i) {
+                            const float v = glm::unpackHalf1x16(hrP[i]);
+                            if (!std::isfinite(v) || v < 0.0f) hrOk = false;
+                            if ((i & 3ULL) < 3ULL) hrSum += v;
+                        }
+                        stHrRb.unmap();
+                    }
+                    if (lrP) {
+                        for (size_t i = 0; i < 64ULL * 64ULL * 4ULL; ++i) {
+                            const float v = glm::unpackHalf1x16(lrP[i]);
+                            if (!std::isfinite(v) || v < 0.0f) lrOk = false;
+                        }
+                        stLrRb.unmap();
+                    }
+                    uint32_t nonZeroBud = 0u;
+                    if (bdP) {
+                        for (size_t i = 0; i < 64ULL * 64ULL; ++i) {
+                            if (bdP[i] > 0u) ++nonZeroBud;
+                        }
+                        stBudRb.unmap();
+                    }
+                    check_true(hrOk && hrSum > 100.0, "UpwaysStudent HR output is finite and non-zero");
+                    check_true(lrOk, "UpwaysStudent LR clean radiance is finite and non-negative");
+                    check_true(budOk && nonZeroBud > 0u, "UpwaysStudent writes non-zero R8_UNORM adaptive ray demand");
+
+                    // Test DRS resize to non-16-aligned L1 strides (80x48 -> 160x96, then 96x54 -> 192x108)
+                    vkResetCommandBuffer(cmd, 0);
+                    vkBeginCommandBuffer(cmd, &beginInfo);
+                    GpuGbufferSet g80 = createPopulatedGbufferSet(device, allocator, cmd, 80u, 48u, stagingKeepAlive, true);
+                    GpuGbufferSet g96 = createPopulatedGbufferSet(device, allocator, cmd, 96u, 54u, stagingKeepAlive, true);
+                    VkMemoryBarrier2 rsBar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                    rsBar.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    rsBar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    rsBar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    rsBar.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+                    VkDependencyInfo rsDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                    rsDep.memoryBarrierCount = 1u;
+                    rsDep.pMemoryBarriers = &rsBar;
+                    vkCmdPipelineBarrier2(cmd, &rsDep);
+                    vkEndCommandBuffer(cmd);
+                    VkSubmitInfo rsSub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    rsSub.commandBufferCount = 1u;
+                    rsSub.pCommandBuffers = &cmd;
+                    check_true(vkQueueSubmit(queue, 1u, &rsSub, VK_NULL_HANDLE) == VK_SUCCESS, "Upload DRS G-buffers");
+                    vkQueueWaitIdle(queue);
+                    stagingKeepAlive.clear();
+
+                    stPipe.resize(80u, 48u, 160u, 96u, true, 96u);
+                    bindGbuf(stPipe, g80);
+                    submitFrame(stPipe, 0u, true, { 0.0f, 0.0f }, false);
+                    submitFrame(stPipe, 1u, false, { 0.25f, 0.0f }, false);
+
+                    stPipe.resize(96u, 54u, 192u, 108u, true, 108u);
+                    bindGbuf(stPipe, g96);
+                    submitFrame(stPipe, 0u, true, { 0.0f, 0.0f }, false);
+                    submitFrame(stPipe, 1u, false, { -0.25f, 0.25f }, false);
+                }
             }
 
             vkDeviceWaitIdle(device);

@@ -1,0 +1,139 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused L0 decoder: bilinear L1 upsample + skip add + Wave32 WMMA l0_pw2 & out_pw + unclamped EMA.
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform DecParams {
+    int  lrW;
+    int  lrH;
+    int  lrStride;
+    int  l1W;
+    int  l1H;
+    int  l1Stride;
+    uint resetHistory;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer F0In { float16_t f0[]; };
+layout(set = 0, binding = 1, std430) readonly buffer F1In { float16_t f1[]; };
+layout(set = 0, binding = 2, std430) readonly buffer AuxIn { uvec4 lrAux[]; };    // [h * lrStride * 2] uvec4
+layout(set = 0, binding = 3, std430) readonly buffer WarpIn { uvec4 lrWarp[]; };  // [h * lrStride] uvec4
+layout(set = 0, binding = 4, std430) readonly buffer Weights2 { float16_t w2[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Bias2 { float b2[]; };
+layout(set = 0, binding = 6, std430) readonly buffer WeightsOut { float16_t wOut[]; };
+layout(set = 0, binding = 7, std430) readonly buffer BiasOut { float bOut[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer AccOut { uvec4 lrAcc[]; };  // [h * lrStride] uvec4
+layout(set = 0, binding = 9, std430) writeonly buffer RawOut { uvec4 lrOut[]; };  // [h * lrStride * 2] uvec4
+
+shared float16_t shq[256];
+shared float scr[256];
+
+void unpackUvec4(uvec4 r, out vec4 a, out vec4 b) {
+    vec2 p0 = unpackHalf2x16(r.x), p1 = unpackHalf2x16(r.y), p2 = unpackHalf2x16(r.z), p3 = unpackHalf2x16(r.w);
+    a = vec4(p0.x, p0.y, p1.x, p1.y);
+    b = vec4(p2.x, p2.y, p3.x, p3.y);
+}
+
+uvec4 packUvec4(vec4 a, vec4 b) {
+    return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint py = gl_WorkGroupID.y;
+    const uint tile = py * gl_NumWorkGroups.x + tileX;
+    const uint basePx = py * uint(pc.lrStride) + tileX * 16u;
+    const uint off = tile * 256u;
+    const uint li = gl_LocalInvocationIndex;
+
+    const float fy = clamp((float(py) + 0.5) * (float(pc.l1H) / float(max(pc.lrH, 1))) - 0.5, 0.0, float(pc.l1H - 1));
+    const int y0 = int(floor(fy));
+    const int y1 = min(y0 + 1, pc.l1H - 1);
+    const float wy = fy - float(y0);
+
+    for (uint i = li; i < 256u; i += 32u) {
+        const uint s = i / 16u;
+        const uint c = i % 16u;
+        const uint px = min(tileX * 16u + s, uint(max(pc.lrW - 1, 0)));
+        const float fx = clamp((float(px) + 0.5) * (float(pc.l1W) / float(max(pc.lrW, 1))) - 0.5, 0.0, float(pc.l1W - 1));
+        const int x0 = int(floor(fx));
+        const int x1 = min(x0 + 1, pc.l1W - 1);
+        const float wx = fx - float(x0);
+
+        const float v00 = float(f1[(uint(y0) * uint(pc.l1Stride) + uint(x0)) * 16u + c]);
+        const float v10 = float(f1[(uint(y0) * uint(pc.l1Stride) + uint(x1)) * 16u + c]);
+        const float v01 = float(f1[(uint(y1) * uint(pc.l1Stride) + uint(x0)) * 16u + c]);
+        const float v11 = float(f1[(uint(y1) * uint(pc.l1Stride) + uint(x1)) * 16u + c]);
+        const float f1u = mix(mix(v00, v10, wx), mix(v01, v11, wx), wy);
+        const float sumV = float(f0[off + i]) + f1u;
+        shq[i] = float16_t(sumV >= 0.0 ? sumV : 0.125 * sumV);
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> m2;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopMatLoad(a1, shq, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(m2, w2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    c1 = coopMatMulAdd(a1, m2, c1);
+    coopMatStore(c1, scr, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = li; i < 256u; i += 32u) {
+        float v = scr[i] + b2[i % 16u];
+        shq[i] = float16_t(v >= 0.0 ? v : 0.125 * v);
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a2;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mo;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopMatLoad(a2, shq, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mo, wOut, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    c2 = coopMatMulAdd(a2, mo, c2);
+    coopMatStore(c2, scr, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    if (li < 16u && (tileX * 16u + li) < uint(pc.lrW)) {
+        const uint pxIdx = basePx + li;
+        const uint sOff = li * 16u;
+
+        const vec4 r0 = vec4(scr[sOff + 0u] + bOut[0u], scr[sOff + 1u] + bOut[1u], scr[sOff + 2u] + bOut[2u], scr[sOff + 3u] + bOut[3u]);
+        const vec4 r1 = vec4(scr[sOff + 4u] + bOut[4u], scr[sOff + 5u] + bOut[5u], scr[sOff + 6u] + bOut[6u], scr[sOff + 7u] + bOut[7u]);
+        const vec4 r2 = vec4(scr[sOff + 8u] + bOut[8u], scr[sOff + 9u] + bOut[9u], scr[sOff + 10u] + bOut[10u], scr[sOff + 11u] + bOut[11u]);
+        const vec4 r3 = vec4(scr[sOff + 12u] + bOut[12u], scr[sOff + 13u] + bOut[13u], scr[sOff + 14u] + bOut[14u], scr[sOff + 15u] + bOut[15u]);
+        lrOut[pxIdx * 2u + 0u] = packUvec4(r0, r1);
+        lrOut[pxIdx * 2u + 1u] = packUvec4(r2, r3);
+
+        vec4 aux0, aux1, aux2, aux3;
+        unpackUvec4(lrAux[pxIdx * 2u + 0u], aux0, aux1);
+        unpackUvec4(lrAux[pxIdx * 2u + 1u], aux2, aux3);
+        const bool isSky = aux3.w > 0.5;
+        vec3 edAcc = aux0.xyz;
+        vec3 esAcc = vec3(aux0.w, aux1.x, aux1.y);
+
+        if (pc.resetHistory == 0u) {
+            vec4 w0, w1;
+            unpackUvec4(lrWarp[pxIdx], w0, w1);
+            const float hSurf = max(w1.z, 1.0);
+            const float hSpec = max(w1.w, 1.0);
+            const float invS = inversesqrt(hSurf);
+            const float invSp = inversesqrt(hSpec);
+            const float alphaS = clamp(1.0 / hSurf + tanh(r0.x) * (0.08 + 0.25 * invS), 0.04, 1.0);
+            const float alphaSp = clamp(1.0 / hSpec + tanh(r0.y) * (0.08 + 0.25 * invSp), 0.08, 1.0);
+            edAcc = clamp(mix(w0.xyz, edAcc, alphaS), 0.0, 65504.0);
+            esAcc = clamp(mix(vec3(w0.w, w1.x, w1.y), esAcc, alphaSp), 0.0, 65504.0);
+        }
+        if (isSky) {
+            edAcc = vec3(0.0);
+            esAcc = vec3(0.0);
+        }
+        const float strictD = 0.6 + 1.4 / (1.0 + exp(-r3.y));
+        const float strictS = 1.0 + 2.0 / (1.0 + exp(-r3.z));
+        lrAcc[pxIdx] = packUvec4(vec4(edAcc, esAcc.x), vec4(esAcc.yz, strictD, strictS));
+    }
+}

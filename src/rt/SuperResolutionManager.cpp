@@ -131,11 +131,11 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         bool isSuperRes = (inW < outW || inH < outH) ||
                           (config.upscaler_mode == UpscalerMode::Upways && config.upways_superres);
 
-        (void)targetModel;
-        const UpwaysComputePrecision prec = UpwaysPipeline::selectPrecision(
-            m_physicalDevice, config.upways_precision, m_instance
-        );
+        const UpwaysComputePrecision prec = (targetModel == UpwaysModel::Student)
+            ? UpwaysComputePrecision::Fp16
+            : UpwaysPipeline::selectPrecision(m_physicalDevice, config.upways_precision, m_instance);
         auto passthroughCode = m_shaderLoader("upways_passthrough.comp.spv");
+        auto studentShaders = UpwaysPipeline::loadStudentShaders(m_shaderLoader);
 
         m_upwaysPipeline = std::make_unique<UpwaysPipeline>(
             m_device,
@@ -150,7 +150,9 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
             isSuperRes,
             format,
             prec,
-            outH
+            outH,
+            studentShaders,
+            config.upways_model
         );
         m_upwaysPipeline->setWriteAdaptiveRayBudget(config.adaptive_ray_budget_max > 0u && config.adaptive_demand_dir.empty());
 
@@ -426,11 +428,17 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
         const UpwaysModel targetModel = UpwaysPipeline::selectModel(
             m_physicalDevice, cfgStub.upways_model, m_instance
         );
+        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student)
+            ? UpwaysComputePrecision::Fp16
+            : UpwaysPipeline::selectPrecision(m_physicalDevice, cfgStub.upways_precision, m_instance);
+        const bool modelMismatch = m_upwaysPipeline &&
+                                   (cfgStub.upways_model != UpwaysModel::Auto) &&
+                                   (m_upwaysPipeline->getModel() != targetModel);
         const bool precMismatch = m_upwaysPipeline &&
-                                  (m_upwaysPipeline->getPrecision() != UpwaysPipeline::selectPrecision(
-                                      m_physicalDevice, cfgStub.upways_precision, m_instance));
+                                  (m_upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
+                                  (m_upwaysPipeline->getPrecision() != targetPrec);
         bool recreated = false;
-        if (m_upwaysPipeline && (m_upwaysPipeline->getModel() != targetModel || precMismatch)) {
+        if (m_upwaysPipeline && (modelMismatch || precMismatch)) {
             vkDeviceWaitIdle(m_device);
             destroyUpwaysPipelines();
             recreated = true;
@@ -556,10 +564,16 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
     const UpwaysModel targetModel = UpwaysPipeline::selectModel(
         m_physicalDevice, config.upways_model, m_instance
     );
+    const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student)
+        ? UpwaysComputePrecision::Fp16
+        : UpwaysPipeline::selectPrecision(m_physicalDevice, config.upways_precision, m_instance);
+    const bool modelMismatch = m_upwaysPipeline &&
+                               (config.upways_model != UpwaysModel::Auto) &&
+                               (m_upwaysPipeline->getModel() != targetModel);
     const bool precMismatch = m_upwaysPipeline &&
-                              (m_upwaysPipeline->getPrecision() != UpwaysPipeline::selectPrecision(
-                                  m_physicalDevice, config.upways_precision, m_instance));
-    if (m_upwaysPipeline && (m_upwaysPipeline->getModel() != targetModel || precMismatch)) {
+                              (m_upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
+                              (m_upwaysPipeline->getPrecision() != targetPrec);
+    if (m_upwaysPipeline && (modelMismatch || precMismatch)) {
         vkDeviceWaitIdle(m_device);
         destroyUpwaysPipelines();
     }

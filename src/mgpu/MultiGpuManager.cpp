@@ -3141,12 +3141,18 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
         const UpwaysModel targetModel = UpwaysPipeline::selectModel(
             node->context->getPhysicalDevice(), m_config.upways_model, m_primaryContext->getInstance()
         );
-        const UpwaysComputePrecision targetPrec = UpwaysPipeline::selectPrecision(
-            node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
-        );
-        if (node->upwaysPipeline &&
-            (node->upwaysPipeline->getModel() != targetModel ||
-             node->upwaysPipeline->getPrecision() != targetPrec)) {
+        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student)
+            ? UpwaysComputePrecision::Fp16
+            : UpwaysPipeline::selectPrecision(
+                node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
+            );
+        const bool modelMismatch = node->upwaysPipeline &&
+                                   (m_config.upways_model != UpwaysModel::Auto) &&
+                                   (node->upwaysPipeline->getModel() != targetModel);
+        const bool precMismatch = node->upwaysPipeline &&
+                                  (node->upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
+                                  (node->upwaysPipeline->getPrecision() != targetPrec);
+        if (node->upwaysPipeline && (modelMismatch || precMismatch)) {
             vkDeviceWaitIdle(device);
             node->upwaysPipeline.reset();
             node->resetUpwaysBindingCache();
@@ -3158,6 +3164,9 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             : VK_FORMAT_R16G16B16A16_SFLOAT;
 
         if (!node->upwaysPipeline) {
+            auto studentShaders = UpwaysPipeline::loadStudentShaders([this](const std::string& n) {
+                return loadShaderSPIRV(n);
+            });
             node->upwaysPipeline = std::make_unique<UpwaysPipeline>(
                 device,
                 node->context->getPhysicalDevice(),
@@ -3171,7 +3180,9 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
                 isSuperRes,
                 upwaysFmt,
                 targetPrec,
-                packet.upwaysBand.botHrH
+                packet.upwaysBand.botHrH,
+                studentShaders,
+                m_config.upways_model
             );
             node->resetUpwaysBindingCache();
         } else if (node->upwaysPipeline->getInputWidth() != packet.renderWidth ||

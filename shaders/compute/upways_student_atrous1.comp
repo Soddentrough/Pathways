@@ -1,0 +1,118 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// LDS-tiled Pass 7 (LR): dilation-1 3x3 geometry-guided bilateral on (ed_acc, es_acc)
+// plus recurrent LR state commit (`lrNext`).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform AtrParams {
+    int w;
+    int h;
+    int stride;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer AccIn     { uvec4 lrAcc[]; };   // [h * stride]
+layout(set = 0, binding = 1, std430) readonly  buffer GeomIn    { uvec4 lrGeom[]; };  // [h * stride]
+layout(set = 0, binding = 2, std430) readonly  buffer AuxIn     { uvec4 lrAux[]; };   // [h * stride * 2]
+layout(set = 0, binding = 3, std430) readonly  buffer WarpIn    { uvec4 lrWarp[]; };  // [h * stride]
+layout(set = 0, binding = 4, std430) writeonly buffer Filt1Out  { uvec4 lrFilt1[]; }; // [h * stride]
+layout(set = 0, binding = 5, std430) writeonly buffer LrNextOut { uvec4 lrNext[]; };  // [h * stride * 2]
+
+shared vec3 sEd[180];
+shared vec3 sEs[180];
+shared vec4 sZn[180]; // xyz = nrm, w = z (negative z flags sky)
+
+void unpackUvec4(uvec4 r, out vec4 a, out vec4 b) {
+    vec2 p0 = unpackHalf2x16(r.x), p1 = unpackHalf2x16(r.y), p2 = unpackHalf2x16(r.z), p3 = unpackHalf2x16(r.w);
+    a = vec4(p0.x, p0.y, p1.x, p1.y);
+    b = vec4(p2.x, p2.y, p3.x, p3.y);
+}
+
+uvec4 packUvec4(vec4 a, vec4 b) {
+    return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    const int gx0 = int(gl_WorkGroupID.x) * 16 - 1;
+    const int gy0 = int(gl_WorkGroupID.y) * 8 - 1;
+
+    for (uint ti = li; ti < 180u; ti += 128u) {
+        const ivec2 q = clamp(ivec2(gx0 + int(ti % 18u), gy0 + int(ti / 18u)),
+                              ivec2(0), ivec2(pc.w - 1, pc.h - 1));
+        const uint qi = uint(q.y) * uint(pc.stride) + uint(q.x);
+        vec4 a0, a1, g0, g1, aux0, aux1;
+        unpackUvec4(lrAcc[qi], a0, a1);
+        unpackUvec4(lrGeom[qi], g0, g1);
+        unpackUvec4(lrAux[qi * 2u + 1u], aux0, aux1);
+        const bool isSky = aux1.w > 0.5;
+        sEd[ti] = a0.xyz;
+        sEs[ti] = vec3(a0.w, a1.x, a1.y);
+        sZn[ti] = vec4(g0.yzw, isSky ? -1.0 : max(g0.x, 0.0));
+    }
+    barrier();
+
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+
+    const uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uint cTile = (ly + 1u) * 18u + (lx + 1u);
+
+    vec4 acc0, acc1, wrp0, wrp1, g0, g1;
+    unpackUvec4(lrAcc[idx], acc0, acc1);
+    unpackUvec4(lrWarp[idx], wrp0, wrp1);
+    unpackUvec4(lrGeom[idx], g0, g1);
+
+    const float strictD = max(acc1.z, 0.25);
+    const float strictS = max(acc1.w, 0.25);
+    const vec3 ed0 = sEd[cTile];
+    const vec3 es0 = sEs[cTile];
+    const vec4 zn0 = sZn[cTile];
+    const vec3 n0 = zn0.xyz;
+    const float z0 = zn0.w;
+    const bool sky0 = z0 < 0.0;
+
+    const float cosV = clamp(abs(n0.z), 0.20, 1.0);
+    const float z0Safe = max(z0, 0.10);
+    const float sigZD = 0.06 / strictD;
+    const float sigZS = 0.06 / strictS;
+    const float nPowD = 8.0 * strictD;
+    const float nPowS = 8.0 * strictS;
+
+    vec3 accD = 0.25 * ed0;
+    vec3 accS = 0.25 * es0;
+    float wSumD = 0.25;
+    float wSumS = 0.25;
+
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            if (kx == 1u && ky == 1u) continue;
+            const float gk = (kx == 1u || ky == 1u) ? 0.125 : 0.0625;
+            const uint qi = (ly + ky) * 18u + (lx + kx);
+            const vec4 znQ = sZn[qi];
+            if ((znQ.w < 0.0) != sky0) continue;
+
+            const float relDz = (abs(znQ.w - z0) / z0Safe) * cosV;
+            const float nd = clamp(dot(znQ.xyz, n0), 0.0, 1.0);
+            const float lnd = (nd > 0.0) ? log2(nd) : -32.0;
+
+            const float wqD = gk * exp(-(relDz / sigZD) * (relDz / sigZD)) * ((nd > 0.0) ? exp2(lnd * nPowD) : 0.0);
+            const float wqS = gk * exp(-(relDz / sigZS) * (relDz / sigZS)) * ((nd > 0.0) ? exp2(lnd * nPowS) : 0.0);
+
+            accD += wqD * sEd[qi];
+            wSumD += wqD;
+            accS += wqS * sEs[qi];
+            wSumS += wqS;
+        }
+    }
+
+    const vec3 ed1 = clamp(accD / max(wSumD, 1e-6), 0.0, 65504.0);
+    const vec3 es1 = clamp(accS / max(wSumS, 1e-6), 0.0, 65504.0);
+    lrFilt1[idx] = packUvec4(vec4(ed1, es1.x), vec4(es1.yz, sky0 ? 1.0 : 0.0, 0.0));
+
+    lrNext[idx * 2u + 0u] = packUvec4(vec4(ed0, es0.x), vec4(es0.yz, wrp1.z, g0.x));
+    lrNext[idx * 2u + 1u] = packUvec4(vec4(n0, g1.z), vec4(g1.w, sky0 ? 1.0 : 0.0, wrp1.w, 0.0));
+}

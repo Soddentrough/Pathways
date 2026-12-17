@@ -1,0 +1,57 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Compute 3x3 hdrLogOklab mean and std once at LR using LDS (18x10) tile.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform MomParams {
+    int w;
+    int h;
+    int stride;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer OkLrIn     { uvec2 okLr[]; };      // [h * stride] fp16
+layout(set = 0, binding = 1, std430) writeonly buffer MomentsOut { uvec4 lrMoments[]; }; // [h * stride] fp16
+
+shared vec3 sOk[180];
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    const int gx0 = int(gl_WorkGroupID.x) * 16 - 1;
+    const int gy0 = int(gl_WorkGroupID.y) * 8 - 1;
+
+    for (uint ti = li; ti < 180u; ti += 128u) {
+        const ivec2 q = clamp(ivec2(gx0 + int(ti % 18u), gy0 + int(ti / 18u)),
+                              ivec2(0), ivec2(pc.w - 1, pc.h - 1));
+        const uvec2 raw = okLr[uint(q.y) * uint(pc.stride) + uint(q.x)];
+        const vec2 a = unpackHalf2x16(raw.x);
+        const vec2 b = unpackHalf2x16(raw.y);
+        sOk[ti] = vec3(a.x, a.y, b.x);
+    }
+    barrier();
+
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            const vec3 ok = sOk[(ly + ky) * 18u + (lx + kx)];
+            m1 += ok;
+            m2 += ok * ok;
+        }
+    }
+    m1 /= 9.0;
+    const vec3 sd = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)) + 1e-6);
+
+    const uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+    lrMoments[idx] = uvec4(
+        packHalf2x16(m1.xy),
+        packHalf2x16(vec2(m1.z, sd.x)),
+        packHalf2x16(sd.yz),
+        0u
+    );
+}

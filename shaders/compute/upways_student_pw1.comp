@@ -1,0 +1,35 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Wave32 FP16 16x16x16 WMMA pointwise projection + bias + LeakyReLU(0.125).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InA { float16_t aIn[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { float16_t w[]; }; // [16, 16]
+layout(set = 0, binding = 2, std430) readonly buffer Bias { float bias[]; };       // [16]
+layout(set = 0, binding = 3, std430) writeonly buffer OutF { float16_t dst[]; };
+
+shared float scr[256];
+
+void main() {
+    const uint tile = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint off = tile * 256u;
+    const uint li = gl_LocalInvocationIndex;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopMatLoad(a, aIn, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, w, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    c = coopMatMulAdd(a, b, c);
+    coopMatStore(c, scr, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = li; i < 256u; i += 32u) {
+        float v = scr[i] + bias[i % 16u];
+        dst[off + i] = float16_t(v >= 0.0 ? v : 0.125 * v);
+    }
+}
