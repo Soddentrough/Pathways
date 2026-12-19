@@ -26,12 +26,14 @@ struct TextureTag {};
 struct MaterialTag {};
 struct LightTag {};
 struct InstanceTag {};
+struct HierarchyGroupTag {};
 
-using MeshHandle     = SceneHandle<MeshTag>;
-using TextureHandle  = SceneHandle<TextureTag>;
-using MaterialHandle = SceneHandle<MaterialTag>;
-using LightHandle    = SceneHandle<LightTag>;
-using InstanceHandle = SceneHandle<InstanceTag>;
+using MeshHandle           = SceneHandle<MeshTag>;
+using TextureHandle        = SceneHandle<TextureTag>;
+using MaterialHandle       = SceneHandle<MaterialTag>;
+using LightHandle          = SceneHandle<LightTag>;
+using InstanceHandle       = SceneHandle<InstanceTag>;
+using HierarchyGroupHandle = SceneHandle<HierarchyGroupTag>;
 
 /// Fixed-index slot allocator with O(1) free-list reuse and generation validation.
 template <typename Handle, typename T>

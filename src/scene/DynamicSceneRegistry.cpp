@@ -1760,6 +1760,13 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     rec.geometryFlags = desc.geometryFlags;
     rec.clusterLodMeta = desc.clusterLodMeta;
     rec.domain = desc.domain;
+    rec.activityClass = desc.activityClass;
+    if (desc.hierarchyGroup.isValid()) {
+        if (const DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(desc.hierarchyGroup)) {
+            rec.hierarchyGroup = desc.hierarchyGroup;
+            rec.groupLocalTransform = glm::inverse(groupRec->worldTransform) * worldTransform;
+        }
+    }
 
     meshRec->instanceRefCount++;
 
@@ -1767,6 +1774,12 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     auto* stored = m_instances.get(handle);
     stored->selfHandle = handle;
     attachInstanceToMesh(desc.mesh, handle);
+    if (stored->hierarchyGroup.isValid()) {
+        attachInstanceToGroup(stored->hierarchyGroup, handle);
+    }
+    if (stored->activityClass == ActivityClass::ActiveDynamic) {
+        m_activeDynamicInstanceCount++;
+    }
 
     ASInstanceInput asIn{};
     asIn.blasAddress = meshReady ? meshRec->cachedBlasAddress : 0ull;
@@ -1813,31 +1826,43 @@ bool DynamicSceneRegistry::updateInstanceTransform(InstanceHandle inst, const gl
     return updateInstanceWorldTransform(inst, glm::dmat4(transform));
 }
 
+bool DynamicSceneRegistry::applyInstanceWorldTransform(InstanceHandle inst,
+                                                       DynamicInstanceRecord& rec,
+                                                       const glm::dmat4& worldTransform,
+                                                       bool refreshGroupLocal) {
+    rec.worldTransform = worldTransform;
+    if (refreshGroupLocal && rec.hierarchyGroup.isValid()) {
+        if (const DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(rec.hierarchyGroup)) {
+            rec.groupLocalTransform = glm::inverse(groupRec->worldTransform) * worldTransform;
+        }
+    }
+    rec.transform = computeRelativeTransform(worldTransform);
+    if (!rec.pendingPrevAdvance) {
+        rec.pendingPrevAdvance = true;
+        m_movedInstanceSlots.push_back(inst.index);
+    }
+    refreshInstanceGpuSlot(inst.index);
+
+    if (rec.tlasSlot != UINT32_MAX) {
+        if (m_tlasUpdate) {
+            m_tlasUpdate->setInstanceTransform(rec.tlasSlot, rec.transform);
+        } else if (rec.tlasSlot < m_fallbackTlasInputs.size()) {
+            m_fallbackTlasInputs[rec.tlasSlot].transform = rec.transform;
+            m_fallbackTlasDirty = true;
+        }
+    }
+    if (rec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
+        m_proxyTlasUpdate->setInstanceTransform(rec.proxyTlasSlot, rec.transform);
+    }
+    return true;
+}
+
 bool DynamicSceneRegistry::updateInstanceWorldTransform(InstanceHandle inst, const glm::dmat4& worldTransform) {
     DynamicInstanceRecord* rec = m_instances.get(inst);
     if (!rec) {
         return false;
     }
-    rec->worldTransform = worldTransform;
-    rec->transform = computeRelativeTransform(worldTransform);
-    if (!rec->pendingPrevAdvance) {
-        rec->pendingPrevAdvance = true;
-        m_movedInstanceSlots.push_back(inst.index);
-    }
-    refreshInstanceGpuSlot(inst.index);
-
-    if (rec->tlasSlot != UINT32_MAX) {
-        if (m_tlasUpdate) {
-            m_tlasUpdate->setInstanceTransform(rec->tlasSlot, rec->transform);
-        } else if (rec->tlasSlot < m_fallbackTlasInputs.size()) {
-            m_fallbackTlasInputs[rec->tlasSlot].transform = rec->transform;
-            m_fallbackTlasDirty = true;
-        }
-    }
-    if (rec->proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
-        m_proxyTlasUpdate->setInstanceTransform(rec->proxyTlasSlot, rec->transform);
-    }
-    return true;
+    return applyInstanceWorldTransform(inst, *rec, worldTransform, true);
 }
 
 bool DynamicSceneRegistry::updateInstanceMesh(InstanceHandle inst, MeshHandle newMesh) {
@@ -1969,6 +1994,12 @@ bool DynamicSceneRegistry::destroyInstance(InstanceHandle inst, uint64_t /*retir
         }
     }
     detachInstanceFromMesh(old.mesh, inst, old.meshInstanceListIndex);
+    if (old.hierarchyGroup.isValid()) {
+        detachInstanceFromGroup(old.hierarchyGroup, inst, old.groupMemberListIndex);
+    }
+    if (old.activityClass == ActivityClass::ActiveDynamic && m_activeDynamicInstanceCount > 0u) {
+        m_activeDynamicInstanceCount--;
+    }
 
     if (old.tlasSlot != UINT32_MAX) {
         if (m_tlasUpdate) {
@@ -3158,6 +3189,244 @@ void DynamicSceneRegistry::rebuildPackedLights() {
         buildLightTree(m_packedLights, m_packedLightTree);
         computeLightTreePaths(m_packedLightTree, m_packedLights);
     }
+}
+
+void DynamicSceneRegistry::attachInstanceToGroup(HierarchyGroupHandle group, InstanceHandle inst) {
+    DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(group);
+    DynamicInstanceRecord* instRec = m_instances.get(inst);
+    if (!groupRec || !instRec) {
+        return;
+    }
+    const uint32_t pos = static_cast<uint32_t>(groupRec->memberInstances.size());
+    groupRec->memberInstances.push_back(inst);
+    instRec->groupMemberListIndex = pos;
+}
+
+void DynamicSceneRegistry::detachInstanceFromGroup(HierarchyGroupHandle group,
+                                                   InstanceHandle inst,
+                                                   uint32_t hintListIdx) noexcept {
+    DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(group);
+    if (!groupRec) {
+        return;
+    }
+    auto& list = groupRec->memberInstances;
+    size_t pos = list.size();
+    if (hintListIdx < list.size() && list[hintListIdx] == inst) {
+        pos = hintListIdx;
+    } else {
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i] == inst) {
+                pos = i;
+                break;
+            }
+        }
+    }
+    if (pos < list.size()) {
+        const size_t backIdx = list.size() - 1u;
+        if (pos != backIdx) {
+            const InstanceHandle swapped = list[backIdx];
+            list[pos] = swapped;
+            if (DynamicInstanceRecord* movedRec = m_instances.get(swapped)) {
+                movedRec->groupMemberListIndex = static_cast<uint32_t>(pos);
+            }
+        }
+        list.pop_back();
+    }
+}
+
+HierarchyGroupHandle DynamicSceneRegistry::createHierarchyGroup(const HierarchyGroupDesc& desc) {
+    uint32_t depth = 0u;
+    if (desc.parentGroup.isValid()) {
+        const DynamicHierarchyGroupRecord* parentRec = m_hierarchyGroups.get(desc.parentGroup);
+        if (!parentRec || parentRec->depth >= 1u) {
+            return HierarchyGroupHandle{};
+        }
+        depth = parentRec->depth + 1u;
+    }
+
+    DynamicHierarchyGroupRecord rec{};
+    rec.parentGroup = desc.parentGroup;
+    rec.worldTransform = desc.worldTransform;
+    rec.localBoundsCenter = desc.localBoundsCenter;
+    rec.localBoundsRadius = desc.localBoundsRadius;
+    rec.activityClass = desc.activityClass;
+    rec.customGroupIndex = desc.customGroupIndex;
+    rec.depth = depth;
+
+    HierarchyGroupHandle handle = m_hierarchyGroups.emplace(std::move(rec));
+    if (DynamicHierarchyGroupRecord* stored = m_hierarchyGroups.get(handle)) {
+        stored->selfHandle = handle;
+    }
+    return handle;
+}
+
+bool DynamicSceneRegistry::updateHierarchyGroupWorldTransform(HierarchyGroupHandle group,
+                                                              const glm::dmat4& worldTransform) {
+    DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(group);
+    if (!groupRec) {
+        return false;
+    }
+    groupRec->worldTransform = worldTransform;
+    for (const InstanceHandle member : groupRec->memberInstances) {
+        if (DynamicInstanceRecord* instRec = m_instances.get(member)) {
+            const glm::dmat4 newWorld = worldTransform * instRec->groupLocalTransform;
+            applyInstanceWorldTransform(member, *instRec, newWorld, false);
+        }
+    }
+    return true;
+}
+
+bool DynamicSceneRegistry::setHierarchyGroupActivityClass(HierarchyGroupHandle group, ActivityClass activity) {
+    DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(group);
+    if (!groupRec) {
+        return false;
+    }
+    groupRec->activityClass = activity;
+    for (const InstanceHandle member : groupRec->memberInstances) {
+        setInstanceActivityClass(member, activity);
+    }
+    return true;
+}
+
+bool DynamicSceneRegistry::destroyHierarchyGroup(HierarchyGroupHandle group,
+                                                 bool destroyMemberInstances,
+                                                 uint64_t retireTimeline) {
+    DynamicHierarchyGroupRecord* groupRec = m_hierarchyGroups.get(group);
+    if (!groupRec) {
+        return false;
+    }
+
+    const std::vector<InstanceHandle> membersCopy = groupRec->memberInstances;
+
+    m_hierarchyGroups.forEachAlive([&](HierarchyGroupHandle /*childH*/, DynamicHierarchyGroupRecord& childRec) {
+        if (childRec.parentGroup == group) {
+            childRec.parentGroup = HierarchyGroupHandle{};
+            childRec.depth = 0u;
+        }
+    });
+
+    if (destroyMemberInstances) {
+        for (const InstanceHandle member : membersCopy) {
+            destroyInstance(member, retireTimeline);
+        }
+    } else {
+        for (const InstanceHandle member : membersCopy) {
+            if (DynamicInstanceRecord* instRec = m_instances.get(member)) {
+                instRec->hierarchyGroup = HierarchyGroupHandle{};
+                instRec->groupMemberListIndex = UINT32_MAX;
+                instRec->groupLocalTransform = glm::dmat4(1.0);
+            }
+        }
+    }
+
+    return m_hierarchyGroups.release(group);
+}
+
+const std::vector<InstanceHandle>* DynamicSceneRegistry::getHierarchyGroupMembers(HierarchyGroupHandle h) const noexcept {
+    const DynamicHierarchyGroupRecord* rec = m_hierarchyGroups.get(h);
+    return rec ? &rec->memberInstances : nullptr;
+}
+
+uint32_t DynamicSceneRegistry::getHierarchyGroupDepth(HierarchyGroupHandle h) const noexcept {
+    const DynamicHierarchyGroupRecord* rec = m_hierarchyGroups.get(h);
+    return rec ? rec->depth : 0u;
+}
+
+bool DynamicSceneRegistry::setInstanceActivityClass(InstanceHandle inst, ActivityClass activity) {
+    DynamicInstanceRecord* rec = m_instances.get(inst);
+    if (!rec) {
+        return false;
+    }
+    if (rec->activityClass != activity) {
+        if (activity == ActivityClass::ActiveDynamic) {
+            m_activeDynamicInstanceCount++;
+        } else if (m_activeDynamicInstanceCount > 0u) {
+            m_activeDynamicInstanceCount--;
+        }
+        rec->activityClass = activity;
+    }
+    return true;
+}
+
+ActivityClass DynamicSceneRegistry::getInstanceActivityClass(InstanceHandle inst) const noexcept {
+    const DynamicInstanceRecord* rec = m_instances.get(inst);
+    return rec ? rec->activityClass : ActivityClass::QuasiStatic;
+}
+
+HierarchyGroupHandle DynamicSceneRegistry::getInstanceHierarchyGroup(InstanceHandle inst) const noexcept {
+    const DynamicInstanceRecord* rec = m_instances.get(inst);
+    return rec ? rec->hierarchyGroup : HierarchyGroupHandle{};
+}
+
+bool DynamicSceneRegistry::validateLeafOnlyMaskInvariant(std::string* outReason) const {
+    bool ok = true;
+    auto fail = [&](const std::string& msg) {
+        if (outReason && ok) {
+            *outReason = msg;
+        }
+        ok = false;
+    };
+
+    m_hierarchyGroups.forEachAlive([&](HierarchyGroupHandle h, const DynamicHierarchyGroupRecord& g) {
+        if (!ok) return;
+        if (g.selfHandle != h) {
+            fail("HierarchyGroup selfHandle mismatch");
+            return;
+        }
+        if (g.depth > 1u) {
+            fail("HierarchyGroup depth exceeds 2-level MDLAS limit (depth=" + std::to_string(g.depth) + ")");
+            return;
+        }
+        if (g.parentGroup.isValid()) {
+            const DynamicHierarchyGroupRecord* p = m_hierarchyGroups.get(g.parentGroup);
+            if (!p) {
+                fail("HierarchyGroup references dead parentGroup");
+                return;
+            }
+            if (p->depth + 1u != g.depth) {
+                fail("HierarchyGroup depth does not match parent->depth + 1");
+                return;
+            }
+        }
+        for (size_t i = 0; i < g.memberInstances.size(); ++i) {
+            const DynamicInstanceRecord* m = m_instances.get(g.memberInstances[i]);
+            if (!m) {
+                fail("HierarchyGroup memberInstances contains dead instance");
+                return;
+            }
+            if (m->hierarchyGroup != h || m->groupMemberListIndex != static_cast<uint32_t>(i)) {
+                fail("HierarchyGroup member backlink mismatch");
+                return;
+            }
+        }
+    });
+    if (!ok) {
+        return false;
+    }
+
+    uint32_t dynamicCount = 0u;
+    m_instances.forEachAlive([&](InstanceHandle /*h*/, const DynamicInstanceRecord& inst) {
+        if (!ok) return;
+        if (inst.desiredVisibilityMask > 0xFFu || inst.visibilityMask > 0xFFu) {
+            fail("Leaf instance visibilityMask exceeds 8-bit hardware range");
+            return;
+        }
+        if (inst.hierarchyGroup.isValid() && !m_hierarchyGroups.isAlive(inst.hierarchyGroup)) {
+            fail("Leaf instance references dead HierarchyGroup");
+            return;
+        }
+        if (inst.activityClass == ActivityClass::ActiveDynamic) {
+            dynamicCount++;
+        }
+    });
+    if (!ok) {
+        return false;
+    }
+    if (dynamicCount != m_activeDynamicInstanceCount) {
+        fail("m_activeDynamicInstanceCount mismatch");
+        return false;
+    }
+    return true;
 }
 
 } // namespace pathways

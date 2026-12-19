@@ -1021,6 +1021,96 @@ int main() {
         }
         check_true(scene.aliveInstanceCount() == 0u, "Test 4 cleaned up with 0 leaked instances");
 
+        // ---------------------------------------------------------------------
+        // Test 5: WP-1A Logical Multi-Level Hierarchy Seam, ActivityClass & Leaf-Only Mask Invariant
+        // ---------------------------------------------------------------------
+        std::cout << "[Test 5] WP-1A logical multi-level hierarchy seam & leaf-only mask invariant..." << std::endl;
+        {
+            MeshDesc boxMesh = makeDenseSphere(8u, 12u, 0.5f);
+            MeshHandle leafMesh = scene.createMesh(boxMesh);
+            MaterialGPU leafMat{};
+            leafMat.albedo = glm::vec4(0.3f, 0.7f, 0.25f, 1.0f);
+            MaterialHandle matH = scene.createMaterial(leafMat);
+            check_true(leafMesh.isValid() && matH.isValid(), "Test 5 mesh & material valid");
+
+            HierarchyGroupDesc sectorDesc{};
+            sectorDesc.worldTransform = glm::translate(glm::dmat4(1.0), glm::dvec3(10.0, 0.0, 20.0));
+            sectorDesc.localBoundsRadius = 50.0f;
+            sectorDesc.customGroupIndex = 100u;
+            HierarchyGroupHandle sectorGroup = scene.createHierarchyGroup(sectorDesc);
+            check_true(sectorGroup.isValid() && scene.getHierarchyGroupDepth(sectorGroup) == 0u,
+                       "Test 5 depth-0 sectorGroup created");
+
+            HierarchyGroupDesc treeDesc{};
+            treeDesc.parentGroup = sectorGroup;
+            treeDesc.worldTransform = glm::translate(glm::dmat4(1.0), glm::dvec3(12.0, 0.0, 25.0));
+            treeDesc.localBoundsRadius = 5.0f;
+            treeDesc.customGroupIndex = 200u;
+            HierarchyGroupHandle treeGroup = scene.createHierarchyGroup(treeDesc);
+            check_true(treeGroup.isValid() && scene.getHierarchyGroupDepth(treeGroup) == 1u,
+                       "Test 5 depth-1 treeGroup created");
+
+            HierarchyGroupDesc tooDeepDesc{};
+            tooDeepDesc.parentGroup = treeGroup;
+            HierarchyGroupHandle badGroup = scene.createHierarchyGroup(tooDeepDesc);
+            check_true(!badGroup.isValid(), "Test 5 depth-2 group (exceeding 2-level MDLAS limit) rejected");
+
+            InstanceDesc instDescA{};
+            instDescA.mesh = leafMesh;
+            instDescA.material = matH;
+            instDescA.hierarchyGroup = treeGroup;
+            instDescA.visibilityMask = 0xFFu;
+            InstanceHandle leafA = scene.createInstanceWorld(
+                instDescA, glm::translate(glm::dmat4(1.0), glm::dvec3(12.0, 1.0, 25.0)));
+
+            InstanceDesc instDescB = instDescA;
+            InstanceHandle leafB = scene.createInstanceWorld(
+                instDescB, glm::translate(glm::dmat4(1.0), glm::dvec3(13.5, 2.0, 25.0)));
+            check_true(leafA.isValid() && leafB.isValid(), "Test 5 leaf instances created");
+
+            std::string reason;
+            check_true(scene.validateLeafOnlyMaskInvariant(&reason),
+                       ("Test 5 invariant failed: " + reason).c_str());
+
+            const glm::dmat4 movedTree = glm::translate(glm::dmat4(1.0), glm::dvec3(17.0, 3.0, 29.0));
+            check_true(scene.updateHierarchyGroupWorldTransform(treeGroup, movedTree),
+                       "Test 5 updateHierarchyGroupWorldTransform succeeded");
+
+            const auto& gpuInsts = scene.getGpuInstances();
+            const glm::vec3 posA = glm::vec3(gpuInsts[leafA.index].transform[3]);
+            const glm::vec3 posB = glm::vec3(gpuInsts[leafB.index].transform[3]);
+            const glm::vec3 prevPosA = glm::vec3(gpuInsts[leafA.index].invTransform[3]);
+            const glm::vec3 worldOriginF = glm::vec3(scene.getWorldOrigin());
+            check_true(glm::length(posA - (glm::vec3(17.0f, 4.0f, 29.0f) - worldOriginF)) < 1e-4f,
+                       "Test 5 leafA world transform propagated from group");
+            check_true(glm::length((posB - posA) - glm::vec3(1.5f, 1.0f, 0.0f)) < 1e-4f,
+                       "Test 5 leafA/leafB relative offset preserved");
+            check_true(glm::length(prevPosA - (glm::vec3(12.0f, 1.0f, 25.0f) - worldOriginF)) < 1e-4f,
+                       "Test 5 prevTransform preserved during group move");
+
+            check_true(scene.setHierarchyGroupActivityClass(treeGroup, ActivityClass::ActiveDynamic),
+                       "Test 5 setHierarchyGroupActivityClass succeeded");
+            check_true(scene.getActiveDynamicInstanceCount() == 2u,
+                       "Test 5 activeDynamicInstanceCount == 2");
+            check_true(scene.setInstanceActivityClass(leafA, ActivityClass::QuasiStatic),
+                       "Test 5 setInstanceActivityClass(QuasiStatic) succeeded");
+            check_true(scene.getActiveDynamicInstanceCount() == 1u,
+                       "Test 5 activeDynamicInstanceCount == 1");
+
+            check_true(scene.destroyHierarchyGroup(treeGroup, true, frameCounter + 1u),
+                       "Test 5 destroyHierarchyGroup(treeGroup, true) succeeded");
+            check_true(scene.destroyHierarchyGroup(sectorGroup, false, frameCounter + 1u),
+                       "Test 5 destroyHierarchyGroup(sectorGroup, false) succeeded");
+            check_true(scene.destroyMesh(leafMesh, frameCounter + 1u), "Test 5 destroyMesh succeeded");
+            check_true(scene.destroyMaterial(matH, frameCounter + 1u), "Test 5 destroyMaterial succeeded");
+            check_true(scene.aliveHierarchyGroupCount() == 0u &&
+                       scene.aliveInstanceCount() == 0u &&
+                       scene.getActiveDynamicInstanceCount() == 0u,
+                       "Test 5 cleaned up with 0 leaked groups/instances/dynamic counts");
+            check_true(scene.validateLeafOnlyMaskInvariant(&reason),
+                       ("Test 5 post-cleanup invariant failed: " + reason).c_str());
+        }
+
         vkDeviceWaitIdle(dev);
         vkDestroyCommandPool(dev, cmdPool, nullptr);
         const uint32_t valErrors = renderer->context().getValidationErrors();

@@ -25,6 +25,24 @@ static_assert(offsetof(ClusterLodCutMetadata, parentError) == 36, "parentError o
 static_assert(offsetof(ClusterLodCutMetadata, enabled) == 40, "enabled offset mismatch");
 static_assert(offsetof(ClusterLodCutMetadata, level) == 44, "level offset mismatch");
 
+enum class ClusterLodCutMode : uint32_t {
+    Bypass = 0u,
+    DagErrorCut = 1u,
+    FrustumCull = 2u,
+    GpuAnimatedSwarm = 3u,
+    UnifiedGeoMotionTetCage = 4u,
+    ContinuousPageDagCut = 5u
+};
+
+/// Optional 16-byte side-buffer metadata for Unified Geo+Motion Tet-Cage cuts (WP-1E).
+struct alignas(16) MotionCutMetadataGPU {
+    float motionErrorMeters = 0.0f;
+    float unitWindSwayMeters = 0.0f;
+    uint32_t cageIndex = 0xFFFFFFFFu;
+    uint32_t groupIndex = 0xFFFFFFFFu;
+};
+static_assert(sizeof(MotionCutMetadataGPU) == 16, "MotionCutMetadataGPU must be exactly 16 bytes");
+
 struct GpuLodCutParams {
     bool enableGpuLodCut = false;
     float errorThresholdPx = 1.0f;

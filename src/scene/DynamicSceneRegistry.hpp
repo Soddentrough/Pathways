@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace pathways {
@@ -103,6 +104,23 @@ enum class BvhDomain : uint8_t {
     Both = 2
 };
 
+enum class ActivityClass : uint8_t {
+    QuasiStatic = 0,
+    ActiveDynamic = 1
+};
+
+/// Logical multi-level scene group (World -> Group -> Leaf; future MDLAS node).
+/// Intentionally carries NO visibilityMask or geometryFlags: per
+/// VK_AMDX_multi_level_acceleration_structure, masks/flags apply strictly to leaf instances.
+struct HierarchyGroupDesc {
+    HierarchyGroupHandle parentGroup{};
+    glm::dmat4 worldTransform{1.0};
+    glm::vec3 localBoundsCenter{0.0f};
+    float localBoundsRadius = 0.0f;
+    ActivityClass activityClass = ActivityClass::QuasiStatic;
+    uint32_t customGroupIndex = 0u;
+};
+
 struct MeshDesc {
     std::vector<glm::vec4> positions;
     std::vector<uint32_t> indices;
@@ -124,6 +142,8 @@ struct InstanceDesc {
     VkGeometryInstanceFlagsKHR geometryFlags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
     ClusterLodCutMetadata clusterLodMeta{};
     BvhDomain domain = BvhDomain::Both;
+    ActivityClass activityClass = ActivityClass::QuasiStatic;
+    HierarchyGroupHandle hierarchyGroup{};
 };
 
 struct DynamicMeshRecord {
@@ -217,6 +237,22 @@ struct DynamicInstanceRecord {
     VkGeometryInstanceFlagsKHR geometryFlags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
     ClusterLodCutMetadata clusterLodMeta{};
     BvhDomain domain = BvhDomain::Both;
+    ActivityClass activityClass = ActivityClass::QuasiStatic;
+    HierarchyGroupHandle hierarchyGroup{};
+    uint32_t groupMemberListIndex = UINT32_MAX;
+    glm::dmat4 groupLocalTransform{1.0};
+};
+
+struct DynamicHierarchyGroupRecord {
+    HierarchyGroupHandle selfHandle{};
+    HierarchyGroupHandle parentGroup{};
+    glm::dmat4 worldTransform{1.0};
+    glm::vec3 localBoundsCenter{0.0f};
+    float localBoundsRadius = 0.0f;
+    ActivityClass activityClass = ActivityClass::QuasiStatic;
+    uint32_t customGroupIndex = 0u;
+    uint32_t depth = 0u; // 0 = top group (MDLAS L1), 1 = nested group (MDLAS L2)
+    std::vector<InstanceHandle> memberInstances;
 };
 
 struct StaticSceneIngestInput {
@@ -333,6 +369,23 @@ public:
     bool setInstanceFlags(InstanceHandle inst, uint32_t flags);
     bool destroyInstance(InstanceHandle inst, uint64_t retireTimeline = 0);
 
+    // Logical Multi-Level Hierarchy Groups (MDLAS-ready seam; leaf-only masks/flags)
+    HierarchyGroupHandle createHierarchyGroup(const HierarchyGroupDesc& desc);
+    bool updateHierarchyGroupWorldTransform(HierarchyGroupHandle group, const glm::dmat4& worldTransform);
+    bool setHierarchyGroupActivityClass(HierarchyGroupHandle group, ActivityClass activity);
+    bool destroyHierarchyGroup(HierarchyGroupHandle group, bool destroyMemberInstances = false,
+                               uint64_t retireTimeline = 0);
+    [[nodiscard]] bool isAlive(HierarchyGroupHandle h) const noexcept { return m_hierarchyGroups.isAlive(h); }
+    [[nodiscard]] size_t aliveHierarchyGroupCount() const noexcept { return m_hierarchyGroups.aliveCount(); }
+    [[nodiscard]] const std::vector<InstanceHandle>* getHierarchyGroupMembers(HierarchyGroupHandle h) const noexcept;
+    [[nodiscard]] uint32_t getHierarchyGroupDepth(HierarchyGroupHandle h) const noexcept;
+
+    bool setInstanceActivityClass(InstanceHandle inst, ActivityClass activity);
+    [[nodiscard]] ActivityClass getInstanceActivityClass(InstanceHandle inst) const noexcept;
+    [[nodiscard]] HierarchyGroupHandle getInstanceHierarchyGroup(InstanceHandle inst) const noexcept;
+    [[nodiscard]] uint32_t getActiveDynamicInstanceCount() const noexcept { return m_activeDynamicInstanceCount; }
+    [[nodiscard]] bool validateLeafOnlyMaskInvariant(std::string* outReason = nullptr) const;
+
     void setWorldOrigin(const glm::dvec3& origin);
     void advanceFramePrevTransforms();
     [[nodiscard]] glm::dvec3 getWorldOrigin() const noexcept { return m_worldOrigin; }
@@ -441,6 +494,10 @@ private:
     void setTextureVramBytes(DynamicTextureRecord& rec, VkDeviceSize newBytes) noexcept;
     void attachInstanceToMesh(MeshHandle mesh, InstanceHandle inst);
     void detachInstanceFromMesh(MeshHandle mesh, InstanceHandle inst, uint32_t hintListIdx = UINT32_MAX) noexcept;
+    void attachInstanceToGroup(HierarchyGroupHandle group, InstanceHandle inst);
+    void detachInstanceFromGroup(HierarchyGroupHandle group, InstanceHandle inst, uint32_t hintListIdx = UINT32_MAX) noexcept;
+    bool applyInstanceWorldTransform(InstanceHandle inst, DynamicInstanceRecord& rec,
+                                     const glm::dmat4& worldTransform, bool refreshGroupLocal);
     void attachMaterialTextures(DynamicMaterialRecord& rec);
     void detachMaterialTextures(DynamicMaterialRecord& rec) noexcept;
     void markInstanceGpuSlotDirty(uint32_t instIndex) noexcept;
@@ -463,6 +520,8 @@ private:
     SlotTable<MaterialHandle, DynamicMaterialRecord> m_materials;
     SlotTable<LightHandle, DynamicLightRecord> m_lights;
     SlotTable<InstanceHandle, DynamicInstanceRecord> m_instances;
+    SlotTable<HierarchyGroupHandle, DynamicHierarchyGroupRecord> m_hierarchyGroups;
+    uint32_t m_activeDynamicInstanceCount = 0u;
 
     // Bindless texture descriptor array mirror (0-based, matching sceneTextures[texId - 1])
     std::vector<VkDescriptorImageInfo> m_bindlessTexInfos;
