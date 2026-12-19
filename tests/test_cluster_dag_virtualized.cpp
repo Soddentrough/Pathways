@@ -1340,6 +1340,127 @@ int main() {
         check_true(valErrors == 0u, "Test 6 Vulkan validation errors must be 0");
     }
 
+    // -------------------------------------------------------------------------
+    // TEST 7: WP-1C Foliage-Aware Pure-Geometry Cluster-DAG & Continuous BRDF Transfer
+    // -------------------------------------------------------------------------
+    std::cout << "[TEST 7] WP-1C Foliage-Aware Pure-Geometry Cluster-DAG & BRDF Variance Transfer..." << std::endl;
+    {
+        MeshDesc foliageMesh{};
+        foliageMesh.blasPolicy = BLASBuildPolicy::StaticCompacted;
+        foliageMesh.isOpaque = true;
+        constexpr uint32_t kNumLeaves = 2400u;
+        foliageMesh.positions.reserve(kNumLeaves * 3u);
+        foliageMesh.indices.reserve(kNumLeaves * 3u);
+        foliageMesh.triangles.reserve(kNumLeaves);
+
+        auto hash01 = [](uint32_t x) -> float {
+            x ^= x >> 16u;
+            x *= 0x7feb352du;
+            x ^= x >> 15u;
+            x *= 0x846ca68bu;
+            x ^= x >> 16u;
+            return static_cast<float>(x & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+        };
+
+        for (uint32_t i = 0u; i < kNumLeaves; ++i) {
+            const float u1 = hash01(i * 6u + 1u);
+            const float u2 = hash01(i * 6u + 2u);
+            const float u3 = hash01(i * 6u + 3u);
+            const float u4 = hash01(i * 6u + 4u);
+            const float u5 = hash01(i * 6u + 5u);
+
+            const float rad = 1.5f * std::cbrt(u1);
+            const float cosTheta = 2.0f * u2 - 1.0f;
+            const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+            const float phi = u3 * 6.28318530f;
+            const glm::vec3 center(
+                rad * sinTheta * std::cos(phi),
+                2.5f + rad * cosTheta,
+                rad * sinTheta * std::sin(phi)
+            );
+
+            const float nCos = 2.0f * u4 - 1.0f;
+            const float nSin = std::sqrt(std::max(0.0f, 1.0f - nCos * nCos));
+            const float nPhi = u5 * 6.28318530f;
+            const glm::vec3 n = glm::normalize(glm::vec3(
+                nSin * std::cos(nPhi), nCos, nSin * std::sin(nPhi)));
+            const glm::vec3 ref = (std::abs(n.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+            const glm::vec3 t = glm::normalize(glm::cross(ref, n));
+            const glm::vec3 b = glm::cross(n, t);
+
+            const float leafSize = 0.06f + 0.03f * u1;
+            const glm::vec3 p0 = center - t * (leafSize * 0.5f) - b * (leafSize * 0.35f);
+            const glm::vec3 p1 = center + t * (leafSize * 0.5f) - b * (leafSize * 0.35f);
+            const glm::vec3 p2 = center + b * (leafSize * 0.65f);
+
+            const uint32_t baseV = static_cast<uint32_t>(foliageMesh.positions.size());
+            foliageMesh.positions.push_back(glm::vec4(p0, 1.0f));
+            foliageMesh.positions.push_back(glm::vec4(p1, 1.0f));
+            foliageMesh.positions.push_back(glm::vec4(p2, 1.0f));
+            foliageMesh.indices.push_back(baseV + 0u);
+            foliageMesh.indices.push_back(baseV + 1u);
+            foliageMesh.indices.push_back(baseV + 2u);
+
+            TriangleGPU tri{};
+            tri.v0.position = glm::vec4(p0, 0.0f);
+            tri.v1.position = glm::vec4(p1, 1.0f);
+            tri.v2.position = glm::vec4(p2, 0.5f);
+            tri.v0.normal = tri.v1.normal = tri.v2.normal = glm::vec4(n, 0.0f);
+            tri.v0.tangent = tri.v1.tangent = tri.v2.tangent = glm::vec4(t, 1.0f);
+            tri.materialId = 0u;
+            foliageMesh.triangles.push_back(tri);
+        }
+
+        const ClusterDagConfig foliageCfg = ClusterDagConfig::rtOptimal(ClusterSimplifyMode::FoliageAreaPreserving);
+        const ClusterDag foliageDag = ClusterDagBuilder::build(foliageMesh, foliageCfg);
+
+        std::string reason;
+        check_true(foliageDag.validateMonotonicInvariants(&reason),
+                   ("Test 7 foliage DAG monotonic invariant failed: " + reason).c_str());
+        check_true(foliageDag.levelCount >= 3u, "Test 7 foliage DAG must have >= 3 levels");
+
+        std::vector<float> levelArea(foliageDag.levelCount, 0.0f);
+        std::vector<uint32_t> levelTris(foliageDag.levelCount, 0u);
+        std::vector<float> levelVarSum(foliageDag.levelCount, 0.0f);
+        std::vector<float> levelAoSum(foliageDag.levelCount, 0.0f);
+        std::vector<uint32_t> levelNodeCount(foliageDag.levelCount, 0u);
+
+        for (const ClusterDagNode& node : foliageDag.nodes) {
+            check_true(node.level < foliageDag.levelCount, "Test 7 node level in range");
+            levelArea[node.level] += node.totalSurfaceArea;
+            levelTris[node.level] += static_cast<uint32_t>(node.mesh.triangles.size());
+            levelVarSum[node.level] += node.normalVariance;
+            levelAoSum[node.level] += node.cavityAo;
+            levelNodeCount[node.level]++;
+        }
+
+        const float l0Area = levelArea[0];
+        const uint32_t l0Tris = levelTris[0];
+        const uint32_t rootLvl = foliageDag.levelCount - 1u;
+        const float l0MeanVar = levelVarSum[0] / static_cast<float>(levelNodeCount[0]);
+        const float rootMeanVar = levelVarSum[rootLvl] / static_cast<float>(levelNodeCount[rootLvl]);
+        const float rootMeanAo = levelAoSum[rootLvl] / static_cast<float>(levelNodeCount[rootLvl]);
+
+        std::cout << "  -> Foliage DAG: levels=" << foliageDag.levelCount
+                  << ", L0_tris=" << l0Tris << ", root_tris=" << levelTris[rootLvl]
+                  << ", L0_area=" << l0Area << ", root_area=" << levelArea[rootLvl]
+                  << ", root_normVar=" << rootMeanVar << ", root_cavityAo=" << rootMeanAo << std::endl;
+
+        check_true(levelTris[rootLvl] < static_cast<uint32_t>(0.30f * static_cast<float>(l0Tris)),
+                   "Test 7 disconnected foliage root triangles < 30% of L0");
+
+        for (uint32_t l = 0u; l < foliageDag.levelCount; ++l) {
+            const float ratio = levelArea[l] / std::max(l0Area, 1e-6f);
+            check_true(ratio >= 0.85f && ratio <= 1.15f,
+                       "Test 7 foliage projected surface area conserved within [0.85, 1.15]");
+        }
+
+        check_true(rootMeanVar > l0MeanVar && rootMeanVar <= 0.95f,
+                   "Test 7 normal variance increases monotonically across foliage simplification");
+        check_true(rootMeanAo < 1.0f && rootMeanAo >= 0.35f,
+                   "Test 7 cavity AO decreases smoothly into [0.35, 1.0)");
+    }
+
     std::cout << "\n[SUCCESS] ClusterDagVirtualized passed (0 validation errors)!" << std::endl;
     return 0;
 }

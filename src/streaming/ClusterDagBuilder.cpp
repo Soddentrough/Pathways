@@ -701,6 +701,171 @@ SimplifiedGroupResult simplifyGroupBoundaryLockedQem(
     return out;
 }
 
+void computeTriAreaAndNormal(const ClusterTri& t, float& outArea, glm::vec3& outNormal) noexcept {
+    const glm::vec3 e1 = t.v[1].pos - t.v[0].pos;
+    const glm::vec3 e2 = t.v[2].pos - t.v[0].pos;
+    const glm::vec3 c = glm::cross(e1, e2);
+    const float len = glm::length(c);
+    outArea = 0.5f * len;
+    outNormal = (len > 1e-8f) ? (c / len) : glm::vec3(0.0f, 1.0f, 0.0f);
+}
+
+void computeTriListAreaAndNormalVar(const std::vector<ClusterTri>& tris,
+                                    float& outTotalArea,
+                                    float& outNormalVar) noexcept {
+    outTotalArea = 0.0f;
+    outNormalVar = 0.0f;
+    if (tris.empty()) {
+        return;
+    }
+
+    glm::vec3 sumWeightedN(0.0f);
+    glm::vec3 refN(0.0f);
+    bool hasRef = false;
+    for (const ClusterTri& t : tris) {
+        float area = 0.0f;
+        glm::vec3 n(0.0f, 1.0f, 0.0f);
+        computeTriAreaAndNormal(t, area, n);
+        if (area <= 1e-9f) {
+            continue;
+        }
+        if (!hasRef) {
+            refN = n;
+            hasRef = true;
+        } else if (glm::dot(n, refN) < 0.0f) {
+            n = -n;
+        }
+        sumWeightedN += n * area;
+        outTotalArea += area;
+    }
+
+    if (outTotalArea > 1e-8f) {
+        const float meanLen = std::clamp(glm::length(sumWeightedN) / outTotalArea, 0.0f, 1.0f);
+        outNormalVar = std::clamp(1.0f - meanLen * meanLen, 0.0f, 0.95f);
+    }
+}
+
+SimplifiedGroupResult simplifyGroupFoliageAreaPreserving(
+    const std::vector<std::vector<ClusterTri>>& groupTris,
+    const ClusterDagConfig& config)
+{
+    SimplifiedGroupResult res{};
+    std::vector<ClusterTri> allTris;
+    size_t totalCount = 0u;
+    for (const auto& vec : groupTris) {
+        totalCount += vec.size();
+    }
+    allTris.reserve(totalCount);
+    for (const auto& vec : groupTris) {
+        allTris.insert(allTris.end(), vec.begin(), vec.end());
+    }
+    if (allTris.size() <= 6u) {
+        res.tris = std::move(allTris);
+        res.measuredRmsError = 0.0f;
+        res.reducedMeaningfully = false;
+        return res;
+    }
+
+    float origArea = 0.0f;
+    glm::vec3 gMin(std::numeric_limits<float>::max());
+    glm::vec3 gMax(std::numeric_limits<float>::lowest());
+    std::vector<float> triAreas(allTris.size(), 0.0f);
+    std::vector<glm::vec3> triCentroids(allTris.size(), glm::vec3(0.0f));
+    for (size_t i = 0; i < allTris.size(); ++i) {
+        float area = 0.0f;
+        glm::vec3 n(0.0f, 1.0f, 0.0f);
+        computeTriAreaAndNormal(allTris[i], area, n);
+        triAreas[i] = area;
+        origArea += area;
+        const glm::vec3 c = (allTris[i].v[0].pos + allTris[i].v[1].pos + allTris[i].v[2].pos) * (1.0f / 3.0f);
+        triCentroids[i] = c;
+        gMin = glm::min(gMin, c);
+        gMax = glm::max(gMax, c);
+    }
+
+    const size_t targetCount = std::max<size_t>(
+        4u,
+        static_cast<size_t>(std::round(static_cast<double>(allTris.size()) *
+                                       std::clamp(static_cast<double>(config.simplifyTargetRatio), 0.2, 0.85))));
+    if (targetCount >= allTris.size()) {
+        res.tris = std::move(allTris);
+        res.measuredRmsError = 0.0f;
+        res.reducedMeaningfully = false;
+        return res;
+    }
+
+    std::vector<uint32_t> order(allTris.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        const uint32_t ma = morton3D10(triCentroids[a], gMin, gMax);
+        const uint32_t mb = morton3D10(triCentroids[b], gMin, gMax);
+        if (ma != mb) return ma < mb;
+        return a < b;
+    });
+
+    res.tris.reserve(targetCount);
+    double sumSqDist = 0.0;
+    const float maxScaleClamp = std::max(1.0f, config.foliageAreaPreserveClampMax);
+
+    for (size_t b = 0; b < targetCount; ++b) {
+        const size_t bStart = (b * order.size()) / targetCount;
+        const size_t bEnd = ((b + 1u) * order.size()) / targetCount;
+        if (bStart >= bEnd) continue;
+
+        float bucketArea = 0.0f;
+        glm::vec3 weightedCentroid(0.0f);
+        uint32_t repIdx = order[bStart];
+        float repArea = -1.0f;
+
+        for (size_t k = bStart; k < bEnd; ++k) {
+            const uint32_t idx = order[k];
+            const float a = triAreas[idx];
+            bucketArea += a;
+            weightedCentroid += triCentroids[idx] * std::max(a, 1e-8f);
+            if (a > repArea) {
+                repArea = a;
+                repIdx = idx;
+            }
+        }
+
+        const float denom = std::max(bucketArea, 1e-8f * static_cast<float>(bEnd - bStart));
+        const glm::vec3 bucketCentroid = weightedCentroid / denom;
+        ClusterTri rep = allTris[repIdx];
+        const glm::vec3 repCenter = triCentroids[repIdx];
+        const float scale = std::clamp(std::sqrt(bucketArea / std::max(repArea, 1e-8f)), 1.0f, maxScaleClamp);
+        const glm::vec3 dstCenter = glm::mix(repCenter, bucketCentroid, 0.5f);
+
+        for (int vi = 0; vi < 3; ++vi) {
+            rep.v[vi].pos = dstCenter + (rep.v[vi].pos - repCenter) * scale;
+        }
+        res.tris.push_back(rep);
+
+        for (size_t k = bStart; k < bEnd; ++k) {
+            const glm::vec3 d = triCentroids[order[k]] - dstCenter;
+            sumSqDist += static_cast<double>(glm::dot(d, d));
+        }
+    }
+
+    float outArea = 0.0f;
+    float dummyVar = 0.0f;
+    computeTriListAreaAndNormalVar(res.tris, outArea, dummyVar);
+    if (outArea > 1e-8f && outArea < 0.98f * origArea) {
+        const float fixScale = std::clamp(std::sqrt(origArea / outArea), 1.0f, 1.35f);
+        for (ClusterTri& t : res.tris) {
+            const glm::vec3 c = (t.v[0].pos + t.v[1].pos + t.v[2].pos) * (1.0f / 3.0f);
+            for (int vi = 0; vi < 3; ++vi) {
+                t.v[vi].pos = c + (t.v[vi].pos - c) * fixScale;
+            }
+        }
+    }
+
+    res.measuredRmsError = std::max(
+        static_cast<float>(std::sqrt(sumSqDist / static_cast<double>(std::max<size_t>(allTris.size(), 1u)))),
+        1e-3f);
+    res.reducedMeaningfully = (res.tris.size() < allTris.size());
+    return res;
+}
+
 } // namespace
 
 ClusterDag ClusterDagBuilder::build(const MeshDesc& inputMesh, const ClusterDagConfig& config) {
@@ -738,6 +903,10 @@ ClusterDag ClusterDagBuilder::build(const MeshDesc& inputMesh, const ClusterDagC
         node.parentBoundsCenter = sb.center;
         node.parentBoundsRadius = sb.radius;
         node.parentError = 1e30f;
+        float l0Var = 0.0f;
+        computeTriListAreaAndNormalVar(part, node.totalSurfaceArea, l0Var);
+        node.normalVariance = config.enableBrdfVarianceTransfer ? (0.25f * l0Var) : 0.0f;
+        node.cavityAo = 1.0f;
         node.mesh = buildMeshDescFromTris(part, inputMesh.blasPolicy, inputMesh.isOpaque);
 
         WorkingCluster wc{};
@@ -754,25 +923,27 @@ ClusterDag ClusterDagBuilder::build(const MeshDesc& inputMesh, const ClusterDagC
         // so exterior boundaries between sibling groups are detected cleanly.
         std::unordered_map<QuantizedPosKey, uint32_t, QuantizedPosHash> globalPosIds;
         std::unordered_map<uint64_t, uint32_t> globalEdgeCounts;
-        uint32_t nextGlobalPosId = 0u;
-        auto getGlobalId = [&](const glm::vec3& p) -> uint32_t {
-            const QuantizedPosKey key = makePosKey(p);
-            auto it = globalPosIds.find(key);
-            if (it != globalPosIds.end()) return it->second;
-            const uint32_t id = nextGlobalPosId++;
-            globalPosIds.emplace(key, id);
-            return id;
-        };
+        if (config.simplifyMode == ClusterSimplifyMode::ManifoldQem) {
+            uint32_t nextGlobalPosId = 0u;
+            auto getGlobalId = [&](const glm::vec3& p) -> uint32_t {
+                const QuantizedPosKey key = makePosKey(p);
+                auto it = globalPosIds.find(key);
+                if (it != globalPosIds.end()) return it->second;
+                const uint32_t id = nextGlobalPosId++;
+                globalPosIds.emplace(key, id);
+                return id;
+            };
 
-        for (const WorkingCluster& wc : currentClusters) {
-            for (const ClusterTri& t : wc.tris) {
-                const uint32_t g0 = getGlobalId(t.v[0].pos);
-                const uint32_t g1 = getGlobalId(t.v[1].pos);
-                const uint32_t g2 = getGlobalId(t.v[2].pos);
-                if (g0 == g1 || g1 == g2 || g2 == g0) continue;
-                globalEdgeCounts[makeEdgeKey(g0, g1)]++;
-                globalEdgeCounts[makeEdgeKey(g1, g2)]++;
-                globalEdgeCounts[makeEdgeKey(g2, g0)]++;
+            for (const WorkingCluster& wc : currentClusters) {
+                for (const ClusterTri& t : wc.tris) {
+                    const uint32_t g0 = getGlobalId(t.v[0].pos);
+                    const uint32_t g1 = getGlobalId(t.v[1].pos);
+                    const uint32_t g2 = getGlobalId(t.v[2].pos);
+                    if (g0 == g1 || g1 == g2 || g2 == g0) continue;
+                    globalEdgeCounts[makeEdgeKey(g0, g1)]++;
+                    globalEdgeCounts[makeEdgeKey(g1, g2)]++;
+                    globalEdgeCounts[makeEdgeKey(g2, g0)]++;
+                }
             }
         }
 
@@ -817,6 +988,9 @@ ClusterDag ClusterDagBuilder::build(const MeshDesc& inputMesh, const ClusterDagC
             std::vector<SphereBounds> childSpheres;
             std::vector<uint32_t> childNodeIds;
             float maxChildSelfError = 0.0f;
+            float maxChildNormalVar = 0.0f;
+            float minChildCavityAo = 1.0f;
+            size_t totalInTris = 0u;
 
             groupTris.reserve(memberIndices.size());
             childSpheres.reserve(memberIndices.size());
@@ -826,15 +1000,30 @@ ClusterDag ClusterDagBuilder::build(const MeshDesc& inputMesh, const ClusterDagC
                 const WorkingCluster& wc = currentClusters[mIdx];
                 const ClusterDagNode& cn = dag.nodes[wc.nodeId];
                 groupTris.push_back(wc.tris);
+                totalInTris += wc.tris.size();
                 childSpheres.push_back({ cn.boundsCenter, cn.boundsRadius });
                 childNodeIds.push_back(wc.nodeId);
                 maxChildSelfError = std::max(maxChildSelfError, cn.selfError);
+                maxChildNormalVar = std::max(maxChildNormalVar, cn.normalVariance);
+                minChildCavityAo = std::min(minChildCavityAo, cn.cavityAo);
             }
 
-            SimplifiedGroupResult simp = simplifyGroupBoundaryLockedQem(
-                groupTris, globalEdgeCounts, globalPosIds, config);
+            SimplifiedGroupResult simp = (config.simplifyMode == ClusterSimplifyMode::FoliageAreaPreserving)
+                ? simplifyGroupFoliageAreaPreserving(groupTris, config)
+                : simplifyGroupBoundaryLockedQem(groupTris, globalEdgeCounts, globalPosIds, config);
             if (simp.reducedMeaningfully) {
                 anyGroupReduced = true;
+            }
+            const size_t totalOutTris = simp.tris.size();
+            float groupChildVar = 0.0f;
+            if (config.enableBrdfVarianceTransfer) {
+                std::vector<ClusterTri> flatChildren;
+                flatChildren.reserve(totalInTris);
+                for (const auto& gt : groupTris) {
+                    flatChildren.insert(flatChildren.end(), gt.begin(), gt.end());
+                }
+                float dummyArea = 0.0f;
+                computeTriListAreaAndNormalVar(flatChildren, dummyArea, groupChildVar);
             }
 
             // Enclose both all child cluster spheres AND all simplified vertices so groupSphere
@@ -870,6 +1059,16 @@ ClusterDag ClusterDagBuilder::build(const MeshDesc& inputMesh, const ClusterDagC
                 pNode.parentBoundsRadius = groupSphere.radius;
                 pNode.parentError = 1e30f;
                 pNode.childNodeIds = childNodeIds;
+                float partVar = 0.0f;
+                computeTriListAreaAndNormalVar(part, pNode.totalSurfaceArea, partVar);
+                if (config.enableBrdfVarianceTransfer) {
+                    pNode.normalVariance = std::clamp(
+                        std::max({ maxChildNormalVar, groupChildVar, partVar }), 0.0f, 0.95f);
+                    const float reductionFrac = 1.0f -
+                        (static_cast<float>(totalOutTris) / static_cast<float>(std::max<size_t>(totalInTris, 1u)));
+                    pNode.cavityAo = std::clamp(minChildCavityAo * (1.0f - 0.10f * std::max(0.0f, reductionFrac)),
+                                                0.35f, 1.0f);
+                }
                 pNode.mesh = buildMeshDescFromTris(part, inputMesh.blasPolicy, inputMesh.isOpaque);
 
                 WorkingCluster nextWc{};

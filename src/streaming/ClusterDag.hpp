@@ -4,11 +4,18 @@
 #include "scene/DynamicSceneRegistry.hpp"
 
 #include <glm/glm.hpp>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace pathways {
+
+enum class ClusterSimplifyMode : uint8_t {
+    ManifoldQem = 0,
+    FoliageAreaPreserving = 1
+};
 
 struct ClusterDagConfig {
     uint32_t maxTrianglesPerCluster = 128u;
@@ -17,6 +24,21 @@ struct ClusterDagConfig {
     float simplifyTargetRatio = 0.5f;
     float creaseAngleCosThreshold = 0.7f; // Edges across dihedral cos < threshold get crease penalty
     bool lockOpenMeshBorders = false;     // True for terrain sectors so tile edges stay bit-identical
+    ClusterSimplifyMode simplifyMode = ClusterSimplifyMode::ManifoldQem;
+    bool enableBrdfVarianceTransfer = false;
+    float foliageAreaPreserveClampMax = 2.0f;
+
+    [[nodiscard]] static ClusterDagConfig rtOptimal(
+        ClusterSimplifyMode mode = ClusterSimplifyMode::ManifoldQem) noexcept {
+        ClusterDagConfig cfg{};
+        cfg.maxTrianglesPerCluster = 384u;
+        cfg.clustersPerGroup = 4u;
+        cfg.maxLevels = 6u;
+        cfg.simplifyTargetRatio = 0.5f;
+        cfg.simplifyMode = mode;
+        cfg.enableBrdfVarianceTransfer = (mode == ClusterSimplifyMode::FoliageAreaPreserving);
+        return cfg;
+    }
 };
 
 struct ClusterDagNode {
@@ -35,6 +57,14 @@ struct ClusterDagNode {
 
     std::vector<uint32_t> childNodeIds;
     MeshDesc mesh;
+    float normalVariance = 0.0f;   // Toksvig/SGGX lost normal variance sigma_N^2 in [0, 0.95]
+    float cavityAo = 1.0f;         // Baked canopy self-occlusion factor in [0.35, 1.0]
+    float totalSurfaceArea = 0.0f; // Exact triangle surface area of this cluster mesh (m^2)
+
+    [[nodiscard]] float effectiveRoughness(float baseRoughness) const noexcept {
+        const float r = std::clamp(baseRoughness, 0.0f, 1.0f);
+        return std::clamp(std::sqrt(r * r + std::max(0.0f, normalVariance)), r, 1.0f);
+    }
 
     [[nodiscard]] ClusterLodCutMetadata makeLodMetadata(bool enabled = true) const noexcept {
         ClusterLodCutMetadata meta{};
