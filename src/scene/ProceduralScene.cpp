@@ -2,6 +2,7 @@
 #include <fstream>
 #include <cmath>
 #include <algorithm>
+#include <random>
 #include <glm/gtc/matrix_transform.hpp>
 
 namespace pathways {
@@ -5089,6 +5090,190 @@ bool SceneData::raycast(const glm::vec3& rayOrigin, const glm::vec3& rayDir, flo
         return true;
     }
     return false;
+}
+
+uint32_t ProceduralScene::injectDynamicOccluders(
+    SceneData& scene,
+    uint32_t count,
+    glm::vec3 camPos,
+    glm::vec3 camTarget,
+    glm::vec3 camUp,
+    float camFovDeg,
+    uint32_t seed)
+{
+    if (count == 0u || scene.triangles.empty() || scene.isMineshaftCoaster) {
+        return 0u;
+    }
+    count = std::min(count, 32u);
+
+    // 1. Normalize monolithic scenes into multi-BLAS so injected occluders stay separate TLAS instances.
+    if (scene.blasRanges.empty() || scene.instances.empty()) {
+        uint32_t baseTris = static_cast<uint32_t>(scene.triangles.size());
+        scene.blasRanges.clear();
+        scene.blasRanges.push_back(BlasGeometryRange{ 0u, baseTris, baseTris });
+        scene.instances.clear();
+        scene.instances.push_back(SceneInstance{ 0u, glm::mat4(1.0f), 0u });
+        scene.instanceData.clear();
+        InstanceGPU baseGpu{};
+        baseGpu.firstTriangle = 0u;
+        baseGpu.numOpaqueTriangles = baseTris;
+        baseGpu.transform = glm::mat4(1.0f);
+        baseGpu.invTransform = glm::mat4(1.0f);
+        scene.instanceData.push_back(baseGpu);
+    } else if (scene.instanceData.size() < scene.instances.size()) {
+        for (size_t i = scene.instanceData.size(); i < scene.instances.size(); ++i) {
+            uint32_t bIdx = scene.instances[i].blasIndex;
+            InstanceGPU ig{};
+            if (bIdx < scene.blasRanges.size()) {
+                ig.firstTriangle = scene.blasRanges[bIdx].firstTriangle;
+                ig.numOpaqueTriangles = scene.blasRanges[bIdx].numOpaqueTriangles;
+            }
+            ig.transform = scene.instances[i].transform;
+            ig.invTransform = scene.instances[i].transform;
+            scene.instanceData.push_back(ig);
+        }
+    }
+
+    // 2. Compute frustum-aware placement frame.
+    glm::vec3 fwdRaw = camTarget - camPos;
+    float fwdLen = glm::length(fwdRaw);
+    glm::vec3 camFwd = (fwdLen > 1e-4f) ? (fwdRaw / fwdLen) : glm::vec3(0.0f, 0.0f, -1.0f);
+    glm::vec3 rightRaw = glm::cross(camFwd, camUp);
+    if (glm::length(rightRaw) < 1e-4f) {
+        rightRaw = glm::cross(camFwd, glm::vec3(1.0f, 0.0f, 0.0f));
+    }
+    glm::vec3 camRight = glm::normalize(rightRaw);
+    glm::vec3 camUpOrtho = glm::normalize(glm::cross(camRight, camFwd));
+
+    float hitDist = 0.0f;
+    glm::vec3 hitPt(0.0f);
+    float maxProbe = std::max(scene.sceneRadius * 2.5f, 10.0f);
+    float maxRef = std::min(std::max(scene.sceneRadius, 2.5f), 12.0f);
+    float dRef = scene.raycast(camPos, camFwd, maxProbe, hitDist, hitPt)
+        ? std::clamp(hitDist, 0.8f, maxRef)
+        : std::clamp(fwdLen, 0.8f, maxRef);
+
+    float halfH = dRef * std::tan(glm::radians(std::clamp(camFovDeg, 20.0f, 110.0f) * 0.5f));
+    float halfW = halfH * (16.0f / 9.0f);
+
+    // 3. Append 4 diverse occluder materials (matte, glossy metal, satin ceramic, emissive neon).
+    const uint32_t baseMatId = static_cast<uint32_t>(scene.materials.size());
+    {
+        MaterialGPU m0{};
+        m0.albedo = glm::vec4(0.76f, 0.24f, 0.18f, 1.0f);
+        m0.roughness = 0.85f;
+        m0.metallic = 0.0f;
+        m0.type = MATERIAL_DIFFUSE;
+        scene.materials.push_back(m0);
+
+        MaterialGPU m1{};
+        m1.albedo = glm::vec4(0.88f, 0.78f, 0.62f, 1.0f);
+        m1.roughness = 0.08f;
+        m1.metallic = 0.95f;
+        m1.type = MATERIAL_METALLIC;
+        scene.materials.push_back(m1);
+
+        MaterialGPU m2{};
+        m2.albedo = glm::vec4(0.20f, 0.45f, 0.78f, 1.0f);
+        m2.roughness = 0.20f;
+        m2.metallic = 0.0f;
+        m2.type = MATERIAL_DIFFUSE;
+        scene.materials.push_back(m2);
+
+        MaterialGPU m3{};
+        m3.albedo = glm::vec4(0.15f, 0.15f, 0.15f, 1.0f);
+        m3.emissive = glm::vec4(3.5f, 9.0f, 11.0f, 1.0f);
+        m3.roughness = 0.25f;
+        m3.metallic = 0.0f;
+        m3.type = MATERIAL_EMISSIVE;
+        scene.materials.push_back(m3);
+    }
+
+    // 4. Append 4 origin-centered prototype BLASes scaled to the scene frustum.
+    const uint32_t baseBlasIdx = static_cast<uint32_t>(scene.blasRanges.size());
+    auto pushProtoBlas = [&](auto&& buildFn) {
+        uint32_t first = static_cast<uint32_t>(scene.triangles.size());
+        buildFn();
+        uint32_t triCount = static_cast<uint32_t>(scene.triangles.size()) - first;
+        scene.blasRanges.push_back(BlasGeometryRange{ first, triCount, triCount });
+    };
+
+    const float rMatte = std::clamp(0.11f * halfH, 0.04f, 0.65f);
+    const float rMetal = std::clamp(0.10f * halfH, 0.04f, 0.60f);
+    pushProtoBlas([&]() { addSphere(scene.triangles, glm::vec3(0.0f), rMatte, baseMatId + 0u, 16, 20); });
+    pushProtoBlas([&]() { addSphere(scene.triangles, glm::vec3(0.0f), rMetal, baseMatId + 1u, 16, 20); });
+    pushProtoBlas([&]() {
+        addBox(scene.triangles, glm::vec3(0.0f),
+               glm::vec3(0.42f * halfH, 0.038f * halfH, 0.038f * halfH), 0.0f, baseMatId + 2u);
+    });
+    pushProtoBlas([&]() {
+        addBox(scene.triangles, glm::vec3(0.0f),
+               glm::vec3(0.34f * halfH, 0.048f * halfH, 0.030f * halfH), 0.0f, baseMatId + 3u);
+    });
+
+    // 5. Spawn `count` 3D translating + rotating occluder instances across the frustum.
+    std::mt19937 rng(0x55505741u ^ (seed * 2654435761u));
+    std::uniform_real_distribution<float> uPhase(0.0f, 6.2831853f);
+    std::uniform_real_distribution<float> uSpeed(1.6f, 3.2f);
+    std::uniform_real_distribution<float> uRot(1.4f, 3.8f);
+    std::uniform_real_distribution<float> uVert(-0.38f, 0.38f);
+    std::uniform_real_distribution<float> uHoriz(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> uUnit(-1.0f, 1.0f);
+
+    for (uint32_t k = 0u; k < count; ++k) {
+        const uint32_t proto = k % 4u;
+        const uint32_t blasIdx = baseBlasIdx + proto;
+        const float tFrac = (count > 1u) ? (static_cast<float>(k) / static_cast<float>(count - 1u)) : 0.5f;
+        const float df = 0.38f + 0.34f * tFrac;
+        const float dist = dRef * df;
+        const float scaleAtD = df / 0.55f;
+
+        glm::vec3 basePos = camPos
+            + camFwd * dist
+            + camRight * (uHoriz(rng) * halfW * scaleAtD)
+            + camUpOrtho * (uVert(rng) * halfH * scaleAtD);
+
+        glm::vec3 sweepRaw = camRight * ((k % 2u == 0u) ? 1.0f : -1.0f)
+            + camUpOrtho * (0.28f * uUnit(rng))
+            + camFwd * (0.22f * uUnit(rng));
+        glm::vec3 sweepAxis = glm::normalize(sweepRaw);
+
+        glm::vec3 rotRaw(0.35f + std::abs(uUnit(rng)), 0.65f + std::abs(uUnit(rng)), 0.35f * uUnit(rng));
+        glm::vec3 rotAxis = glm::normalize(rotRaw);
+
+        AnimatedInstance anim{};
+        anim.instanceIndex = static_cast<uint32_t>(scene.instances.size());
+        anim.basePosition = basePos;
+        anim.rotationAxis = rotAxis;
+        anim.rotationSpeed = uRot(rng) * ((k % 2u == 0u) ? 1.0f : -1.0f);
+        anim.baseTransform = glm::mat4(1.0f);
+        anim.translateAxis = sweepAxis;
+        anim.translateAmplitude = (0.45f + 0.25f * std::abs(uUnit(rng))) * halfW * scaleAtD;
+        anim.translateSpeed = uSpeed(rng);
+        anim.translatePhase = uPhase(rng);
+
+        glm::mat4 initXform = evaluateAnimatedInstanceTransform(anim, 0.0f);
+        uint32_t instIdx = anim.instanceIndex;
+
+        SceneInstance si{};
+        si.blasIndex = blasIdx;
+        si.transform = initXform;
+        si.customIndex = instIdx;
+        scene.instances.push_back(si);
+
+        InstanceGPU ig{};
+        ig.firstTriangle = scene.blasRanges[blasIdx].firstTriangle;
+        ig.numOpaqueTriangles = scene.blasRanges[blasIdx].numOpaqueTriangles;
+        ig.materialOffset = 0u;
+        ig.flags = 0u;
+        ig.transform = initXform;
+        ig.invTransform = initXform;
+        scene.instanceData.push_back(ig);
+
+        scene.animatedInstances.push_back(anim);
+    }
+
+    return count;
 }
 
 } // namespace pathways

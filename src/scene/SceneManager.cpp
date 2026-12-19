@@ -591,6 +591,31 @@ bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepa
     m_cachedDivergentAreaRatio = -1.0f;
     const bool usePrebuilt = (prebuilt != nullptr && prebuilt->cpuPrepared);
 
+    if (!usePrebuilt && config.capture_dynamic_occluders > 0u) {
+        glm::vec3 occCamPos = m_sceneData.cameraPosition;
+        glm::vec3 occCamTarget = m_sceneData.cameraTarget;
+        glm::vec3 occCamUp = m_sceneData.cameraUp;
+        float occCamFov = m_sceneData.cameraFov;
+        const SceneCameraPreset camPreset = SceneCameraPresets::loadForScene(filepath, m_scenesDir);
+        if (camPreset.staticCam.valid) {
+            occCamPos = camPreset.staticCam.position;
+            occCamTarget = camPreset.staticCam.target;
+            occCamUp = camPreset.staticCam.up;
+            occCamFov = camPreset.staticCam.fov;
+        }
+        if (config.camera_pos.has_value()) occCamPos = *config.camera_pos;
+        if (config.camera_target.has_value()) occCamTarget = *config.camera_target;
+        if (config.camera_up.has_value()) occCamUp = *config.camera_up;
+        if (config.camera_fov.has_value()) occCamFov = *config.camera_fov;
+        const uint32_t injected = ProceduralScene::injectDynamicOccluders(
+            m_sceneData, config.capture_dynamic_occluders,
+            occCamPos, occCamTarget, occCamUp, occCamFov, config.rng_seed
+        );
+        if (injected > 0u) {
+            Logger::info("Injected {} dynamic occluder instances for animated training capture.", injected);
+        }
+    }
+
     if (!usePrebuilt && config.enable_macro_blas && geomPipeline) {
         geomPipeline->clusterInstancesToMacroBlas(m_sceneData, config);
     }

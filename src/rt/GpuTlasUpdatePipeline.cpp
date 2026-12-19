@@ -1232,9 +1232,7 @@ void GpuTlasUpdatePipeline::updateAnimatedInstances(float frameDelta, bool anima
 
     for (const auto& anim : animInstances) {
         if (anim.instanceIndex >= m_tlasInstanceCount) continue;
-        float angle = renderTime * anim.rotationSpeed;
-        glm::mat4 rotation = glm::rotate(glm::mat4(1.0f), angle, anim.rotationAxis);
-        glm::mat4 transform = glm::translate(glm::mat4(1.0f), anim.basePosition) * rotation * anim.baseTransform;
+        glm::mat4 transform = evaluateAnimatedInstanceTransform(anim, renderTime);
         updateInstanceTransform(anim.instanceIndex, transform, sceneInstances);
     }
 }

@@ -432,6 +432,7 @@ void Config::printUsage(const char* progName) {
               << "  --camera-path-time <sec> Freeze the camera path at time <sec> (static pose; reference renders)\n"
               << "  --no-animate            Disable scene object animations (freeze pose)\n"
               << "  --anim-speed <float>    Animation playback speed multiplier (default: 1.0)\n"
+              << "  --capture-dynamic-occluders <N> Inject N moving rigid occluders (0..32) into scene during capture\n"
               << "  --gamepad-deadzone <float> Analog stick deadzone threshold [0.01 - 0.50] (default: 0.15)\n"
               << "  --gamepad-sensitivity <float> Analog look sensitivity multiplier [0.1 - 5.0] (default: 1.0)\n"
               << "  --gamepad-invert-y      Invert vertical look axis for gamepad\n"
@@ -845,6 +846,16 @@ Config Config::parse(int argc, char* argv[]) {
             } else if (resStr == "4k" || resStr == "2160" || resStr == "2160p") {
                 cfg.capture_ref_width = 3840; cfg.capture_ref_height = 2160;
             }
+            continue;
+        }
+        if (arg == "--capture-dynamic-occluders" && i + 1 < argc) {
+            cfg.capture_dynamic_occluders = std::min(32u, static_cast<uint32_t>(std::stoul(argv[++i])));
+            if (cfg.capture_dynamic_occluders > 0u) cfg.animate_objects = true;
+            continue;
+        }
+        if (arg.starts_with("--capture-dynamic-occluders=")) {
+            cfg.capture_dynamic_occluders = std::min(32u, static_cast<uint32_t>(std::stoul(arg.substr(arg.find('=') + 1))));
+            if (cfg.capture_dynamic_occluders > 0u) cfg.animate_objects = true;
             continue;
         }
         if (arg == "--gpu" && i + 1 < argc) {

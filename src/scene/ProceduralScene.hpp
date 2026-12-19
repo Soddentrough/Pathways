@@ -1,6 +1,7 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
 #include <vector>
 #include <string>
@@ -201,7 +202,20 @@ struct AnimatedInstance {
     glm::vec3 rotationAxis = glm::vec3(0.0f, 1.0f, 0.0f);
     float rotationSpeed = 0.8f; // radians per second
     glm::mat4 baseTransform = glm::mat4(1.0f);
+    glm::vec3 translateAxis = glm::vec3(0.0f);
+    float translateAmplitude = 0.0f;
+    float translateSpeed = 0.0f;
+    float translatePhase = 0.0f;
 };
+
+inline glm::mat4 evaluateAnimatedInstanceTransform(const AnimatedInstance& anim, float renderTime) {
+    glm::vec3 pos = anim.basePosition;
+    if (anim.translateAmplitude > 0.0f) {
+        pos += anim.translateAxis * (anim.translateAmplitude * std::sin(renderTime * anim.translateSpeed + anim.translatePhase));
+    }
+    glm::mat4 rotation = glm::rotate(glm::mat4(1.0f), renderTime * anim.rotationSpeed, anim.rotationAxis);
+    return glm::translate(glm::mat4(1.0f), pos) * rotation * anim.baseTransform;
+}
 
 struct SceneData {
     std::vector<TriangleGPU> triangles;
@@ -289,6 +303,10 @@ public:
     static void updateMineshaftCoaster(SceneData& scene, float simTimeSec,
                                        glm::vec3& outCamPos, glm::vec3& outCamTarget, glm::vec3& outCamUp, float& outCamFov,
                                        glm::mat4& outRiderCartMat, glm::mat4& outLeadCart1Mat, glm::mat4& outLeadCart2Mat);
+    static uint32_t injectDynamicOccluders(SceneData& scene, uint32_t count,
+                                           glm::vec3 camPos, glm::vec3 camTarget,
+                                           glm::vec3 camUp, float camFovDeg,
+                                           uint32_t seed = 0u);
 };
 
 } // namespace pathways

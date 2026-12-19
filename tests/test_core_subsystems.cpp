@@ -4,6 +4,8 @@
 #include "core/Config.hpp"
 #include "core/Logger.hpp"
 #include "scene/Camera.hpp"
+#include "scene/ProceduralScene.hpp"
+#include "scene/SceneGeometryPipeline.hpp"
 #include "scene/SceneRegistry.hpp"
 
 #include <SDL3/SDL.h>
@@ -811,8 +813,79 @@ int main() {
         Config badCam = parseArgs({ "pathways", "--camera", "bad", "--camera-fov", "notanumber" });
         check_true(!badCam.camera_pos.has_value() && !badCam.camera_fov.has_value(),
                    "Malformed camera CLI inputs leave optionals unset");
+
+        // --capture-dynamic-occluders CLI parsing
+        Config occ1 = parseArgs({ "pathways", "--no-animate", "--capture-dynamic-occluders", "6" });
+        check_true(occ1.capture_dynamic_occluders == 6u && occ1.animate_objects,
+                   "--capture-dynamic-occluders 6 sets count and enables animate_objects");
+        Config occ2 = parseArgs({ "pathways", "--capture-dynamic-occluders=99" });
+        check_true(occ2.capture_dynamic_occluders == 32u && occ2.animate_objects,
+                   "--capture-dynamic-occluders=99 clamps to 32");
     }
     std::cout << "[PASS] Config::parse edge & rejection tests passed." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // 7. Dynamic Occluders & 3D AnimatedInstance Transform
+    // -------------------------------------------------------------------------
+    {
+        AnimatedInstance rotOnly{};
+        rotOnly.basePosition = glm::vec3(1.0f, 2.0f, -3.0f);
+        rotOnly.rotationAxis = glm::vec3(0.0f, 1.0f, 0.0f);
+        rotOnly.rotationSpeed = 1.5f;
+        glm::mat4 mRot = evaluateAnimatedInstanceTransform(rotOnly, 0.5f);
+        check_true(glm::length(glm::vec3(mRot[3]) - rotOnly.basePosition) < 1e-5f,
+                   "evaluateAnimatedInstanceTransform preserves pure-rotation position");
+
+        AnimatedInstance trans3d = rotOnly;
+        trans3d.translateAxis = glm::normalize(glm::vec3(1.0f, 0.0f, 0.5f));
+        trans3d.translateAmplitude = 0.8f;
+        trans3d.translateSpeed = 2.0f;
+        trans3d.translatePhase = 0.0f;
+        glm::mat4 mT = evaluateAnimatedInstanceTransform(trans3d, 0.5f);
+        glm::vec3 expectedPos = trans3d.basePosition + trans3d.translateAxis * (0.8f * std::sin(1.0f));
+        check_true(glm::length(glm::vec3(mT[3]) - expectedPos) < 1e-5f,
+                   "evaluateAnimatedInstanceTransform applies 3D sinusoidal translation");
+
+        // Monolithic Cornell Box -> multi-BLAS + 6 dynamic occluders
+        SceneData cornell = ProceduralScene::createCornellBox();
+        uint32_t injectedC = ProceduralScene::injectDynamicOccluders(
+            cornell, 6u, cornell.cameraPosition, cornell.cameraTarget, cornell.cameraUp, cornell.cameraFov, 7u);
+        check_true(injectedC == 6u, "injectDynamicOccluders(cornell) injects 6 occluders");
+        check_true(cornell.instances.size() == 7u && cornell.instanceData.size() == 7u,
+                   "Monolithic scene normalized to 1 base + 6 dynamic instances");
+        check_true(cornell.animatedInstances.size() == 6u,
+                   "6 animatedInstances registered for Cornell Box");
+        for (const auto& tri : cornell.triangles) {
+            check_true(tri.materialId < cornell.materials.size(), "Occluder triangle materialId valid");
+            check_true(std::isfinite(tri.v0.position.x) && std::isfinite(tri.v1.position.y) && std::isfinite(tri.v2.position.z),
+                       "Occluder triangle vertices finite");
+        }
+        for (const auto& anim : cornell.animatedInstances) {
+            check_true(anim.instanceIndex < cornell.instances.size(), "AnimatedInstance index in range");
+            check_true(cornell.instances[anim.instanceIndex].blasIndex < cornell.blasRanges.size(),
+                       "Occluder blasIndex in range");
+        }
+
+        // Already multi-BLAS Infinity Mirror + 4 dynamic occluders + Macro-BLAS clustering preservation
+        SceneData inf = ProceduralScene::createInfinityMirrorScene();
+        const size_t baseAnim = inf.animatedInstances.size();
+        uint32_t injectedI = ProceduralScene::injectDynamicOccluders(
+            inf, 4u, inf.cameraPosition, inf.cameraTarget, inf.cameraUp, inf.cameraFov, 11u);
+        check_true(injectedI == 4u && inf.animatedInstances.size() == baseAnim + 4u,
+                   "injectDynamicOccluders(infinity_mirror) appends 4 occluders");
+        check_true(inf.instances.size() == inf.instanceData.size(),
+                   "Infinity Mirror instances and instanceData sizes match");
+
+        Config cfgCluster;
+        cfgCluster.enable_macro_blas = true;
+        SceneGeometryPipeline geomPipe(VK_NULL_HANDLE, VK_NULL_HANDLE, nullptr, VK_NULL_HANDLE, nullptr);
+        geomPipe.clusterInstancesToMacroBlas(cornell, cfgCluster);
+        for (const auto& anim : cornell.animatedInstances) {
+            check_true(anim.instanceIndex < cornell.instances.size(),
+                       "Macro-BLAS clustering preserves and remaps dynamic occluder indices");
+        }
+    }
+    std::cout << "[PASS] Dynamic occluders & 3D AnimatedInstance tests passed." << std::endl;
 
     std::cout << "\nALL CORE SUBSYSTEMS UNIT TESTS PASSED!" << std::endl;
     return 0;

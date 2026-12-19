@@ -1321,6 +1321,7 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                        << std::format("  \"halton_length\": {},\n", haltonLen)
                        << std::format("  \"halton_phase\": {},\n", haltonPhase)
                        << std::format("  \"animate_objects\": {},\n", m_engine->m_config.animate_objects ? "true" : "false")
+                       << std::format("  \"capture_dynamic_occluders\": {},\n", m_engine->m_config.capture_dynamic_occluders)
                        << std::format("  \"compact_41b_capture\": {},\n", useCompactCapture ? "true" : "false")
                        << std::format("  \"adaptive_max_extra_rays\": {},\n", wfSceneData.adaptiveMaxExtraRays)
                        << std::format("  \"mean_effective_spp\": {:.9g},\n", finiteOrZero(static_cast<float>(meanEffectiveSpp)))
@@ -1790,6 +1791,7 @@ void TrainingCaptureManager::run() {
                  (m_engine->m_config.capture_camera_mode == CaptureCameraMode::Translate ? "Translate (Pure Spatial)" :
                  (m_engine->m_config.capture_camera_mode == CaptureCameraMode::Orbit ? "Orbit (Spherical)" : "Gaming (6-DOF)"))));
     Logger::info("  Animated Objects : {}", m_engine->m_config.animate_objects ? "YES" : "NO");
+    Logger::info("  Dynamic Occluders: {}", m_engine->m_config.capture_dynamic_occluders);
     Logger::info("  Halton Phasing   : {} phases", m_engine->m_config.capture_halton_length);
     Logger::info("========================================================================================");
 
@@ -1892,7 +1894,7 @@ void TrainingCaptureManager::run() {
                     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
                     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                     vkBeginCommandBuffer(cmd, &beginInfo);
-                    m_engine->recordGpuTlasUpdate(cmd, true);
+                    m_engine->recordGpuTlasUpdate(cmd, false);
                     vkEndCommandBuffer(cmd);
 
                     VkCommandBufferSubmitInfo cmdSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
