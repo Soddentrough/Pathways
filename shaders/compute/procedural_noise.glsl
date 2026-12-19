@@ -152,4 +152,37 @@ vec3 evalProceduralWaterNormal(vec2 xzPos, float time) {
     return evaluateWaterWaves(vec3(xzPos.x, 0.0, xzPos.y), time, dummyOffset);
 }
 
+// Band-limited world-space terrain break-up (WP-1F)
+float terrainBandFade(float dist, float fadeStart, float fadeEnd) {
+    return 1.0 - smoothstep(fadeStart, fadeEnd, dist);
+}
+
+void applyTerrainBandLimitedBreakup(
+    vec3 worldPos,
+    float hitDist,
+    inout vec3 albedoRgb,
+    inout float roughness,
+    inout vec3 shadingNormal)
+{
+    vec3 gMacro;
+    float macroNoise = simplex3D_grad(worldPos * 0.015625, gMacro);
+
+    float mesoFade = terrainBandFade(hitDist, 60.0, 280.0);
+    vec3 gMeso = vec3(0.0);
+    float mesoNoise = (mesoFade > 0.001) ? simplex3D_grad(worldPos * 0.11, gMeso) : 0.0;
+
+    float microFade = terrainBandFade(hitDist, 12.0, 45.0);
+    vec3 gMicro = vec3(0.0);
+    float microNoise = (microFade > 0.001) ? simplex3D_grad(worldPos * 0.85, gMicro) : 0.0;
+
+    float albedoMod = 1.0 + 0.16 * macroNoise + 0.14 * mesoFade * mesoNoise + 0.10 * microFade * microNoise;
+    albedoRgb = max(albedoRgb * albedoMod, vec3(0.01));
+    roughness = clamp(roughness + 0.08 * macroNoise + 0.12 * mesoFade * mesoNoise, 0.15, 0.98);
+
+    if (microFade > 0.001) {
+        vec3 gradProj = gMicro - dot(gMicro, shadingNormal) * shadingNormal;
+        shadingNormal = normalize(shadingNormal - gradProj * (0.14 * microFade));
+    }
+}
+
 #endif // PROCEDURAL_NOISE_GLSL

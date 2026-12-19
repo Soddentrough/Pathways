@@ -971,6 +971,24 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
     }
     m_lastFrameIndex = frameIndex;
 
+    if (m_config.enableContinuousPageBudget && m_config.pageDagVramBudgetBytes > 0ull) {
+        const double usedBytes = static_cast<double>(m_registry.getTrackedStreamingVramBytes());
+        const double budgetBytes = static_cast<double>(m_config.pageDagVramBudgetBytes);
+        const double pressure = usedBytes / std::max(1.0, budgetBytes);
+        const double maxStep = static_cast<double>(m_config.slidingTauMaxStepPerFrame);
+        const double minTau = static_cast<double>(m_config.slidingTauMinPx);
+        const double maxTau = static_cast<double>(m_config.slidingTauMaxPx);
+        double tau = m_stats.currentSlidingTauPx;
+        if (pressure > 0.88) {
+            tau = std::min(maxTau, tau + std::min(maxStep, 0.35 * (pressure - 0.88) * maxTau));
+        } else if (pressure < 0.72) {
+            tau = std::max(minTau, tau - std::min(maxStep, 0.35 * (0.72 - pressure) * minTau));
+        }
+        m_stats.currentSlidingTauPx = std::clamp(tau, minTau, maxTau);
+        m_config.lodPromoteErrorPx = static_cast<float>(m_stats.currentSlidingTauPx * 1.25);
+        m_config.lodDemoteErrorPx = static_cast<float>(m_stats.currentSlidingTauPx / 1.25);
+    }
+
     const double S = std::max(1.0, m_source.sectorSizeMeters());
     const SectorCoord camSector = worldPosToSectorCoord(cameraWorldPos);
     const bool horizonEnabled = (m_config.horizonCascadeCount > 0u && m_source.supportsHorizonCascades());

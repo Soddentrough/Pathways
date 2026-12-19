@@ -445,6 +445,11 @@ void main() {
             if (albedoTex > 0u && albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
                 baseColor *= SAMPLE_SCENE_TEXTURE_LOD(albedoTex, hitUv, rayConeBaseLod);
             }
+#if !IS_SECONDARY_BOUNCE
+            if ((matType & MATERIAL_FLAG_TERRAIN_BAND_BREAKUP) != 0u) {
+                applyTerrainBandLimitedBreakup(hitPoint, hitT, baseColor.rgb, procRoughness, hitNormal);
+            }
+#endif
 
             uint alphaMode = smGetAlphaMode(mat);
             bool isCutout = (alphaMode == 1u && baseColor.a < smGetAlphaCutoff(mat)) ||

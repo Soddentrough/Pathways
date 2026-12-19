@@ -23,8 +23,9 @@ enum AlphaMode : uint32_t {
 
 enum MaterialFlags : uint32_t {
     MATERIAL_FLAG_NONE               = 0,
-    MATERIAL_FLAG_PROCEDURAL_TERRAIN = (1u << 9),
-    MATERIAL_FLAG_PROCEDURAL_WATER   = (1u << 11),
+    MATERIAL_FLAG_PROCEDURAL_TERRAIN    = (1u << 9),
+    MATERIAL_FLAG_TERRAIN_BAND_BREAKUP  = (1u << 10),
+    MATERIAL_FLAG_PROCEDURAL_WATER      = (1u << 11),
     MATERIAL_FLAG_PROCEDURAL_PUDDLE  = (1u << 12),
     MATERIAL_FLAG_PROCEDURAL_HOLO    = (1u << 13),
     MATERIAL_FLAG_HOLO_VIDEO         = (1u << 14)

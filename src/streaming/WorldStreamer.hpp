@@ -36,6 +36,13 @@ struct WorldStreamerConfig {
     float lodDemoteErrorPx = 0.8f;
     float viewportHeightPx = 1080.0f;
     float cameraFovDegrees = 60.0f;
+
+    // Opt-in continuous Page-DAG sliding tau_budget VRAM controller
+    bool enableContinuousPageBudget = false;
+    uint64_t pageDagVramBudgetBytes = 512ull * 1024ull * 1024ull;
+    float slidingTauMinPx = 0.5f;
+    float slidingTauMaxPx = 8.0f;
+    float slidingTauMaxStepPerFrame = 0.25f;
 };
 
 struct WorldStreamerStats {
@@ -66,6 +73,7 @@ struct WorldStreamerStats {
     uint64_t sectorsLoadedTotal = 0u;
     uint64_t sectorsUnloadedTotal = 0u;
     uint64_t originRebasesTotal = 0u;
+    double currentSlidingTauPx = 1.0;
     SectorCoord currentCameraSector{};
     glm::dvec3 currentWorldOrigin{0.0};
 };

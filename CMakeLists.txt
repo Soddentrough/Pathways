@@ -766,6 +766,11 @@ add_executable(test_tet_cage_runtime tests/test_tet_cage_runtime.cpp)
 target_link_libraries(test_tet_cage_runtime PRIVATE pathways_core)
 add_test(NAME TetCageRuntime COMMAND test_tet_cage_runtime WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# Continuous Page-DAG Streamer, Sliding tau_budget & XOR Terrain Stamp Test (pure pathways_core)
+add_executable(test_continuous_streamer_terrain tests/test_continuous_streamer_terrain.cpp)
+target_link_libraries(test_continuous_streamer_terrain PRIVATE pathways_core)
+add_test(NAME ContinuousStreamerTerrain COMMAND test_continuous_streamer_terrain WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
 # Batched GPU Deforming ALLOW_UPDATE BLAS Refit & Baked HLOD Continuity Test (pure pathways_core)
 add_executable(test_deform_blas_hlod tests/test_deform_blas_hlod.cpp)
 target_link_libraries(test_deform_blas_hlod PRIVATE pathways_core)

@@ -864,8 +864,9 @@ void unpackRayState(RayState s, out f16vec3 throughput, out uint seed, out uint 
 #define MATERIAL_ARCHETYPE_ALPHAMASK  0u
 
 #define MATERIAL_TYPE_MASK               0x000000FFu
-#define MATERIAL_FLAG_PROCEDURAL_TERRAIN (1u << 9)
-#define MATERIAL_FLAG_PROCEDURAL_WATER   (1u << 11)
+#define MATERIAL_FLAG_PROCEDURAL_TERRAIN   (1u << 9)
+#define MATERIAL_FLAG_TERRAIN_BAND_BREAKUP (1u << 10)
+#define MATERIAL_FLAG_PROCEDURAL_WATER     (1u << 11)
 #define MATERIAL_FLAG_PROCEDURAL_PUDDLE  (1u << 12)
 #define MATERIAL_FLAG_PROCEDURAL_HOLO    (1u << 13)
 #define MATERIAL_FLAG_HOLO_VIDEO         (1u << 14)
