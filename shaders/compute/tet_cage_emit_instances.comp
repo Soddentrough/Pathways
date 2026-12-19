@@ -1,0 +1,113 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#include "tet_cage_shared.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// 64-byte layout matching VkAccelerationStructureInstanceKHR (Vulkan spec)
+struct VkAccelerationStructureInstanceKHR {
+    vec4 transformRow0;
+    vec4 transformRow1;
+    vec4 transformRow2;
+    uint instanceCustomIndexAndMask;
+    uint instanceShaderBindingTableRecordOffsetAndFlags;
+    uint64_t accelerationStructureReference;
+};
+
+// 160-byte InstanceGPU matching ProceduralScene.hpp / wavefront_common.glsl
+struct InstanceGPU {
+    uint firstTriangle;
+    uint numOpaqueTriangles;
+    uint materialOffset;
+    uint flags;
+    mat4 transform;
+    mat4 invTransform; // Previous-frame object-to-world M_{t-1}
+    uint64_t triangleBufferAddress;
+    uint meshId;
+    uint pad0;
+};
+
+layout(std430, binding = 0) readonly buffer TetTetsBuffer {
+    TetCageTetGPU tets[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutputTlasInstancesBuffer {
+    VkAccelerationStructureInstanceKHR outTlasInstances[];
+};
+
+layout(std430, binding = 2) buffer OutputInstanceGpuBuffer {
+    InstanceGPU outInstanceGpu[];
+};
+
+layout(std430, binding = 3) buffer EmitCountersBuffer {
+    uint emittedCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+layout(push_constant) uniform PushConstants {
+    TetCageDeformPushConstants pc;
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    bool activeTet = (gid < pc.tetCount);
+
+    TetCageTetGPU tet;
+    uint64_t blasAddr = 0ul;
+    if (activeTet) {
+        tet = tets[gid];
+        blasAddr = (uint64_t(tet.blasAddressHi) << 32ul) | uint64_t(tet.blasAddressLo);
+        if (blasAddr == 0ul) {
+            activeTet = false;
+        }
+    }
+
+    // Wave32 subgroup compaction for active tet counter
+    uvec4 ballot = subgroupBallot(activeTet);
+    uint localOffset = subgroupBallotExclusiveBitCount(ballot);
+    uint groupCount = subgroupBallotBitCount(ballot);
+    uint baseOffset = 0u;
+    if (subgroupElect() && groupCount > 0u) {
+        baseOffset = atomicAdd(emittedCount, groupCount);
+    }
+    baseOffset = subgroupBroadcastFirst(baseOffset);
+
+    if (!activeTet) {
+        return;
+    }
+
+    uint tlasSlot = pc.tlasSlotOffset + baseOffset + localOffset;
+
+    VkAccelerationStructureInstanceKHR inst;
+    inst.transformRow0 = tet.curRow0;
+    inst.transformRow1 = tet.curRow1;
+    inst.transformRow2 = tet.curRow2;
+    uint customIdx = tet.instanceCustomIndex & 0x00FFFFFFu;
+    uint mask = 0xFFu;
+    inst.instanceCustomIndexAndMask = (mask << 24u) | customIdx;
+    // SBT offset 0, TriangleFacingCullDisable (0x1) | ForceOpaque (0x4) = 0x5
+    inst.instanceShaderBindingTableRecordOffsetAndFlags = (0x5u << 24u);
+    inst.accelerationStructureReference = blasAddr;
+    outTlasInstances[tlasSlot] = inst;
+
+    if (pc.emitInstanceGpuFlag != 0u) {
+        mat4 curM = mat4(
+            vec4(tet.curRow0.x, tet.curRow1.x, tet.curRow2.x, 0.0),
+            vec4(tet.curRow0.y, tet.curRow1.y, tet.curRow2.y, 0.0),
+            vec4(tet.curRow0.z, tet.curRow1.z, tet.curRow2.z, 0.0),
+            vec4(tet.curRow0.w, tet.curRow1.w, tet.curRow2.w, 1.0)
+        );
+        if (pc.frameIndex > 0u) {
+            outInstanceGpu[customIdx].invTransform = outInstanceGpu[customIdx].transform;
+        } else {
+            outInstanceGpu[customIdx].invTransform = curM;
+        }
+        outInstanceGpu[customIdx].transform = curM;
+    }
+}

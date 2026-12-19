@@ -1,0 +1,123 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#include "wind_grid_shared.glsl"
+#include "tet_cage_shared.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer TetInstancesBuffer {
+    TetCageInstanceGPU instances[];
+};
+
+layout(std430, binding = 1) buffer TetTetsBuffer {
+    TetCageTetGPU tets[];
+};
+
+layout(std430, binding = 2) readonly buffer WindCellsBuffer {
+    WindCellGPU windCells[];
+};
+
+layout(std140, binding = 3) uniform WindParamsBuffer {
+    WindParamsUBO windParams;
+};
+
+#define WIND_CELL_ARRAY windCells
+#include "wind_grid_common.glsl"
+
+layout(push_constant) uniform PushConstants {
+    TetCageDeformPushConstants pc;
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.tetCount) {
+        return;
+    }
+
+    TetCageTetGPU tet = tets[gid];
+    if (tet.instanceIndex >= pc.instanceCount) {
+        return;
+    }
+    TetCageInstanceGPU inst = instances[tet.instanceIndex];
+
+    // Reconstruct invRestBasis (row-major packed -> GLSL column-major mat3)
+    mat3 invRest = mat3(
+        vec3(tet.invRestRow0.x, tet.invRestRow1.x, tet.invRestRow2.x),
+        vec3(tet.invRestRow0.y, tet.invRestRow1.y, tet.invRestRow2.y),
+        vec3(tet.invRestRow0.z, tet.invRestRow1.z, tet.invRestRow2.z)
+    );
+    vec3 v0 = vec3(tet.invRestRow0.w, tet.invRestRow1.w, tet.invRestRow2.w);
+    mat3 restBasis = inverse(invRest);
+
+    vec3 v1 = v0 + restBasis[0];
+    vec3 v2 = v0 + restBasis[1];
+    vec3 v3 = v0 + restBasis[2];
+
+    // Screen-space sway damping: smoothstep to exact identity when sub-pixel
+    vec3 worldOrigin = inst.worldPosAndScale.xyz;
+    float instScale = max(inst.worldPosAndScale.w, 0.25);
+    vec4 windCenter = sampleWindGridBilinear(worldOrigin.xz, windParams.header);
+
+    float distCam = max(length(worldOrigin - pc.cameraPosAndFovScale.xyz), 0.1);
+    float swayAmpMeters = length(windCenter.xy) * pc.windScale * inst.stiffness;
+    float swayPx = (swayAmpMeters / distCam) * pc.cameraPosAndFovScale.w;
+    float damp = smoothstep(inst.swayDampLowPx, inst.swayDampHighPx, swayPx);
+
+    vec3 v0p = v0;
+    vec3 v1p = v1;
+    vec3 v2p = v2;
+    vec3 v3p = v3;
+
+    if (damp > 0.0) {
+        float maxDisp = tan(max(pc.maxLeanAngleRad, 0.01)) * instScale;
+
+        vec3 verts[4] = vec3[4](v0, v1, v2, v3);
+        vec3 disp[4];
+        for (int i = 0; i < 4; ++i) {
+            vec3 wp = (inst.worldTransform * vec4(verts[i], 1.0)).xyz;
+            vec4 w = sampleWindGridBilinear(wp.xz, windParams.header);
+            float h = clamp(verts[i].y / instScale, 0.0, 1.5);
+            float weight = h * h * damp * pc.windScale * inst.stiffness;
+            vec2 dXZ = w.xy * weight;
+            float dLen = length(dXZ);
+            if (dLen > maxDisp && dLen > 1e-6) {
+                dXZ *= (maxDisp / dLen);
+            }
+            // Subtle arc-length vertical droop under lateral bend
+            float droop = -0.15 * min(dot(dXZ, dXZ) / instScale, 0.25 * instScale);
+            disp[i] = vec3(dXZ.x, droop, dXZ.y);
+        }
+        v0p += disp[0];
+        v1p += disp[1];
+        v2p += disp[2];
+        v3p += disp[3];
+    }
+
+    mat3 curBasis = mat3(v1p - v0p, v2p - v0p, v3p - v0p);
+    float detCur = determinant(curBasis);
+    float restDet = tet.centroidAndRestDet.w;
+
+    // Singular / inverted tet volume guard: fall back to rest basis
+    if (abs(restDet) < 1e-12 || (detCur / restDet) < inst.minDetRatio) {
+        curBasis = restBasis;
+        v0p = v0;
+    }
+
+    mat3 A_local = curBasis * invRest;
+    mat4 M_cage = mat4(
+        vec4(A_local[0], 0.0),
+        vec4(A_local[1], 0.0),
+        vec4(A_local[2], 0.0),
+        vec4(v0p,        1.0)
+    );
+    mat4 M_world = inst.worldTransform * M_cage;
+
+    // Pack 3x4 row-major world transform
+    tet.curRow0 = vec4(M_world[0][0], M_world[1][0], M_world[2][0], M_world[3][0]);
+    tet.curRow1 = vec4(M_world[0][1], M_world[1][1], M_world[2][1], M_world[3][1]);
+    tet.curRow2 = vec4(M_world[0][2], M_world[1][2], M_world[2][2], M_world[3][2]);
+
+    tets[gid] = tet;
+}

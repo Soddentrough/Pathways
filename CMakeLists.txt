@@ -157,6 +157,8 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/update_tlas_instances.comp
     ${SHADER_DIR}/compute/build_light_grid.comp
     ${SHADER_DIR}/compute/wind_update.comp
+    ${SHADER_DIR}/compute/tet_cage_deform.comp
+    ${SHADER_DIR}/compute/tet_cage_emit_instances.comp
     ${SHADER_DIR}/compute/nrc_encode_infer.comp
     ${SHADER_DIR}/compute/nrc_train.comp
     ${SHADER_DIR}/compute/nrc_resolve.comp
@@ -758,6 +760,11 @@ add_test(NAME SpatialLightGrid COMMAND test_spatial_light_grid WORKING_DIRECTORY
 add_executable(test_wind_simulation tests/test_wind_simulation.cpp)
 target_link_libraries(test_wind_simulation PRIVATE pathways_core)
 add_test(NAME WindSimulation COMMAND test_wind_simulation WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Hierarchical AMD Tetrahedral Cage Cooker & 2-Pass GPU Wind Runtime Test (pure pathways_core)
+add_executable(test_tet_cage_runtime tests/test_tet_cage_runtime.cpp)
+target_link_libraries(test_tet_cage_runtime PRIVATE pathways_core)
+add_test(NAME TetCageRuntime COMMAND test_tet_cage_runtime WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Batched GPU Deforming ALLOW_UPDATE BLAS Refit & Baked HLOD Continuity Test (pure pathways_core)
 add_executable(test_deform_blas_hlod tests/test_deform_blas_hlod.cpp)
