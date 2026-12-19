@@ -156,6 +156,7 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/wavefront_shadow.comp
     ${SHADER_DIR}/compute/update_tlas_instances.comp
     ${SHADER_DIR}/compute/build_light_grid.comp
+    ${SHADER_DIR}/compute/wind_update.comp
     ${SHADER_DIR}/compute/nrc_encode_infer.comp
     ${SHADER_DIR}/compute/nrc_train.comp
     ${SHADER_DIR}/compute/nrc_resolve.comp
@@ -752,6 +753,11 @@ add_test(NAME OpenWorldStreaming COMMAND test_open_world_streaming WORKING_DIREC
 add_executable(test_spatial_light_grid tests/test_spatial_light_grid.cpp)
 target_link_libraries(test_spatial_light_grid PRIVATE pathways_core)
 add_test(NAME SpatialLightGrid COMMAND test_spatial_light_grid WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Opt-In Zero-Idle-Cost GPU 2D Wind-Velocity Solver Test (pure pathways_core)
+add_executable(test_wind_simulation tests/test_wind_simulation.cpp)
+target_link_libraries(test_wind_simulation PRIVATE pathways_core)
+add_test(NAME WindSimulation COMMAND test_wind_simulation WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Batched GPU Deforming ALLOW_UPDATE BLAS Refit & Baked HLOD Continuity Test (pure pathways_core)
 add_executable(test_deform_blas_hlod tests/test_deform_blas_hlod.cpp)

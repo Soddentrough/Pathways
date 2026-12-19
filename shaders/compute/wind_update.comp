@@ -1,0 +1,112 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+
+#define WIND_CELL_ARRAY prevCells
+#include "wind_grid_shared.glsl"
+
+layout(std430, binding = 0) readonly buffer PrevWindCells {
+    WindCellGPU prevCells[];
+};
+
+layout(std430, binding = 1) writeonly buffer CurrWindCells {
+    WindCellGPU currCells[];
+};
+
+layout(std140, binding = 2) uniform WindParamsBuffer {
+    WindParamsUBO windParams;
+};
+
+#include "wind_grid_common.glsl"
+
+void main() {
+    WindGridHeader hdr = windParams.header;
+    uint gridDim = hdr.gridMeta.x;
+    if (gl_GlobalInvocationID.x >= gridDim || gl_GlobalInvocationID.y >= gridDim) {
+        return;
+    }
+
+    uint cx = gl_GlobalInvocationID.x;
+    uint cz = gl_GlobalInvocationID.y;
+    float cellSize = max(hdr.cellAndAmbient.x, 1e-4);
+    vec2 currOrigin = hdr.originCellSize.xy;
+    vec2 prevOrigin = hdr.originCellSize.zw;
+    vec2 cellWorld = currOrigin + (vec2(float(cx), float(cz)) + 0.5) * cellSize;
+
+    vec2 ambient = hdr.cellAndAmbient.yz;
+    float gustAmp = hdr.cellAndAmbient.w;
+    float simTime = hdr.simParams.x;
+    float dt = clamp(hdr.simParams.y, 0.0, 0.1);
+    float damping = max(hdr.simParams.z, 0.0);
+    float maxSpeed = max(hdr.simParams.w, 0.1);
+
+    float gustFreq = max(hdr.gustParams.x, 1e-3);
+    float gustWavelength = max(hdr.gustParams.y, 1.0);
+    float peakDecayRate = max(hdr.gustParams.z, 0.0);
+    uint emitterCount = min(hdr.gridMeta.y, WIND_MAX_EMITTERS);
+    uint resetFlag = hdr.gridMeta.w;
+
+    // Multi-octave procedural gust field advected along ambient wind direction
+    float ambLen = length(ambient);
+    vec2 ambDir = (ambLen > 1e-4) ? (ambient / ambLen) : vec2(1.0, 0.0);
+    vec2 ambPerp = vec2(-ambDir.y, ambDir.x);
+
+    float k1 = 6.2831853 / gustWavelength;
+    float k2 = 6.2831853 / (gustWavelength * 0.47);
+    float p1 = dot(cellWorld, ambDir) * k1 - simTime * gustFreq * 6.2831853;
+    float p2 = dot(cellWorld, normalize(ambDir * 0.7 + ambPerp * 0.7)) * k2 - simTime * (gustFreq * 1.63) * 6.2831853;
+    float gustScalar = gustAmp * (0.65 * sin(p1) + 0.35 * cos(p2));
+    vec2 targetVel = ambient + ambDir * gustScalar + ambPerp * (0.25 * gustAmp * sin(p2 * 0.85));
+
+    vec2 vel = targetVel;
+    float prevPeak = length(targetVel);
+    float turb = 0.0;
+
+    if (resetFlag == 0u && dt > 0.0) {
+        vec4 currSample = sampleWindGridBilinearOrigin(cellWorld, prevOrigin, cellSize, gridDim, targetVel);
+        vec2 advWorld = cellWorld - currSample.xy * dt;
+        vec4 advState = sampleWindGridBilinearOrigin(advWorld, prevOrigin, cellSize, gridDim, targetVel);
+
+        float relax = exp(-damping * dt);
+        vel = mix(targetVel, advState.xy, relax);
+        prevPeak = advState.z;
+        turb = advState.w * exp(-damping * 1.5 * dt);
+    }
+
+    // Inject local wind emitters (blasts, wakes, fans)
+    for (uint e = 0u; e < emitterCount; ++e) {
+        WindEmitterGPU em = windParams.emitters[e];
+        float radius = em.posRadius.w;
+        if (radius <= 1e-4) {
+            continue;
+        }
+        vec2 delta = cellWorld - em.posRadius.xz;
+        float dist = length(delta);
+        if (dist < radius) {
+            float t = 1.0 - (dist / radius);
+            float w = t * t;
+            vec2 radialDir = (dist > 1e-4) ? (delta / dist) : vec2(1.0, 0.0);
+            float pulse = (em.dirStrength.w > 0.0)
+                ? (0.5 + 0.5 * sin(simTime * em.dirStrength.w * 6.2831853))
+                : 1.0;
+            vel += (radialDir * em.dirStrength.y + em.dirStrength.xz) * (w * pulse);
+            turb = max(turb, w * (abs(em.dirStrength.y) + length(em.dirStrength.xz)) * 0.1);
+        }
+    }
+
+    // NaN/Inf guard + speed clamp
+    if (any(isnan(vel)) || any(isinf(vel))) {
+        vel = ambient;
+    }
+    float speed = length(vel);
+    if (speed > maxSpeed) {
+        vel *= (maxSpeed / speed);
+        speed = maxSpeed;
+    }
+
+    float peak = max(speed, prevPeak * exp(-peakDecayRate * dt));
+    if (isnan(peak) || isinf(peak)) peak = speed;
+    if (isnan(turb) || isinf(turb)) turb = 0.0;
+
+    currCells[cz * gridDim + cx].state = vec4(vel, peak, clamp(turb, 0.0, 10.0));
+}
