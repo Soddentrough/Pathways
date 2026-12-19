@@ -68,6 +68,7 @@ struct WavefrontDescriptorParams {
     Buffer* shadeMaterialBuffer = nullptr;
     VkAccelerationStructureKHR tlasHandle = VK_NULL_HANDLE;
     VkAccelerationStructureKHR proxyTlasHandle = VK_NULL_HANDLE;
+    VkAccelerationStructureKHR dynamicTlasHandle = VK_NULL_HANDLE;
     Texture* environmentMap = nullptr;
     Texture* dummyWhite = nullptr;
     const std::vector<std::unique_ptr<Texture>>* sceneTextures = nullptr;

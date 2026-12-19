@@ -135,7 +135,8 @@ public:
                                 VkDeviceSize envImportanceSize = 0,
                                 VkAccelerationStructureKHR proxyTlas = VK_NULL_HANDLE,
                                 VkBuffer spatialLightGridBuffer = VK_NULL_HANDLE,
-                                VkDeviceSize spatialLightGridSize = 0);
+                                VkDeviceSize spatialLightGridSize = 0,
+                                VkAccelerationStructureKHR dynamicTlas = VK_NULL_HANDLE);
 
     /// Updates a single bindless scene texture slot live using UPDATE_AFTER_BIND.
     /// When frameSlot < 0, updates both per-frame bindless sets; otherwise updates only frameSlot (0 or 1).

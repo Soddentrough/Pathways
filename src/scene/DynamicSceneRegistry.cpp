@@ -198,6 +198,7 @@ DynamicSceneRegistry::~DynamicSceneRegistry() {
     if (m_services.transfer) {
         m_services.transfer->waitIdle();
     }
+    m_dynamicTlas.reset();
     m_proxyTlas.reset();
     m_tlas.reset();
     m_instanceBuffer.reset();
@@ -238,6 +239,13 @@ void DynamicSceneRegistry::attachTlasUpdatePipeline(GpuTlasUpdatePipeline* tlasP
 
 void DynamicSceneRegistry::attachProxyTlasUpdatePipeline(GpuTlasUpdatePipeline* proxyTlasPipe) noexcept {
     m_proxyTlasUpdate = proxyTlasPipe;
+}
+
+void DynamicSceneRegistry::attachDynamicTlasUpdatePipeline(GpuTlasUpdatePipeline* dynamicTlasPipe) noexcept {
+    m_dynamicTlasUpdate = dynamicTlasPipe;
+    if (m_dynamicTlasUpdate && m_instanceBuffer) {
+        m_dynamicTlasUpdate->setShaderInstanceBuffer(m_instanceBuffer.get());
+    }
 }
 
 void DynamicSceneRegistry::uploadBufferChunked(
@@ -1746,6 +1754,7 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
 
     uint32_t tlasSlot = UINT32_MAX;
     uint32_t proxyTlasSlot = UINT32_MAX;
+    uint32_t dynamicTlasSlot = UINT32_MAX;
     DynamicInstanceRecord rec{};
     rec.mesh = desc.mesh;
     rec.material = desc.material;
@@ -1793,7 +1802,10 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     const bool inProxy = (desc.domain == BvhDomain::ProxyOnly || desc.domain == BvhDomain::Both);
 
     if (inDetail) {
-        if (m_tlasUpdate) {
+        if (stored->activityClass == ActivityClass::ActiveDynamic && m_dynamicTlasUpdate) {
+            dynamicTlasSlot = m_dynamicTlasUpdate->addInstance(asIn, m_services.asManager, m_services.deletionQueue, m_lastTickFrame + 1ull);
+            m_dynamicTlasUpdate->setInstanceClusterLodMeta(dynamicTlasSlot, stored->clusterLodMeta);
+        } else if (m_tlasUpdate) {
             tlasSlot = m_tlasUpdate->addInstance(asIn, m_services.asManager, m_services.deletionQueue, m_lastTickFrame + 1ull);
             m_tlasUpdate->setInstanceClusterLodMeta(tlasSlot, stored->clusterLodMeta);
         } else {
@@ -1814,6 +1826,7 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     }
     stored->tlasSlot = tlasSlot;
     stored->proxyTlasSlot = proxyTlasSlot;
+    stored->dynamicTlasSlot = dynamicTlasSlot;
 
     if (m_gpuInstances.size() < m_instances.slotCapacity()) {
         m_gpuInstances.resize(m_instances.slotCapacity());
@@ -1853,6 +1866,9 @@ bool DynamicSceneRegistry::applyInstanceWorldTransform(InstanceHandle inst,
     }
     if (rec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
         m_proxyTlasUpdate->setInstanceTransform(rec.proxyTlasSlot, rec.transform);
+    }
+    if (rec.dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+        m_dynamicTlasUpdate->setInstanceTransform(rec.dynamicTlasSlot, rec.transform);
     }
     return true;
 }
@@ -1908,6 +1924,10 @@ bool DynamicSceneRegistry::updateInstanceMesh(InstanceHandle inst, MeshHandle ne
         m_proxyTlasUpdate->setInstanceBlasAddress(rec->proxyTlasSlot, newMeshRec->cachedBlasAddress);
         m_proxyTlasUpdate->setInstanceVisibilityMask(rec->proxyTlasSlot, rec->visibilityMask);
     }
+    if (rec->dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+        m_dynamicTlasUpdate->setInstanceBlasAddress(rec->dynamicTlasSlot, newMeshRec->cachedBlasAddress);
+        m_dynamicTlasUpdate->setInstanceVisibilityMask(rec->dynamicTlasSlot, rec->visibilityMask);
+    }
     return true;
 }
 
@@ -1952,6 +1972,9 @@ bool DynamicSceneRegistry::setInstanceVisibilityMask(InstanceHandle inst, uint32
     if (rec->proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
         m_proxyTlasUpdate->setInstanceVisibilityMask(rec->proxyTlasSlot, effectiveMask);
     }
+    if (rec->dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+        m_dynamicTlasUpdate->setInstanceVisibilityMask(rec->dynamicTlasSlot, effectiveMask);
+    }
     return true;
 }
 
@@ -1966,6 +1989,9 @@ bool DynamicSceneRegistry::setInstanceClusterLodMeta(InstanceHandle inst, const 
     }
     if (m_proxyTlasUpdate && rec->proxyTlasSlot != UINT32_MAX) {
         m_proxyTlasUpdate->setInstanceClusterLodMeta(rec->proxyTlasSlot, meta);
+    }
+    if (m_dynamicTlasUpdate && rec->dynamicTlasSlot != UINT32_MAX) {
+        m_dynamicTlasUpdate->setInstanceClusterLodMeta(rec->dynamicTlasSlot, meta);
     }
     return true;
 }
@@ -2013,6 +2039,9 @@ bool DynamicSceneRegistry::destroyInstance(InstanceHandle inst, uint64_t /*retir
     if (old.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
         m_proxyTlasUpdate->removeInstance(old.proxyTlasSlot);
     }
+    if (old.dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+        m_dynamicTlasUpdate->removeInstance(old.dynamicTlasSlot);
+    }
 
     if (inst.index < m_gpuInstances.size()) {
         m_gpuInstances[inst.index] = InstanceGPU{};
@@ -2048,6 +2077,9 @@ void DynamicSceneRegistry::setWorldOrigin(const glm::dvec3& origin) {
         }
         if (rec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
             m_proxyTlasUpdate->setInstanceTransform(rec.proxyTlasSlot, rec.transform);
+        }
+        if (rec.dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+            m_dynamicTlasUpdate->setInstanceTransform(rec.dynamicTlasSlot, rec.transform);
         }
     });
     if (touchedInstances) {
@@ -2169,6 +2201,10 @@ void DynamicSceneRegistry::tickStreaming(uint64_t /*completedTimeline*/, uint64_
                 if (instRec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
                     m_proxyTlasUpdate->setInstanceBlasAddress(instRec.proxyTlasSlot, mRec->cachedBlasAddress);
                     m_proxyTlasUpdate->setInstanceVisibilityMask(instRec.proxyTlasSlot, instRec.visibilityMask);
+                }
+                if (instRec.dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+                    m_dynamicTlasUpdate->setInstanceBlasAddress(instRec.dynamicTlasSlot, mRec->cachedBlasAddress);
+                    m_dynamicTlasUpdate->setInstanceVisibilityMask(instRec.dynamicTlasSlot, instRec.visibilityMask);
                 }
             }
         }
@@ -2718,6 +2754,13 @@ void DynamicSceneRegistry::recordTlasUpdate(
                 m_proxyTlasUpdate->recordGpuTlasUpdate(cmd, frameSlot, m_services.asManager, m_proxyTlas.get(), proxyUpdateMode, proxyCutPtr);
             }
         }
+        if (m_dynamicTlasUpdate && m_dynamicTlasUpdate->getInstanceCount() > 0u) {
+            m_dynamicTlasUpdate->ensureTlasMatchesCapacity(m_services.asManager, m_dynamicTlas, m_services.deletionQueue, currentTimeline);
+            if (m_dynamicTlas && (m_dynamicTlasUpdate->needsGpuUpdate() || (lodCut && lodCut->enableGpuLodCut))) {
+                const bool dynUpdateMode = !m_dynamicTlasUpdate->requiresFullTlasRebuild();
+                m_dynamicTlasUpdate->recordGpuTlasUpdate(cmd, frameSlot, m_services.asManager, m_dynamicTlas.get(), dynUpdateMode, lodCut);
+            }
+        }
         return;
     }
 
@@ -2809,6 +2852,15 @@ uint32_t DynamicSceneRegistry::getInstanceProxyTlasSlot(InstanceHandle h) const 
 
 uint32_t DynamicSceneRegistry::getProxyTlasInstanceCount() const noexcept {
     return m_proxyTlasUpdate ? m_proxyTlasUpdate->getInstanceCount() : 0u;
+}
+
+uint32_t DynamicSceneRegistry::getInstanceDynamicTlasSlot(InstanceHandle h) const noexcept {
+    const auto* rec = m_instances.get(h);
+    return rec ? rec->dynamicTlasSlot : UINT32_MAX;
+}
+
+uint32_t DynamicSceneRegistry::getDynamicTlasInstanceCount() const noexcept {
+    return m_dynamicTlasUpdate ? m_dynamicTlasUpdate->getInstanceCount() : 0u;
 }
 
 bool DynamicSceneRegistry::ensureStorageBufferCapacity(
@@ -2908,6 +2960,9 @@ void DynamicSceneRegistry::propagateBlasAddressUpdates() {
             }
             if (instRec.proxyTlasSlot != UINT32_MAX && m_proxyTlasUpdate) {
                 m_proxyTlasUpdate->setInstanceBlasAddress(instRec.proxyTlasSlot, mRec->cachedBlasAddress);
+            }
+            if (instRec.dynamicTlasSlot != UINT32_MAX && m_dynamicTlasUpdate) {
+                m_dynamicTlasUpdate->setInstanceBlasAddress(instRec.dynamicTlasSlot, mRec->cachedBlasAddress);
             }
         }
     }
@@ -3337,13 +3392,68 @@ bool DynamicSceneRegistry::setInstanceActivityClass(InstanceHandle inst, Activit
     if (!rec) {
         return false;
     }
-    if (rec->activityClass != activity) {
+    if (rec->activityClass == activity) {
+        return true;
+    }
+    if (activity == ActivityClass::ActiveDynamic) {
+        m_activeDynamicInstanceCount++;
+    } else if (m_activeDynamicInstanceCount > 0u) {
+        m_activeDynamicInstanceCount--;
+    }
+    rec->activityClass = activity;
+
+    const bool inDetail = (rec->domain == BvhDomain::DetailOnly || rec->domain == BvhDomain::Both);
+    if (inDetail && m_dynamicTlasUpdate) {
+        const DynamicMeshRecord* meshRec = m_meshes.get(rec->mesh);
+        const bool meshReady = meshRec && (meshRec->residency == ResidencyState::Resident) &&
+                               meshRec->blas && meshRec->shadeTriangleBuffer;
+        ASInstanceInput asIn{};
+        asIn.blasAddress = meshReady ? meshRec->cachedBlasAddress : 0ull;
+        asIn.transform = rec->transform;
+        asIn.customIndex = inst.index;
+        asIn.mask = rec->visibilityMask;
+        asIn.hitGroupId = rec->hitGroupId;
+        asIn.flags = rec->geometryFlags;
+
         if (activity == ActivityClass::ActiveDynamic) {
-            m_activeDynamicInstanceCount++;
-        } else if (m_activeDynamicInstanceCount > 0u) {
-            m_activeDynamicInstanceCount--;
+            if (rec->tlasSlot != UINT32_MAX) {
+                if (m_tlasUpdate) {
+                    m_tlasUpdate->removeInstance(rec->tlasSlot);
+                } else if (rec->tlasSlot < m_fallbackTlasInputs.size()) {
+                    m_fallbackTlasInputs[rec->tlasSlot].mask = 0u;
+                    m_freeFallbackTlasSlots.push_back(rec->tlasSlot);
+                    m_fallbackTlasDirty = true;
+                }
+                rec->tlasSlot = UINT32_MAX;
+            }
+            if (rec->dynamicTlasSlot == UINT32_MAX) {
+                rec->dynamicTlasSlot = m_dynamicTlasUpdate->addInstance(
+                    asIn, m_services.asManager, m_services.deletionQueue, m_lastTickFrame + 1ull);
+                m_dynamicTlasUpdate->setInstanceClusterLodMeta(rec->dynamicTlasSlot, rec->clusterLodMeta);
+            }
+        } else {
+            if (rec->dynamicTlasSlot != UINT32_MAX) {
+                m_dynamicTlasUpdate->removeInstance(rec->dynamicTlasSlot);
+                rec->dynamicTlasSlot = UINT32_MAX;
+            }
+            if (rec->tlasSlot == UINT32_MAX) {
+                if (m_tlasUpdate) {
+                    rec->tlasSlot = m_tlasUpdate->addInstance(
+                        asIn, m_services.asManager, m_services.deletionQueue, m_lastTickFrame + 1ull);
+                    m_tlasUpdate->setInstanceClusterLodMeta(rec->tlasSlot, rec->clusterLodMeta);
+                } else {
+                    if (!m_freeFallbackTlasSlots.empty()) {
+                        rec->tlasSlot = m_freeFallbackTlasSlots.back();
+                        m_freeFallbackTlasSlots.pop_back();
+                        m_fallbackTlasInputs[rec->tlasSlot] = asIn;
+                    } else {
+                        rec->tlasSlot = static_cast<uint32_t>(m_fallbackTlasInputs.size());
+                        m_fallbackTlasInputs.push_back(asIn);
+                    }
+                    m_fallbackTlasDirty = true;
+                }
+            }
         }
-        rec->activityClass = activity;
     }
     return true;
 }

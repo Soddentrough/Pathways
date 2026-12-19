@@ -449,6 +449,7 @@ Engine::~Engine() {
 
     m_tlasUpdatePipeline.reset();
     m_openWorldProxyTlasUpdate.reset();
+    m_openWorldDynamicTlasUpdate.reset();
     m_spatialLightGrid.reset();
 
     m_asyncAsManager.reset();
@@ -1924,6 +1925,9 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
     wfParams.proxyTlasHandle = (isOpenWorldActive() && m_dynamicScene)
         ? m_dynamicScene->getProxyTlasHandle()
         : VK_NULL_HANDLE;
+    wfParams.dynamicTlasHandle = (isOpenWorldActive() && m_dynamicScene)
+        ? m_dynamicScene->getDynamicTlasHandle()
+        : VK_NULL_HANDLE;
     if (m_useSpatialLightGrid && m_spatialLightGrid) {
         wfParams.spatialLightGridBuffers = {
             m_spatialLightGrid->getGridBuffer(0),
@@ -2055,6 +2059,12 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
         m_openWorldProxyTlasUpdate->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
         m_openWorldProxyTlasUpdate->createPipeline(loadShaderSPIRV("update_tlas_instances.comp.spv"));
     }
+    m_openWorldDynamicTlasUpdate = std::make_unique<GpuTlasUpdatePipeline>(
+        device, allocator, m_context->hasSubgroupSizeControl(), m_context->getPipelineCache()
+    );
+    m_openWorldDynamicTlasUpdate->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
+    m_openWorldDynamicTlasUpdate->setAllowTlasUpdate(true);
+    m_openWorldDynamicTlasUpdate->createPipeline(loadShaderSPIRV("update_tlas_instances.comp.spv"));
 
     uint32_t qfCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(m_context->getPhysicalDevice(), &qfCount, nullptr);
@@ -2133,6 +2143,10 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
     if (m_openWorldProxyTlasUpdate) {
         m_openWorldProxyTlasUpdate->setAllowTlasUpdate(false);
         m_dynamicScene->attachProxyTlasUpdatePipeline(m_openWorldProxyTlasUpdate.get());
+    }
+    if (m_openWorldDynamicTlasUpdate) {
+        m_openWorldDynamicTlasUpdate->setAllowTlasUpdate(true);
+        m_dynamicScene->attachDynamicTlasUpdatePipeline(m_openWorldDynamicTlasUpdate.get());
     }
     if (m_dynamicScene) {
         m_dynamicScene->setSpatialLightGridMode(true);
@@ -2761,6 +2775,7 @@ void Engine::shutdownActiveScene() {
     m_cookedWorldSource = nullptr;
     m_worldSectorSource.reset();
     m_openWorldProxyTlasUpdate.reset();
+    m_openWorldDynamicTlasUpdate.reset();
     m_spatialLightGrid.reset();
     m_useSpatialLightGrid = false;
     m_asyncAsManager.reset();
@@ -3278,6 +3293,9 @@ void Engine::renderFrame() {
         }
         if (m_openWorldProxyTlasUpdate) {
             m_openWorldProxyTlasUpdate->collectTimestampsForSlot(m_currentFrame, recordBvhTimingSample);
+        }
+        if (m_openWorldDynamicTlasUpdate) {
+            m_openWorldDynamicTlasUpdate->collectTimestampsForSlot(m_currentFrame, recordBvhTimingSample);
         }
         if (m_spatialLightGrid) {
             m_spatialLightGrid->collectTimestampsForSlot(m_currentFrame, recordBvhTimingSample);
@@ -4106,6 +4124,10 @@ void Engine::renderFrame() {
         m_worldStreamer && m_worldStreamer->stats().proxyCellBlasCount > 0u) {
         flags |= (1u << 19);
     }
+    if (isOpenWorldActive() && m_dynamicScene &&
+        m_dynamicScene->getDynamicTlasInstanceCount() > 0u) {
+        flags |= (1u << 30);
+    }
     const bool needGbufferGuides = (m_config.upscaler_mode == UpscalerMode::Upways ||
                                     m_config.upscaler_mode == UpscalerMode::FSR ||
                                     m_config.denoiser_mode == DenoiserMode::Upways ||
@@ -4344,12 +4366,15 @@ void Engine::renderFrame() {
             m_dynamicScene->recordTlasUpdate(cmd, m_currentFrame, openWorldTimeline, &lodCut);
             const VkAccelerationStructureKHR curTlas = m_dynamicScene->getTlasHandle();
             const VkAccelerationStructureKHR curProxyTlas = m_dynamicScene->getProxyTlasHandle();
+            const VkAccelerationStructureKHR curDynamicTlas = m_dynamicScene->getDynamicTlasHandle();
             const size_t curTexCount = m_dynamicScene->getBindlessDescriptorInfos().size();
             if (curTlas != m_openWorldLastTlasHandle ||
                 curProxyTlas != m_openWorldLastProxyTlasHandle ||
+                curDynamicTlas != m_openWorldLastDynamicTlasHandle ||
                 curTexCount != m_openWorldLastTexCount) {
                 m_openWorldLastTlasHandle = curTlas;
                 m_openWorldLastProxyTlasHandle = curProxyTlas;
+                m_openWorldLastDynamicTlasHandle = curDynamicTlas;
                 m_openWorldLastTexCount = curTexCount;
                 m_openWorldDescriptorsDirtySlots[0] = true;
                 m_openWorldDescriptorsDirtySlots[1] = true;
@@ -6087,6 +6112,7 @@ void Engine::run() {
         if (m_causticsPipeline) m_causticsPipeline->resetHistory();
         if (m_tlasUpdatePipeline) m_tlasUpdatePipeline->resetTimingStats();
         if (m_openWorldProxyTlasUpdate) m_openWorldProxyTlasUpdate->resetTimingStats();
+        if (m_openWorldDynamicTlasUpdate) m_openWorldDynamicTlasUpdate->resetTimingStats();
         if (m_spatialLightGrid) m_spatialLightGrid->resetTimingStats();
         if (m_deformBlasPipeline) m_deformBlasPipeline->resetTimingStats();
         if (m_nrcManager) m_nrcManager->resetWeights();

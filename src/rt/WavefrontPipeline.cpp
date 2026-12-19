@@ -274,7 +274,8 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 55, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // CoherenceSortedIndicesBuffer
         { 56, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }, // proxyTopLevelAS
         { 57, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // SpatialLightGridBuffer
-        { 58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // uAdaptiveRayBudgetImage (r8)
+        { 58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },             // uAdaptiveRayBudgetImage (r8)
+        { 59, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr } // activeDynamicTlas
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -323,7 +324,7 @@ void WavefrontPipeline::allocateDescriptorSets() {
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 224 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 },
-        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16 },
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 24 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SCENE_TEXTURES * 2 + 16 }
     };
 
@@ -588,7 +589,8 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
                                                VkDeviceSize envImportanceSize,
                                                VkAccelerationStructureKHR proxyTlas,
                                                VkBuffer spatialLightGridBuffer,
-                                               VkDeviceSize spatialLightGridSize) {
+                                               VkDeviceSize spatialLightGridSize,
+                                               VkAccelerationStructureKHR dynamicTlas) {
     if (frameSlot >= 2) frameSlot = 0;
     if (accumImageView == VK_NULL_HANDLE) return;
 
@@ -693,6 +695,7 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
     VkDescriptorBufferInfo giHistoryInfo{ actualGiHistory, 0, VK_WHOLE_SIZE };
 
     VkAccelerationStructureKHR actualProxyTlas = (proxyTlas != VK_NULL_HANDLE) ? proxyTlas : tlas;
+    VkAccelerationStructureKHR actualDynamicTlas = (dynamicTlas != VK_NULL_HANDLE) ? dynamicTlas : tlas;
     VkWriteDescriptorSetAccelerationStructureKHR asInfo{};
     asInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
     asInfo.accelerationStructureCount = 1;
@@ -702,6 +705,11 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
     proxyAsInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
     proxyAsInfo.accelerationStructureCount = 1;
     proxyAsInfo.pAccelerationStructures = &actualProxyTlas;
+
+    VkWriteDescriptorSetAccelerationStructureKHR dynamicAsInfo{};
+    dynamicAsInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+    dynamicAsInfo.accelerationStructureCount = 1;
+    dynamicAsInfo.pAccelerationStructures = &actualDynamicTlas;
 
     VkDescriptorSet dset = m_descSetsEven[frameSlot];
     {
@@ -718,6 +726,8 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
             writes.push_back(asWrite);
             VkWriteDescriptorSet proxyAsWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &proxyAsInfo, dset, 56, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr };
             writes.push_back(proxyAsWrite);
+            VkWriteDescriptorSet dynamicAsWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &dynamicAsInfo, dset, 59, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr };
+            writes.push_back(dynamicAsWrite);
         }
 
         if (envMapInfo.imageView != VK_NULL_HANDLE) {

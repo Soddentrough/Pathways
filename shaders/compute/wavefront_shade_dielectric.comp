@@ -69,6 +69,8 @@ layout(std430, binding = 25) readonly buffer LightTreeBuffer {
 
 #include "mis_common.glsl"
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_DYNAMIC_TLAS 1
+layout(binding = 59) uniform accelerationStructureEXT activeDynamicTlas;
 #define WAVEFRONT_HAS_PROXY_TLAS 1
 layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 

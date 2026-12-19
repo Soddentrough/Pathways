@@ -86,6 +86,11 @@ PathwaysRenderer::PathwaysRenderer(const RendererCreateInfo& info)
         device, allocator, m_context->hasSubgroupSizeControl(), m_context->getPipelineCache());
     m_proxyTlasUpdate->createPipeline(updateTlasSpv);
 
+    m_dynamicTlasUpdate = std::make_unique<GpuTlasUpdatePipeline>(
+        device, allocator, m_context->hasSubgroupSizeControl(), m_context->getPipelineCache());
+    m_dynamicTlasUpdate->setAllowTlasUpdate(true);
+    m_dynamicTlasUpdate->createPipeline(updateTlasSpv);
+
     DynamicSceneServices sceneServices{
         .device = device,
         .allocator = allocator,
@@ -101,6 +106,7 @@ PathwaysRenderer::PathwaysRenderer(const RendererCreateInfo& info)
     m_scene = std::make_unique<DynamicSceneRegistry>(sceneServices);
     m_scene->attachTlasUpdatePipeline(m_tlasUpdate.get());
     m_scene->attachProxyTlasUpdatePipeline(m_proxyTlasUpdate.get());
+    m_scene->attachDynamicTlasUpdatePipeline(m_dynamicTlasUpdate.get());
 
     const std::vector<char> classifySpv = loadShaderBinary("wavefront_classify.comp.spv");
     const std::vector<char> intersectSpv = loadShaderBinary("wavefront_intersect.comp.spv");
@@ -179,6 +185,7 @@ void PathwaysRenderer::shutdown() {
     m_scene.reset();
     m_tlasUpdate.reset();
     m_proxyTlasUpdate.reset();
+    m_dynamicTlasUpdate.reset();
     m_asyncAsManager.reset();
     m_asManager.reset();
     m_asyncTransfer.reset();
@@ -268,6 +275,9 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
     if (params.enableProxyBvh && m_scene->getProxyTlasInstanceCount() > 0u) {
         flags |= (1u << 19);
     }
+    if (m_scene->getDynamicTlasInstanceCount() > 0u) {
+        flags |= (1u << 30);
+    }
     camUbo.flags = flags;
 
     std::memcpy(m_cameraUbos[slot]->map(), &camUbo, sizeof(CameraUniform));
@@ -346,7 +356,10 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
         vkCmdPipelineBarrier2(cmd, &depClear);
     }
 
-    if (m_scene->getTlasHandle() == VK_NULL_HANDLE || m_scene->aliveInstanceCount() == 0u) {
+    const VkAccelerationStructureKHR staticTlas = m_scene->getTlasHandle();
+    const VkAccelerationStructureKHR dynTlas = m_scene->getDynamicTlasHandle();
+    const VkAccelerationStructureKHR primaryTlas = (staticTlas != VK_NULL_HANDLE) ? staticTlas : dynTlas;
+    if (primaryTlas == VK_NULL_HANDLE || m_scene->aliveInstanceCount() == 0u) {
         return;
     }
 
@@ -362,7 +375,7 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
         m_scene->getDummyTriangleBuffer()->getBuffer(), m_scene->getDummyTriangleBuffer()->getSize(),
         m_scene->getMaterialBuffer()->getBuffer(), m_scene->getMaterialBuffer()->getSize(),
         m_scene->getLightBuffer()->getBuffer(), m_scene->getLightBuffer()->getSize(),
-        m_scene->getTlasHandle(),
+        primaryTlas,
         m_scene->getDummyWhiteTexture()->getDescriptorInfo(),
         bindlessTexInfos,
         VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
@@ -378,7 +391,9 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
         VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
         VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
         VK_NULL_HANDLE, VK_NULL_HANDLE, 0,
-        m_scene->getProxyTlasHandle()
+        m_scene->getProxyTlasHandle(),
+        VK_NULL_HANDLE, 0,
+        dynTlas
     );
 
     m_wavefront->setAdaptiveRayBudgetView(params.adaptiveRayBudgetView, static_cast<int32_t>(slot));

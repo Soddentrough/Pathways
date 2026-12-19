@@ -18,55 +18,28 @@
 #endif
 
 #ifndef SHADING_CORE_SKIP_SCENE_HIT
-void traceClosestSceneHitMasked(
+void traceSingleAsMasked(
+    in accelerationStructureEXT targetAS,
     vec3 origin,
     vec3 dir,
     float tMin,
-    float tMax,
     uint rayMask,
-    out float closestT,
-    out int closestTri,
-    out vec2 closestBary,
-    out uint hitInstIdx,
-    out uint hitInstMatOffset,
-    out mat4x3 hitO2w,
-    out mat4x3 hitW2o
+    inout float closestT,
+    inout int closestTri,
+    inout vec2 closestBary,
+    inout uint hitInstIdx,
+    inout uint hitInstMatOffset,
+    inout mat4x3 hitO2w,
+    inout mat4x3 hitW2o
 ) {
-    closestT = tMax;
-    closestTri = -1;
-    closestBary = vec2(0.0);
-    hitInstIdx = 0u;
-    hitInstMatOffset = 0u;
-    hitO2w = mat4x3(1.0);
-    hitW2o = mat4x3(1.0);
-
     rayQueryEXT rq;
-#ifdef WAVEFRONT_HAS_PROXY_TLAS
-    const bool useProxyBvh = (WF_SPEC_NO_PROXY_BVH == 0u) && ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u);
-#endif
 #if ENABLE_ALPHA_MASK
     bool hasAlphaMask = (ubo.flags & (1u << 10)) != 0u;
     if (!hasAlphaMask) {
-#ifdef WAVEFRONT_HAS_PROXY_TLAS
-        if (useProxyBvh) {
-            rayQueryInitializeEXT(rq, proxyTopLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
-        } else {
-            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
-        }
-#else
-        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
-#endif
+        rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
         rayQueryProceedEXT(rq);
     } else {
-#ifdef WAVEFRONT_HAS_PROXY_TLAS
-        if (useProxyBvh) {
-            rayQueryInitializeEXT(rq, proxyTopLevelAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
-        } else {
-            rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
-        }
-#else
-        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
-#endif
+        rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsNoneEXT, rayMask, origin, tMin, dir, closestT);
         while (rayQueryProceedEXT(rq)) {
             if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                 uint cInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -97,15 +70,7 @@ void traceClosestSceneHitMasked(
         }
     }
 #else
-#ifdef WAVEFRONT_HAS_PROXY_TLAS
-    if (useProxyBvh) {
-        rayQueryInitializeEXT(rq, proxyTopLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
-    } else {
-        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
-    }
-#else
-    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
-#endif
+    rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
     rayQueryProceedEXT(rq);
 #endif
 
@@ -121,7 +86,46 @@ void traceClosestSceneHitMasked(
         hitO2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
         hitW2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
     }
+}
 
+void traceClosestSceneHitMasked(
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rayMask,
+    out float closestT,
+    out int closestTri,
+    out vec2 closestBary,
+    out uint hitInstIdx,
+    out uint hitInstMatOffset,
+    out mat4x3 hitO2w,
+    out mat4x3 hitW2o
+) {
+    closestT = tMax;
+    closestTri = -1;
+    closestBary = vec2(0.0);
+    hitInstIdx = 0u;
+    hitInstMatOffset = 0u;
+    hitO2w = mat4x3(1.0);
+    hitW2o = mat4x3(1.0);
+
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+    const bool useProxyBvh = (WF_SPEC_NO_PROXY_BVH == 0u) && ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u);
+    if (useProxyBvh) {
+        traceSingleAsMasked(proxyTopLevelAS, origin, dir, tMin, rayMask,
+                            closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
+        return;
+    }
+#endif
+#ifdef WAVEFRONT_HAS_DYNAMIC_TLAS
+    if ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u) {
+        traceSingleAsMasked(activeDynamicTlas, origin, dir, tMin, rayMask,
+                            closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
+    }
+#endif
+    traceSingleAsMasked(topLevelAS, origin, dir, tMin, rayMask,
+                        closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
 }
 
 void traceClosestSceneHit(

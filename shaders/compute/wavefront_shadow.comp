@@ -39,6 +39,8 @@ layout(std430, binding = 2) readonly buffer TrianglesBuffer {
 #endif
 
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_DYNAMIC_TLAS 1
+layout(binding = 59) uniform accelerationStructureEXT activeDynamicTlas;
 #define WAVEFRONT_HAS_PROXY_TLAS 1
 layout(binding = 56) uniform accelerationStructureEXT proxyTopLevelAS;
 #if !SIMPLE_OPAQUE_SHADOW
@@ -127,6 +129,14 @@ void main() {
         }
         rayQueryProceedEXT(rq);
         occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+        if (!occluded && ((ubo.flags & UBO_FLAG_PROXY_BVH) == 0u) && ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u)) {
+            rayQueryInitializeEXT(rq, activeDynamicTlas,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                  effShadowMask,
+                                  origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+            rayQueryProceedEXT(rq);
+            occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+        }
     }
 #else
     if (!hasAlphaShadow && (!transparentShadows || !enableCaustics || isSpecularPath)) {
@@ -144,6 +154,14 @@ void main() {
         }
         rayQueryProceedEXT(rq);
         occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+        if (!occluded && ((ubo.flags & UBO_FLAG_PROXY_BVH) == 0u) && ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u)) {
+            rayQueryInitializeEXT(rq, activeDynamicTlas,
+                                  gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                  effShadowMask,
+                                  origin, EPSILON, dir, maxDist - EPSILON * 2.0);
+            rayQueryProceedEXT(rq);
+            occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+        }
     } else {
         rayQueryEXT rq;
         uint rqFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT

@@ -224,6 +224,7 @@ struct DynamicInstanceRecord {
     MaterialHandle material{};
     uint32_t tlasSlot = UINT32_MAX;
     uint32_t proxyTlasSlot = UINT32_MAX;
+    uint32_t dynamicTlasSlot = UINT32_MAX;
     uint32_t meshInstanceListIndex = UINT32_MAX;
     glm::dmat4 worldTransform{1.0};
     glm::mat4 transform{1.0f};
@@ -282,6 +283,7 @@ public:
     void attachCausticsPipeline(CausticsPipeline* pipeline) noexcept { m_caustics = pipeline; }
     void attachTlasUpdatePipeline(GpuTlasUpdatePipeline* tlasPipe) noexcept;
     void attachProxyTlasUpdatePipeline(GpuTlasUpdatePipeline* proxyTlasPipe) noexcept;
+    void attachDynamicTlasUpdatePipeline(GpuTlasUpdatePipeline* dynamicTlasPipe) noexcept;
 
     // -------------------------------------------------------------------------
     // Bulk Static Scene Ingestion & Dynamic Light Table Uploads
@@ -442,6 +444,8 @@ public:
     [[nodiscard]] uint32_t getInstanceTlasSlot(InstanceHandle h) const noexcept;
     [[nodiscard]] uint32_t getInstanceProxyTlasSlot(InstanceHandle h) const noexcept;
     [[nodiscard]] uint32_t getProxyTlasInstanceCount() const noexcept;
+    [[nodiscard]] uint32_t getInstanceDynamicTlasSlot(InstanceHandle h) const noexcept;
+    [[nodiscard]] uint32_t getDynamicTlasInstanceCount() const noexcept;
 
     [[nodiscard]] Buffer* getDummyTriangleBuffer() const noexcept { return m_dummySsbo.get(); }
     [[nodiscard]] Buffer* getTriangleBuffer() const noexcept {
@@ -463,6 +467,8 @@ public:
     [[nodiscard]] VkAccelerationStructureKHR getTlasHandle() const noexcept { return m_tlas ? m_tlas->getHandle() : VK_NULL_HANDLE; }
     [[nodiscard]] AccelerationStructure* getProxyTlas() const noexcept { return m_proxyTlas.get(); }
     [[nodiscard]] VkAccelerationStructureKHR getProxyTlasHandle() const noexcept { return m_proxyTlas ? m_proxyTlas->getHandle() : VK_NULL_HANDLE; }
+    [[nodiscard]] AccelerationStructure* getDynamicTlas() const noexcept { return m_dynamicTlas.get(); }
+    [[nodiscard]] VkAccelerationStructureKHR getDynamicTlasHandle() const noexcept { return m_dynamicTlas ? m_dynamicTlas->getHandle() : VK_NULL_HANDLE; }
     [[nodiscard]] const Texture* getDummyWhiteTexture() const noexcept { return m_dummyWhiteTexture.get(); }
 
     [[nodiscard]] uint32_t getMaterialSlotCount() const noexcept { return m_materials.slotCapacity(); }
@@ -511,6 +517,7 @@ private:
     CausticsPipeline* m_caustics = nullptr;
     GpuTlasUpdatePipeline* m_tlasUpdate = nullptr;
     GpuTlasUpdatePipeline* m_proxyTlasUpdate = nullptr;
+    GpuTlasUpdatePipeline* m_dynamicTlasUpdate = nullptr;
 
     std::unique_ptr<Buffer> m_dummySsbo;
     std::unique_ptr<Texture> m_dummyWhiteTexture;
@@ -546,6 +553,7 @@ private:
     std::unique_ptr<Buffer> m_instanceBuffer;
     std::unique_ptr<AccelerationStructure> m_tlas;
     std::unique_ptr<AccelerationStructure> m_proxyTlas;
+    std::unique_ptr<AccelerationStructure> m_dynamicTlas;
 
     std::array<std::unique_ptr<Buffer>, 2> m_dynamicLightStaging;
     std::array<std::unique_ptr<Buffer>, 2> m_dynamicLightTreeStaging;

@@ -313,6 +313,7 @@ private:
     std::unique_ptr<AccelerationStructureManager> m_sceneAsManager;
     std::unique_ptr<AccelerationStructureManager> m_asyncAsManager;
     std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldProxyTlasUpdate;
+    std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldDynamicTlasUpdate;
     std::unique_ptr<SpatialLightGridPipeline> m_spatialLightGrid;
     std::unique_ptr<GpuDeformBlasPipeline> m_deformBlasPipeline;
     std::vector<MeshHandle> m_openWorldDeformMeshes;
@@ -331,6 +332,7 @@ private:
     bool m_openWorldSetSecondaryDist = false;
     VkAccelerationStructureKHR m_openWorldLastTlasHandle = VK_NULL_HANDLE;
     VkAccelerationStructureKHR m_openWorldLastProxyTlasHandle = VK_NULL_HANDLE;
+    VkAccelerationStructureKHR m_openWorldLastDynamicTlasHandle = VK_NULL_HANDLE;
     size_t m_openWorldLastTexCount = 0u;
     std::array<bool, MAX_FRAMES_IN_FLIGHT> m_openWorldDescriptorsDirtySlots = { true, true };
     uint64_t m_openWorldLastSceneMutationCount = 0u;

@@ -197,6 +197,7 @@ void commitNestedDielectricStack(inout uvec2 stack, uint hitMatId, float hitIor,
 #define UBO_FLAG_DEBUG_CLUSTER_IDS        (1u << 18u)
 #define UBO_FLAG_PROXY_BVH                (1u << 19u)
 #define UBO_FLAG_GROUND_SHADOW_1SPP       (1u << 20u)
+#define UBO_FLAG_DYNAMIC_TLAS             (1u << 30u)
 
 void applyClusterDebugOverride(uint uboFlags, uint instFlags, uint instIdx, inout vec3 baseRgb, inout float metallic) {
     if ((uboFlags & (UBO_FLAG_DEBUG_CLUSTER_LOD_LEVELS | UBO_FLAG_DEBUG_CLUSTER_IDS)) == 0u) {

@@ -99,6 +99,7 @@ public:
     [[nodiscard]] WavefrontPipeline* wavefrontPipeline() const noexcept { return m_wavefront.get(); }
     [[nodiscard]] GpuTlasUpdatePipeline* tlasUpdatePipeline() const noexcept { return m_tlasUpdate.get(); }
     [[nodiscard]] GpuTlasUpdatePipeline* proxyTlasUpdatePipeline() const noexcept { return m_proxyTlasUpdate.get(); }
+    [[nodiscard]] GpuTlasUpdatePipeline* dynamicTlasUpdatePipeline() const noexcept { return m_dynamicTlasUpdate.get(); }
     [[nodiscard]] Image* internalOutputImage() const noexcept { return m_internalOutputImage.get(); }
 
     [[nodiscard]] uint32_t width() const noexcept { return m_width; }
@@ -125,6 +126,7 @@ private:
     std::unique_ptr<AccelerationStructureManager> m_asyncAsManager;
     std::unique_ptr<GpuTlasUpdatePipeline> m_tlasUpdate;
     std::unique_ptr<GpuTlasUpdatePipeline> m_proxyTlasUpdate;
+    std::unique_ptr<GpuTlasUpdatePipeline> m_dynamicTlasUpdate;
     std::unique_ptr<DynamicSceneRegistry> m_scene;
     std::unique_ptr<WavefrontPipeline> m_wavefront;
     std::array<std::unique_ptr<Buffer>, 2> m_cameraUbos;

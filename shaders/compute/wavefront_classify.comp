@@ -61,6 +61,8 @@ layout(std430, binding = 4) readonly buffer MaterialsBuffer {
 };
 
 layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_DYNAMIC_TLAS 1
+layout(binding = 59) uniform accelerationStructureEXT activeDynamicTlas;
 layout(binding = 7) uniform sampler2D environmentMap;
 
 #ifndef ENABLE_ALPHA_MASK

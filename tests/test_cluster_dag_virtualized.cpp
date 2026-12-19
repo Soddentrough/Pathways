@@ -1119,6 +1119,227 @@ int main() {
         check_true(valErrors == 0u, "Test 4 Vulkan validation errors must be 0");
     }
 
+    // -------------------------------------------------------------------------
+    // TEST 6: WP-1B Activity-Split Dual-TLAS (0 static rebuilds & tMax hit arbitration)
+    // -------------------------------------------------------------------------
+    std::cout << "[TEST 6] WP-1B Activity-Split Dual-TLAS (0 static rebuilds & tMax hit arbitration)..." << std::endl;
+    {
+        constexpr uint32_t kWidth = 128u;
+        constexpr uint32_t kHeight = 128u;
+
+        RendererCreateInfo createInfo{};
+        createInfo.width = kWidth;
+        createInfo.height = kHeight;
+        createInfo.enableValidation = true;
+        createInfo.enableMaterialSort = true;
+
+        auto renderer = std::make_unique<PathwaysRenderer>(createInfo);
+        VulkanContext& ctx = renderer->context();
+        VkDevice dev = ctx.getDevice();
+        VkQueue gfxQueue = ctx.getGraphicsQueue();
+        const uint32_t gfxFamily = ctx.getGraphicsQueueFamily();
+
+        VkCommandPool cmdPool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        {
+            VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+            poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            poolInfo.queueFamilyIndex = gfxFamily;
+            check_true(vkCreateCommandPool(dev, &poolInfo, nullptr, &cmdPool) == VK_SUCCESS, "Test 6 command pool created");
+
+            VkCommandBufferAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+            allocInfo.commandPool = cmdPool;
+            allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocInfo.commandBufferCount = 1u;
+            check_true(vkAllocateCommandBuffers(dev, &allocInfo, &cmd) == VK_SUCCESS, "Test 6 command buffer allocated");
+        }
+
+        DynamicSceneRegistry& scene = renderer->scene();
+        LightGPU sun{};
+        sun.position = glm::vec4(0.0f, 50.0f, 50.0f, static_cast<float>(LIGHT_DIRECTIONAL));
+        sun.emission = glm::vec4(3.0f, 3.0f, 3.0f, 1.0f);
+        sun.normal = glm::vec4(glm::normalize(glm::vec3(0.0f, 0.25f, 0.96f)), 0.0f);
+        LightHandle sunH = scene.createLight(sun);
+
+        MaterialGPU redMat{};
+        redMat.albedo = glm::vec4(0.9f, 0.05f, 0.05f, 1.0f);
+        redMat.roughness = 0.9f;
+        MaterialHandle redMatH = scene.createMaterial(redMat);
+
+        MaterialGPU greenMat{};
+        greenMat.albedo = glm::vec4(0.05f, 0.9f, 0.05f, 1.0f);
+        greenMat.roughness = 0.9f;
+        MaterialHandle greenMatH = scene.createMaterial(greenMat);
+
+        MeshDesc wallMesh = makeDenseSphere(12u, 16u, 5.0f);
+        MeshHandle wallMeshH = scene.createMesh(wallMesh);
+
+        MeshDesc sphereMesh = makeDenseSphere(12u, 16u, 1.5f);
+        MeshHandle sphereMeshH = scene.createMesh(sphereMesh);
+
+        InstanceDesc wallDesc{};
+        wallDesc.mesh = wallMeshH;
+        wallDesc.material = redMatH;
+        wallDesc.domain = BvhDomain::DetailOnly;
+        wallDesc.activityClass = ActivityClass::QuasiStatic;
+        wallDesc.transform = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -10.0f));
+        InstanceHandle wallH = scene.createInstance(wallDesc);
+
+        InstanceDesc sphereDesc{};
+        sphereDesc.mesh = sphereMeshH;
+        sphereDesc.material = greenMatH;
+        sphereDesc.domain = BvhDomain::DetailOnly;
+        sphereDesc.activityClass = ActivityClass::ActiveDynamic;
+        sphereDesc.transform = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -4.0f));
+        InstanceHandle sphereH = scene.createInstance(sphereDesc);
+
+        check_true(wallH.isValid() && sphereH.isValid(), "Test 6 instances valid");
+        check_true(scene.getActiveDynamicInstanceCount() == 1u, "Test 6 activeDynamicInstanceCount == 1");
+        check_true(scene.getDynamicTlasInstanceCount() == 1u, "Test 6 dynamicTlasInstanceCount == 1");
+
+        uint64_t frameCounter = 0u;
+        auto renderTest6Frame = [&]() {
+            const uint64_t f = frameCounter++;
+            const uint64_t completed = (f >= 2u) ? (f - 2u) : 0u;
+            renderer->beginFrame(completed, f + 1u);
+
+            Camera cam(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, -10.0f), 60.0f, 1.0f);
+            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkResetCommandBuffer(cmd, 0u);
+            vkBeginCommandBuffer(cmd, &bi);
+
+            RenderFrameParams fp{};
+            fp.cmd = cmd;
+            fp.frameSlot = static_cast<uint32_t>(f & 1u);
+            fp.frameIndex = f;
+            fp.completedTimeline = completed;
+            fp.spp = 1u;
+            fp.maxBounces = 1u;
+            fp.accumulate = false;
+            fp.clearTargetBeforeRender = true;
+            fp.enableProxyBvh = false;
+            fp.camera.viewMatrix = cam.getViewMatrix();
+            fp.camera.projMatrix = cam.getProjectionMatrix();
+            fp.camera.prevViewProj = fp.camera.projMatrix * fp.camera.viewMatrix;
+            fp.camera.position = cam.getPosition();
+            fp.camera.fovDegrees = cam.getFov();
+
+            renderer->recordRender(fp);
+            vkEndCommandBuffer(cmd);
+
+            VkCommandBufferSubmitInfo csi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+            csi.commandBuffer = cmd;
+            VkSubmitInfo2 si{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+            si.commandBufferInfoCount = 1u;
+            si.pCommandBufferInfos = &csi;
+            check_true(vkQueueSubmit2(gfxQueue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS, "Test 6 frame submit ok");
+            vkQueueWaitIdle(gfxQueue);
+        };
+
+        auto readCenterPixel = [&]() -> glm::vec3 {
+            Image* outImg = renderer->internalOutputImage();
+            check_true(outImg != nullptr, "Test 6 output image valid");
+            const VkDeviceSize bytes = VkDeviceSize(kWidth) * kHeight * 4ull * sizeof(uint16_t);
+            Buffer readback(
+                ctx.getAllocator(), bytes,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+            );
+            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkResetCommandBuffer(cmd, 0u);
+            vkBeginCommandBuffer(cmd, &bi);
+            outImg->transitionLayout(
+                cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT
+            );
+            VkBufferImageCopy copy{};
+            copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            copy.imageSubresource.layerCount = 1u;
+            copy.imageExtent = { kWidth, kHeight, 1u };
+            vkCmdCopyImageToBuffer(cmd, outImg->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   readback.getBuffer(), 1u, &copy);
+            outImg->transitionLayout(
+                cmd, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+            vkEndCommandBuffer(cmd);
+            VkCommandBufferSubmitInfo csi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+            csi.commandBuffer = cmd;
+            VkSubmitInfo2 si{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+            si.commandBufferInfoCount = 1u;
+            si.pCommandBufferInfos = &csi;
+            check_true(vkQueueSubmit2(gfxQueue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS, "Test 6 readback ok");
+            vkQueueWaitIdle(gfxQueue);
+
+            readback.invalidate(0u, bytes);
+            const uint64_t* packed = static_cast<const uint64_t*>(readback.map());
+            const uint32_t centerIdx = (kHeight / 2u) * kWidth + (kWidth / 2u);
+            const uint32_t lo = static_cast<uint32_t>(packed[centerIdx] & 0xFFFFFFFFull);
+            const uint32_t hi = static_cast<uint32_t>(packed[centerIdx] >> 32u);
+            const glm::vec2 rg = glm::unpackHalf2x16(lo);
+            const glm::vec2 ba = glm::unpackHalf2x16(hi);
+            return glm::vec3(rg.x, rg.y, ba.x);
+        };
+
+        renderTest6Frame();
+        const glm::vec3 center0 = readCenterPixel();
+        std::cout << "  -> Center pixel (dynamic sphere in front): ("
+                  << center0.r << ", " << center0.g << ", " << center0.b << ")" << std::endl;
+        check_true(center0.g > center0.r * 2.0f && center0.g > 0.05f,
+                   "Test 6 closer ActiveDynamic green sphere must win tMax arbitration over QuasiStatic red wall");
+
+        const uint32_t staticUpdates0 = renderer->tlasUpdatePipeline()->getGpuUpdateCount();
+        const uint32_t dynUpdates0 = renderer->dynamicTlasUpdatePipeline()->getGpuUpdateCount();
+
+        for (int step = 1; step <= 3; ++step) {
+            const float xShift = static_cast<float>(step) * 3.0f;
+            scene.updateInstanceTransform(sphereH, glm::translate(glm::mat4(1.0f), glm::vec3(xShift, 0.0f, -4.0f)));
+            renderTest6Frame();
+        }
+
+        const uint32_t staticUpdates1 = renderer->tlasUpdatePipeline()->getGpuUpdateCount();
+        const uint32_t dynUpdates1 = renderer->dynamicTlasUpdatePipeline()->getGpuUpdateCount();
+        const glm::vec3 center1 = readCenterPixel();
+        std::cout << "  -> Center pixel (after dynamic sphere moved aside): ("
+                  << center1.r << ", " << center1.g << ", " << center1.b << ")"
+                  << ", staticUpdates=" << (staticUpdates1 - staticUpdates0)
+                  << ", dynUpdates=" << (dynUpdates1 - dynUpdates0) << std::endl;
+
+        check_true(staticUpdates1 == staticUpdates0,
+                   "Test 6 quasiStaticTlas must have 0 rebuilds when only ActiveDynamic instances move");
+        check_true(dynUpdates1 > dynUpdates0,
+                   "Test 6 activeDynamicTlas must update when ActiveDynamic instance moves");
+        check_true(center1.r > center1.g * 2.0f && center1.r > 0.05f,
+                   "Test 6 QuasiStatic red wall visible after ActiveDynamic sphere moves out of center ray");
+
+        check_true(scene.setInstanceActivityClass(sphereH, ActivityClass::QuasiStatic),
+                   "Test 6 live migration ActiveDynamic -> QuasiStatic succeeded");
+        check_true(scene.getActiveDynamicInstanceCount() == 0u &&
+                   scene.getInstanceDynamicTlasSlot(sphereH) == UINT32_MAX &&
+                   scene.getInstanceTlasSlot(sphereH) != UINT32_MAX,
+                   "Test 6 dynamic TLAS slot removed after migration to QuasiStatic");
+
+        scene.destroyInstance(sphereH, frameCounter + 1u);
+        scene.destroyInstance(wallH, frameCounter + 1u);
+        scene.destroyMesh(sphereMeshH, frameCounter + 1u);
+        scene.destroyMesh(wallMeshH, frameCounter + 1u);
+        scene.destroyMaterial(greenMatH, frameCounter + 1u);
+        scene.destroyMaterial(redMatH, frameCounter + 1u);
+        scene.destroyLight(sunH, frameCounter + 1u);
+
+        vkDeviceWaitIdle(dev);
+        vkDestroyCommandPool(dev, cmdPool, nullptr);
+        const uint32_t valErrors = renderer->context().getValidationErrors();
+        renderer->shutdown();
+        renderer.reset();
+        check_true(valErrors == 0u, "Test 6 Vulkan validation errors must be 0");
+    }
+
     std::cout << "\n[SUCCESS] ClusterDagVirtualized passed (0 validation errors)!" << std::endl;
     return 0;
 }
