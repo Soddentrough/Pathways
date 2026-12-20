@@ -53,6 +53,7 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
                                     (params.dummyWhite ? params.dummyWhite->getDescriptorInfo() : VkDescriptorImageInfo{});
 
     std::vector<VkDescriptorImageInfo> texInfos;
+    std::vector<uint8_t> texMaxMips;
     if (params.sceneTextureInfosOverride != nullptr) {
         const size_t activeTexCount = std::min<size_t>(params.sceneTextureInfosOverride->size(), MAX_SCENE_TEXTURES);
         if (activeTexCount > 0) {
@@ -60,8 +61,16 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
                 params.sceneTextureInfosOverride->begin(),
                 params.sceneTextureInfosOverride->begin() + static_cast<std::ptrdiff_t>(activeTexCount)
             );
+            texMaxMips.assign(activeTexCount, 0u);
+            if (params.sceneTextureMaxMipsOverride != nullptr) {
+                const size_t mipCount = std::min(activeTexCount, params.sceneTextureMaxMipsOverride->size());
+                for (size_t i = 0; i < mipCount; ++i) {
+                    texMaxMips[i] = (*params.sceneTextureMaxMipsOverride)[i];
+                }
+            }
         } else if (params.dummyWhite) {
             texInfos.push_back(params.dummyWhite->getDescriptorInfo());
+            texMaxMips.push_back(0u);
         }
     } else {
         const size_t activeTexCount = params.sceneTextures
@@ -69,15 +78,20 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
             : 0u;
         if (activeTexCount > 0) {
             texInfos.resize(activeTexCount);
+            texMaxMips.assign(activeTexCount, 0u);
             for (size_t i = 0; i < activeTexCount; ++i) {
                 if ((*params.sceneTextures)[i]) {
                     texInfos[i] = (*params.sceneTextures)[i]->getDescriptorInfo();
+                    const Image* imgObj = (*params.sceneTextures)[i]->getImageObj();
+                    const uint32_t mips = imgObj ? imgObj->getMipLevels() : 1u;
+                    texMaxMips[i] = (mips > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(mips - 1u, 255u)) : 0u;
                 } else if (params.dummyWhite) {
                     texInfos[i] = params.dummyWhite->getDescriptorInfo();
                 }
             }
         } else if (params.dummyWhite) {
             texInfos.push_back(params.dummyWhite->getDescriptorInfo());
+            texMaxMips.push_back(0u);
         }
     }
 
@@ -106,6 +120,7 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
         Buffer* giCurrBuf = params.restirManager ? params.restirManager->getGiReservoirBuffer(slot) : nullptr;
         Buffer* giPrevBuf = params.restirManager ? params.restirManager->getGiReservoirBuffer(1 - slot) : nullptr;
         Buffer* x1CtxBuf = params.restirManager ? params.restirManager->getX1ContextBuffer() : nullptr;
+        params.wavefrontPipeline->setSceneTextureMaxMips(texMaxMips, static_cast<int32_t>(slot));
         params.wavefrontPipeline->updateSceneDescriptors(
             slot,
             params.frameImages[slot]->getImageView(),

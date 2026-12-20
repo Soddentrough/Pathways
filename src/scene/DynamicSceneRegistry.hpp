@@ -339,6 +339,9 @@ public:
     [[nodiscard]] const std::vector<VkDescriptorImageInfo>& getBindlessDescriptorInfos() const noexcept {
         return m_bindlessTexInfos;
     }
+    [[nodiscard]] const std::vector<uint8_t>& getBindlessTexMaxMips() const noexcept {
+        return m_bindlessTexMaxMips;
+    }
 
     // -------------------------------------------------------------------------
     // Material Lifecycle
@@ -488,7 +491,7 @@ private:
                                      uint64_t retireTimeline, bool& outReallocated);
     void deferBufferRetirement(std::unique_ptr<Buffer> buf, uint64_t retireTimeline);
     void deferTextureRetirement(std::unique_ptr<Texture> tex, uint64_t retireTimeline);
-    void pushTextureSlotToPipelines(uint32_t slotIndex, const VkDescriptorImageInfo& info);
+    void pushTextureSlotToPipelines(uint32_t slotIndex, const VkDescriptorImageInfo& info, uint8_t maxMip = 0u);
     void refreshInstanceGpuSlot(uint32_t instIndex);
     void rebuildPackedLights();
     glm::mat4 computeRelativeTransform(const glm::dmat4& worldTransform) const noexcept;
@@ -532,6 +535,7 @@ private:
 
     // Bindless texture descriptor array mirror (0-based, matching sceneTextures[texId - 1])
     std::vector<VkDescriptorImageInfo> m_bindlessTexInfos;
+    std::vector<uint8_t> m_bindlessTexMaxMips;
 
     // Host mirrors matching slot indices / packed light buffers
     std::vector<MaterialGPU> m_gpuMaterials;

@@ -129,6 +129,112 @@ void traceSingleAsWithPositionFetch(
 }
 #endif
 
+void traceSingleAsCompactMasked(
+    in accelerationStructureEXT targetAS,
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    uint rayMask,
+    inout float closestT,
+    inout int closestTri,
+    inout vec2 closestBary,
+    inout uint hitInstIdx,
+    inout uint hitInstMatOffset,
+    inout uint64_t hitTriBufAddr
+) {
+    rayQueryEXT rq;
+#if ENABLE_ALPHA_MASK
+    bool hasAlphaMask = (ubo.flags & (1u << 10)) != 0u;
+    if (!hasAlphaMask) {
+        rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, rayMask, origin, tMin, dir, closestT);
+        rayQueryProceedEXT(rq);
+    } else {
+        rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsSkipClosestHitShaderEXT, rayMask, origin, tMin, dir, closestT);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint cInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint cGeomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                uint cPrimIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                InstanceGPU cInst = instances[cInstIdx];
+                uint cTriIdx = cInst.firstTriangle + ((cGeomIdx == 0u) ? cPrimIdx : (cPrimIdx + cInst.numOpaqueTriangles));
+                Triangle cTri = fetchInstanceTriangle(cInst, cTriIdx);
+                uint cMatId = cTri.materialId + cInst.materialOffset;
+                ShadeMaterial sm = shadeMaterials[cMatId];
+                if (smGetAlphaMode(sm) == 1u /* ALPHA_MODE_MASK */) {
+                    vec2 cBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    float cw = 1.0 - cBary.x - cBary.y;
+                    vec2 cUv = cw * vec2(cTri.uv0x, cTri.uv0y)
+                             + cBary.x * vec2(cTri.uv1x, cTri.uv1y)
+                             + cBary.y * vec2(cTri.uv2x, cTri.uv2y);
+                    float cAlpha = sm.albedo.a;
+                    uint albTex = smGetAlbedoTex(sm);
+                    if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                        cAlpha *= SAMPLE_SCENE_TEXTURE(albTex, cUv).a;
+                    }
+                    if (cAlpha < smGetAlphaCutoff(sm)) {
+                        continue;
+                    }
+                }
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+#else
+    rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, rayMask, origin, tMin, dir, closestT);
+    rayQueryProceedEXT(rq);
+#endif
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        closestT = rayQueryGetIntersectionTEXT(rq, true);
+        hitInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        InstanceGPU inst = instances[hitInstIdx];
+        hitInstMatOffset = inst.materialOffset;
+        hitTriBufAddr = inst.triangleBufferAddress;
+        closestTri = int(inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles)));
+        closestBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    }
+}
+
+void traceClosestSceneHitCompactMasked(
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rayMask,
+    out float closestT,
+    out int closestTri,
+    out vec2 closestBary,
+    out uint hitInstIdx,
+    out uint hitInstMatOffset,
+    out uint64_t hitTriBufAddr
+) {
+    closestT = tMax;
+    closestTri = -1;
+    closestBary = vec2(0.0);
+    hitInstIdx = 0u;
+    hitInstMatOffset = 0u;
+    hitTriBufAddr = 0ul;
+
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+    const bool useProxyBvh = (WF_SPEC_NO_PROXY_BVH == 0u) && ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u);
+    if (useProxyBvh) {
+        traceSingleAsCompactMasked(proxyTopLevelAS, origin, dir, tMin, rayMask,
+                                   closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
+        return;
+    }
+#endif
+#ifdef WAVEFRONT_HAS_DYNAMIC_TLAS
+    if ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u) {
+        traceSingleAsCompactMasked(activeDynamicTlas, origin, dir, tMin, rayMask,
+                                   closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
+    }
+#endif
+    traceSingleAsCompactMasked(topLevelAS, origin, dir, tMin, rayMask,
+                               closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
+}
+
 void traceClosestSceneHitMasked(
     vec3 origin,
     vec3 dir,

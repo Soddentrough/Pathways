@@ -9,6 +9,7 @@
 
 #define WF_IN_QUEUE_IDX  ((pc.currentBounce & 1u) ^ 1u)
 #define WF_OUT_QUEUE_IDX (pc.currentBounce & 1u)
+#define WAVEFRONT_HAS_TEX_MAX_MIPS 1
 #include "wavefront_common.glsl"
 
 layout(local_size_x = 32) in;
@@ -113,18 +114,17 @@ void main() {
     float closestT = (pc.maxRayDistance > 0.0) ? pc.maxRayDistance : 10000.0;
     int closestTri = -1;
     vec2 closestBary = vec2(0.0);
-    mat4x3 hitW2o = mat4x3(1.0);
-    mat4x3 hitO2w = mat4x3(1.0);
     uint hitInstMatOffset = 0u;
     uint hitInstIdx = 0u;
+    uint64_t hitTriBufAddr = 0ul;
 
     if (expectEXT(inRange, true)) {
         uint secHash = rayIdx ^ (ubo.frameIndex * 1664525u + pc.currentBounce * 1013904223u + pc.sppSampleIndex * 2654435761u);
         uint secRayMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, secHash);
-        traceClosestSceneHitMasked(
+        traceClosestSceneHitCompactMasked(
             origin, direction, EPSILON, closestT, secRayMask,
             closestT, closestTri, closestBary,
-            hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
+            hitInstIdx, hitInstMatOffset, hitTriBufAddr
         );
     }
 
@@ -133,7 +133,7 @@ void main() {
     if (expectEXT(inRange, true)) {
         if (expectEXT(closestTri >= 0, true)) {
             uint triIdx = uint(closestTri);
-            uint matId = fetchInstanceTriangle(instances[hitInstIdx], triIdx).materialId + hitInstMatOffset;
+            uint matId = TriangleBufferRef(hitTriBufAddr).tris[triIdx].materialId + hitInstMatOffset;
             archetype = (matId < pc.numMaterials) ? materialArchetypes[matId] : MATERIAL_ARCHETYPE_DIFFUSE;
             hit = packRayHitGeom(closestT, hitInstIdx, triIdx, closestBary);
         } else {

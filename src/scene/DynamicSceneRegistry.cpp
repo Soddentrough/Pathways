@@ -420,10 +420,16 @@ void DynamicSceneRegistry::ingestStaticScene(const StaticSceneIngestInput& input
             trec.lastUsedFrame = m_lastTickFrame;
             setTextureVramBytes(trec, computeTextureVramBytes(m_services.allocator, trec));
             const TextureHandle th = m_textures.emplace(std::move(trec));
+            const auto* storedTex = m_textures.get(th);
+            const uint32_t mipLevels = (storedTex && storedTex->texture && storedTex->texture->getImageObj())
+                ? storedTex->texture->getImageObj()->getMipLevels() : 1u;
+            const uint8_t maxMip = (mipLevels > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(mipLevels - 1u, 255u)) : 0u;
             if (m_bindlessTexInfos.size() <= th.index) {
                 m_bindlessTexInfos.resize(static_cast<size_t>(th.index) + 1u, m_dummyWhiteTexture->getDescriptorInfo());
+                m_bindlessTexMaxMips.resize(static_cast<size_t>(th.index) + 1u, 0u);
             }
-            m_bindlessTexInfos[th.index] = m_textures.get(th)->descriptorInfo;
+            m_bindlessTexInfos[th.index] = storedTex->descriptorInfo;
+            m_bindlessTexMaxMips[th.index] = maxMip;
 
             batchBytes += texBytes;
             if (texBytes > maxBatchBytes) {
@@ -1214,6 +1220,8 @@ TextureHandle DynamicSceneRegistry::createTexture(
     rec.lastUsedFrame = m_lastTickFrame;
     setTextureVramBytes(rec, computeTextureVramBytes(m_services.allocator, rec));
 
+    const uint32_t mipLevels = (rec.texture && rec.texture->getImageObj()) ? rec.texture->getImageObj()->getMipLevels() : 1u;
+    const uint8_t maxMip = (mipLevels > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(mipLevels - 1u, 255u)) : 0u;
     const VkDescriptorImageInfo descInfo = rec.descriptorInfo;
     TextureHandle handle = m_textures.emplace(std::move(rec));
     if (handle.index >= MAX_SCENE_TEXTURES_LIMIT) {
@@ -1225,9 +1233,11 @@ TextureHandle DynamicSceneRegistry::createTexture(
     }
     if (handle.index >= m_bindlessTexInfos.size()) {
         m_bindlessTexInfos.resize(handle.index + 1u, m_dummyWhiteTexture->getDescriptorInfo());
+        m_bindlessTexMaxMips.resize(handle.index + 1u, 0u);
     }
     m_bindlessTexInfos[handle.index] = descInfo;
-    pushTextureSlotToPipelines(handle.index, descInfo);
+    m_bindlessTexMaxMips[handle.index] = maxMip;
+    pushTextureSlotToPipelines(handle.index, descInfo, maxMip);
     updateStreamingStats();
     return handle;
 }
@@ -1259,6 +1269,8 @@ TextureHandle DynamicSceneRegistry::createCompressedTexture(
     rec.lastUsedFrame = m_lastTickFrame;
     setTextureVramBytes(rec, computeTextureVramBytes(m_services.allocator, rec));
 
+    const uint32_t mipLevels = (rec.texture && rec.texture->getImageObj()) ? rec.texture->getImageObj()->getMipLevels() : 1u;
+    const uint8_t maxMip = (mipLevels > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(mipLevels - 1u, 255u)) : 0u;
     const VkDescriptorImageInfo descInfo = rec.descriptorInfo;
     TextureHandle handle = m_textures.emplace(std::move(rec));
     if (handle.index >= MAX_SCENE_TEXTURES_LIMIT) {
@@ -1270,9 +1282,11 @@ TextureHandle DynamicSceneRegistry::createCompressedTexture(
     }
     if (handle.index >= m_bindlessTexInfos.size()) {
         m_bindlessTexInfos.resize(handle.index + 1u, m_dummyWhiteTexture->getDescriptorInfo());
+        m_bindlessTexMaxMips.resize(handle.index + 1u, 0u);
     }
     m_bindlessTexInfos[handle.index] = descInfo;
-    pushTextureSlotToPipelines(handle.index, descInfo);
+    m_bindlessTexMaxMips[handle.index] = maxMip;
+    pushTextureSlotToPipelines(handle.index, descInfo, maxMip);
     updateStreamingStats();
     return handle;
 }
@@ -1310,9 +1324,11 @@ TextureHandle DynamicSceneRegistry::requestTextureAsync(
     const VkDescriptorImageInfo dummyInfo = m_dummyWhiteTexture->getDescriptorInfo();
     if (handle.index >= m_bindlessTexInfos.size()) {
         m_bindlessTexInfos.resize(handle.index + 1u, dummyInfo);
+        m_bindlessTexMaxMips.resize(handle.index + 1u, 0u);
     }
     m_bindlessTexInfos[handle.index] = dummyInfo;
-    pushTextureSlotToPipelines(handle.index, dummyInfo);
+    m_bindlessTexMaxMips[handle.index] = 0u;
+    pushTextureSlotToPipelines(handle.index, dummyInfo, 0u);
 
     m_queuedTextures.push_back(handle);
     updateStreamingStats();
@@ -1361,9 +1377,11 @@ TextureHandle DynamicSceneRegistry::requestCompressedTextureAsync(
     const VkDescriptorImageInfo dummyInfo = m_dummyWhiteTexture->getDescriptorInfo();
     if (handle.index >= m_bindlessTexInfos.size()) {
         m_bindlessTexInfos.resize(handle.index + 1u, dummyInfo);
+        m_bindlessTexMaxMips.resize(handle.index + 1u, 0u);
     }
     m_bindlessTexInfos[handle.index] = dummyInfo;
-    pushTextureSlotToPipelines(handle.index, dummyInfo);
+    m_bindlessTexMaxMips[handle.index] = 0u;
+    pushTextureSlotToPipelines(handle.index, dummyInfo, 0u);
 
     m_queuedTextures.push_back(handle);
     updateStreamingStats();
@@ -1490,8 +1508,9 @@ bool DynamicSceneRegistry::destroyTexture(TextureHandle tex, uint64_t retireTime
     const VkDescriptorImageInfo fallbackInfo = m_dummyWhiteTexture->getDescriptorInfo();
     if (tex.index < m_bindlessTexInfos.size()) {
         m_bindlessTexInfos[tex.index] = fallbackInfo;
+        m_bindlessTexMaxMips[tex.index] = 0u;
     }
-    pushTextureSlotToPipelines(tex.index, fallbackInfo);
+    pushTextureSlotToPipelines(tex.index, fallbackInfo, 0u);
 
     deferTextureRetirement(std::move(old.pendingTexture), retireTimeline);
     deferTextureRetirement(std::move(old.texture), retireTimeline);
@@ -1518,10 +1537,13 @@ bool DynamicSceneRegistry::demoteTextureToLowRes(TextureHandle handle, uint64_t 
     rec->descriptorInfo = rec->texture->getDescriptorInfo();
     setTextureVramBytes(*rec, computeTextureVramBytes(m_services.allocator, *rec));
 
+    const uint32_t demoteMips = (rec->texture && rec->texture->getImageObj()) ? rec->texture->getImageObj()->getMipLevels() : 1u;
+    const uint8_t demoteMaxMip = (demoteMips > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(demoteMips - 1u, 255u)) : 0u;
     if (handle.index < m_bindlessTexInfos.size()) {
         m_bindlessTexInfos[handle.index] = rec->descriptorInfo;
+        m_bindlessTexMaxMips[handle.index] = demoteMaxMip;
     }
-    pushTextureSlotToPipelines(handle.index, rec->descriptorInfo);
+    pushTextureSlotToPipelines(handle.index, rec->descriptorInfo, demoteMaxMip);
     m_streamingStats.texturesDemotedTotal++;
     return true;
 }
@@ -2991,10 +3013,13 @@ void DynamicSceneRegistry::finalizeTexturePromotion(TextureHandle handle, Dynami
     rec.lastUsedFrame = std::max(rec.lastUsedFrame, currentTimeline);
     setTextureVramBytes(rec, computeTextureVramBytes(m_services.allocator, rec));
 
+    const uint32_t promoMips = (rec.texture && rec.texture->getImageObj()) ? rec.texture->getImageObj()->getMipLevels() : 1u;
+    const uint8_t promoMaxMip = (promoMips > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(promoMips - 1u, 255u)) : 0u;
     if (handle.index < m_bindlessTexInfos.size()) {
         m_bindlessTexInfos[handle.index] = rec.descriptorInfo;
+        m_bindlessTexMaxMips[handle.index] = promoMaxMip;
     }
-    pushTextureSlotToPipelines(handle.index, rec.descriptorInfo);
+    pushTextureSlotToPipelines(handle.index, rec.descriptorInfo, promoMaxMip);
     m_streamingStats.texturesPromotedTotal++;
 }
 
@@ -3139,9 +3164,9 @@ void DynamicSceneRegistry::setTextureVramBytes(DynamicTextureRecord& rec, VkDevi
     m_trackedTextureVramBytes += newBytes;
 }
 
-void DynamicSceneRegistry::pushTextureSlotToPipelines(uint32_t slotIndex, const VkDescriptorImageInfo& info) {
+void DynamicSceneRegistry::pushTextureSlotToPipelines(uint32_t slotIndex, const VkDescriptorImageInfo& info, uint8_t maxMip) {
     if (m_wavefront) {
-        m_wavefront->updateSceneTextureSlot(slotIndex, info);
+        m_wavefront->updateSceneTextureSlot(slotIndex, info, -1, maxMip);
     }
     if (m_caustics) {
         m_caustics->updateSceneTextureSlot(slotIndex, info);

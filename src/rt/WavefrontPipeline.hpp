@@ -144,7 +144,10 @@ public:
 
     /// Updates a single bindless scene texture slot live using UPDATE_AFTER_BIND.
     /// When frameSlot < 0, updates both per-frame bindless sets; otherwise updates only frameSlot (0 or 1).
-    void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot = -1);
+    void updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot = -1, uint8_t maxMip = 0u);
+
+    /// Updates packed uint8_t maxMip (mipLevels - 1) table for bindless scene textures (binding 62).
+    void setSceneTextureMaxMips(const std::vector<uint8_t>& maxMips, int32_t frameSlot = -1);
 
     /// Binds the closed-loop R8_UNORM adaptive ray demand image view (or VK_NULL_HANDLE to revert to 1x1 zeroed dummy).
     void setAdaptiveRayBudgetView(VkImageView adaptiveBudgetView, int32_t frameSlot = -1);
@@ -310,7 +313,7 @@ private:
         const std::vector<char>* code = nullptr;
         const char* name = "";
         VkPipeline* outPipeline = nullptr;
-        std::array<uint32_t, 4> specConstants = { 0u, 0u, 0u, 0u };
+        std::array<uint32_t, 5> specConstants = { 0u, 0u, 0u, 0u, 0u };
         bool useSpecConstants = false;
     };
     void buildComputePipelinesBatch(const std::vector<ComputePipelineSpec>& specs);
@@ -350,6 +353,8 @@ private:
     std::array<std::unique_ptr<Buffer>, 2> m_coherenceSortMeta;
     std::array<std::unique_ptr<Buffer>, 2> m_coherenceSortKeys;
     std::array<std::unique_ptr<Buffer>, 2> m_coherenceSortedIndices;
+    std::array<std::unique_ptr<Buffer>, 2> m_texMaxMipBuffers;
+    std::array<uint8_t*, 2> m_texMaxMipMapped = { nullptr, nullptr };
 
     // Descriptors
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
@@ -392,9 +397,13 @@ private:
     VkPipeline m_shadeDielectricRestirNrcPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricSecRestirNrcPipeline = VK_NULL_HANDLE;
     VkPipeline m_classifyFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_classifyFastCompactPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDiffuseFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeComplexFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDiffuseFastProxyPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeComplexFastProxyPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDielectricFastProxyPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeEmissiveFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDiffuseSecFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeComplexSecFastPipeline = VK_NULL_HANDLE;
@@ -409,6 +418,7 @@ private:
     std::vector<VkPipeline> m_primaryMatPipelines;
     std::vector<VkPipeline> m_secondaryMatPipelines;
     std::vector<VkPipeline> m_primaryFastMatPipelines;
+    std::vector<VkPipeline> m_primaryFastProxyMatPipelines;
     std::vector<VkPipeline> m_secondaryFastMatPipelines;
     std::vector<VkPipeline> m_restirPrimaryMatPipelines;
     std::vector<VkPipeline> m_restirBounce1MatPipelines;

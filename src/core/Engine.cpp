@@ -1279,7 +1279,7 @@ float Engine::getDivergentAreaRatio() const {
 
 WavefrontSortMode Engine::getEffectiveWavefrontSortMode() const {
     const SceneData& srcScene = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
-    return m_rtOrchestrator ? m_rtOrchestrator->getEffectiveWavefrontSortMode(m_config, srcScene) : WavefrontSortMode::None;
+    return m_rtOrchestrator ? m_rtOrchestrator->getEffectiveWavefrontSortMode(m_config, srcScene, m_numMaterials) : WavefrontSortMode::None;
 }
 
 void Engine::ensureNrcInitialized() {
@@ -1947,6 +1947,7 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
     wfParams.environmentMap = m_environmentMap;
     wfParams.dummyWhite = m_dummyWhite;
     wfParams.sceneTextureInfosOverride = m_dynamicScene ? &m_dynamicScene->getBindlessDescriptorInfos() : nullptr;
+    wfParams.sceneTextureMaxMipsOverride = m_dynamicScene ? &m_dynamicScene->getBindlessTexMaxMips() : nullptr;
     wfParams.sceneTextures = nullptr;
     if (!isOpenWorldActive() && m_videoBillboard) {
         wfParams.videoBillboardTextures = {
@@ -2696,7 +2697,7 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
     m_sceneHasAlphaShadow = false;
     m_openWorldSetSecondaryDist = false;
     if (m_config.distance_clamping && m_config.max_secondary_distance <= 0.0f) {
-        m_config.max_secondary_distance = 600.0f;
+        m_config.max_secondary_distance = 200.0f;
         m_openWorldSetSecondaryDist = true;
     }
 

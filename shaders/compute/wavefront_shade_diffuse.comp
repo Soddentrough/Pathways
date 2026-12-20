@@ -18,6 +18,7 @@
 #extension GL_EXT_nonuniform_qualifier : enable
 #extension GL_EXT_expect_assume : enable
 
+#define WAVEFRONT_HAS_TEX_MAX_MIPS 1
 #include "wavefront_common.glsl"
 #include "wavefront_radiance_output.glsl"
 #include "procedural_noise.glsl"
@@ -262,7 +263,7 @@ void main() {
                 skyContrib = clampIndirectRadiance(skyContrib, effClamp);
             }
             skyContrib *= invSpp;
-            ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+            ivec2 pixelCoord = pixelCoordInit;
             if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                 vec4 prev = imageLoad(uAccumImage, pixelCoord);
                 imageStore(uAccumImage, pixelCoord, vec4(addFp16Stochastic(prev.rgb, skyContrib, seed), prev.a));
@@ -334,9 +335,11 @@ void main() {
             uint hitLodHalf;
             bool isUnindexedTriEmitter;
             vec3 localHitNormal;
+            mat3 hitInstMat3;
             {
                 InstanceGPU hitInst = instances[instIdx];
                 hitInstFlags = hitInst.flags;
+                hitInstMat3 = mat3(hitInst.transform);
                 Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
                 matId = hitTri.materialId + hitInst.materialOffset;
                 localHitNormal = getTriangleNormal(hitTri, hitBary);
@@ -344,7 +347,7 @@ void main() {
                 hitLodHalf = hitTri.tanSigns >> 16u;
                 isUnindexedTriEmitter = (hitTri.padding0 == TRI_LIGHT_NONE);
             }
-            hitNormal = transformNormalByMat3(mat3(instances[instIdx].transform), localHitNormal);
+            hitNormal = transformNormalByMat3(hitInstMat3, localHitNormal);
 
             vec3 hitPoint = origin + hitT * rayDir;
             RECORD_SPECULAR_VMV(pixelIndex, hitPoint, hitT, false);
@@ -505,7 +508,8 @@ void main() {
             }
 
             float iorVal = mat.pbrParams.z > 0.0 ? mat.pbrParams.z : 1.5;
-            float f0Dielectric = pow((iorVal - 1.0) / (iorVal + 1.0), 2.0);
+            float f0r = (iorVal - 1.0) / (iorVal + 1.0);
+            float f0Dielectric = f0r * f0r;
 #if IS_SECONDARY_BOUNCE
             f16vec3 F0 = mix(f16vec3(clamp(f0Dielectric * mat.emissive_spec.w, 0.0, 1.0)), diffuseColor, float16_t(metallic));
 #else
@@ -600,7 +604,7 @@ void main() {
                     emissiveContrib = clampIndirectRadiance(emissiveContrib, effClamp);
                 }
                 emissiveContrib *= invSpp;
-                ivec2 pCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                ivec2 pCoord = pixelCoordInit;
                 if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                     vec4 prev = imageLoad(uAccumImage, pCoord);
                     imageStore(uAccumImage, pCoord, vec4(addFp16Stochastic(prev.rgb, emissiveContrib, seed), prev.a));
@@ -658,7 +662,7 @@ void main() {
             if (enableCaustics && !pathTerminated) {
                 bool alreadyApplied = causticApplied;
                 if (!alreadyApplied) {
-                    ivec2 pCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                    ivec2 pCoord = pixelCoordInit;
                     vec3 causticIrr = imageLoad(uCausticImage, pCoord).rgb;
                     if (dot(causticIrr, causticIrr) > 1e-8) {
                         vec3 causticRad = vec3(throughput) * (vec3(diffuseColor) * INV_PI) * causticIrr;
@@ -791,7 +795,10 @@ void main() {
                             candValid = true;
                         }
                     } else {
-                        if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
+                        if (pc.numLights <= 1u) {
+                            candLightIdx = 0u;
+                            candSelectPdf = 1.0;
+                        } else if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
                             if (!sampleSpatialLightGrid(hitPoint, seed, candLightIdx, candSelectPdf)) {
                                 continue;
                             }
@@ -807,7 +814,7 @@ void main() {
                         uint candLightType = uint(candLight.position.w);
                         if (candLightType == 0u || candLightType == 3u /* AREA QUAD / TRIANGLE */) {
                             vec2 luv = (bounce == 1u && m == 0u)
-                                ? sampleSobolOwen2D(pixelIndex + pc.pixelOffsetY * pc.width, pc.width, pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex, 6u)
+                                ? sampleSobolOwen2DCoord(uvec2(pixelCoordInit.x, pixelCoordInit.y + int(pc.pixelOffsetY)), pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex, 6u)
                                 : randVec2(seed);
                             vec2 uv = luv;
                             if (candLightType == 3u) {
@@ -943,7 +950,7 @@ void main() {
                                         shadowCandidate.dirPixelRad = uvec4(chosenLightDirOct, pixelIndex, packHalf2x16(vec2(unshadowed.rg)), packHalf2x16(vec2(unshadowed.b, secSpecCode)));
                                     }
                                 } else {
-                                    ivec2 pCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                                    ivec2 pCoord = pixelCoordInit;
                                     vec3 scaledUnshadowed = vec3(unshadowed) * invSpp;
                                     if (captureMlData == 0u || (captureMlData & ML_CAPTURE_KEEP_ACCUM_BIT) != 0u) {
                                         vec4 prev = imageLoad(uAccumImage, pCoord);
@@ -1181,7 +1188,7 @@ void main() {
                                 if (enableShadows) {
 #if ENABLE_INLINE_SHADOWS
                                     if (inlineShadowExecuted) {
-                                        ivec2 pixelCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                                        ivec2 pixelCoord = pixelCoordInit;
                                         vec3 scaledUnshadowed = vec3(unshadowed) * invSpp;
                                         if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                                             vec4 prev = imageLoad(uAccumImage, pixelCoord);
@@ -1255,7 +1262,7 @@ void main() {
                                         shadowCandidate.dirPixelRad = uvec4(selDirOct, pixelIndex, packHalf2x16(vec2(unshadowed.rg)), packHalf2x16(vec2(unshadowed.b, shadowSpecCode)));
                                     }
                                 } else {
-                                    ivec2 pCoord = ivec2(int(pixelIndex % pc.width), int(pixelIndex / pc.width));
+                                    ivec2 pCoord = pixelCoordInit;
                                     if (captureMlData == 0u || (captureMlData & 2u) != 0u) {
                                         vec4 prev = imageLoad(uAccumImage, pCoord);
                                         imageStore(uAccumImage, pCoord, vec4(addFp16Stochastic(prev.rgb, vec3(unshadowed) * invSpp, seed), prev.a));
@@ -1416,9 +1423,9 @@ void main() {
                         // Always enable Bounce-0 Morton Z-Sobol Owen-scrambled sampling regardless of secondarySortMode.
                         bool useBounce0Sobol = (bounce == 0u);
                         uint sobolSampleIdx = pc.frameIndex * max(ubo.spp, 1u) + pc.sppSampleIndex;
-                        uint globalPixelIdx = pixelIndex + pc.pixelOffsetY * pc.width;
+                        uvec2 globalPx = uvec2(pixelCoordInit.x, pixelCoordInit.y + int(pc.pixelOffsetY));
                         float rLobe = useBounce0Sobol
-                            ? sampleSobolOwen1D(globalPixelIdx, pc.width, sobolSampleIdx, 0u)
+                            ? sampleSobolOwen1DCoord(globalPx, sobolSampleIdx, 0u)
                             : randFloat(seed);
 #else
                         float rLobe = randFloat(seed);
@@ -1430,7 +1437,7 @@ void main() {
                             sampledSpecularLobe = true;
 #if !IS_SECONDARY_BOUNCE
                             vec2 uVndf = useBounce0Sobol
-                                ? sampleSobolOwen2D(globalPixelIdx, pc.width, sobolSampleIdx, 1u)
+                                ? sampleSobolOwen2DCoord(globalPx, sobolSampleIdx, 1u)
                                 : randVec2(seed);
                             vec3 H = sampleGgxVndfHalfVectorVec2(hitNormal, V, bsdf.alpha, uVndf);
 #else
@@ -1444,7 +1451,7 @@ void main() {
                             vec3 lobeN = isTrans ? -hitNormal : hitNormal;
 #if !IS_SECONDARY_BOUNCE
                             nextDirection = useBounce0Sobol
-                                ? sampleCosineHemisphereVec2(lobeN, sampleSobolOwen2D(globalPixelIdx, pc.width, sobolSampleIdx, 2u))
+                                ? sampleCosineHemisphereVec2(lobeN, sampleSobolOwen2DCoord(globalPx, sobolSampleIdx, 2u))
                                 : (((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u)
                                     ? sampleCosineHemisphereCoherent(lobeN, seed, clusterK, frameRot)
                                     : sampleCosineHemisphere(lobeN, seed));
@@ -1455,7 +1462,7 @@ void main() {
                                 (pc.enableNrc == 0u) ||
                                 ((captureMlData != 0u) && ((ubo.flags & (1u << 9)) != 0u) && ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u)));
                             nextDirection = useBounce1Sobol
-                                ? sampleCosineHemisphereVec2(lobeN, sampleSobolOwen2D(pixelIndex + pc.pixelOffsetY * pc.width, pc.width, frameRot, 8u))
+                                ? sampleCosineHemisphereVec2(lobeN, sampleSobolOwen2DCoord(uvec2(pixelCoordInit.x, pixelCoordInit.y + int(pc.pixelOffsetY)), frameRot, 8u))
                                 : ((pc.secondarySortMode >= 2u && ((captureMlData & ML_CAPTURE_ML_DENOISER_MASK) == 0u))
                                     ? sampleCosineHemisphereCoherent(lobeN, seed, clusterK, frameRot)
                                     : sampleCosineHemisphere(lobeN, seed));

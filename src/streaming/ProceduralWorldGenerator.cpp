@@ -1336,11 +1336,7 @@ ProceduralWorldGenerator::ProceduralWorldGenerator(const ProceduralWorldConfig& 
     m_config.highResTexSize = std::max(m_config.lowResTexSize, std::clamp(m_config.highResTexSize, 16u, 512u));
 
     if (m_config.enableVirtualizedClusterDags) {
-        ClusterDagConfig protoCfg{};
-        protoCfg.maxTrianglesPerCluster = 128u;
-        protoCfg.clustersPerGroup = 4u;
-        protoCfg.maxLevels = 6u;
-        protoCfg.simplifyTargetRatio = 0.5f;
+        ClusterDagConfig protoCfg = ClusterDagConfig::rtOptimal();
         protoCfg.lockOpenMeshBorders = false;
 
         m_sharedPrototypes.push_back({ 0u, ClusterDagBuilder::build(buildDenseTowerPrototypeMesh(), protoCfg) });
@@ -1645,11 +1641,8 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
         const uint32_t terrainSubdiv = std::max(32u, m_config.terrainSubdivisions);
         MeshDesc terrainMesh = buildSkirtedTerrainMesh(
             m_config.worldSeed, originX, originZ, S, terrainSubdiv, 0.0f);
-        ClusterDagConfig terrainDagCfg{};
-        terrainDagCfg.maxTrianglesPerCluster = 128u;
-        terrainDagCfg.clustersPerGroup = 4u;
-        terrainDagCfg.maxLevels = 6u;
-        terrainDagCfg.simplifyTargetRatio = 0.5f;
+        ClusterDagConfig terrainDagCfg = ClusterDagConfig::rtOptimal();
+        terrainDagCfg.maxTrianglesPerCluster = 2048u;
         terrainDagCfg.lockOpenMeshBorders = true;
 
         SectorInlineDag terrainDag{};

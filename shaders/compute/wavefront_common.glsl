@@ -20,8 +20,23 @@ layout(constant_id = 0) const uint WF_SPEC_PRIMARY_ONLY = 0u;
 layout(constant_id = 1) const uint WF_SPEC_SIMPLE_OPAQUE_SHADOW = 0u;
 layout(constant_id = 2) const uint WF_SPEC_NO_PROXY_BVH = 0u;
 layout(constant_id = 3) const uint WF_SPEC_NO_ML_CAPTURE = 0u;
+layout(constant_id = 4) const uint WF_SPEC_COMPACT_PRIMARY = 0u;
 
 #define WF_EFFECTIVE_CAPTURE_ML(pcCaptureMl) ((WF_SPEC_NO_ML_CAPTURE != 0u) ? 0u : (pcCaptureMl))
+
+#ifdef WAVEFRONT_HAS_TEX_MAX_MIPS
+layout(std140, binding = 62) uniform SceneTexMaxMipsUBO {
+    uvec4 sceneTexMaxMipsPacked[256];
+};
+uint sceneTexMaxMip(uint idx) {
+    uint wordIdx = idx >> 2u;
+    uint word = sceneTexMaxMipsPacked[wordIdx >> 2u][wordIdx & 3u];
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+#define WF_QUERY_MAX_MIP(texArr, idxExpr) float(sceneTexMaxMip(idxExpr))
+#else
+#define WF_QUERY_MAX_MIP(texArr, idxExpr) float(max(textureQueryLevels((texArr)[nonuniformEXT(idxExpr)]) - 1, 0))
+#endif
 
 #define DECLARE_SCENE_TEXTURES_BINDING(bind_idx) \
     layout(set = 1, binding = 0) uniform sampler2D sceneTextures[]; \
@@ -35,8 +50,7 @@ layout(constant_id = 3) const uint WF_SPEC_NO_ML_CAPTURE = 0u;
         while (true) { \
             uint firstIdx = subgroupBroadcastFirst(idx); \
             if (firstIdx == idx) { \
-                int levels = textureQueryLevels(sceneTextures[nonuniformEXT(firstIdx)]); \
-                float lod = clamp(baseLod + float(max(levels - 1, 0)), 0.0, 12.0); \
+                float lod = clamp(baseLod + WF_QUERY_MAX_MIP(sceneTextures, firstIdx), 0.0, 12.0); \
                 result = textureLod(sceneTextures[nonuniformEXT(firstIdx)], uv, lod); \
                 break; \
             } \
@@ -1117,8 +1131,7 @@ uint owenHash(uint x, uint seed) {
     return x;
 }
 
-float sampleSobolOwen1D(uint pixelIndex, uint width, uint frameIndex, uint dimSalt) {
-    uvec2 px = uvec2(pixelIndex % width, pixelIndex / width);
+float sampleSobolOwen1DCoord(uvec2 px, uint frameIndex, uint dimSalt) {
     uint sobolIdx = (morton2D_8bit(px) << 8u) | (frameIndex & 0xFFu);
     uint tileSeed = ((px.x >> 8u) * 0x9E3779B9u) ^ ((px.y >> 8u) * 0x85EBCA6Bu) ^
                     ((frameIndex >> 8u) * 0xC2B2AE35u) ^ (dimSalt * 0x27D4EB2Fu);
@@ -1127,8 +1140,7 @@ float sampleSobolOwen1D(uint pixelIndex, uint width, uint frameIndex, uint dimSa
     return float(x >> 8u) * (1.0 / 16777216.0);
 }
 
-vec2 sampleSobolOwen2D(uint pixelIndex, uint width, uint frameIndex, uint dimSalt) {
-    uvec2 px = uvec2(pixelIndex % width, pixelIndex / width);
+vec2 sampleSobolOwen2DCoord(uvec2 px, uint frameIndex, uint dimSalt) {
     uint sobolIdx = (morton2D_8bit(px) << 8u) | (frameIndex & 0xFFu);
     uint tileSeed = ((px.x >> 8u) * 0x9E3779B9u) ^ ((px.y >> 8u) * 0x85EBCA6Bu) ^
                     ((frameIndex >> 8u) * 0xC2B2AE35u) ^ (dimSalt * 0x27D4EB2Fu);
@@ -1146,19 +1158,26 @@ vec2 sampleSobolOwen2D(uint pixelIndex, uint width, uint frameIndex, uint dimSal
     return vec2(float(x >> 8u) * (1.0 / 16777216.0), float(y >> 8u) * (1.0 / 16777216.0));
 }
 
+float sampleSobolOwen1D(uint pixelIndex, uint width, uint frameIndex, uint dimSalt) {
+    return sampleSobolOwen1DCoord(uvec2(pixelIndex % width, pixelIndex / width), frameIndex, dimSalt);
+}
+
+vec2 sampleSobolOwen2D(uint pixelIndex, uint width, uint frameIndex, uint dimSalt) {
+    return sampleSobolOwen2DCoord(uvec2(pixelIndex % width, pixelIndex / width), frameIndex, dimSalt);
+}
+
 // Cosine-weighted hemisphere sampling from an explicit 2D sample r in [0,1)^2
 vec3 sampleCosineHemisphereVec2(vec3 normal, vec2 r) {
     float phi = TWO_PI * r.x;
     float cosTheta = sqrt(r.y);
     float sinTheta = sqrt(max(0.0, 1.0 - r.y));
 
-    vec3 tangent = abs(normal.x) > 0.1 ? vec3(0, 1, 0) : vec3(1, 0, 0);
-    tangent = normalize(cross(normal, tangent));
-    vec3 bitangent = cross(normal, tangent);
+    vec3 tangent, bitangent;
+    buildOrthonormalBasis(normal, tangent, bitangent);
 
-    return normalize(tangent * (cos(phi) * sinTheta) +
-                     bitangent * (sin(phi) * sinTheta) +
-                     normal * cosTheta);
+    return tangent * (cos(phi) * sinTheta) +
+           bitangent * (sin(phi) * sinTheta) +
+           normal * cosTheta;
 }
 
 // Cosine-weighted hemisphere sampling
@@ -1270,7 +1289,9 @@ float randFloatCoherent(inout uint seed, uint clusterSize, uint frameIndex) {
 float fresnelSchlick(float cosTheta, float refIdx) {
     float r0 = (1.0 - refIdx) / (1.0 + refIdx);
     r0 = r0 * r0;
-    return r0 + (1.0 - r0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float omc = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float omc2 = omc * omc;
+    return r0 + (1.0 - r0) * (omc2 * omc2 * omc);
 }
 
 // Physically correct dielectric Fresnel supporting internal and external boundaries
@@ -1290,7 +1311,9 @@ float fresnelDielectric(float cosThetaI, float eta) {
 
 // Fresnel-Schlick approximation with vector F0 (Cook-Torrance PBR)
 vec3 fresnelSchlickVec(float cosTheta, vec3 F0) {
-    return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float omc = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float omc2 = omc * omc;
+    return F0 + (vec3(1.0) - F0) * (omc2 * omc2 * omc);
 }
 
 f16vec3 fresnelSchlickVec(float16_t cosTheta, f16vec3 F0) {

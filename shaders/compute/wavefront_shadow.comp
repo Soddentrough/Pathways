@@ -8,6 +8,7 @@
 #define SIMPLE_OPAQUE_SHADOW 1
 #endif
 
+#define WAVEFRONT_HAS_TEX_MAX_MIPS 1
 #include "wavefront_common.glsl"
 #include "wavefront_radiance_output.glsl"
 #include "restir_common.glsl"

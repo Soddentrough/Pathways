@@ -337,7 +337,9 @@ float restirEvalTargetPdf(
         float D = distributionGGX(NdotH, a);
         float Vis = visibilitySmithGGXCorrelated(NdotV, NdotL, a);
         vec3 f0v = vec3(F0);
-        vec3 F = f0v + (vec3(1.0) - f0v) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
+        float omc = clamp(1.0 - VdotH, 0.0, 1.0);
+        float omc2 = omc * omc;
+        vec3 F = f0v + (vec3(1.0) - f0v) * (omc2 * omc2 * omc);
         f += (D * Vis) * F;
     }
 
@@ -407,6 +409,10 @@ void restirDiFreshStream(
                 validLightSample = true;
             }
         } else {
+            if (numLights <= 1u) {
+                lightIdx = 0u;
+                lightSelectPdf = 1.0;
+            } else
 #ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
             if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
                 if (!sampleSpatialLightGrid(hitPoint, seed, lightIdx, lightSelectPdf)) {
@@ -587,6 +593,10 @@ void wfDiFreshStreamLite(
                 validLightSample = true;
             }
         } else {
+            if (numLights <= 1u) {
+                lightIdx = 0u;
+                lightSelectPdf = 1.0;
+            } else
 #ifdef WAVEFRONT_HAS_SPATIAL_LIGHT_GRID
             if ((ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u) {
                 if (!sampleSpatialLightGrid(hitPoint, seed, lightIdx, lightSelectPdf)) {

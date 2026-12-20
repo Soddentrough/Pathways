@@ -149,7 +149,7 @@ public:
     void invalidateDivergentAreaCache() const noexcept { m_cachedDivergentAreaRatio = -1.0f; }
 
     /// Evaluates effective sorting mode.
-    WavefrontSortMode getEffectiveWavefrontSortMode(const Config& config, const SceneData& sceneData) const;
+    WavefrontSortMode getEffectiveWavefrontSortMode(const Config& config, const SceneData& sceneData, uint32_t numMaterials = 0u) const;
 
     /// Resizes all ray tracing subsystems.
     void resize(uint32_t width, uint32_t height, const Config& config);

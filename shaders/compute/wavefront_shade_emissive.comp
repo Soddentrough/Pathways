@@ -6,6 +6,7 @@
 #extension GL_EXT_shader_image_load_formatted : require
 #extension GL_EXT_nonuniform_qualifier : enable
 
+#define WAVEFRONT_HAS_TEX_MAX_MIPS 1
 #include "wavefront_common.glsl"
 #include "wavefront_radiance_output.glsl"
 #include "procedural_noise.glsl"

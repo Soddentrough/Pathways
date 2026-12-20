@@ -10,6 +10,7 @@
 
 #define WF_IN_QUEUE_IDX  0u
 #define WF_OUT_QUEUE_IDX 0u
+#define WAVEFRONT_HAS_TEX_MAX_MIPS 1
 #include "wavefront_common.glsl"
 #include "wavefront_radiance_output.glsl"
 #include "env_importance.glsl"
@@ -218,13 +219,27 @@ void main() {
         mat4x3 hitO2w = mat4x3(1.0);
         uint hitInstMatOffset = 0u;
         uint hitInstIdx = 0u;
+        uint64_t hitTriBufAddr = 0ul;
+        bool needHitXform = (WF_SPEC_COMPACT_PRIMARY == 0u) && (pc.sppSampleIndex == 0u) && (
+            (pc.pad0 == 0u) || ((pc.pad0 & 7u) != 0u) || (captureMlData != 0u));
 
         uint primaryRayMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, seed);
-        traceClosestSceneHitMasked(
-            origin, direction, EPSILON, closestT, primaryRayMask,
-            closestT, closestTri, closestBary,
-            hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
-        );
+        if (needHitXform) {
+            traceClosestSceneHitMasked(
+                origin, direction, EPSILON, closestT, primaryRayMask,
+                closestT, closestTri, closestBary,
+                hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
+            );
+            if (closestTri >= 0) {
+                hitTriBufAddr = instances[hitInstIdx].triangleBufferAddress;
+            }
+        } else {
+            traceClosestSceneHitCompactMasked(
+                origin, direction, EPSILON, closestT, primaryRayMask,
+                closestT, closestTri, closestBary,
+                hitInstIdx, hitInstMatOffset, hitTriBufAddr
+            );
+        }
 
         float invSpp = 1.0 / float(max(pixelTotalSpp, 1u));
         pixelIndex = uint(storeCoord.x + storeCoord.y * int(storeWidth));
@@ -381,8 +396,13 @@ void main() {
 
             archetype = MATERIAL_ARCHETYPE_DIFFUSE;
 
-            Triangle tri = fetchInstanceTriangle(instances[hitInstIdx], uint(closestTri));
-            matId = tri.materialId + hitInstMatOffset;
+            Triangle tri;
+            if (needHitXform) {
+                tri = TriangleBufferRef(hitTriBufAddr).tris[uint(closestTri)];
+                matId = tri.materialId + hitInstMatOffset;
+            } else {
+                matId = TriangleBufferRef(hitTriBufAddr).tris[uint(closestTri)].materialId + hitInstMatOffset;
+            }
             archetype = (matId < pc.numMaterials) ? materialArchetypes[matId] : MATERIAL_ARCHETYPE_DIFFUSE;
 
             hit = packRayHitGeom(closestT, hitInstIdx, uint(closestTri), closestBary);
@@ -428,7 +448,9 @@ void main() {
                     : vec3(0.45, 0.62, 0.88);
                 float horizonLum = dot(horizonSky, vec3(0.2126, 0.7152, 0.0722));
                 float cosSun = max(dot(direction, normalize(vec3(0.45, 0.72, 0.52))), 0.0);
-                float mieGlow = pow(cosSun, 8.0) * 0.32 * pc.envMapIntensity * clamp(horizonLum * 2.0, 0.0, 1.0);
+                float cs2 = cosSun * cosSun;
+                float cs4 = cs2 * cs2;
+                float mieGlow = (cs4 * cs4) * 0.32 * pc.envMapIntensity * clamp(horizonLum * 2.0, 0.0, 1.0);
                 aerialInscatter = (vec3(1.0) - aerialTransmittance) * (horizonSky + vec3(1.0, 0.90, 0.72) * mieGlow);
             }
             bool wroteAerialToAccum = false;
@@ -437,10 +459,10 @@ void main() {
 
             if (pc.sppSampleIndex == 0u) {
                 const bool compactMlOnly = ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
-                bool needNormals = (pc.pad0 == 0u) || ((pc.pad0 & 1u) != 0u) || (captureMlData != 0u);
-                bool needNdStore = (pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((captureMlData != 0u) && !compactMlOnly);
-                bool needMvStore = (pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((captureMlData != 0u) && !compactMlOnly);
-                bool packDepthInAlpha = ((pc.pad0 & 8u) != 0u);
+                bool needNormals = (WF_SPEC_COMPACT_PRIMARY == 0u) && ((pc.pad0 == 0u) || ((pc.pad0 & 1u) != 0u) || (captureMlData != 0u));
+                bool needNdStore = (WF_SPEC_COMPACT_PRIMARY == 0u) && ((pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((captureMlData != 0u) && !compactMlOnly));
+                bool needMvStore = (WF_SPEC_COMPACT_PRIMARY == 0u) && ((pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((captureMlData != 0u) && !compactMlOnly));
+                bool packDepthInAlpha = (WF_SPEC_COMPACT_PRIMARY == 0u) && ((pc.pad0 & 8u) != 0u);
                 bool isCenterPixel = (pixelCoord.x == int(fw / 2u) && pixelCoord.y == int(fh / 2u));
                 bool needDepth = needNdStore || needMvStore || packDepthInAlpha || (captureMlData != 0u) || isCenterPixel;
 
@@ -478,7 +500,7 @@ void main() {
                     wroteAerialToAccum = true;
                 }
 
-                if (needNormals || needNdStore || isCenterPixel || captureMlData != 0u) {
+                if (WF_SPEC_COMPACT_PRIMARY == 0u && (needNormals || needNdStore || captureMlData != 0u)) {
                     hitNormal = normalize(transpose(mat3(hitW2o)) * getTriangleNormal(tri, closestBary));
                 }
                 vec2 quantUv = vec2(0.0);
@@ -695,8 +717,8 @@ void main() {
         }
         if (pc.sppSampleIndex == 0u && closestTri < 0) {
             const bool compactFallback = ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u);
-            bool needNdStore = (pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((captureMlData != 0u) && !compactFallback);
-            bool needMvStore = (pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((captureMlData != 0u) && !compactFallback);
+            bool needNdStore = (WF_SPEC_COMPACT_PRIMARY == 0u) && ((pc.pad0 == 0u) || ((pc.pad0 & 2u) != 0u) || ((captureMlData != 0u) && !compactFallback));
+            bool needMvStore = (WF_SPEC_COMPACT_PRIMARY == 0u) && ((pc.pad0 == 0u) || ((pc.pad0 & 4u) != 0u) || ((captureMlData != 0u) && !compactFallback));
             bool isCenterSky = (pixelCoord.x == int(fw / 2u) && pixelCoord.y == int(fh / 2u));
             vec2 vSurface = vec2(0.0);
             if (needMvStore || compactFallback) {

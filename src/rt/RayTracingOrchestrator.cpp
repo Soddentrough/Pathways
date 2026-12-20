@@ -309,7 +309,7 @@ float RayTracingOrchestrator::getDivergentAreaRatio(const SceneData& sceneData) 
     return m_cachedDivergentAreaRatio;
 }
 
-WavefrontSortMode RayTracingOrchestrator::getEffectiveWavefrontSortMode(const Config& config, const SceneData& sceneData) const {
+WavefrontSortMode RayTracingOrchestrator::getEffectiveWavefrontSortMode(const Config& config, const SceneData& sceneData, uint32_t numMaterials) const {
     if (config.wavefront_sort_mode != WavefrontSortMode::Auto) {
         return config.wavefront_sort_mode;
     }
@@ -318,7 +318,7 @@ WavefrontSortMode RayTracingOrchestrator::getEffectiveWavefrontSortMode(const Co
         return WavefrontSortMode::Dual;
     }
 
-    if (sceneData.materials.empty()) {
+    if (numMaterials == 0u && sceneData.materials.empty()) {
         return WavefrontSortMode::None;
     }
 
@@ -522,7 +522,7 @@ void RayTracingOrchestrator::recordRayTracing(
         wfSceneData.frameIndex = params.frameIndex;
         wfSceneData.useMorton = config.use_morton ? 1u : 0u;
         wfSceneData.accumulateHistory = (config.progressive_accumulation && !params.accumReset) ? 1u : 0u;
-        wfSceneData.sortMode = static_cast<uint32_t>(getEffectiveWavefrontSortMode(config, sceneData));
+        wfSceneData.sortMode = static_cast<uint32_t>(getEffectiveWavefrontSortMode(config, sceneData, numMaterials));
         wfSceneData.numOpaqueTriangles = numOpaqueTriangles;
         wfSceneData.secondarySortMode = static_cast<uint32_t>(config.secondary_sort_mode);
         wfSceneData.cameraFlags = params.cameraFlags;

@@ -178,9 +178,13 @@ WavefrontPipeline::~WavefrontPipeline() {
     if (m_shadeDielectricRestirNrcPipeline) vkDestroyPipeline(m_device, m_shadeDielectricRestirNrcPipeline, nullptr);
     if (m_shadeDielectricSecRestirNrcPipeline) vkDestroyPipeline(m_device, m_shadeDielectricSecRestirNrcPipeline, nullptr);
     if (m_classifyFastPipeline) vkDestroyPipeline(m_device, m_classifyFastPipeline, nullptr);
+    if (m_classifyFastCompactPipeline) vkDestroyPipeline(m_device, m_classifyFastCompactPipeline, nullptr);
     if (m_shadeDiffuseFastPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseFastPipeline, nullptr);
     if (m_shadeComplexFastPipeline) vkDestroyPipeline(m_device, m_shadeComplexFastPipeline, nullptr);
     if (m_shadeDielectricFastPipeline) vkDestroyPipeline(m_device, m_shadeDielectricFastPipeline, nullptr);
+    if (m_shadeDiffuseFastProxyPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseFastProxyPipeline, nullptr);
+    if (m_shadeComplexFastProxyPipeline) vkDestroyPipeline(m_device, m_shadeComplexFastProxyPipeline, nullptr);
+    if (m_shadeDielectricFastProxyPipeline) vkDestroyPipeline(m_device, m_shadeDielectricFastProxyPipeline, nullptr);
     if (m_shadeEmissiveFastPipeline) vkDestroyPipeline(m_device, m_shadeEmissiveFastPipeline, nullptr);
     if (m_shadeDiffuseSecFastPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseSecFastPipeline, nullptr);
     if (m_shadeComplexSecFastPipeline) vkDestroyPipeline(m_device, m_shadeComplexSecFastPipeline, nullptr);
@@ -277,7 +281,8 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },             // uAdaptiveRayBudgetImage (r8)
         { 59, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }, // activeDynamicTlas
         { 60, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // SpatialLightCascadesBuffer
-        { 61, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // SpatialLightVisFeedbackBuffer
+        { 61, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // SpatialLightVisFeedbackBuffer
+        { 62, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // SceneTexMaxMipsUBO (packed uint8, 4KB)
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -443,6 +448,16 @@ void WavefrontPipeline::allocateQueues(uint32_t capacity) {
         VkDeviceSize cohIdxBytes = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(m_maxCapacity) * sizeof(uint32_t), 256);
         m_coherenceSortKeys[slot] = std::make_unique<Buffer>(m_allocator, cohKeyBytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
         m_coherenceSortedIndices[slot] = std::make_unique<Buffer>(m_allocator, cohIdxBytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+        if (!m_texMaxMipBuffers[slot]) {
+            m_texMaxMipBuffers[slot] = std::make_unique<Buffer>(
+                m_allocator, 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+            m_texMaxMipMapped[slot] = static_cast<uint8_t*>(m_texMaxMipBuffers[slot]->map());
+            if (m_texMaxMipMapped[slot]) {
+                std::memset(m_texMaxMipMapped[slot], 0, 4096);
+            }
+        }
     }
 }
 
@@ -467,6 +482,7 @@ void WavefrontPipeline::updateQueueDescriptors() {
         VkDescriptorBufferInfo cohMetaInfo{ m_coherenceSortMeta[slot]->getBuffer(), 0, m_coherenceSortMeta[slot]->getSize() };
         VkDescriptorBufferInfo cohKeysInfo{ m_coherenceSortKeys[slot]->getBuffer(), 0, m_coherenceSortKeys[slot]->getSize() };
         VkDescriptorBufferInfo cohIndicesInfo{ m_coherenceSortedIndices[slot]->getBuffer(), 0, m_coherenceSortedIndices[slot]->getSize() };
+        VkDescriptorBufferInfo texMaxMipInfo{ m_texMaxMipBuffers[slot]->getBuffer(), 0, m_texMaxMipBuffers[slot]->getSize() };
 
         VkImageView budgetView = (m_adaptiveRayBudgetViews[slot] != VK_NULL_HANDLE)
             ? m_adaptiveRayBudgetViews[slot]
@@ -489,7 +505,8 @@ void WavefrontPipeline::updateQueueDescriptors() {
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 53, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohMetaInfo, nullptr },
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 54, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohKeysInfo, nullptr },
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 55, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cohIndicesInfo, nullptr },
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 58, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  &budgetImgInfo, nullptr, nullptr }
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 58, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  &budgetImgInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_descSetsEven[slot], 62, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &texMaxMipInfo, nullptr }
         };
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
@@ -522,7 +539,7 @@ void WavefrontPipeline::setAdaptiveRayBudgetView(VkImageView adaptiveBudgetView,
     }
 }
 
-void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot) {
+void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescriptorImageInfo& texInfo, int32_t frameSlot, uint8_t maxMip) {
     if (slotIndex >= MAX_SCENE_TEXTURES || texInfo.imageView == VK_NULL_HANDLE) {
         return;
     }
@@ -531,6 +548,9 @@ void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescr
     std::array<VkWriteDescriptorSet, 2> writes{};
     uint32_t writeCount = 0;
     for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+        if (m_texMaxMipMapped[slot] && slotIndex < 4096u) {
+            m_texMaxMipMapped[slot][slotIndex] = maxMip;
+        }
         if (m_bindlessTexSets[slot] == VK_NULL_HANDLE) continue;
         writes[writeCount++] = VkWriteDescriptorSet{
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_bindlessTexSets[slot],
@@ -539,6 +559,19 @@ void WavefrontPipeline::updateSceneTextureSlot(uint32_t slotIndex, const VkDescr
     }
     if (writeCount > 0) {
         vkUpdateDescriptorSets(m_device, writeCount, writes.data(), 0, nullptr);
+    }
+}
+
+void WavefrontPipeline::setSceneTextureMaxMips(const std::vector<uint8_t>& maxMips, int32_t frameSlot) {
+    const uint32_t startSlot = (frameSlot >= 0 && frameSlot < 2) ? static_cast<uint32_t>(frameSlot) : 0u;
+    const uint32_t endSlot = (frameSlot >= 0 && frameSlot < 2) ? (startSlot + 1u) : 2u;
+    const size_t copyCount = std::min<size_t>(maxMips.size(), 4096u);
+    for (uint32_t slot = startSlot; slot < endSlot; ++slot) {
+        if (!m_texMaxMipMapped[slot]) continue;
+        std::memset(m_texMaxMipMapped[slot], 0, 4096u);
+        if (copyCount > 0u) {
+            std::memcpy(m_texMaxMipMapped[slot], maxMips.data(), copyCount);
+        }
     }
 }
 
@@ -886,10 +919,13 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
         throw std::runtime_error("WavefrontPipeline: Failed to create pipeline layout!");
     }
 
-    constexpr std::array<uint32_t, 4> kClassifyFastSpec   = { 0u, 0u, 1u, 1u };
-    constexpr std::array<uint32_t, 4> kPrimFastSpec       = { 1u, 1u, 1u, 1u };
-    constexpr std::array<uint32_t, 4> kDielFastSpec       = { 0u, 1u, 1u, 1u };
-    constexpr std::array<uint32_t, 4> kSecFastSpec        = { 0u, 0u, 1u, 1u };
+    constexpr std::array<uint32_t, 5> kClassifyFastSpec        = { 0u, 0u, 1u, 1u, 0u };
+    constexpr std::array<uint32_t, 5> kClassifyFastCompactSpec = { 0u, 0u, 1u, 1u, 1u };
+    constexpr std::array<uint32_t, 5> kPrimFastSpec            = { 1u, 1u, 1u, 1u, 0u };
+    constexpr std::array<uint32_t, 5> kDielFastSpec            = { 0u, 1u, 1u, 1u, 0u };
+    constexpr std::array<uint32_t, 5> kPrimFastProxySpec       = { 1u, 1u, 0u, 1u, 0u };
+    constexpr std::array<uint32_t, 5> kDielFastProxySpec       = { 0u, 1u, 0u, 1u, 0u };
+    constexpr std::array<uint32_t, 5> kSecFastSpec             = { 0u, 0u, 1u, 1u, 0u };
 
     buildComputePipelinesBatch({
         { &classifyCode,            "classify",            &m_classifyPipeline },
@@ -903,14 +939,18 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
         { &shadeDiffuseSecCode,     "shade_diffuse_sec",   &m_shadeDiffuseSecPipeline },
         { &shadeComplexSecCode,     "shade_complex_sec",   &m_shadeComplexSecPipeline },
         { &shadeDielectricSecCode,  "shade_dielectric_sec",&m_shadeDielectricSecPipeline },
-        { &classifyCode,            "classify_fast",       &m_classifyFastPipeline,         kClassifyFastSpec, true },
-        { &shadeDiffuseCode,        "shade_diffuse_fast",  &m_shadeDiffuseFastPipeline,     kPrimFastSpec,     true },
-        { &shadeComplexCode,        "shade_complex_fast",  &m_shadeComplexFastPipeline,     kPrimFastSpec,     true },
-        { &shadeDielectricCode,     "shade_dielectric_fast",&m_shadeDielectricFastPipeline, kDielFastSpec,     true },
-        { &shadeEmissiveCode,       "shade_emissive_fast", &m_shadeEmissiveFastPipeline,    kSecFastSpec,      true },
-        { &shadeDiffuseSecCode,     "shade_diffuse_sec_fast",  &m_shadeDiffuseSecFastPipeline,  kSecFastSpec,  true },
-        { &shadeComplexSecCode,     "shade_complex_sec_fast",  &m_shadeComplexSecFastPipeline,  kSecFastSpec,  true },
-        { &shadeDielectricSecCode,  "shade_dielectric_sec_fast",&m_shadeDielectricSecFastPipeline, kSecFastSpec, true }
+        { &classifyCode,            "classify_fast",       &m_classifyFastPipeline,            kClassifyFastSpec,  true },
+        { &classifyCode,            "classify_fast_compact",&m_classifyFastCompactPipeline,    kClassifyFastCompactSpec, true },
+        { &shadeDiffuseCode,        "shade_diffuse_fast",  &m_shadeDiffuseFastPipeline,        kPrimFastSpec,      true },
+        { &shadeComplexCode,        "shade_complex_fast",  &m_shadeComplexFastPipeline,        kPrimFastSpec,      true },
+        { &shadeDielectricCode,     "shade_dielectric_fast",&m_shadeDielectricFastPipeline,    kDielFastSpec,      true },
+        { &shadeDiffuseCode,        "shade_diffuse_fast_proxy",    &m_shadeDiffuseFastProxyPipeline,    kPrimFastProxySpec, true },
+        { &shadeComplexCode,        "shade_complex_fast_proxy",    &m_shadeComplexFastProxyPipeline,    kPrimFastProxySpec, true },
+        { &shadeDielectricCode,     "shade_dielectric_fast_proxy", &m_shadeDielectricFastProxyPipeline, kDielFastProxySpec, true },
+        { &shadeEmissiveCode,       "shade_emissive_fast", &m_shadeEmissiveFastPipeline,       kSecFastSpec,       true },
+        { &shadeDiffuseSecCode,     "shade_diffuse_sec_fast",  &m_shadeDiffuseSecFastPipeline,  kSecFastSpec,      true },
+        { &shadeComplexSecCode,     "shade_complex_sec_fast",  &m_shadeComplexSecFastPipeline,  kSecFastSpec,      true },
+        { &shadeDielectricSecCode,  "shade_dielectric_sec_fast",&m_shadeDielectricSecFastPipeline, kSecFastSpec,   true }
     });
 
     // Initialize DGCManager with Execution Set support flag:
@@ -950,6 +990,15 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
                 m_shadeDielectricFastPipeline,
                 m_shadeEmissiveFastPipeline
             };
+            if (m_shadeDiffuseFastProxyPipeline && m_shadeComplexFastProxyPipeline &&
+                m_shadeDielectricFastProxyPipeline) {
+                m_primaryFastProxyMatPipelines = {
+                    m_shadeDiffuseFastProxyPipeline,
+                    m_shadeComplexFastProxyPipeline,
+                    m_shadeDielectricFastProxyPipeline,
+                    m_shadeEmissiveFastPipeline
+                };
+            }
             VkPipeline secFastDiff = m_shadeDiffuseSecFastPipeline ? m_shadeDiffuseSecFastPipeline : secDiffuse;
             VkPipeline secFastComp = m_shadeComplexSecFastPipeline ? m_shadeComplexSecFastPipeline : secComplex;
             VkPipeline secFastDiel = m_shadeDielectricSecFastPipeline ? m_shadeDielectricSecFastPipeline : secDielectric;
@@ -978,11 +1027,12 @@ void WavefrontPipeline::buildComputePipelinesBatch(const std::vector<ComputePipe
     }
 
     const size_t n = active.size();
-    static constexpr std::array<VkSpecializationMapEntry, 4> kSpecMapEntries = {{
+    static constexpr std::array<VkSpecializationMapEntry, 5> kSpecMapEntries = {{
         { 0u, 0u * sizeof(uint32_t), sizeof(uint32_t) },
         { 1u, 1u * sizeof(uint32_t), sizeof(uint32_t) },
         { 2u, 2u * sizeof(uint32_t), sizeof(uint32_t) },
-        { 3u, 3u * sizeof(uint32_t), sizeof(uint32_t) }
+        { 3u, 3u * sizeof(uint32_t), sizeof(uint32_t) },
+        { 4u, 4u * sizeof(uint32_t), sizeof(uint32_t) }
     }};
     std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> subgroupInfos(n);
     std::vector<VkShaderModuleCreateInfo> moduleInfos(n);
@@ -1276,7 +1326,8 @@ void WavefrontPipeline::rebuildMaterialExecutionSets() {
             m_primaryFastMatPipelines,
             m_secondaryFastMatPipelines,
             m_restirPrimaryNrcMatPipelines,
-            m_restirBounce1NrcMatPipelines
+            m_restirBounce1NrcMatPipelines,
+            m_primaryFastProxyMatPipelines
         });
     }
 }
@@ -1614,11 +1665,14 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
             const bool wfHasProxyBvh = (sceneData.cameraFlags & (1u << 19)) != 0u;
             const bool wfNeedComplexShadow = ((sceneData.cameraFlags & (1u << 27)) != 0u) ||
                                              (((sceneData.cameraFlags & (1u << 26)) != 0u) && ((sceneData.cameraFlags & (1u << 8)) != 0u));
-            const bool usePureMcFast = (sceneData.captureMlData == 0u) && !wfHasProxyBvh && !wfNeedComplexShadow;
+            const bool usePureMcFast = (sceneData.captureMlData == 0u) && !wfNeedComplexShadow;
+            const bool wfCompactPrimary = (sceneData.gbufferFlags == (1u << 31));
             VkPipeline classifyPipe = (wfHasAlphaMask && m_classifyAlphaPipeline != VK_NULL_HANDLE)
                 ? m_classifyAlphaPipeline
-                : ((usePureMcFast && !wfHasAlphaMask && m_classifyFastPipeline != VK_NULL_HANDLE)
-                    ? m_classifyFastPipeline
+                : ((usePureMcFast && !wfHasAlphaMask)
+                    ? ((wfCompactPrimary && m_classifyFastCompactPipeline != VK_NULL_HANDLE)
+                        ? m_classifyFastCompactPipeline
+                        : (m_classifyFastPipeline != VK_NULL_HANDLE ? m_classifyFastPipeline : m_classifyPipeline))
                     : m_classifyPipeline);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, classifyPipe);
 
@@ -1795,9 +1849,14 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                         execSetIdx = 1u;
                         matPipelinesPtr = &m_secondaryMatPipelines;
                     }
-                } else if (b == 0u && usePureMcFast && !m_primaryFastMatPipelines.empty()) {
-                    execSetIdx = 6u;
-                    matPipelinesPtr = &m_primaryFastMatPipelines;
+                } else if (b == 0u && usePureMcFast) {
+                    if (wfHasProxyBvh && !m_primaryFastProxyMatPipelines.empty()) {
+                        execSetIdx = 10u;
+                        matPipelinesPtr = &m_primaryFastProxyMatPipelines;
+                    } else if (!wfHasProxyBvh && !m_primaryFastMatPipelines.empty()) {
+                        execSetIdx = 6u;
+                        matPipelinesPtr = &m_primaryFastMatPipelines;
+                    }
                 }
                 const auto& matPipelines = *matPipelinesPtr;
 
