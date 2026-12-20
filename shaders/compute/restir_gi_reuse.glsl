@@ -483,7 +483,7 @@ void restirGiRunReuse(
                         if (captureMlData != 0u) {
                             if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                                 if ((captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
-                                    wfAddCompactMlIrradiance(giPix, diffContrib * invSpp, specContrib * invSpp);
+                                    wfAddCompactMlIrradiance(giPix, diffContrib * invSpp, specContrib * invSpp, false);
                                 }
                             } else {
                                 wfAddSplitIndirect(giPix, diffContrib * invSpp, specContrib * invSpp, captureMlData, seed);

@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Live Pathways Pass 1 (L0): unpack compact 49 B/px ML guide images (rgba32ui irradiance),
+// demodulate 4-signal irradiance (DD, ID, DS, IS), and write compact RGB9E5 radRawL0, radRemodL0, guidesL0.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform DemodPc {
+    int w;
+    int h;
+    int stride;
+    int padH;
+} pc;
+
+layout(set = 0, binding = 0, rgba32ui) readonly uniform uimage2D uMlIrradiance;
+layout(set = 0, binding = 1, rgba32ui) readonly uniform uimage2D uMlPrimaryGuide;
+layout(set = 0, binding = 2, r32ui)    readonly uniform uimage2D uMlSurfaceMv;
+layout(set = 0, binding = 3, r8)       readonly uniform image2D  uMlDiffHitDist;
+layout(set = 0, binding = 4, rg32ui)   readonly uniform uimage2D uMlSpecVmv;
+layout(set = 0, binding = 5, r32ui)    readonly uniform uimage2D uMlSkipCompact;
+
+layout(set = 0, binding = 6, std430) writeonly buffer RadRawOut  { uvec4 radRaw[]; };   // [N] (4x RGB9E5)
+layout(set = 0, binding = 7, std430) writeonly buffer RemodOut   { uvec4 radRemod[]; }; // [N * 2]
+layout(set = 0, binding = 8, std430) writeonly buffer GuidesOut  { uvec4 guides[]; };   // [N * 2]
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.stride || p.y >= pc.padH) return;
+
+    const uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+    if (p.x >= pc.w || p.y >= pc.h) {
+        radRaw[idx] = uvec4(0u);
+        radRemod[idx * 2u + 0u] = uvec4(0u);
+        radRemod[idx * 2u + 1u] = uvec4(0u);
+        guides[idx * 2u + 0u] = packUvec4(vec4(10000.0, 0.0, 0.0, 1.0), vec4(1.0, 0.5, 1.0, 0.0));
+        guides[idx * 2u + 1u] = packUvec4(vec4(0.0, 0.5, 0.0, 0.0), vec4(0.0));
+        return;
+    }
+
+    const uvec4 irr = imageLoad(uMlIrradiance, p);
+    const uvec4 pg  = imageLoad(uMlPrimaryGuide, p);
+    const uint  skp = imageLoad(uMlSkipCompact, p).x;
+    const vec2 surfMvRaw = unpackHalf2x16(imageLoad(uMlSurfaceMv, p).x);
+    const uvec2 specVmvRaw = imageLoad(uMlSpecVmv, p).xy;
+    const float diffHitNorm = clamp(sanScalar(imageLoad(uMlDiffHitDist, p).r, 0.5), 0.0, 1.0);
+
+    const vec3 lDd     = sanRgb((irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0));
+    const vec3 lId     = sanRgb((irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0));
+    const vec3 lDs     = sanRgb((irr.z != 0u) ? unpackRGB9E5(irr.z) : vec3(0.0));
+    const vec3 lIs     = sanRgb((irr.w != 0u) ? unpackRGB9E5(irr.w) : vec3(0.0));
+    const vec3 skipRaw = sanRgb((skp   != 0u) ? unpackRGB9E5(skp)   : vec3(0.0));
+
+    const vec3 nrm = unpackOct32(pg.x);
+    const float linDepth = clamp(sanScalar(unpackHalf2x16(pg.y & 0xFFFFu).x, 10000.0), 0.0, 10000.0);
+    const bool rawPsr  = (pg.y & (1u << 16u)) != 0u;
+    const bool rawCond = (pg.y & (1u << 18u)) != 0u;
+    const float reactive = float((pg.y >> 24u) & 0xFFu) * (1.0 / 255.0);
+
+    const vec4 albR = unpackUnorm4x8(pg.z);
+    const vec4 sAlb = unpackUnorm4x8(pg.w);
+    const vec3 aDiff = clamp(albR.rgb, 0.0, 1.0);
+    const float rough = clamp(sanScalar(albR.a, 1.0), 0.0, 1.0);
+    const vec3 aSpec = clamp(sAlb.rgb, 0.0, 1.0);
+    const float matClass = clamp(sanScalar(sAlb.a, 0.0), 0.0, 1.0);
+
+    const vec2 surfMv = vec2(sanScalar(surfMvRaw.x, 0.0), sanScalar(surfMvRaw.y, 0.0));
+    vec2 specMv = surfMv;
+    float specHit = 0.0;
+    if (specVmvRaw.y != 0u) {
+        const vec2 sMv = unpackHalf2x16(specVmvRaw.x);
+        const vec2 sYz = unpackHalf2x16(specVmvRaw.y);
+        specMv = vec2(sanScalar(sMv.x, surfMv.x), sanScalar(sMv.y, surfMv.y));
+        specHit = clamp(sanScalar(sYz.y, 0.0), 0.0, 10000.0);
+    }
+
+    const float maxA = max(max(aDiff.x, max(aDiff.y, aDiff.z)), max(aSpec.x, max(aSpec.y, aSpec.z)));
+    const bool baseSky = (linDepth >= 9999.0) || ((maxA < 1e-5) && ((matClass < 0.05) || (matClass > 0.85)));
+    const bool isSky = (!rawPsr) && baseSky;
+    const bool isPsr = (!isSky) && rawPsr;
+    const bool isCond = (!isSky) && (rawCond || (!isPsr && matClass > 0.20 && matClass < 0.50 && max(aDiff.x, max(aDiff.y, aDiff.z)) < 0.05 && max(aSpec.x, max(aSpec.y, aSpec.z)) > 0.05));
+
+    const vec3 sumD = lDd + lId;
+    const vec3 sumS = lDs + lIs;
+    const bool diffActive = (!isSky) && ((max(aDiff.x, max(aDiff.y, aDiff.z)) > 1e-5) || (max(sumD.x, max(sumD.y, sumD.z)) > 1e-6));
+    const bool specActive = (!isSky) && ((max(aSpec.x, max(aSpec.y, aSpec.z)) > 1e-5) || (max(sumS.x, max(sumS.y, sumS.z)) > 1e-6));
+
+    const vec3 adDiv = max(max(aDiff, vec3(0.02)), min(sumD / 65504.0, vec3(1.0)));
+    const vec3 asDiv = max(max(aSpec, vec3(0.02)), min(sumS / 65504.0, vec3(1.0)));
+    const vec3 aDiffRemod = diffActive ? adDiv : vec3(0.0);
+    const vec3 aSpecRemod = specActive ? asDiv : vec3(0.0);
+
+    const vec3 eDd = diffActive ? clampFp16Rgb(lDd / adDiv) : vec3(0.0);
+    const vec3 eId = diffActive ? clampFp16Rgb(lId / adDiv) : vec3(0.0);
+    const vec3 eDs = specActive ? clampFp16Rgb(lDs / asDiv) : vec3(0.0);
+    const vec3 eIs = specActive ? clampFp16Rgb(lIs / asDiv) : vec3(0.0);
+    const vec3 skipEff = isSky ? clampFp16Rgb(sumD + sumS + skipRaw) : skipRaw;
+
+    radRaw[idx] = packRad4Rgb9e5(eDd, eId, eDs, eIs);
+
+    radRemod[idx * 2u + 0u] = packUvec4(vec4(aDiffRemod, aSpecRemod.x), vec4(aSpecRemod.yz, skipEff.xy));
+    radRemod[idx * 2u + 1u] = packUvec4(vec4(skipEff.z, 0.0, 0.0, 0.0), vec4(0.0));
+
+    const float hitFeat = 0.5 * (diffHitNorm + clamp(log(1.0 + specHit) * 0.15, 0.0, 1.0));
+    guides[idx * 2u + 0u] = packUvec4(
+        vec4(linDepth, nrm),
+        vec4(rough, hitFeat, isSky ? 1.0 : 0.0, isPsr ? 1.0 : 0.0)
+    );
+    guides[idx * 2u + 1u] = packUvec4(
+        vec4(isCond ? 1.0 : 0.0, diffHitNorm, reactive, surfMv.x),
+        vec4(surfMv.y, specMv, specHit)
+    );
+}

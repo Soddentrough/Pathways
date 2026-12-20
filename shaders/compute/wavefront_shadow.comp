@@ -248,7 +248,7 @@ void main() {
             vec3 specRad = specRadRaw * invSpp;
             if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                 if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
-                    wfAddCompactMlIrradiance(pixelCoord, diffRad, specRad);
+                    wfAddCompactMlIrradiance(pixelCoord, diffRad, specRad, pc.currentBounce == 0u);
                 }
             } else {
                 if (pc.currentBounce == 0u) {

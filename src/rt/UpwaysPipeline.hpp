@@ -192,11 +192,44 @@ struct UpwaysStudentShaders {
     std::vector<char> lrOkMomentsSpv;
     std::vector<char> hrResolveSpv;
 
+    // UpwaysStudentMS (slim) Wave32 FP16 WMMA shaders
+    std::vector<char> msDemodSpv;
+    std::vector<char> msPreSpv;
+    std::vector<char> msPool1Spv;
+    std::vector<char> msPool2Spv;
+    std::vector<char> msPwStemSpv;
+    std::vector<char> msPwL1DownSpv;
+    std::vector<char> msBlkL1D1Spv;
+    std::vector<char> msPwL2CatSpv;
+    std::vector<char> msBlkL2D1Spv;
+    std::vector<char> msBlkL2D2Spv;
+    std::vector<char> msPwL2HeadSpv;
+    std::vector<char> msFiltL2_1Spv;
+    std::vector<char> msFiltL2_2Spv;
+    std::vector<char> msUpL2L1Spv;
+    std::vector<char> msPwL1DecSpv;
+    std::vector<char> msPwL1HeadSpv;
+    std::vector<char> msFiltL1Spv;
+    std::vector<char> msL0DecSpv;
+    std::vector<char> msResolveLrSpv;
+    std::vector<char> msOkMomentsSpv;
+    std::vector<char> msHrResolveSpv;
+
     [[nodiscard]] bool valid() const noexcept {
         auto ok = [](const std::vector<char>& v) { return !v.empty() && (v.size() % 4u) == 0u; };
-        return ok(preSpv) && ok(dwL0Spv) && ok(dwL1Spv) && ok(pw1Spv) &&
-               ok(l1FusedSpv) && ok(l0FusedSpv) && ok(atrous1Spv) &&
-               ok(lrUpdateSpv) && ok(lrOkMomentsSpv) && ok(hrResolveSpv);
+        return (ok(preSpv) && ok(dwL0Spv) && ok(dwL1Spv) && ok(pw1Spv) &&
+                ok(l1FusedSpv) && ok(l0FusedSpv) && ok(atrous1Spv) &&
+                ok(lrUpdateSpv) && ok(lrOkMomentsSpv) && ok(hrResolveSpv)) || validMs();
+    }
+
+    [[nodiscard]] bool validMs() const noexcept {
+        auto ok = [](const std::vector<char>& v) { return !v.empty() && (v.size() % 4u) == 0u; };
+        return ok(msDemodSpv) && ok(msPreSpv) && ok(msPool1Spv) && ok(msPool2Spv) &&
+               ok(msPwStemSpv) && ok(msPwL1DownSpv) && ok(msBlkL1D1Spv) && ok(msPwL2CatSpv) &&
+               ok(msBlkL2D1Spv) && ok(msBlkL2D2Spv) && ok(msPwL2HeadSpv) && ok(msFiltL2_1Spv) &&
+               ok(msFiltL2_2Spv) && ok(msUpL2L1Spv) && ok(msPwL1DecSpv) && ok(msPwL1HeadSpv) &&
+               ok(msFiltL1Spv) && ok(msL0DecSpv) && ok(msResolveLrSpv) && ok(msOkMomentsSpv) &&
+               ok(msHrResolveSpv);
     }
 };
 
@@ -359,7 +392,9 @@ public:
     [[nodiscard]] bool usesFp8CoopMatrix() const noexcept { return m_activeModel == UpwaysModel::Passthrough && m_precision == UpwaysComputePrecision::Fp8; }
     [[nodiscard]] bool isInitialized() const noexcept {
         return m_outputImage != nullptr &&
-               ((m_activeModel == UpwaysModel::Student) ? (m_stPrePipeline != VK_NULL_HANDLE) : (m_pipeline != VK_NULL_HANDLE));
+               ((m_activeModel == UpwaysModel::Student)
+                    ? (m_stIsMs ? (m_msDemodPipe != VK_NULL_HANDLE) : (m_stPrePipeline != VK_NULL_HANDLE))
+                    : (m_pipeline != VK_NULL_HANDLE));
     }
 
     [[nodiscard]] const UpwaysPassTimings& getLastPassTimings() const noexcept { return m_lastTimings; }
@@ -387,6 +422,23 @@ private:
     void refreshStudentDescriptors();
     void destroyStudentResources();
     void recordStudentFrame(
+        VkCommandBuffer cmd,
+        uint32_t qSlot,
+        uint32_t frameIndex,
+        bool resetHistory,
+        glm::vec2 jitter,
+        float exposureScale,
+        const UpwaysBandParams& band,
+        const UpwaysCameraMotion& cameraMotion,
+        uint32_t flags
+    );
+
+    void initStudentMsStaticResources(const UpwaysStudentShaders& shaders, const std::vector<uint8_t>& raw, const std::string& weightsPath);
+    void initStudentMsLrBuffers();
+    void createStudentMsPipelines(const UpwaysStudentShaders& shaders);
+    void refreshStudentMsDescriptors();
+    void destroyStudentMsResources();
+    void recordStudentMsFrame(
         VkCommandBuffer cmd,
         uint32_t qSlot,
         uint32_t frameIndex,
@@ -521,6 +573,39 @@ private:
     VkDescriptorSet m_stUpdSet = VK_NULL_HANDLE;
     VkDescriptorSet m_stMomSet = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 4> m_stHrSets{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+
+    // UpwaysStudentMS (slim, UWSW v2) resources
+    bool m_stIsMs = false;
+    uint32_t m_stPadH = 0u;
+    uint32_t m_stL2W = 0u;
+    uint32_t m_stL2H = 0u;
+    std::array<float, 6> m_msPenL2{};
+    std::array<float, 6> m_msPenL1{};
+    std::vector<WeightSlice> m_msWeightSlices;
+
+    std::unique_ptr<Buffer> m_msRadRaw, m_msRadRemod, m_msGuidesL0, m_msRadBase, m_msPreAux;
+    std::unique_ptr<Buffer> m_msGuidesL1, m_msRadL1, m_msAuxL1, m_msGL1;
+    std::unique_ptr<Buffer> m_msGuidesL2, m_msRadL2, m_msAuxL2, m_msGL2;
+    std::unique_ptr<Buffer> m_msL1A, m_msL1B, m_msL2A, m_msL2B, m_msL2Head, m_msRadL2Tmp, m_msRadL2Filt;
+    std::unique_ptr<Buffer> m_msDec1In, m_msL2AtL1, m_msL1Head, m_msRadFiltL1, m_msOutCh, m_msRadAcc;
+
+    VkDescriptorPool m_msDescPool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_msSl2 = VK_NULL_HANDLE, m_msSl5 = VK_NULL_HANDLE, m_msSl6 = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_msSl7 = VK_NULL_HANDLE, m_msSl9 = VK_NULL_HANDLE, m_msSl11 = VK_NULL_HANDLE, m_msSl12 = VK_NULL_HANDLE;
+    VkPipelineLayout m_msPlDemod = VK_NULL_HANDLE, m_msPlPre = VK_NULL_HANDLE, m_msPlPool = VK_NULL_HANDLE;
+    VkPipelineLayout m_msPlPw = VK_NULL_HANDLE, m_msPlBlk = VK_NULL_HANDLE, m_msPlFilt = VK_NULL_HANDLE;
+    VkPipelineLayout m_msPlUpL2 = VK_NULL_HANDLE, m_msPlL0Dec = VK_NULL_HANDLE, m_msPlResLr = VK_NULL_HANDLE;
+    VkPipelineLayout m_msPlOkMom = VK_NULL_HANDLE, m_msPlHr = VK_NULL_HANDLE;
+
+    VkPipeline m_msDemodPipe = VK_NULL_HANDLE, m_msPrePipe = VK_NULL_HANDLE;
+    VkPipeline m_msPool1Pipe = VK_NULL_HANDLE, m_msPool2Pipe = VK_NULL_HANDLE;
+    VkPipeline m_msStemPipe = VK_NULL_HANDLE, m_msL1DownPipe = VK_NULL_HANDLE, m_msL1BlkD1Pipe = VK_NULL_HANDLE;
+    VkPipeline m_msL2CatPipe = VK_NULL_HANDLE, m_msL2BlkD1Pipe = VK_NULL_HANDLE, m_msL2BlkD2Pipe = VK_NULL_HANDLE;
+    VkPipeline m_msL2HeadPipe = VK_NULL_HANDLE, m_msFiltL2_1Pipe = VK_NULL_HANDLE, m_msFiltL2_2Pipe = VK_NULL_HANDLE;
+    VkPipeline m_msUpL2Pipe = VK_NULL_HANDLE, m_msL1DecPwPipe = VK_NULL_HANDLE, m_msL1HeadPipe = VK_NULL_HANDLE;
+    VkPipeline m_msFiltL1Pipe = VK_NULL_HANDLE, m_msL0DecPipe = VK_NULL_HANDLE, m_msResLrPipe = VK_NULL_HANDLE;
+    VkPipeline m_msOkMomPipe = VK_NULL_HANDLE, m_msHrPipe = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> m_msSets; // 2 phases * 22 dispatches (+ 2 extra HR bandPack sets)
 
     VkQueryPool                       m_queryPool = VK_NULL_HANDLE;
     uint32_t                          m_querySlotCursor = 0u;

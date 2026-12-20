@@ -2270,7 +2270,7 @@ void MultiGpuManager::ensureSecondaryMlGuides(GpuDeviceNode* secNode) {
             constexpr VkImageUsageFlags compactUsage =
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             secNode->mlIrradianceImage = std::make_unique<Image>(
-                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32_UINT, compactUsage
+                secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32B32A32_UINT, compactUsage
             );
             secNode->mlPrimaryGuideImage = std::make_unique<Image>(
                 secDevice, secAlloc, secW, secH, VK_FORMAT_R32G32B32A32_UINT, compactUsage
@@ -3530,7 +3530,8 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             return (sz + 65535u) & ~static_cast<VkDeviceSize>(65535u);
         };
         const VkDeviceSize numPx = static_cast<VkDeviceSize>(dispatchWidth) * dispatchHeight;
-        const VkDeviceSize sIrr  = align64k(numPx * 8u);
+        const VkDeviceSize sIrr  = align64k(numPx * 16u);
+        const VkDeviceSize sMv   = align64k(numPx * 8u);
         const VkDeviceSize sPg   = align64k(numPx * 16u);
         const VkDeviceSize sSmv  = align64k(numPx * 4u);
         const VkDeviceSize sDhd  = align64k(numPx * 1u);
@@ -3545,7 +3546,7 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             sIrr + sPg + sSmv + sDhd,
             sIrr + sPg + sSmv + sDhd + sVmv,
             sIrr + sPg + sSmv + sDhd + sVmv + sSkip,
-            sIrr + sPg + sSmv + sDhd + sVmv + sSkip + sIrr
+            sIrr + sPg + sSmv + sDhd + sVmv + sSkip + sMv
         };
 
         VkBufferImageCopy copyRegion{};

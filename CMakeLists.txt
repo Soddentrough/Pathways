@@ -173,6 +173,14 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/upways_student_lr_update.comp
     ${SHADER_DIR}/compute/upways_student_lr_okmoments.comp
     ${SHADER_DIR}/compute/upways_student_hr_resolve.comp
+    ${SHADER_DIR}/compute/upways_ms_demod.comp
+    ${SHADER_DIR}/compute/upways_ms_pre.comp
+    ${SHADER_DIR}/compute/upways_ms_up_l2_l1.comp
+    ${SHADER_DIR}/compute/upways_ms_filt_l1.comp
+    ${SHADER_DIR}/compute/upways_ms_l0_dec.comp
+    ${SHADER_DIR}/compute/upways_ms_resolve_lr.comp
+    ${SHADER_DIR}/compute/upways_ms_okmoments.comp
+    ${SHADER_DIR}/compute/upways_ms_hr_resolve.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -298,6 +306,21 @@ add_specialized_wf_shader(wavefront_shade_dielectric_sec_nrc.comp wavefront_shad
 # UpwaysStudent Wave32 depthwise specializations (L0 @ 1x, L1 @ 1/2x avgpool)
 add_specialized_wf_shader(upways_student_dw_l0.comp upways_student_dw.comp -DLVL=0)
 add_specialized_wf_shader(upways_student_dw_l1.comp upways_student_dw.comp -DLVL=1)
+
+# UpwaysStudentMS (slim) Wave32 FP16 WMMA specializations
+add_specialized_wf_shader(upways_ms_pool_1.comp upways_ms_pool.comp -DLVL=1)
+add_specialized_wf_shader(upways_ms_pool_2.comp upways_ms_pool.comp -DLVL=2)
+add_specialized_wf_shader(upways_ms_pw_16_16_m0_a1.comp upways_ms_pw.comp -DIN_C=16 -DOUT_C=16 -DA_C=16 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_32_32_m1_a1.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=32 -DA_C=16 -DB_C=16 -DMODE=1 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_48_48_m3_a0.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=48 -DA_C=32 -DB_C=16 -DMODE=3 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_48_32_m0_a0.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=32 -DA_C=48 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_80_32_m0_a1.comp upways_ms_pw.comp -DIN_C=80 -DOUT_C=32 -DA_C=80 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_32_32_m0_a0.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=32 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_block_32_48_d1.comp upways_ms_block.comp -DC=32 -DH=48 -DDIL=1)
+add_specialized_wf_shader(upways_ms_block_48_64_d1.comp upways_ms_block.comp -DC=48 -DH=64 -DDIL=1)
+add_specialized_wf_shader(upways_ms_block_48_64_d2.comp upways_ms_block.comp -DC=48 -DH=64 -DDIL=2)
+add_specialized_wf_shader(upways_ms_filt_l2_1.comp upways_ms_filt_l2.comp -DPASS=1)
+add_specialized_wf_shader(upways_ms_filt_l2_2.comp upways_ms_filt_l2.comp -DPASS=2)
 
 add_specialized_wf_shader(wavefront_shade_diffuse_restir.comp wavefront_shade_diffuse.comp -DENABLE_RESTIR_PT=1 -DIS_PRIMARY_BOUNCE_ONLY=1)
 add_specialized_wf_shader(wavefront_shade_diffuse_sec_restir.comp wavefront_shade_diffuse.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1)

@@ -348,7 +348,7 @@ void main() {
                         f16vec3 specUnshadowed = mergeMatteSpec ? f16vec3(0.0) : specBrdf;
                         if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                             if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
-                                wfAddCompactMlIrradiance(px, vec3(diffUnshadowed) * invSpp, vec3(specUnshadowed) * invSpp);
+                                wfAddCompactMlIrradiance(px, vec3(diffUnshadowed) * invSpp, vec3(specUnshadowed) * invSpp, true);
                             }
                         } else {
                             wfAddSplitDirect(px, vec3(diffUnshadowed) * invSpp, vec3(specUnshadowed) * invSpp, pc.captureMlData, seed);

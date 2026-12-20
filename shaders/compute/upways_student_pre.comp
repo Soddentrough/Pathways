@@ -25,7 +25,7 @@ layout(push_constant) uniform PreParams {
     vec4  transFov;   // xyz = curr_to_prev_trans_view, w = tan_half_fov_y
 } pc;
 
-layout(set = 0, binding = 0, rg32ui)   readonly uniform uimage2D uMlIrradiance;
+layout(set = 0, binding = 0, rgba32ui) readonly uniform uimage2D uMlIrradiance;
 layout(set = 0, binding = 1, rgba32ui) readonly uniform uimage2D uMlPrimaryGuide;
 layout(set = 0, binding = 2, r32ui)    readonly uniform uimage2D uMlSurfaceMv;
 layout(set = 0, binding = 3, r8)       readonly uniform image2D  uMlDiffHitDist;
@@ -88,14 +88,16 @@ void main() {
         return;
     }
 
-    const uvec2 irr = imageLoad(uMlIrradiance, p).xy;
+    const uvec4 irr = imageLoad(uMlIrradiance, p);
     const uvec4 pg  = imageLoad(uMlPrimaryGuide, p);
     const uint  skp = imageLoad(uMlSkipCompact, p).x;
     const vec2 surfMvRaw = unpackHalf2x16(imageLoad(uMlSurfaceMv, p).x);
     const uvec2 specVmvRaw = imageLoad(uMlSpecVmv, p).xy;
 
-    const vec3 sumD    = sanRgb((irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0));
-    const vec3 sumS    = sanRgb((irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0));
+    const vec3 sumD    = sanRgb(((irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0))
+                              + ((irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0)));
+    const vec3 sumS    = sanRgb(((irr.z != 0u) ? unpackRGB9E5(irr.z) : vec3(0.0))
+                              + ((irr.w != 0u) ? unpackRGB9E5(irr.w) : vec3(0.0)));
     const vec3 skipRaw = sanRgb((skp   != 0u) ? unpackRGB9E5(skp)   : vec3(0.0));
 
     const vec3 nrm = unpackOct32(pg.x);

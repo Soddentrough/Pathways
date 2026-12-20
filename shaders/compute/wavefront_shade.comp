@@ -180,7 +180,8 @@ void main() {
                     } else {
                         wfAddCompactMlIrradiance(pixelCoord,
                                                  isSpecularPath ? vec3(0.0) : skyContrib,
-                                                 isSpecularPath ? skyContrib : vec3(0.0));
+                                                 isSpecularPath ? skyContrib : vec3(0.0),
+                                                 bounce == 0u);
                     }
                 } else {
                     bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
@@ -319,7 +320,8 @@ void main() {
                             } else {
                                 wfAddCompactMlIrradiance(pCoord,
                                                          routeAllToSpec ? vec3(0.0) : emissiveContrib,
-                                                         routeAllToSpec ? emissiveContrib : vec3(0.0));
+                                                         routeAllToSpec ? emissiveContrib : vec3(0.0),
+                                                         bounce == 0u);
                             }
                         } else {
                             bool isV4 = (pc.captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
@@ -538,9 +540,9 @@ void main() {
                                                         vec3 cmpDiff = routeAllToSpec ? vec3(0.0) : diffScaled;
                                                         vec3 cmpSpec = routeAllToSpec ? unshScaled : specScaled;
                                                         if (bounce == 0u && pc.sppSampleIndex == 0u && !causticApplied) {
-                                                            wfStoreCompactMlIrradiance(pixelCoord, cmpDiff, cmpSpec);
+                                                            wfStoreCompactMlIrradiance(pixelCoord, cmpDiff, cmpSpec, true);
                                                         } else {
-                                                            wfAddCompactMlIrradiance(pixelCoord, cmpDiff, cmpSpec);
+                                                            wfAddCompactMlIrradiance(pixelCoord, cmpDiff, cmpSpec, bounce == 0u);
                                                         }
                                                     }
                                                 } else {
@@ -596,9 +598,9 @@ void main() {
                                     if ((pc.captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                                         if ((pc.captureMlData & ML_CAPTURE_ENABLED_BIT) != 0u) {
                                             if (bounce == 0u && pc.sppSampleIndex == 0u && !causticApplied) {
-                                                wfStoreCompactMlIrradiance(pCoord, unshDiffOut, unshSpecOut);
+                                                wfStoreCompactMlIrradiance(pCoord, unshDiffOut, unshSpecOut, true);
                                             } else {
-                                                wfAddCompactMlIrradiance(pCoord, unshDiffOut, unshSpecOut);
+                                                wfAddCompactMlIrradiance(pCoord, unshDiffOut, unshSpecOut, bounce == 0u);
                                             }
                                         }
                                     } else if (bounce == 0u) {

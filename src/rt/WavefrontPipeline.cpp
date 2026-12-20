@@ -626,7 +626,7 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
     VkDescriptorImageInfo directSpecImageInfo{ VK_NULL_HANDLE, directSpecView, VK_IMAGE_LAYOUT_GENERAL };
     VkImageView indirectSpecView = (mlIndirectSpecularImageView != VK_NULL_HANDLE) ? mlIndirectSpecularImageView : defaultStorageView;
     VkDescriptorImageInfo indirectSpecImageInfo{ VK_NULL_HANDLE, indirectSpecView, VK_IMAGE_LAYOUT_GENERAL };
-    VkImageView mlIrrView = (mlIrradianceImageView != VK_NULL_HANDLE) ? mlIrradianceImageView : dummyRg32uiView;
+    VkImageView mlIrrView = (mlIrradianceImageView != VK_NULL_HANDLE) ? mlIrradianceImageView : dummyRgba32uiView;
     VkDescriptorImageInfo mlIrrImageInfo{ VK_NULL_HANDLE, mlIrrView, VK_IMAGE_LAYOUT_GENERAL };
     VkImageView mlPrimView = (mlPrimaryGuideImageView != VK_NULL_HANDLE) ? mlPrimaryGuideImageView : dummyRgba32uiView;
     VkDescriptorImageInfo mlPrimImageInfo{ VK_NULL_HANDLE, mlPrimView, VK_IMAGE_LAYOUT_GENERAL };

@@ -160,7 +160,7 @@ GpuGbufferSet createPopulatedGbufferSet(
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
-    gbuf.irr = std::make_unique<Image>(device, allocator, width, height, VK_FORMAT_R32G32_UINT, usage);
+    gbuf.irr = std::make_unique<Image>(device, allocator, width, height, VK_FORMAT_R32G32B32A32_UINT, usage);
     gbuf.primGuide = std::make_unique<Image>(device, allocator, width, height, VK_FORMAT_R32G32B32A32_UINT, usage);
     gbuf.surfaceMv = std::make_unique<Image>(device, allocator, width, height, VK_FORMAT_R32_UINT, usage);
     gbuf.diffHitDist = std::make_unique<Image>(device, allocator, width, height, VK_FORMAT_R8_UNORM, usage);
@@ -168,7 +168,7 @@ GpuGbufferSet createPopulatedGbufferSet(
     gbuf.skipCompact = std::make_unique<Image>(device, allocator, width, height, VK_FORMAT_R32_UINT, usage);
 
     const size_t numPixels = static_cast<size_t>(width) * height;
-    std::vector<uint32_t> irrData(numPixels * 2u, 0u);
+    std::vector<uint32_t> irrData(numPixels * 4u, 0u);
     std::vector<uint32_t> primData(numPixels * 4u, 0u);
     std::vector<uint32_t> surfMvData(numPixels, 0u);
     std::vector<uint8_t> diffHitData(numPixels, 0u);
@@ -212,8 +212,10 @@ GpuGbufferSet createPopulatedGbufferSet(
             const glm::vec3 modSpec = specIrr * aSpec;
 
             const size_t idx = static_cast<size_t>(y) * width + x;
-            irrData[idx * 2u + 0u] = packRGB9E5Cpu(modDiff);
-            irrData[idx * 2u + 1u] = packRGB9E5Cpu(modSpec);
+            irrData[idx * 4u + 0u] = packRGB9E5Cpu(modDiff);
+            irrData[idx * 4u + 1u] = 0u;
+            irrData[idx * 4u + 2u] = packRGB9E5Cpu(modSpec);
+            irrData[idx * 4u + 3u] = 0u;
 
             const uint32_t depthHalf = glm::packHalf2x16(glm::vec2(linDepth, 0.0f)) & 0xFFFFu;
             const uint32_t dist8 = static_cast<uint32_t>(std::clamp(std::round(diffHitDist * 255.0f), 0.0f, 255.0f));
@@ -274,7 +276,7 @@ GpuGbufferSet createSkyDielectricEdgeGbufferSet(
     GpuGbufferSet gEdge;
     gEdge.width = W_E;
     gEdge.height = H_E;
-    gEdge.irr = std::make_unique<Image>(device, allocator, W_E, H_E, VK_FORMAT_R32G32_UINT, usage);
+    gEdge.irr = std::make_unique<Image>(device, allocator, W_E, H_E, VK_FORMAT_R32G32B32A32_UINT, usage);
     gEdge.primGuide = std::make_unique<Image>(device, allocator, W_E, H_E, VK_FORMAT_R32G32B32A32_UINT, usage);
     gEdge.surfaceMv = std::make_unique<Image>(device, allocator, W_E, H_E, VK_FORMAT_R32_UINT, usage);
     gEdge.diffHitDist = std::make_unique<Image>(device, allocator, W_E, H_E, VK_FORMAT_R8_UNORM, usage);
@@ -282,7 +284,7 @@ GpuGbufferSet createSkyDielectricEdgeGbufferSet(
     gEdge.skipCompact = std::make_unique<Image>(device, allocator, W_E, H_E, VK_FORMAT_R32_UINT, usage);
 
     const size_t nEdge = static_cast<size_t>(W_E) * H_E;
-    std::vector<uint32_t> irrE(nEdge * 2u, 0u);
+    std::vector<uint32_t> irrE(nEdge * 4u, 0u);
     std::vector<uint32_t> primE(nEdge * 4u, 0u);
     std::vector<uint32_t> surfMvE(nEdge, 0u);
     std::vector<uint8_t> diffHdE(nEdge, 128u);
@@ -308,8 +310,10 @@ GpuGbufferSet createSkyDielectricEdgeGbufferSet(
                 primE[idx * 4u + 1u] = dHalf | (1u << 16u); // primaryTransmissive bit 16
                 primE[idx * 4u + 2u] = glm::packUnorm4x8(glm::vec4(dielDiffAlb, 0.05f));
                 primE[idx * 4u + 3u] = glm::packUnorm4x8(glm::vec4(dielSpecAlb, 2.0f / 3.0f));
-                irrE[idx * 2u + 0u] = packRGB9E5Cpu(dielDiffAlb * 1.0f);
-                irrE[idx * 2u + 1u] = packRGB9E5Cpu(dielSpecAlb * 0.2f);
+                irrE[idx * 4u + 0u] = packRGB9E5Cpu(dielDiffAlb * 1.0f);
+                irrE[idx * 4u + 1u] = 0u;
+                irrE[idx * 4u + 2u] = packRGB9E5Cpu(dielSpecAlb * 0.2f);
+                irrE[idx * 4u + 3u] = 0u;
                 surfMvE[idx] = glm::packHalf2x16(glm::vec2(0.01f, -0.02f));
                 specVmvE[idx * 2u + 0u] = glm::packHalf2x16(glm::vec2(0.0f));
                 specVmvE[idx * 2u + 1u] = 0u;
@@ -341,7 +345,7 @@ GpuGbufferSet createSkyDielectricEdgeGbufferSet(
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd, 0);
     vkBeginCommandBuffer(cmd, &bi);
-    stageImg(*gEdge.irr, irrE.data(), nEdge * 2u * sizeof(uint32_t));
+    stageImg(*gEdge.irr, irrE.data(), nEdge * 4u * sizeof(uint32_t));
     stageImg(*gEdge.primGuide, primE.data(), nEdge * 4u * sizeof(uint32_t));
     stageImg(*gEdge.surfaceMv, surfMvE.data(), nEdge * sizeof(uint32_t));
     stageImg(*gEdge.diffHitDist, diffHdE.data(), nEdge);

@@ -532,7 +532,8 @@ void main() {
                         {
                             wfAddCompactMlIrradiance(pixelCoord,
                                                      outIsSpecularPath ? vec3(0.0) : skyContrib,
-                                                     outIsSpecularPath ? skyContrib : vec3(0.0));
+                                                     outIsSpecularPath ? skyContrib : vec3(0.0),
+                                                     false);
                         }
                     }
                 } else {
@@ -673,7 +674,8 @@ void main() {
                             {
                                 wfAddCompactMlIrradiance(pixelCoord,
                                                          outIsSpecularPath ? vec3(0.0) : emissiveContrib,
-                                                         outIsSpecularPath ? emissiveContrib : vec3(0.0));
+                                                         outIsSpecularPath ? emissiveContrib : vec3(0.0),
+                                                         false);
                             }
                         }
                     } else {
@@ -962,7 +964,8 @@ void main() {
                                                 {
                                                     wfAddCompactMlIrradiance(pixelCoord,
                                                                              outIsSpecularPath ? vec3(0.0) : skyContrib,
-                                                                             outIsSpecularPath ? skyContrib : vec3(0.0));
+                                                                             outIsSpecularPath ? skyContrib : vec3(0.0),
+                                                                             false);
                                                 }
                                             }
                                         } else
@@ -1108,7 +1111,8 @@ void main() {
                                                     if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                                                         wfAddCompactMlIrradiance(psrCoord,
                                                                                  outIsSpecularPath ? vec3(0.0) : emitContrib,
-                                                                                 outIsSpecularPath ? emitContrib : vec3(0.0));
+                                                                                 outIsSpecularPath ? emitContrib : vec3(0.0),
+                                                                                 false);
                                                     } else {
                                                         wfAddSplitIndirect(psrCoord,
                                                                            outIsSpecularPath ? vec3(0.0) : emitContrib,

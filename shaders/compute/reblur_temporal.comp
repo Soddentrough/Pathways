@@ -17,7 +17,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define REBLUR_USE_CAMERA_UBO
 #include "reblur_common.glsl"
 
-layout(set = 0, binding = 1,  rg32ui)   readonly  uniform uimage2D  uMlIrradiance;
+layout(set = 0, binding = 1,  rgba32ui) readonly  uniform uimage2D  uMlIrradiance;
 layout(set = 0, binding = 2,  rgba32ui) readonly  uniform uimage2D  uMlPrimaryGuide;
 layout(set = 0, binding = 3,  r32ui)    readonly  uniform uimage2D  uMlSurfaceMv;
 layout(set = 0, binding = 4,  r8)       readonly  uniform image2D   uMlDiffHitDist;
@@ -81,7 +81,7 @@ void loadTexelToLDS(ivec2 globalCoord, int lx, int ly) {
 
     vec3 worldN = normalize(mat3(uCam.viewToWorld) * viewN);
 
-    uvec2 irr     = imageLoad(uMlIrradiance, globalCoord).xy;
+    uvec4 irr     = imageLoad(uMlIrradiance, globalCoord);
     float dhdNorm = imageLoad(uMlDiffHitDist, globalCoord).r;
 
     // Skip 8 B/px uMlSpecVmv load completely on matte/transmissive pixels (~80% of screen)
@@ -97,8 +97,10 @@ void loadTexelToLDS(ivec2 globalCoord, int lx, int ly) {
     bool isEmissive      = (matClass > 0.85) || (zeroDiffAlb && dot(rawSpecAlb, rawSpecAlb) <= 1e-5);
     bool isMirrorOrGlass = (rough < 0.025) || transBit;
 
-    vec3 rawDiffSum = (irr.x != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.x)) : vec3(0.0);
-    vec3 rawSpecSum = (irr.y != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.y)) : vec3(0.0);
+    vec3 rawDiffSum = ((irr.x != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.x)) : vec3(0.0))
+                    + ((irr.y != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.y)) : vec3(0.0));
+    vec3 rawSpecSum = ((irr.z != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.z)) : vec3(0.0))
+                    + ((irr.w != 0u) ? reblurSanitizeRgb(unpackRGB9E5(irr.w)) : vec3(0.0));
 
     vec3 demodDiff, demodSpec;
     float remodDiffLum, remodSpecLum;

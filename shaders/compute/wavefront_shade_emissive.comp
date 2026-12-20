@@ -211,7 +211,8 @@ void main() {
                     } else {
                         wfAddCompactMlIrradiance(pixelCoord,
                                                  isSpecularPath ? vec3(0.0) : accumRadiance,
-                                                 isSpecularPath ? accumRadiance : vec3(0.0));
+                                                 isSpecularPath ? accumRadiance : vec3(0.0),
+                                                 false);
                     }
                 } else {
                     bool isV4 = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;
@@ -366,7 +367,8 @@ void main() {
                     } else {
                         wfAddCompactMlIrradiance(pixelCoord,
                                                  isSpecularPath ? vec3(0.0) : accumRadiance,
-                                                 isSpecularPath ? accumRadiance : vec3(0.0));
+                                                 isSpecularPath ? accumRadiance : vec3(0.0),
+                                                 false);
                     }
                 } else {
                     bool isV4 = (captureMlData & ML_CAPTURE_UPWAYS_V4_BIT) != 0u;

@@ -642,7 +642,7 @@ void PostProcessPipeline::updateMergeDescriptors(
     VkDescriptorImageInfo mlSmvInfo  = makeImgInfo(mlSpecularMotionImage);
     VkDescriptorImageInfo mlSkipInfo = makeImgInfo(mlSkipImage);
     VkDescriptorImageInfo mlSalbInfo = makeImgInfo(mlSpecAlbedoImage);
-    VkDescriptorImageInfo mlIrrInfo     = makeImgInfo(mlIrradianceImage, m_dummyRg32uiImage.get());
+    VkDescriptorImageInfo mlIrrInfo     = makeImgInfo(mlIrradianceImage, m_dummyRgba32uiImage.get());
     VkDescriptorImageInfo mlPgInfo      = makeImgInfo(mlPrimaryGuideImage, m_dummyRgba32uiImage.get());
     VkDescriptorImageInfo mlSurfMvInfo  = makeImgInfo(mlSurfaceMvImage, m_dummyR32uiImage.get());
     VkDescriptorImageInfo mlDiffHdInfo  = makeImgInfo(mlDiffHitDistImage, m_dummyR8Image.get());

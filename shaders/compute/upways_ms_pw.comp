@@ -1,0 +1,117 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Vectorized uvec4 + zero-scr Wave32 FP16 WMMA 1x1 projection:
+//   MODE 0: srcA[h, w, IN_C] -> yOut[h, w, OUT_C] (1 wave, zero LDS, zero barriers)
+//   MODE 1: 2x2 box-avg pool(srcA[2h, 2w, A_C]) ++ srcB[h, w, B_C] -> WMMA -> yOut (1 wave)
+//   MODE 3: 2x2 box-avg pool(srcA[2h, 2w, A_C]) ++ srcB[h, w, B_C] -> yOut (1 wave, no WMMA)
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform PwPc {
+    int outW;
+    int outH;
+    int auxW;
+    int auxH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcA { uvec4 srcA[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SrcB { uvec4 srcB[]; };
+layout(set = 0, binding = 2, std430) readonly buffer PwW { uvec4 pwW[]; };
+layout(set = 0, binding = 3, std430) readonly buffer PwB { float pwB[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer YOut { uvec4 yOut[]; };
+
+const uint IN8 = uint(IN_C) / 8u;
+const uint OUT8 = uint(OUT_C) / 8u;
+const uint A8 = uint(A_C) / 8u;
+const uint B8 = uint(B_C) / 8u;
+
+#if MODE == 1
+shared uvec4 shA[16u * IN8];
+#endif
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint py = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+
+#if MODE == 0
+    const uint basePx = py * uint(pc.outW) + tileX * 16u;
+    for (uint nt = 0u; nt < uint(OUT_C) / 16u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pwB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < uint(IN_C) / 16u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, srcA, basePx * IN8 + kt * 2u, IN8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pwW, (kt * 16u) * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+#if ACT == 1
+        for (int i = 0; i < acc.length(); ++i) {
+            const float v = acc[i];
+            acc[i] = v >= 0.0 ? v : 0.125 * v;
+        }
+#endif
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(out16, yOut, basePx * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+    }
+
+#elif MODE == 1 || MODE == 3
+    const uint sy0 = min(py * 2u, uint(pc.auxH - 1));
+    const uint sy1 = min(py * 2u + 1u, uint(pc.auxH - 1));
+    for (uint i = li; i < 16u * IN8; i += 32u) {
+        const uint s = i / IN8;
+        const uint c8 = i % IN8;
+        const uint px = tileX * 16u + s;
+        uvec4 v;
+        if (c8 < A8) {
+            const uint sx0 = min(px * 2u, uint(pc.auxW - 1));
+            const uint sx1 = min(px * 2u + 1u, uint(pc.auxW - 1));
+            const uvec4 v00 = srcA[(sy0 * uint(pc.auxW) + sx0) * A8 + c8];
+            const uvec4 v10 = srcA[(sy0 * uint(pc.auxW) + sx1) * A8 + c8];
+            const uvec4 v01 = srcA[(sy1 * uint(pc.auxW) + sx0) * A8 + c8];
+            const uvec4 v11 = srcA[(sy1 * uint(pc.auxW) + sx1) * A8 + c8];
+            v = uvec4(
+                packHalf2x16(0.25 * (unpackHalf2x16(v00.x) + unpackHalf2x16(v10.x) + unpackHalf2x16(v01.x) + unpackHalf2x16(v11.x))),
+                packHalf2x16(0.25 * (unpackHalf2x16(v00.y) + unpackHalf2x16(v10.y) + unpackHalf2x16(v01.y) + unpackHalf2x16(v11.y))),
+                packHalf2x16(0.25 * (unpackHalf2x16(v00.z) + unpackHalf2x16(v10.z) + unpackHalf2x16(v01.z) + unpackHalf2x16(v11.z))),
+                packHalf2x16(0.25 * (unpackHalf2x16(v00.w) + unpackHalf2x16(v10.w) + unpackHalf2x16(v01.w) + unpackHalf2x16(v11.w))));
+        } else {
+            v = srcB[(py * uint(pc.outW) + px) * B8 + (c8 - A8)];
+        }
+#if MODE == 3
+        yOut[(py * uint(pc.outW) + px) * OUT8 + c8] = v;
+#else
+        shA[i] = v;
+#endif
+    }
+#if MODE == 1
+    barrier();
+    const uint basePx = py * uint(pc.outW) + tileX * 16u;
+    for (uint nt = 0u; nt < uint(OUT_C) / 16u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pwB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < uint(IN_C) / 16u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shA, kt * 2u, IN8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pwW, (kt * 16u) * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+#if ACT == 1
+        for (int i = 0; i < acc.length(); ++i) {
+            const float v = acc[i];
+            acc[i] = v >= 0.0 ? v : 0.125 * v;
+        }
+#endif
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(out16, yOut, basePx * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#endif
+#endif
+}

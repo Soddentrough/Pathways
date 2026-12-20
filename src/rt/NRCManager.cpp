@@ -218,7 +218,7 @@ void NRCManager::initBuffers() {
     if (!m_dummyRg32uiImage) {
         m_dummyRg32uiImage = std::make_unique<Image>(
             m_device, m_allocator, 1, 1,
-            VK_FORMAT_R32G32_UINT,
+            VK_FORMAT_R32G32B32A32_UINT,
             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
         );
     }

@@ -108,40 +108,52 @@ float wfPixelInvSpp(ivec2 coord, uint baseSpp, uint maxExtraRays) {
 
 // Compact live ML G-buffer attachments (41 B/px write-stage separated: zero 16-byte RMWs)
 // Note: binding 46 is reserved for EnvImportanceBuffer (env_importance.glsl).
-layout(binding = 47, rg32ui) uniform uimage2D uMlIrradianceImage;
+layout(binding = 47, rgba32ui) uniform uimage2D uMlIrradianceImage;
 layout(binding = 48, rgba32ui) uniform uimage2D uMlPrimaryGuideImage;
 layout(binding = 49, r32ui) uniform uimage2D uMlSurfaceMvImage;
 layout(binding = 50, r8) uniform image2D uMlDiffHitDistImage;
 layout(binding = 51, rg32ui) uniform uimage2D uMlSpecVmvImage;
 layout(binding = 52, r32ui) uniform uimage2D uMlSkipCompactImage;
 
-void wfStoreCompactMlIrradiance(ivec2 coord, vec3 diffRad, vec3 specRad) {
+void wfStoreCompactMlIrradiance(ivec2 coord, vec3 diffRad, vec3 specRad, bool isDirect) {
     bool hasD = any(greaterThan(diffRad, vec3(0.0)));
     bool hasS = any(greaterThan(specRad, vec3(0.0)));
     if (!hasD && !hasS) {
         return;
     }
-    uint px = hasD ? packRGB9E5(diffRad) : 0u;
-    uint py = hasS ? packRGB9E5(specRad) : 0u;
-    imageStore(uMlIrradianceImage, coord, uvec4(px, py, 0u, 0u));
+    uint pd = hasD ? packRGB9E5(diffRad) : 0u;
+    uint ps = hasS ? packRGB9E5(specRad) : 0u;
+    uvec4 outVal = isDirect ? uvec4(pd, 0u, ps, 0u) : uvec4(0u, pd, 0u, ps);
+    imageStore(uMlIrradianceImage, coord, outVal);
 }
 
-void wfAddCompactMlIrradiance(ivec2 coord, vec3 addDiff, vec3 addSpec) {
+void wfAddCompactMlIrradiance(ivec2 coord, vec3 addDiff, vec3 addSpec, bool isDirect) {
     bool hasD = any(greaterThan(addDiff, vec3(0.0)));
     bool hasS = any(greaterThan(addSpec, vec3(0.0)));
     if (!hasD && !hasS) {
         return;
     }
-    uvec2 cur = imageLoad(uMlIrradianceImage, coord).xy;
-    if (hasD) {
-        vec3 prevD = (cur.x != 0u) ? unpackRGB9E5(cur.x) : vec3(0.0);
-        cur.x = packRGB9E5(prevD + addDiff);
+    uvec4 cur = imageLoad(uMlIrradianceImage, coord);
+    if (isDirect) {
+        if (hasD) {
+            vec3 prevDd = (cur.x != 0u) ? unpackRGB9E5(cur.x) : vec3(0.0);
+            cur.x = packRGB9E5(prevDd + addDiff);
+        }
+        if (hasS) {
+            vec3 prevDs = (cur.z != 0u) ? unpackRGB9E5(cur.z) : vec3(0.0);
+            cur.z = packRGB9E5(prevDs + addSpec);
+        }
+    } else {
+        if (hasD) {
+            vec3 prevId = (cur.y != 0u) ? unpackRGB9E5(cur.y) : vec3(0.0);
+            cur.y = packRGB9E5(prevId + addDiff);
+        }
+        if (hasS) {
+            vec3 prevIs = (cur.w != 0u) ? unpackRGB9E5(cur.w) : vec3(0.0);
+            cur.w = packRGB9E5(prevIs + addSpec);
+        }
     }
-    if (hasS) {
-        vec3 prevS = (cur.y != 0u) ? unpackRGB9E5(cur.y) : vec3(0.0);
-        cur.y = packRGB9E5(prevS + addSpec);
-    }
-    imageStore(uMlIrradianceImage, coord, uvec4(cur, 0u, 0u));
+    imageStore(uMlIrradianceImage, coord, cur);
 }
 
 void wfStoreCompactMlSkip(ivec2 coord, vec3 skipRad) {

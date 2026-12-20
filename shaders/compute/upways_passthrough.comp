@@ -5,7 +5,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, rg32ui)   readonly  uniform uimage2D uMlIrradiance;
+layout(set = 0, binding = 0, rgba32ui) readonly  uniform uimage2D uMlIrradiance;
 layout(set = 0, binding = 1, rgba32ui) readonly  uniform uimage2D uMlPrimaryGuide;
 layout(set = 0, binding = 2, r32ui)    readonly  uniform uimage2D uMlSurfaceMv;
 layout(set = 0, binding = 3, r8)       readonly  uniform image2D  uMlDiffHitDist;
@@ -54,12 +54,14 @@ struct LrSample {
 
 LrSample loadLrSample(ivec2 c) {
     ivec2 clamped = clamp(c, ivec2(0), ivec2(int(pc.lrWidth) - 1, int(pc.lrHeight) - 1));
-    uvec2 irr  = imageLoad(uMlIrradiance, clamped).xy;
+    uvec4 irr  = imageLoad(uMlIrradiance, clamped);
     uvec4 pg   = imageLoad(uMlPrimaryGuide, clamped);
     uint  skp  = imageLoad(uMlSkipCompact, clamped).x;
 
-    vec3 modDiff = (irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0);
-    vec3 modSpec = (irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0);
+    vec3 modDiff = ((irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0))
+                 + ((irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0));
+    vec3 modSpec = ((irr.z != 0u) ? unpackRGB9E5(irr.z) : vec3(0.0))
+                 + ((irr.w != 0u) ? unpackRGB9E5(irr.w) : vec3(0.0));
     vec3 skipRgb = (skp   != 0u) ? unpackRGB9E5(skp)   : vec3(0.0);
 
     float depth = unpackHalf2x16(pg.y & 0xFFFFu).x;

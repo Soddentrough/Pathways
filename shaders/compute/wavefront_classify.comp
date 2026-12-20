@@ -308,13 +308,13 @@ void main() {
                     if ((captureMlData & ML_CAPTURE_COMPACT_LIVE_BIT) != 0u) {
                         if (isGroundShadowCatcher) {
                             if (pc.sppSampleIndex == 0u) {
-                                wfStoreCompactMlIrradiance(storeCoord, skyColor, vec3(0.0));
+                                wfStoreCompactMlIrradiance(storeCoord, skyColor, vec3(0.0), true);
                                 float gNormDist = groundShadowMissed
                                     ? 1.0
                                     : clamp(groundShadowHitDist / (1.0 + max(groundShadowHitDist, 0.0)), 0.0, 1.0);
                                 imageStore(uMlDiffHitDistImage, storeCoord, vec4(gNormDist, 0.0, 0.0, 0.0));
                             } else {
-                                wfAddCompactMlIrradiance(storeCoord, skyColor, vec3(0.0));
+                                wfAddCompactMlIrradiance(storeCoord, skyColor, vec3(0.0), true);
                             }
                         } else {
                             if (pc.sppSampleIndex == 0u) {
@@ -622,10 +622,11 @@ void main() {
                         if (isCompactLive) {
                             uint depthHalf = packHalf2x16(vec2(min(primaryDepth, 65504.0), 0.0)) & 0xFFFFu;
                             uint transBit = (clampedTrans >= 0.5 || archetype == MATERIAL_ARCHETYPE_DIELECTRIC) ? (1u << 16u) : 0u;
+                            uint condBit = (archetype == MATERIAL_ARCHETYPE_CONDUCTOR) ? (1u << 18u) : 0u;
                             uint react8 = uint(clamp(round(reactiveInit * 255.0), 0.0, 255.0));
                             imageStore(uMlPrimaryGuideImage, storeCoord, uvec4(
                                 packOct32(primaryNormal),
-                                depthHalf | transBit | zeroDiffBit | (react8 << 24u),
+                                depthHalf | transBit | zeroDiffBit | condBit | (react8 << 24u),
                                 packUnorm4x8(vec4(clamp(demodDiff, 0.0, 1.0), physicalRoughness)),
                                 packUnorm4x8(vec4(clamp(demodSpec, 0.0, 1.0), clamp(float(archetype) / 3.0, 0.0, 1.0)))
                             ));

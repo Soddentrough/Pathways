@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Live Pathways GeometryHitGuidedUpsample2x L2 -> L1 (C2=48):
+//   - Upsamples [f2(48), id_filt_l2(3), is_filt_l2(3)] using guidesL1 & guidesL2
+//   - Writes dec1In = [f1(32), f2_up * up_conf_l1(48)] (80 ch = 10 uvec4/px)
+//   - Writes l2AtL1 = (id_l2_at_l1(3), is_l2_at_l1(3), up_conf_l1(1), 0.0) (1 uvec4/px)
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform UpL2Pc {
+    int l1W;
+    int l1H;
+    int l2W;
+    int l2H;
+    float pen[6];
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer F1In      { uvec4 f1[]; };        // [l1N * 4]
+layout(set = 0, binding = 1, std430) readonly  buffer F2In      { uvec4 f2[]; };        // [l2N * 6]
+layout(set = 0, binding = 2, std430) readonly  buffer RadL2In   { uvec4 radL2[]; };     // [l2N * 2]
+layout(set = 0, binding = 3, std430) readonly  buffer GuidesL1  { uvec4 guidesL1[]; };  // [l1N * 2]
+layout(set = 0, binding = 4, std430) readonly  buffer GuidesL2  { uvec4 guidesL2[]; };  // [l2N * 2]
+layout(set = 0, binding = 5, std430) writeonly buffer Dec1InOut { uvec4 dec1In[]; };    // [l1N * 10]
+layout(set = 0, binding = 6, std430) writeonly buffer L2AtL1Out { uvec4 l2AtL1[]; };    // [l1N]
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.l1W || p.y >= pc.l1H) return;
+    const uint idx = uint(p.y) * uint(pc.l1W) + uint(p.x);
+
+    vec4 gfA, gfB, gfC, gfD;
+    unpackUvec4(guidesL1[idx * 2u + 0u], gfA, gfB);
+    unpackUvec4(guidesL1[idx * 2u + 1u], gfC, gfD);
+
+    const float fx = (float(p.x) + 0.5) * (float(pc.l2W) / float(max(pc.l1W, 1))) - 0.5;
+    const float fy = (float(p.y) + 0.5) * (float(pc.l2H) / float(max(pc.l1H, 1))) - 0.5;
+    const int x0 = int(floor(fx)), y0 = int(floor(fy));
+    const float wx = fx - float(x0), wy = fy - float(y0);
+    const float wb[4] = float[4]((1.0 - wx) * (1.0 - wy), wx * (1.0 - wy), (1.0 - wx) * wy, wx * wy);
+    const ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    float logW[4], aff[4], skyC[4];
+    ivec2 qCoord[4];
+    float maxLw = -1e30;
+
+    for (int t = 0; t < 4; ++t) {
+        ivec2 q = clamp(ivec2(x0, y0) + off[t], ivec2(0), ivec2(pc.l2W - 1, pc.l2H - 1));
+        qCoord[t] = q;
+        uint qi = uint(q.y) * uint(pc.l2W) + uint(q.x);
+        vec4 gcA, gcB, gcC, gcD;
+        unpackUvec4(guidesL2[qi * 2u + 0u], gcA, gcB);
+        unpackUvec4(guidesL2[qi * 2u + 1u], gcC, gcD);
+        computeUpsampleLogWeight(gfA, gfB, gcA, gcB, wb[t], pc.pen, aff[t], skyC[t]);
+        float dCond = abs(gcC.x - gfC.x);
+        float baseCostSoft = -log(max(aff[t], 1e-12));
+        float baseCost = (40.0 * baseCostSoft) / max(40.0 - baseCostSoft, 1e-4);
+        float totCost = baseCost + pc.pen[5] * dCond;
+        float totSoft = 40.0 * (totCost / (40.0 + totCost));
+        aff[t] = exp(-totSoft);
+        logW[t] = log(max(wb[t], 1e-6)) - totSoft - 35.0 * (1.0 - skyC[t]);
+        maxLw = max(maxLw, logW[t]);
+    }
+
+    float wNorm[4], wSum = 0.0, conf = 0.0;
+    for (int t = 0; t < 4; ++t) { wNorm[t] = exp(logW[t] - maxLw); wSum += wNorm[t]; }
+    for (int t = 0; t < 4; ++t) { wNorm[t] /= max(wSum, 1e-8); conf += wb[t] * aff[t] * skyC[t]; }
+    conf = clamp(conf, 0.0, 1.0);
+
+    for (uint k = 0u; k < 4u; ++k) {
+        dec1In[idx * 10u + k] = f1[idx * 4u + k];
+    }
+    for (uint k = 0u; k < 6u; ++k) {
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        for (int t = 0; t < 4; ++t) {
+            uint qi = uint(qCoord[t].y) * uint(pc.l2W) + uint(qCoord[t].x);
+            vec4 ta, tb;
+            unpackUvec4(f2[qi * 6u + k], ta, tb);
+            a += ta * wNorm[t];
+            b += tb * wNorm[t];
+        }
+        dec1In[idx * 10u + 4u + k] = packUvec4(a * conf, b * conf);
+    }
+
+    vec3 idUp = vec3(0.0), isUp = vec3(0.0);
+    for (int t = 0; t < 4; ++t) {
+        uint qi = uint(qCoord[t].y) * uint(pc.l2W) + uint(qCoord[t].x);
+        vec4 ra, rb;
+        unpackUvec4(radL2[qi * 2u + 0u], ra, rb);
+        idUp += ra.xyz * wNorm[t];
+        isUp += vec3(ra.w, rb.xy) * wNorm[t];
+    }
+    idUp = clampFp16Rgb(idUp);
+    isUp = clampFp16Rgb(isUp);
+    l2AtL1[idx] = packUvec4(vec4(idUp, isUp.x), vec4(isUp.yz, conf, 0.0));
+}

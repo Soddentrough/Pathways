@@ -348,7 +348,7 @@ void RenderTargetManager::createRenderTargets(uint32_t width, uint32_t height, A
     const VkImageUsageFlags compactMlUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     m_mlIrradianceImage = std::make_unique<Image>(
-        m_device, m_allocator, rw, rh, VK_FORMAT_R32G32_UINT, compactMlUsage,
+        m_device, m_allocator, rw, rh, VK_FORMAT_R32G32B32A32_UINT, compactMlUsage,
         VK_IMAGE_ASPECT_COLOR_BIT, concurrentQueues
     );
     m_mlPrimaryGuideImage = std::make_unique<Image>(
@@ -558,7 +558,7 @@ void RenderTargetManager::resizeRenderSpaceTargets(uint32_t renderWidth, uint32_
     const VkImageUsageFlags compactMlUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     m_mlIrradianceImage = std::make_unique<Image>(
-        m_device, m_allocator, renderWidth, renderHeight, VK_FORMAT_R32G32_UINT, compactMlUsage,
+        m_device, m_allocator, renderWidth, renderHeight, VK_FORMAT_R32G32B32A32_UINT, compactMlUsage,
         VK_IMAGE_ASPECT_COLOR_BIT, concurrentQueues
     );
     m_mlPrimaryGuideImage = std::make_unique<Image>(
