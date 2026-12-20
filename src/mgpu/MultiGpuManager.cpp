@@ -2602,17 +2602,23 @@ void MultiGpuManager::updateSecondaryWavefrontDescriptors(GpuDeviceNode* secNode
 
     const size_t activeTexCount = std::min<size_t>(secNode->sceneTextures.size(), MAX_SCENE_TEXTURES);
     std::vector<VkDescriptorImageInfo> texInfos;
+    std::vector<uint8_t> texMaxMips;
     if (activeTexCount > 0) {
         texInfos.resize(activeTexCount);
+        texMaxMips.assign(activeTexCount, 0u);
         for (size_t i = 0; i < activeTexCount; ++i) {
             if (secNode->sceneTextures[i]) {
                 texInfos[i] = secNode->sceneTextures[i]->getDescriptorInfo();
+                const Image* imgObj = secNode->sceneTextures[i]->getImageObj();
+                const uint32_t mips = imgObj ? imgObj->getMipLevels() : 1u;
+                texMaxMips[i] = (mips > 0u) ? static_cast<uint8_t>(std::min<uint32_t>(mips - 1u, 255u)) : 0u;
             } else if (secNode->dummyWhite) {
                 texInfos[i] = secNode->dummyWhite->getDescriptorInfo();
             }
         }
     } else if (secNode->dummyWhite) {
         texInfos.push_back(secNode->dummyWhite->getDescriptorInfo());
+        texMaxMips.push_back(0u);
     }
 
     VkImageView activeCausticView = (secNode->causticsPipeline && secNode->causticsPipeline->getFilteredCausticImage())
@@ -2633,6 +2639,7 @@ void MultiGpuManager::updateSecondaryWavefrontDescriptors(GpuDeviceNode* secNode
         Buffer* giPrevBuf = secNode->restirManager ? secNode->restirManager->getGiReservoirBuffer(1 - slot) : nullptr;
         Buffer* x1CtxBuf = secNode->restirManager ? secNode->restirManager->getX1ContextBuffer() : nullptr;
 
+        secNode->wavefrontPipeline->setSceneTextureMaxMips(texMaxMips, static_cast<int32_t>(slot));
         secNode->wavefrontPipeline->updateSceneDescriptors(
             slot,
             secNode->accumTargets[slot]->getImageView(),
