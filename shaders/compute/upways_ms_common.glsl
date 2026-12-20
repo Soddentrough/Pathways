@@ -195,6 +195,18 @@ void unpackLrStateMeta(
     m2Id = ms.y;
 }
 
+void onlineSoftmaxTap(float ck, vec3 tap, inout float m, inout float wSum, inout vec3 acc) {
+    if (ck > m) {
+        float sc = exp(m - ck);
+        wSum *= sc;
+        acc *= sc;
+        m = ck;
+    }
+    float e = exp(ck - m);
+    wSum += e;
+    acc += tap * e;
+}
+
 vec3 rotQuat(vec4 q, vec3 v) {
     vec3 u = q.xyz;
     float s = q.w;

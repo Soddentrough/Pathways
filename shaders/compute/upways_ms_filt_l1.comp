@@ -1,10 +1,11 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "upways_ms_common.glsl"
 
-// Live Pathways L1 3x3 Learned Filter with 18x10 LDS halo (compact guidesL1 & 2 uvec4/px radFiltL1):
+// Live Pathways L1 3x3 Learned Filter with 18x10 LDS halo & online softmax:
 //   id_filt_l1 (0.9), ds_filt_l1 (1.4), is_filt_l1 (1.2)
 //   Packs radFiltL1 [l1N * 2] = (id_filt_l1(3), id_l2_at_l1(3), ds_filt_l1(3), is_filt_l1(3), is_l2_at_l1(3), up_conf_l1(1))
 layout(local_size_x = 16, local_size_y = 8) in;
@@ -22,6 +23,11 @@ layout(set = 0, binding = 4, std430) writeonly buffer RadFiltOut{ uvec4 radFilt[
 
 shared uvec4 shG1[180];
 shared uvec4 shR1[180 * 2u];
+
+float readLogit(uvec4 l0a, uvec4 l0b, uvec4 l1a, uvec4 l1b, uvec4 l2xa, uvec4 l2xb, uvec4 l3a, uint c) {
+    uvec4 v = (c < 4u) ? l0a : (c < 8u) ? l0b : (c < 12u) ? l1a : (c < 16u) ? l1b : (c < 20u) ? l2xa : (c < 24u) ? l2xb : l3a;
+    return uintBitsToFloat(v[c & 3u]);
+}
 
 void main() {
     const uint li = gl_LocalInvocationIndex;
@@ -72,48 +78,42 @@ void main() {
     unpackUvec4(logitsL1[idx * 4u + 2u], l2xa, l2xb);
     unpackUvec4(logitsL1[idx * 4u + 3u], l3a, l3b);
 
-    float lgId[9] = float[9](l0a.x, l0a.y, l0a.z, l0a.w, l0b.x, l0b.y, l0b.z, l0b.w, l1a.x);
-    float lgDs[9] = float[9](l1a.y, l1a.z, l1a.w, l1b.x, l1b.y, l1b.z, l1b.w, l2xa.x, l2xa.y);
-    float lgIs[9] = float[9](l2xa.z, l2xa.w, l2xb.x, l2xb.y, l2xb.z, l2xb.w, l3a.x, l3a.y, l3a.z);
+    uvec4 u0a = uvec4(floatBitsToUint(l0a.x), floatBitsToUint(l0a.y), floatBitsToUint(l0a.z), floatBitsToUint(l0a.w));
+    uvec4 u0b = uvec4(floatBitsToUint(l0b.x), floatBitsToUint(l0b.y), floatBitsToUint(l0b.z), floatBitsToUint(l0b.w));
+    uvec4 u1a = uvec4(floatBitsToUint(l1a.x), floatBitsToUint(l1a.y), floatBitsToUint(l1a.z), floatBitsToUint(l1a.w));
+    uvec4 u1b = uvec4(floatBitsToUint(l1b.x), floatBitsToUint(l1b.y), floatBitsToUint(l1b.z), floatBitsToUint(l1b.w));
+    uvec4 u2a = uvec4(floatBitsToUint(l2xa.x), floatBitsToUint(l2xa.y), floatBitsToUint(l2xa.z), floatBitsToUint(l2xa.w));
+    uvec4 u2b = uvec4(floatBitsToUint(l2xb.x), floatBitsToUint(l2xb.y), floatBitsToUint(l2xb.z), floatBitsToUint(l2xb.w));
+    uvec4 u3a = uvec4(floatBitsToUint(l3a.x), floatBitsToUint(l3a.y), floatBitsToUint(l3a.z), 0u);
 
-    float cId[9], cDs[9], cIs[9];
-    vec3 tId[9], tDs[9], tIs[9];
     float mId = -1e30, mDs = -1e30, mIs = -1e30;
-
-    for (int ky = -1; ky <= 1; ++ky) {
-        for (int kx = -1; kx <= 1; ++kx) {
-            int k = (ky + 1) * 3 + (kx + 1);
-            uint nSh = uint((ly + ky) * 18 + (lx + kx));
-            vec4 nga, ngb;
-            float nCond;
-            unpackGuideCoarse(shG1[nSh], nga, ngb, nCond);
-            float lp, wf;
-            bool sm;
-            computeGeom3x3Tap(zC, nC, skyC, nga.x, nga.yzw, ngb.z > 0.5, lp, wf, sm);
-            float cb = (k == 4) ? 1.25 : 0.0;
-            cId[k] = clamp(lgId[k], -12.0, 12.0) + (sm ? -30.0 : 0.9 * lp) + cb;
-            cDs[k] = clamp(lgDs[k], -12.0, 12.0) + (sm ? -30.0 : 1.4 * lp) + cb;
-            cIs[k] = clamp(lgIs[k], -12.0, 12.0) + (sm ? -30.0 : 1.2 * lp) + cb;
-            mId = max(mId, cId[k]);
-            mDs = max(mDs, cDs[k]);
-            mIs = max(mIs, cIs[k]);
-
-            vec4 ra, rb, rc, rd;
-            unpackUvec4(shR1[nSh * 2u + 0u], ra, rb);
-            unpackUvec4(shR1[nSh * 2u + 1u], rc, rd);
-            tId[k] = vec3(ra.w, rb.xy);
-            tDs[k] = vec3(rb.zw, rc.x);
-            tIs[k] = rc.yzw;
-        }
-    }
-
     float wId = 0.0, wDs = 0.0, wIs = 0.0;
     vec3 aId = vec3(0.0), aDs = vec3(0.0), aIs = vec3(0.0);
-    for (int k = 0; k < 9; ++k) {
-        float x0 = exp(cId[k] - mId); wId += x0; aId += tId[k] * x0;
-        float x1 = exp(cDs[k] - mDs); wDs += x1; aDs += tDs[k] * x1;
-        float x2 = exp(cIs[k] - mIs); wIs += x2; aIs += tIs[k] * x2;
+
+    [[dont_unroll]] for (int k = 0; k < 9; ++k) {
+        int ky = k / 3 - 1;
+        int kx = k % 3 - 1;
+        uint nSh = uint((ly + ky) * 18 + (lx + kx));
+        vec4 nga, ngb;
+        float nCond;
+        unpackGuideCoarse(shG1[nSh], nga, ngb, nCond);
+        float lp, wf;
+        bool sm;
+        computeGeom3x3Tap(zC, nC, skyC, nga.x, nga.yzw, ngb.z > 0.5, lp, wf, sm);
+        float cb = (k == 4) ? 1.25 : 0.0;
+
+        vec4 ra, rb, rc, rd;
+        unpackUvec4(shR1[nSh * 2u + 0u], ra, rb);
+        unpackUvec4(shR1[nSh * 2u + 1u], rc, rd);
+        vec3 tId = vec3(ra.w, rb.xy);
+        vec3 tDs = vec3(rb.zw, rc.x);
+        vec3 tIs = rc.yzw;
+
+        onlineSoftmaxTap(clamp(readLogit(u0a, u0b, u1a, u1b, u2a, u2b, u3a, uint(k) + 0u),  -12.0, 12.0) + (sm ? -30.0 : 0.9 * lp) + cb, tId, mId, wId, aId);
+        onlineSoftmaxTap(clamp(readLogit(u0a, u0b, u1a, u1b, u2a, u2b, u3a, uint(k) + 9u),  -12.0, 12.0) + (sm ? -30.0 : 1.4 * lp) + cb, tDs, mDs, wDs, aDs);
+        onlineSoftmaxTap(clamp(readLogit(u0a, u0b, u1a, u1b, u2a, u2b, u3a, uint(k) + 18u), -12.0, 12.0) + (sm ? -30.0 : 1.2 * lp) + cb, tIs, mIs, wIs, aIs);
     }
+
     vec3 idF = clampFp16Rgb(aId / max(wId, 1e-8));
     vec3 dsF = clampFp16Rgb(aDs / max(wDs, 1e-8));
     vec3 isF = clampFp16Rgb(aIs / max(wIs, 1e-8));

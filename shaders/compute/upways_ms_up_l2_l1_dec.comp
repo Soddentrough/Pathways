@@ -59,9 +59,9 @@ void main() {
     }
     barrier();
 
-    const float scaleX = float(pc.l2W) / float(max(pc.l1W, 1));
-    const float scaleY = float(pc.l2H) / float(max(pc.l1H, 1));
     if (li < 32u) {
+        float scaleX = float(pc.l2W) / float(max(pc.l1W, 1));
+        float scaleY = float(pc.l2H) / float(max(pc.l1H, 1));
         uint row = li >> 4u;
         uint s = li & 15u;
         uint py = tileY * 2u + row;

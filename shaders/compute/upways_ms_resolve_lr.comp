@@ -4,12 +4,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "upways_ms_common.glsl"
 
-// Live Pathways Fused 2-wave (16x4) Wave32 WMMA out_head(32->64 in LDS) + L0 Resolve LR:
-// Eliminates 265 MB outCh write/read, loads 18x6 L0 & 10x4 L1 halos into LDS.
-layout(local_size_x = 64) in;
+// Live Pathways 1-wave (16x2) Wave32 WMMA out_head(32->64 in 3.5 KB LDS) + Online-Softmax L0 Resolve LR:
+// Optimized for gfx1201 occupancy (0 workgroup barriers, <= 90 VGPRs, 3.5 KB LDS).
+layout(local_size_x = 32) in;
 
 layout(push_constant) uniform ResolveLrPc {
     int lrW;
@@ -36,72 +37,68 @@ layout(set = 0, binding = 10, std430) writeonly buffer ResPackOut { uvec4 resPac
 layout(set = 0, binding = 11, rgba16f) writeonly uniform image2D uCleanRadLr;
 layout(set = 0, binding = 12, r8)     writeonly uniform image2D uAdaptiveRayBudget;
 
-shared uvec4 shOc[64u * 8u];
-shared uvec4 shRadAcc[108u];
-shared uvec4 shG0[108u];
-shared uvec4 shG1[40u];
-shared uvec4 shRF1[40u * 2u];
+shared uvec4 shOc[32u * 6u];
+shared uvec4 shTmp[16u * 2u];
 
 float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+float readShOc(uint base, uint c) {
+    uint w = shOc[base + (c >> 3u)][(c >> 1u) & 3u];
+    vec2 h = unpackHalf2x16(w);
+    return ((c & 1u) == 0u) ? h.x : h.y;
+}
 
 void main() {
     const uint tileX = gl_WorkGroupID.x;
     const uint tileY = gl_WorkGroupID.y;
     const uint li = gl_LocalInvocationIndex;
-    const uint wave = li >> 5u;
 
-    // 1. Wave32 FP16 WMMA out_head: h0(32) -> shOc(64) for 2 rows per wave (16x4 tile)
-    for (uint r = 0u; r < 2u; ++r) {
-        uint rowIdx = wave * 2u + r;
-        uint rowPx = (tileY * 4u + rowIdx) * uint(pc.lrStride) + tileX * 16u;
-        uint shOff = rowIdx * 16u * 8u;
-        for (uint nt = 0u; nt < 4u; ++nt) {
-            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-            coopMatLoad(acc, outB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
-            for (uint kt = 0u; kt < 2u; ++kt) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
-                coopMatLoad(a, h0In, rowPx * 4u + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b, outW, (kt * 16u) * 8u + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
-                acc = coopMatMulAdd(a, b, acc);
+    // 1. Wave32 FP16 WMMA out_head: h0(32) -> 3.5 KB LDS shOc (reusing slots 42..45 for 48..51)
+    {
+        [[dont_unroll]] for (uint r = 0u; r < 2u; ++r) {
+            uint rowPx = (tileY * 2u + r) * uint(pc.lrStride) + tileX * 16u;
+            uint shOff = r * 16u * 6u;
+            [[dont_unroll]] for (uint nt = 0u; nt < 3u; ++nt) {
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+                coopMatLoad(acc, outB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint kt = 0u; kt < 2u; ++kt) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                    coopMatLoad(a, h0In, rowPx * 4u + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, outW, (kt * 16u) * 8u + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc = coopMatMulAdd(a, b, acc);
+                }
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out16 =
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+                coopMatStore(out16, shOc, shOff + nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
             }
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out16 =
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
-            coopMatStore(out16, shOc, shOff + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            {
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+                coopMatLoad(acc, outB, 48u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint kt = 0u; kt < 2u; ++kt) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                    coopMatLoad(a, h0In, rowPx * 4u + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, outW, (kt * 16u) * 8u + 6u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc = coopMatMulAdd(a, b, acc);
+                }
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out16 =
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+                coopMatStore(out16, shTmp, 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            subgroupMemoryBarrierShared();
+            if (li < 16u) {
+                uvec4 t0 = shTmp[li * 2u + 0u];
+                shOc[shOff + li * 6u + 5u].y = t0.x;
+                shOc[shOff + li * 6u + 5u].z = t0.y;
+            }
+            subgroupMemoryBarrierShared();
         }
     }
 
-    // 2. Cooperative load of 18x6 L0 halo and 10x4 L1 halo into LDS
-    const int l0BaseX = int(tileX * 16u) - 1;
-    const int l0BaseY = int(tileY * 4u) - 1;
-    for (uint i = li; i < 108u; i += 64u) {
-        int sx = clamp(l0BaseX + int(i % 18u), 0, pc.lrW - 1);
-        int sy = clamp(l0BaseY + int(i / 18u), 0, pc.lrH - 1);
-        uint ni = uint(sy) * uint(pc.lrStride) + uint(sx);
-        shRadAcc[i] = radAcc[ni];
-        shG0[i] = guidesL0[ni];
-    }
-
-    const int cxBase = int(tileX * 8u) - 1;
-    const int cyBase = int(tileY * 2u) - 1;
-    if (li < 40u) {
-        int sx = clamp(cxBase + int(li % 10u), 0, pc.l1W - 1);
-        int sy = clamp(cyBase + int(li / 10u), 0, pc.l1H - 1);
-        uint qi = uint(sy) * uint(pc.l1W) + uint(sx);
-        shG1[li] = guidesL1[qi];
-    }
-    for (uint i = li; i < 80u; i += 64u) {
-        uint pix = i >> 1u;
-        uint k2 = i & 1u;
-        int sx = clamp(cxBase + int(pix % 10u), 0, pc.l1W - 1);
-        int sy = clamp(cyBase + int(pix / 10u), 0, pc.l1H - 1);
-        shRF1[i] = radFilt[(uint(sy) * uint(pc.l1W) + uint(sx)) * 2u + k2];
-    }
-    barrier();
-
     const uint row = li >> 4u;
     const uint s = li & 15u;
-    ivec2 p = ivec2(int(tileX * 16u + s), int(tileY * 4u + row));
+    ivec2 p = ivec2(int(tileX * 16u + s), int(tileY * 2u + row));
     if (p.x >= pc.lrStride || p.y >= pc.lrPadH) return;
     const uint idx = uint(p.y) * uint(pc.lrStride) + uint(p.x);
 
@@ -123,7 +120,6 @@ void main() {
     const float rough = gfB.x;
     const bool isSky = gfB.z > 0.5;
     const bool isPsr = gfB.w > 0.5;
-    const float fCondF = isCond ? 1.0 : 0.0;
 
     float histSurf, histSpec, pHitId, m1Id, m2Id, stdIdUcb, spatialVarId, disoccLr, disoccSpec, effReact, invSqrtHs, hNzId;
     unpackPreAuxCompact(preAux[idx], histSurf, histSpec, pHitId, m1Id, m2Id, stdIdUcb, spatialVarId, disoccLr, disoccSpec, effReact, invSqrtHs, hNzId);
@@ -131,115 +127,105 @@ void main() {
     vec3 ddAcc, idAcc, dsAcc, isAcc;
     unpackRad4Rgb9e5(radAcc[idx], ddAcc, idAcc, dsAcc, isAcc);
 
-    // 3. Upsample radFiltL1 -> L0 from LDS shG1 / shRF1
-    const float fx = (float(p.x) + 0.5) * (float(pc.l1W) / float(max(pc.lrStride, 1))) - 0.5;
-    const float fy = (float(p.y) + 0.5) * (float(pc.l1H) / float(max(pc.lrPadH, 1))) - 0.5;
-    const int x0 = int(floor(fx)), y0 = int(floor(fy));
-    const float wx = fx - float(x0), wy = fy - float(y0);
-    const float wb[4] = float[4]((1.0 - wx) * (1.0 - wy), wx * (1.0 - wy), (1.0 - wx) * wy, wx * wy);
-    const ivec2 off4[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
-
-    float logW[4], aff[4], skyC[4];
-    uint qSh[4];
-    float maxLw = -1e30;
-    for (int t = 0; t < 4; ++t) {
-        int qx = clamp(x0 + off4[t].x, 0, pc.l1W - 1);
-        int qy = clamp(y0 + off4[t].y, 0, pc.l1H - 1);
-        uint sIdx = uint(qy - cyBase) * 10u + uint(qx - cxBase);
-        qSh[t] = sIdx;
-        vec4 gcA, gcB;
-        float cCond;
-        unpackGuideCoarse(shG1[sIdx], gcA, gcB, cCond);
-        computeUpsampleLogWeight(gfA, gfB, gcA, gcB, wb[t], pc.pen, aff[t], skyC[t]);
-        float dCond = abs(cCond - fCondF);
-        float baseCostSoft = -log(max(aff[t], 1e-12));
-        float baseCost = (40.0 * baseCostSoft) / max(40.0 - baseCostSoft, 1e-4);
-        float totCost = baseCost + pc.pen[5] * dCond;
-        float totSoft = 40.0 * (totCost / (40.0 + totCost));
-        aff[t] = exp(-totSoft);
-        logW[t] = log(max(wb[t], 1e-6)) - totSoft - 35.0 * (1.0 - skyC[t]);
-        maxLw = max(maxLw, logW[t]);
-    }
-    float wNorm[4], wSumU = 0.0, upConfL0 = 0.0;
-    for (int t = 0; t < 4; ++t) { wNorm[t] = exp(logW[t] - maxLw); wSumU += wNorm[t]; }
-    for (int t = 0; t < 4; ++t) { wNorm[t] /= max(wSumU, 1e-8); upConfL0 += wb[t] * aff[t] * skyC[t]; }
-    upConfL0 = clamp(upConfL0, 0.0, 1.0);
-
+    // 2. Scoped L1 -> L0 GeometryHitGuidedUpsample2x (L1/L2 cached)
     vec3 idL1Up = vec3(0.0), idL2Up = vec3(0.0), dsL1Up = vec3(0.0), isL1Up = vec3(0.0), isL2Up = vec3(0.0);
-    float confL2Raw = 0.0;
-    for (int t = 0; t < 4; ++t) {
-        vec4 f0a, f0b, f1a, f1b;
-        unpackUvec4(shRF1[qSh[t] * 2u + 0u], f0a, f0b);
-        unpackUvec4(shRF1[qSh[t] * 2u + 1u], f1a, f1b);
-        idL1Up += f0a.xyz * wNorm[t];
-        idL2Up += vec3(f0a.w, f0b.xy) * wNorm[t];
-        dsL1Up += vec3(f0b.zw, f1a.x) * wNorm[t];
-        isL1Up += f1a.yzw * wNorm[t];
-        isL2Up += f1b.xyz * wNorm[t];
-        confL2Raw += f1b.w * wNorm[t];
-    }
-    idL1Up = clampFp16Rgb(idL1Up);
-    idL2Up = clampFp16Rgb(idL2Up);
-    dsL1Up = clampFp16Rgb(dsL1Up);
-    isL1Up = clampFp16Rgb(isL1Up);
-    isL2Up = clampFp16Rgb(isL2Up);
-    const float confL2AtL0 = clamp(confL2Raw, 0.0, 1.0) * upConfL0;
+    float upConfL0 = 0.0, confL2AtL0 = 0.0;
+    {
+        float fCondF = isCond ? 1.0 : 0.0;
+        float fx = (float(p.x) + 0.5) * (float(pc.l1W) / float(max(pc.lrStride, 1))) - 0.5;
+        float fy = (float(p.y) + 0.5) * (float(pc.l1H) / float(max(pc.lrPadH, 1))) - 0.5;
+        int x0 = int(floor(fx)), y0 = int(floor(fy));
+        float wx = fx - float(x0), wy = fy - float(y0);
+        float wb[4] = float[4]((1.0 - wx) * (1.0 - wy), wx * (1.0 - wy), (1.0 - wx) * wy, wx * wy);
+        ivec2 off4[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
 
-    // 4. Read oc[0..50] directly from shOc (ZERO DRAM read!)
-    float oc[51];
-    for (uint k = 0u; k < 6u; ++k) {
-        vec4 a, b;
-        unpackUvec4(shOc[li * 8u + k], a, b);
-        oc[k * 8u + 0u] = a.x; oc[k * 8u + 1u] = a.y; oc[k * 8u + 2u] = a.z; oc[k * 8u + 3u] = a.w;
-        oc[k * 8u + 4u] = b.x; oc[k * 8u + 5u] = b.y; oc[k * 8u + 6u] = b.z; oc[k * 8u + 7u] = b.w;
+        float logW[4], aff[4], skyC[4];
+        uint qIdx[4];
+        float maxLw = -1e30;
+        for (int t = 0; t < 4; ++t) {
+            int qx = clamp(x0 + off4[t].x, 0, pc.l1W - 1);
+            int qy = clamp(y0 + off4[t].y, 0, pc.l1H - 1);
+            uint qi = uint(qy) * uint(pc.l1W) + uint(qx);
+            qIdx[t] = qi;
+            vec4 gcA, gcB;
+            float cCond;
+            unpackGuideCoarse(guidesL1[qi], gcA, gcB, cCond);
+            computeUpsampleLogWeight(gfA, gfB, gcA, gcB, wb[t], pc.pen, aff[t], skyC[t]);
+            float dCond = abs(cCond - fCondF);
+            float baseCostSoft = -log(max(aff[t], 1e-12));
+            float baseCost = (40.0 * baseCostSoft) / max(40.0 - baseCostSoft, 1e-4);
+            float totCost = baseCost + pc.pen[5] * dCond;
+            float totSoft = 40.0 * (totCost / (40.0 + totCost));
+            aff[t] = exp(-totSoft);
+            logW[t] = log(max(wb[t], 1e-6)) - totSoft - 35.0 * (1.0 - skyC[t]);
+            maxLw = max(maxLw, logW[t]);
+        }
+        float wSumU = 0.0;
+        for (int t = 0; t < 4; ++t) { wSumU += exp(logW[t] - maxLw); }
+        float confL2Raw = 0.0;
+        for (int t = 0; t < 4; ++t) {
+            float wt = exp(logW[t] - maxLw) / max(wSumU, 1e-8);
+            upConfL0 += wb[t] * aff[t] * skyC[t];
+            vec4 f0a, f0b, f1a, f1b;
+            unpackUvec4(radFilt[qIdx[t] * 2u + 0u], f0a, f0b);
+            unpackUvec4(radFilt[qIdx[t] * 2u + 1u], f1a, f1b);
+            idL1Up += f0a.xyz * wt;
+            idL2Up += vec3(f0a.w, f0b.xy) * wt;
+            dsL1Up += vec3(f0b.zw, f1a.x) * wt;
+            isL1Up += f1a.yzw * wt;
+            isL2Up += f1b.xyz * wt;
+            confL2Raw += f1b.w * wt;
+        }
+        upConfL0 = clamp(upConfL0, 0.0, 1.0);
+        idL1Up = clampFp16Rgb(idL1Up);
+        idL2Up = clampFp16Rgb(idL2Up);
+        dsL1Up = clampFp16Rgb(dsL1Up);
+        isL1Up = clampFp16Rgb(isL1Up);
+        isL2Up = clampFp16Rgb(isL2Up);
+        confL2AtL0 = clamp(confL2Raw, 0.0, 1.0) * upConfL0;
     }
-    vec4 a6, b6;
-    unpackUvec4(shOc[li * 8u + 6u], a6, b6);
-    oc[48] = a6.x; oc[49] = a6.y; oc[50] = a6.z;
 
-    // 5. Learned 3x3 L0 filters from LDS shRadAcc / shG0 + shadow_protect + 4-scale ID + glossy_l1_recovery
+    const uint ocBase = li * 6u;
+
+    // 3. Online-Softmax 3x3 L0 filters + shadow_protect + 4-scale ID + glossy_l1_recovery
     vec3 ddClean = ddAcc, idClean = idAcc, dsClean = dsAcc, isClean = isAcc;
     if (!isSky) {
-        float cDd[9], cId[9], cDs[9], cIs[9];
-        vec3 tDd[9], tId[9], tDs[9], tIs[9];
         float mDd = -1e30, mId = -1e30, mDs = -1e30, mIs = -1e30;
-        float ddLumSum = 0.0, ddLumSq = 0.0, ddMinL = 1e30, ddMaxL = -1e30, dhitMin = 1e30;
-
-        for (int ky = -1; ky <= 1; ++ky) {
-            for (int kx = -1; kx <= 1; ++kx) {
-                int k = (ky + 1) * 3 + (kx + 1);
-                uint si = uint(int(row) + 1 + ky) * 18u + uint(int(s) + 1 + kx);
-                vec4 nga, ngb;
-                float nDhn, nSh;
-                bool nCond;
-                vec2 nSmv;
-                unpackGuideL0(shG0[si], nga, ngb, nDhn, nCond, nSmv, nSh);
-                float lp, wf;
-                bool sm;
-                computeGeom3x3Tap(linDepth, nrm, isSky, nga.x, nga.yzw, ngb.z > 0.5, lp, wf, sm);
-                float cb = (k == 4) ? 1.25 : 0.0;
-                cDd[k] = clamp(oc[0 + k], -12.0, 12.0) + (sm ? -30.0 : 1.5 * lp) + cb;
-                cId[k] = clamp(oc[9 + k], -12.0, 12.0) + (sm ? -30.0 : 1.0 * lp) + cb;
-                cDs[k] = clamp(oc[18 + k], -12.0, 12.0) + (sm ? -30.0 : 2.0 * lp) + cb;
-                cIs[k] = clamp(oc[27 + k], -12.0, 12.0) + (sm ? -30.0 : 1.4 * lp) + cb;
-                mDd = max(mDd, cDd[k]); mId = max(mId, cId[k]); mDs = max(mDs, cDs[k]); mIs = max(mIs, cIs[k]);
-
-                unpackRad4Rgb9e5(shRadAcc[si], tDd[k], tId[k], tDs[k], tIs[k]);
-
-                float dl = upwaysLuma(tDd[k]);
-                ddLumSum += dl; ddLumSq += dl * dl;
-                ddMinL = min(ddMinL, dl); ddMaxL = max(ddMaxL, dl);
-                dhitMin = min(dhitMin, nDhn);
-            }
-        }
         float wDd = 0.0, wId = 0.0, wDs = 0.0, wIs = 0.0;
         vec3 aDd = vec3(0.0), aId = vec3(0.0), aDs = vec3(0.0), aIs = vec3(0.0);
-        for (int k = 0; k < 9; ++k) {
-            float e0 = exp(cDd[k] - mDd); wDd += e0; aDd += tDd[k] * e0;
-            float e1 = exp(cId[k] - mId); wId += e1; aId += tId[k] * e1;
-            float e2 = exp(cDs[k] - mDs); wDs += e2; aDs += tDs[k] * e2;
-            float e3 = exp(cIs[k] - mIs); wIs += e3; aIs += tIs[k] * e3;
+        float ddLumSum = 0.0, ddLumSq = 0.0, ddMinL = 1e30, ddMaxL = -1e30, dhitMin = 1e30;
+
+        [[dont_unroll]] for (int k = 0; k < 9; ++k) {
+            int ky = k / 3 - 1;
+            int kx = k % 3 - 1;
+            int sx = clamp(p.x + kx, 0, pc.lrW - 1);
+            int sy = clamp(p.y + ky, 0, pc.lrH - 1);
+            uint ni = uint(sy) * uint(pc.lrStride) + uint(sx);
+
+            vec4 nga, ngb;
+            float nDhn, nSh;
+            bool nCond;
+            vec2 nSmv;
+            unpackGuideL0(guidesL0[ni], nga, ngb, nDhn, nCond, nSmv, nSh);
+            float lp, wf;
+            bool sm;
+            computeGeom3x3Tap(linDepth, nrm, isSky, nga.x, nga.yzw, ngb.z > 0.5, lp, wf, sm);
+            float cb = (k == 4) ? 1.25 : 0.0;
+
+            vec3 tDd, tId, tDs, tIs;
+            unpackRad4Rgb9e5(radAcc[ni], tDd, tId, tDs, tIs);
+
+            onlineSoftmaxTap(clamp(readShOc(ocBase, uint(k) + 0u),  -12.0, 12.0) + (sm ? -30.0 : 1.5 * lp) + cb, tDd, mDd, wDd, aDd);
+            onlineSoftmaxTap(clamp(readShOc(ocBase, uint(k) + 9u),  -12.0, 12.0) + (sm ? -30.0 : 1.0 * lp) + cb, tId, mId, wId, aId);
+            onlineSoftmaxTap(clamp(readShOc(ocBase, uint(k) + 18u), -12.0, 12.0) + (sm ? -30.0 : 2.0 * lp) + cb, tDs, mDs, wDs, aDs);
+            onlineSoftmaxTap(clamp(readShOc(ocBase, uint(k) + 27u), -12.0, 12.0) + (sm ? -30.0 : 1.4 * lp) + cb, tIs, mIs, wIs, aIs);
+
+            float dl = upwaysLuma(tDd);
+            ddLumSum += dl; ddLumSq += dl * dl;
+            ddMinL = min(ddMinL, dl); ddMaxL = max(ddMaxL, dl);
+            dhitMin = min(dhitMin, nDhn);
         }
+
         vec3 ddL0 = clampFp16Rgb(aDd / max(wDd, 1e-8));
         vec3 idL0 = clampFp16Rgb(aId / max(wId, 1e-8));
         vec3 dsL0 = clampFp16Rgb(aDs / max(wDs, 1e-8));
@@ -263,8 +249,11 @@ void main() {
             1.15 * giUncert * upConfL0,
             1.45 * giUncert * confL2AtL0 + smoothL2
         );
+        vec2 oc36_37 = unpackHalf2x16(shOc[ocBase + 4u].z);
+        vec2 oc38_39 = unpackHalf2x16(shOc[ocBase + 4u].w);
+        float oc36[4] = float[4](oc36_37.x, oc36_37.y, oc38_39.x, oc38_39.y);
         float piLog[4], maxPi = -1e30, piSum = 0.0, pi[4];
-        for (int k = 0; k < 4; ++k) { piLog[k] = clamp(oc[36 + k], -8.0, 8.0) + pr[k]; maxPi = max(maxPi, piLog[k]); }
+        for (int k = 0; k < 4; ++k) { piLog[k] = clamp(oc36[k], -8.0, 8.0) + pr[k]; maxPi = max(maxPi, piLog[k]); }
         for (int k = 0; k < 4; ++k) { pi[k] = exp(piLog[k] - maxPi); piSum += pi[k]; }
         for (int k = 0; k < 4; ++k) pi[k] /= max(piSum, 1e-8);
 
@@ -295,10 +284,11 @@ void main() {
         vec3 ds01 = mix(dsAcc, dsL0, effS0D);
         vec3 is01 = mix(isAcc, isL0, effS0I);
 
+        vec2 oc40_41 = unpackHalf2x16(shOc[ocBase + 5u].x);
         float roughGate = sigmoidf((rough - 0.06) * 18.0) * max(specCone, clamp(rough * 2.5, 0.0, 1.0)) * upConfL0;
-        float wS1D = max(sigmoidf(oc[40] - 1.0) * roughGate * 0.45,
+        float wS1D = max(sigmoidf(oc40_41.x - 1.0) * roughGate * 0.45,
                          0.45 * freshSpec * upConfL0 * clamp(rough * 3.0 + 0.25, 0.25, 1.0));
-        float wS1I = max(sigmoidf(oc[41]) * roughGate * 0.75, 0.55 * freshSpec * upConfL0);
+        float wS1I = max(sigmoidf(oc40_41.y) * roughGate * 0.75, 0.55 * freshSpec * upConfL0);
         float isL0Dark = (max(is01.x, max(is01.y, is01.z)) < 1e-3) ? 1.0 : 0.0;
         float isL1Lit = (max(isL1Up.x, max(isL1Up.y, isL1Up.z)) > 2e-3) ? 1.0 : 0.0;
         float glossyMiss = isL0Dark * isL1Lit * sigmoidf((rough - 0.04) * 25.0);
@@ -323,14 +313,18 @@ void main() {
 
     lrNext[idx * 2u + 1u] = packLrStateMeta(nrm, linDepth, specHit, isSky, histSurf, histSpec, pHitId, rough, m1Id, m2Id);
 
-    // 6. Remodulate & pack HR control + adaptive_ray_budget
+    // 4. Remodulate & pack HR control + adaptive_ray_budget
     vec3 aDiffR, aSpecR, skipEff;
     unpackRadRemodCompact(radRemod[idx], aDiffR, aSpecR, skipEff);
     vec3 edClean = clampFp16Rgb(ddClean + idClean);
     vec3 esClean = clampFp16Rgb(dsClean + isClean);
     vec3 cleanRad = isSky ? clampFp16Rgb(skipEff) : clampFp16Rgb(edClean * aDiffR + esClean * aSpecR + skipEff);
 
-    vec4 hrCtrl = vec4(sigmoidf(oc[46]), sigmoidf(oc[47]), sigmoidf(oc[48]), sigmoidf(oc[49]));
+    uvec4 oc5 = shOc[ocBase + 5u];
+    vec2 h46_47 = unpackHalf2x16(oc5.w);
+    vec2 h48_49 = unpackHalf2x16(oc5.y);
+    float oc50 = unpackHalf2x16(oc5.z).x;
+    vec4 hrCtrl = vec4(sigmoidf(h46_47.x), sigmoidf(h46_47.y), sigmoidf(h48_49.x), sigmoidf(h48_49.y));
     float hrReactEff = max(effReact, (histSurf < 1.5) ? 0.65 : 0.0);
     resPack[idx * 2u + 0u] = packUvec4(vec4(cleanRad, linDepth), vec4(nrm, isSky ? 1.0 : 0.0));
     resPack[idx * 2u + 1u] = packUvec4(hrCtrl, vec4(surfMv, hrReactEff, 0.0));
@@ -344,7 +338,7 @@ void main() {
                             + 0.35 * effReact, 0.0, 1.0);
         float pcDem = clamp(physDem, 1e-3, 1.0 - 1e-3);
         float priorB = log(pcDem / (1.0 - pcDem));
-        float budget = isSky ? 0.0 : sigmoidf(0.5 * priorB + oc[50]);
+        float budget = isSky ? 0.0 : sigmoidf(0.5 * priorB + oc50);
         imageStore(uAdaptiveRayBudget, p, vec4(budget, 0.0, 0.0, 0.0));
     }
 }

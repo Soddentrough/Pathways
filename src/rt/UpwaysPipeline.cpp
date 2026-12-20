@@ -2319,11 +2319,11 @@ void UpwaysPipeline::recordStudentMsFrame(
     // 3. L0 Decoder (h0 + radAcc) + Wave32 WMMA Resolve LR + Oklab Moments (upscalerMs)
     MsL0DecPc l0Pc{ int32_t(m_stLrStride), int32_t(m_stPadH), int32_t(m_stL1W), int32_t(m_stL1H), resetHistory ? 1u : 0u,
                     { m_msPenL1[0], m_msPenL1[1], m_msPenL1[2], m_msPenL1[3], m_msPenL1[4], m_msPenL1[5] } };
-    disp(15u, m_msL0DecPipe, m_msPlL0Dec, m_stLrStride / 16u, m_stPadH / 4u, l0Pc);
+    disp(15u, m_msL0DecPipe, m_msPlL0Dec, m_stLrStride / 16u, m_stPadH / 2u, l0Pc);
     MsResLrPc resLrPc{ int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride), int32_t(m_stPadH),
                        int32_t(m_stL1W), int32_t(m_stL1H), m_writeAdaptiveRayBudget ? 2u : 0u,
                        { m_msPenL1[0], m_msPenL1[1], m_msPenL1[2], m_msPenL1[3], m_msPenL1[4], m_msPenL1[5] } };
-    disp(16u, m_msResLrPipe, m_msPlResLr, m_stLrStride / 16u, m_stPadH / 4u, resLrPc);
+    disp(16u, m_msResLrPipe, m_msPlResLr, m_stLrStride / 16u, m_stPadH / 2u, resLrPc);
     disp(17u, m_msOkMomPipe, m_msPlOkMom, gxLr, gyLr, MsOkMomPc{ int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride) });
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 3u);
