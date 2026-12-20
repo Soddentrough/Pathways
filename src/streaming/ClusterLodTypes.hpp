@@ -55,6 +55,13 @@ struct GpuLodCutParams {
     bool compactActiveInstances = false;   // Compact active instances & skip byte-identical TLAS rebuilds
     float simTimeSec = 0.0f;               // Elapsed world simulation time (s) for GPU-animated instances
     float prevSimTimeSec = 0.0f;           // Previous frame world simulation time (s) for animated MVs
+    // Two-tier GPU TLAS culling (GPC 2026 Scalable Path Tracing):
+    //   dist < innerKeepRadius -> always keep; dist > outerCullRadius -> discard;
+    //   in between -> cull if projected sphere diameter < minProjectedPx.
+    //   outerCullRadius <= 0 disables two-tier culling (zero overhead).
+    float innerKeepRadius = 0.0f;
+    float outerCullRadius = 0.0f;
+    float minProjectedPx = 0.0f;
 };
 
 } // namespace pathways

@@ -75,6 +75,19 @@ float computeBouncePixelSpreadAngle(float absProjInvY, uint renderHeight, uint d
     return 2.0 * absProjInvY / float(effH);
 }
 
+// Analytic Geometric Roughness (GPC 2026 Scalable Path Tracing / Kaplanyan-Toksvig normal variance):
+// Folds curvature-induced normal variation across the pixel ray-cone footprint into roughness
+// to suppress sub-pixel specular aliasing without requiring 2x2 quad derivatives.
+float computeGeometricRoughness(float baseRoughness, float absKappaWorld, float hitT, float spreadAngle, float ndotv) {
+    if (absKappaWorld <= 1e-4 || hitT <= 0.0 || spreadAngle <= 0.0) {
+        return baseRoughness;
+    }
+    float coneRadius = (hitT * spreadAngle) / max(abs(ndotv), 0.2);
+    float dTheta = min(absKappaWorld * coneRadius, 1.0);
+    float geomVar = clamp(0.5 * dTheta * dTheta, 0.0, 0.35);
+    return clamp(sqrt(baseRoughness * baseRoughness + geomVar), baseRoughness, 1.0);
+}
+
 #define PI 3.14159265358979323846
 #define TWO_PI 6.28318530717958647692
 #define INV_PI 0.31830988618379067154

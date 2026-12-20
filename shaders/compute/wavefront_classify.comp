@@ -588,6 +588,14 @@ void main() {
                     float instScale = (length(hitO2w[0]) + length(hitO2w[1]) + length(hitO2w[2])) * (1.0 / 3.0);
                     float kappaWorld = uintBitsToFloat(tri.reserved0) / max(instScale, 1e-4);
                     if (dot(direction, hitNormal) > 0.0) kappaWorld = -kappaWorld;
+                    if (clampedTrans < 0.5) {
+                        float geomSpread = computeBouncePixelSpreadAngle(
+                            abs(ubo.projInverse[1][1]), fh, pc.displayHeight, 0u, 0u
+                        );
+                        physicalRoughness = computeGeometricRoughness(
+                            physicalRoughness, abs(kappaWorld), closestT, geomSpread, dot(shadingNormal, -direction)
+                        );
+                    }
                     float curvTerm = clamp(2.0 * kappaWorld / max(dot(shadingNormal, -direction), 0.1), -100.0, 100.0);
                     imageStore(uMlSpecVmvImage, storeCoord, uvec4(packHalf2x16(vec2(curvTerm, 0.0)), 0u, 0u, 0u));
                     wfStoreCurvTerm(storeCoord, curvTerm, captureMlData, pc.sppSampleIndex);

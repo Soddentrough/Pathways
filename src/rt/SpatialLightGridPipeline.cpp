@@ -76,7 +76,10 @@ void SpatialLightGridPipeline::destroyResources() {
     m_boundLightsSize = { 0ull, 0ull };
     m_slotHasTimestamps = { false, false };
     m_slotHasHeaderReadback = { false, false };
+    m_visFeedbackNeedsClear = { true, true };
     m_gridBuffers = {};
+    m_cascadeBuffers = {};
+    m_visFeedbackBuffers = {};
     m_headerReadback = {};
 }
 
@@ -99,6 +102,23 @@ void SpatialLightGridPipeline::createPipeline(const std::vector<char>& compCode)
             0,
             128
         );
+        m_cascadeBuffers[s] = std::make_unique<Buffer>(
+            m_allocator,
+            CASCADE_BUFFER_BYTES,
+            gridUsage,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            0,
+            128
+        );
+        m_visFeedbackBuffers[s] = std::make_unique<Buffer>(
+            m_allocator,
+            VIS_FEEDBACK_BUFFER_BYTES,
+            gridUsage,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            0,
+            128
+        );
+        m_visFeedbackNeedsClear[s] = true;
         m_headerReadback[s] = std::make_unique<Buffer>(
             m_allocator,
             sizeof(SpatialLightGridHeader),
@@ -112,10 +132,11 @@ void SpatialLightGridPipeline::createPipeline(const std::vector<char>& compCode)
         }
     }
 
-    // 2. Descriptor set layout & pool (binding 0: LightsBuffer, binding 1: SpatialLightGridBuffer)
-    std::array<VkDescriptorSetLayoutBinding, 2> bindings = {
+    // 2. Descriptor set layout & pool (binding 0: LightsBuffer, binding 1: SpatialLightGridBuffer, binding 2: SpatialLightCascadeBuffer)
+    std::array<VkDescriptorSetLayoutBinding, 3> bindings = {
         VkDescriptorSetLayoutBinding{ 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-        VkDescriptorSetLayoutBinding{ 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        VkDescriptorSetLayoutBinding{ 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        VkDescriptorSetLayoutBinding{ 2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
     };
     VkDescriptorSetLayoutCreateInfo dslInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     dslInfo.bindingCount = static_cast<uint32_t>(bindings.size());
@@ -124,7 +145,7 @@ void SpatialLightGridPipeline::createPipeline(const std::vector<char>& compCode)
         throw std::runtime_error("SpatialLightGridPipeline: Failed to create descriptor set layout!");
     }
 
-    VkDescriptorPoolSize poolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4u };
+    VkDescriptorPoolSize poolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u };
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     poolInfo.maxSets = 2u;
     poolInfo.poolSizeCount = 1u;
@@ -142,16 +163,24 @@ void SpatialLightGridPipeline::createPipeline(const std::vector<char>& compCode)
         throw std::runtime_error("SpatialLightGridPipeline: Failed to allocate descriptor sets!");
     }
 
-    // Pre-bind output grid buffer slot 1 per frame slot
+    // Pre-bind output grid buffer slot 1 and cascade buffer slot 2 per frame slot
     for (uint32_t s = 0u; s < 2u; ++s) {
         VkDescriptorBufferInfo gridInfo{ m_gridBuffers[s]->getBuffer(), 0, m_gridBuffers[s]->getSize() };
-        VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        write.dstSet = m_descSets[s];
-        write.dstBinding = 1u;
-        write.descriptorCount = 1u;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        write.pBufferInfo = &gridInfo;
-        vkUpdateDescriptorSets(m_device, 1u, &write, 0u, nullptr);
+        VkDescriptorBufferInfo cascInfo{ m_cascadeBuffers[s]->getBuffer(), 0, m_cascadeBuffers[s]->getSize() };
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = m_descSets[s];
+        writes[0].dstBinding = 1u;
+        writes[0].descriptorCount = 1u;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = &gridInfo;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = m_descSets[s];
+        writes[1].dstBinding = 2u;
+        writes[1].descriptorCount = 1u;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &cascInfo;
+        vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
     }
 
     // 3. Pipeline layout & compute pipeline
@@ -214,14 +243,18 @@ void SpatialLightGridPipeline::recordBuild(
     Buffer* lightsBuffer,
     uint32_t numLights,
     const glm::vec3& cameraPos,
-    float cellSize)
+    float cellSize,
+    bool enableCascades,
+    float cascadeBaseCellSize)
 {
     if (cmd == VK_NULL_HANDLE || m_pipeline == VK_NULL_HANDLE || !lightsBuffer) {
         return;
     }
     const uint32_t slot = frameSlot % 2u;
     Buffer* gridBuf = m_gridBuffers[slot].get();
-    if (!gridBuf) {
+    Buffer* cascBuf = m_cascadeBuffers[slot].get();
+    Buffer* fbBuf = m_visFeedbackBuffers[slot].get();
+    if (!gridBuf || !cascBuf) {
         return;
     }
 
@@ -255,29 +288,53 @@ void SpatialLightGridPipeline::recordBuild(
         m_slotHasTimestamps[slot] = true;
     }
 
-    // Zero-fill entire grid buffer (header + 16384 cell counts & slots)
+    // Zero-fill entire grid buffer (header + 16384 cell counts & slots) + cascade buffer
     vkCmdFillBuffer(cmd, gridBuf->getBuffer(), 0ull, GRID_BUFFER_BYTES, 0u);
+    if (enableCascades) {
+        vkCmdFillBuffer(cmd, cascBuf->getBuffer(), 0ull, CASCADE_BUFFER_BYTES, 0u);
+    }
+    if (fbBuf && m_visFeedbackNeedsClear[slot]) {
+        vkCmdFillBuffer(cmd, fbBuf->getBuffer(), 0ull, VIS_FEEDBACK_BUFFER_BYTES, 0u);
+        m_visFeedbackNeedsClear[slot] = false;
+    }
 
-    VkBufferMemoryBarrier2 clearToBuild{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
-    clearToBuild.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    clearToBuild.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    clearToBuild.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    clearToBuild.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    clearToBuild.buffer = gridBuf->getBuffer();
-    clearToBuild.offset = 0ull;
-    clearToBuild.size = GRID_BUFFER_BYTES;
+    std::array<VkBufferMemoryBarrier2, 2> clearBarriers{};
+    clearBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    clearBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    clearBarriers[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    clearBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    clearBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    clearBarriers[0].buffer = gridBuf->getBuffer();
+    clearBarriers[0].offset = 0ull;
+    clearBarriers[0].size = GRID_BUFFER_BYTES;
+
+    clearBarriers[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    clearBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    clearBarriers[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    clearBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    clearBarriers[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    clearBarriers[1].buffer = cascBuf->getBuffer();
+    clearBarriers[1].offset = 0ull;
+    clearBarriers[1].size = CASCADE_BUFFER_BYTES;
 
     VkDependencyInfo preDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-    preDep.bufferMemoryBarrierCount = 1u;
-    preDep.pBufferMemoryBarriers = &clearToBuild;
+    preDep.bufferMemoryBarrierCount = enableCascades ? 2u : 1u;
+    preDep.pBufferMemoryBarriers = clearBarriers.data();
     vkCmdPipelineBarrier2(cmd, &preDep);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0u, 1u, &m_descSets[slot], 0u, nullptr);
 
+    const float safeCascadeSize = (cascadeBaseCellSize > 0.1f) ? cascadeBaseCellSize : SLG_CASCADE_BASE_CELL_SIZE;
+    uint32_t cascadeSizeBits = 0u;
+    std::memcpy(&cascadeSizeBits, &safeCascadeSize, sizeof(uint32_t));
+
     SpatialLightGridBuildPC pc{};
     pc.gridOriginAndCellSize = glm::vec4(gridOrigin, safeCellSize);
     pc.numLights = numLights;
+    pc.pad0 = enableCascades ? 1u : 0u;
+    pc.pad1 = cascadeSizeBits;
+    pc.pad2 = 0u;
     vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
 
     const uint32_t groupsX = std::max(1u, (numLights + 63u) / 64u);
@@ -287,18 +344,28 @@ void SpatialLightGridPipeline::recordBuild(
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qBase + 1u);
     }
 
-    VkBufferMemoryBarrier2 buildToConsumers{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
-    buildToConsumers.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    buildToConsumers.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    buildToConsumers.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    buildToConsumers.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
-    buildToConsumers.buffer = gridBuf->getBuffer();
-    buildToConsumers.offset = 0ull;
-    buildToConsumers.size = GRID_BUFFER_BYTES;
+    std::array<VkBufferMemoryBarrier2, 2> postBarriers{};
+    postBarriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    postBarriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    postBarriers[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    postBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    postBarriers[0].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    postBarriers[0].buffer = gridBuf->getBuffer();
+    postBarriers[0].offset = 0ull;
+    postBarriers[0].size = GRID_BUFFER_BYTES;
+
+    postBarriers[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    postBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    postBarriers[1].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    postBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    postBarriers[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    postBarriers[1].buffer = cascBuf->getBuffer();
+    postBarriers[1].offset = 0ull;
+    postBarriers[1].size = CASCADE_BUFFER_BYTES;
 
     VkDependencyInfo postDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-    postDep.bufferMemoryBarrierCount = 1u;
-    postDep.pBufferMemoryBarriers = &buildToConsumers;
+    postDep.bufferMemoryBarrierCount = enableCascades ? 2u : 1u;
+    postDep.pBufferMemoryBarriers = postBarriers.data();
     vkCmdPipelineBarrier2(cmd, &postDep);
 
     if (m_headerReadback[slot]) {

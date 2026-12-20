@@ -32,6 +32,12 @@ public:
     static constexpr VkDeviceSize GRID_BUFFER_BYTES =
         sizeof(SpatialLightGridHeader) +
         static_cast<VkDeviceSize>(SLG_TOTAL_CELLS) * sizeof(SpatialLightGridCell);
+    static constexpr VkDeviceSize CASCADE_BUFFER_BYTES =
+        static_cast<VkDeviceSize>(SLG_CASCADE_TOTAL_CELLS) * sizeof(SpatialLightGridCell);
+    static constexpr VkDeviceSize VIS_FEEDBACK_BUFFER_BYTES =
+        static_cast<VkDeviceSize>(SLG_CASCADE_TOTAL_CELLS) *
+        static_cast<VkDeviceSize>(SLG_MAX_LIGHTS_PER_CELL) *
+        sizeof(SpatialLightVisFeedbackEntry);
 
     SpatialLightGridPipeline(VkDevice device, VmaAllocator allocator,
                              bool hasSubgroupSizeControl,
@@ -48,7 +54,9 @@ public:
                      Buffer* lightsBuffer,
                      uint32_t numLights,
                      const glm::vec3& cameraPos,
-                     float cellSize = SLG_DEFAULT_CELL_SIZE);
+                     float cellSize = SLG_DEFAULT_CELL_SIZE,
+                     bool enableCascades = true,
+                     float cascadeBaseCellSize = SLG_CASCADE_BASE_CELL_SIZE);
 
     void setTimestampPeriod(float nsPerTick) noexcept { m_timestampPeriodNs = nsPerTick; }
     void collectTimestampsForSlot(uint32_t frameSlot, bool recordSample = true);
@@ -57,6 +65,12 @@ public:
 
     [[nodiscard]] Buffer* getGridBuffer(uint32_t frameSlot) const noexcept {
         return m_gridBuffers[frameSlot % 2u].get();
+    }
+    [[nodiscard]] Buffer* getCascadeBuffer(uint32_t frameSlot) const noexcept {
+        return m_cascadeBuffers[frameSlot % 2u].get();
+    }
+    [[nodiscard]] Buffer* getVisibilityFeedbackBuffer(uint32_t frameSlot) const noexcept {
+        return m_visFeedbackBuffers[frameSlot % 2u].get();
     }
     [[nodiscard]] VkPipeline getPipeline() const noexcept { return m_pipeline; }
 
@@ -75,7 +89,10 @@ private:
     VkPipeline m_pipeline = VK_NULL_HANDLE;
 
     std::array<std::unique_ptr<Buffer>, 2> m_gridBuffers{};
+    std::array<std::unique_ptr<Buffer>, 2> m_cascadeBuffers{};
+    std::array<std::unique_ptr<Buffer>, 2> m_visFeedbackBuffers{};
     std::array<std::unique_ptr<Buffer>, 2> m_headerReadback{};
+    std::array<bool, 2> m_visFeedbackNeedsClear{ true, true };
     std::array<VkBuffer, 2> m_boundLightsBuf{ VK_NULL_HANDLE, VK_NULL_HANDLE };
     std::array<VkDeviceSize, 2> m_boundLightsSize{ 0ull, 0ull };
 

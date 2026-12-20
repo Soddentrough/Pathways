@@ -35,6 +35,10 @@ struct ContinuousBudgetConfig {
     double maxTauStepPerFrame = 0.25;
     uint32_t maxPageLoadsPerFrame = 8u;
     uint32_t maxPageEvictionsPerFrame = 8u;
+    bool hitBasedStreaming = false;      // Opt-in GPC 2026 hit-based feedback + ray-cone error weighting
+    uint32_t hitGraceFrames = 16u;       // Frames a hit page stays protected from unhit demotion
+    double unhitErrorScale = 0.15;       // Distance-error multiplier for unhit pages when hitBasedStreaming is enabled
+    double hitDemandDecay = 0.85;        // Per-frame decay applied to cone-weighted hit priority
 };
 
 struct ContinuousStreamerStats {
@@ -44,6 +48,7 @@ struct ContinuousStreamerStats {
     uint32_t residentPages = 0u;
     uint32_t loadingPages = 0u;
     uint32_t activeCutPages = 0u;
+    uint32_t hitProtectedPages = 0u;
     uint64_t promotionsTotal = 0u;
     uint64_t evictionsTotal = 0u;
     bool prefixInvariantValid = true;
@@ -57,6 +62,12 @@ public:
 
     void registerPage(const PageDagNodeDesc& desc);
     void markPageLoaded(uint32_t pageId);
+
+    /// Records GPU ray-hit demand for a page/cluster-group (GPC 2026 hit-based streaming).
+    /// coneErrorScale: 1.0 = normal primary ray, <1.0 = sharper detail needed (zoom/mirror/shadow),
+    ///                 >1.0 = relaxed detail acceptable (rough diffuse/blurry reflection/AO).
+    void recordHitDemand(uint32_t pageId, double coneErrorScale = 1.0);
+    void setHitBasedStreaming(bool enabled) noexcept { m_config.hitBasedStreaming = enabled; }
 
     void update(
         const glm::dvec3& cameraWorldPos,
@@ -80,8 +91,12 @@ private:
         PageDagNodeDesc desc{};
         ContinuousPageState state = ContinuousPageState::Unloaded;
         double lastErrPx = 0.0;
+        double hitDemandScale = 0.0;     // Inverse coneErrorScale (higher = needs sharper detail)
+        uint32_t framesSinceHit = 1000u; // Frames elapsed since last ray hit on this node or descendant
         std::vector<uint32_t> children;
     };
+
+    void propagateHitDemandToAncestors(uint32_t pageId, double propagatedScale) noexcept;
 
     void rebuildActiveCut() noexcept;
     void collectCutRecursive(uint32_t pageId, std::vector<uint32_t>& outCut) const;

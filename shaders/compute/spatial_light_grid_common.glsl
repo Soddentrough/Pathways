@@ -7,6 +7,7 @@
 #define UBO_FLAG_SPATIAL_LIGHT_GRID (1u << 22u)
 #endif
 #define WAVEFRONT_HAS_SPATIAL_LIGHT_GRID 1
+#define WAVEFRONT_HAS_SLG_CASCADES 1
 
 layout(std430, binding = 57) readonly buffer SpatialLightGridBuffer {
     SpatialLightGridHeader header;
@@ -144,5 +145,86 @@ float spatialLightGridSelectPdf(uint lightIdx, vec3 x) {
     if (wSum <= 0.0) return 0.0;
     return max(wTarget / wSum, 1e-20);
 }
+
+#ifdef WAVEFRONT_HAS_SLG_CASCADES
+layout(std430, binding = 60) readonly buffer SpatialLightCascadesBuffer {
+    SpatialLightGridCell cascadeCells[];
+} spatialLightCascades;
+
+layout(std430, binding = 61) buffer SpatialLightVisFeedbackBuffer {
+    SpatialLightVisFeedbackEntry visFeedback[];
+} spatialLightVisFeedback;
+
+void recordSpatialLightFeedback(uint cascadeCellIdx, uint lightSlot, bool wasVisible) {
+    if (cascadeCellIdx >= SLG_CASCADE_TOTAL_CELLS || lightSlot >= SLG_MAX_LIGHTS_PER_CELL) {
+        return;
+    }
+    uint entryIdx = cascadeCellIdx * SLG_MAX_LIGHTS_PER_CELL + lightSlot;
+    atomicAdd(spatialLightVisFeedback.visFeedback[entryIdx].selectedCount, 1u);
+    if (wasVisible) {
+        atomicAdd(spatialLightVisFeedback.visFeedback[entryIdx].visibleCount, 1u);
+    }
+}
+
+bool sampleSpatialLightCascade(
+    vec3 x,
+    vec3 camPos,
+    float baseCellSize,
+    inout uint seed,
+    out uint outIdx,
+    out float outPdf,
+    out uint outCascadeCell,
+    out uint outLightSlot
+) {
+    uint lvl = 0u;
+    uint cCell = spatialLightCascadeCellIndex(x, camPos, baseCellSize, lvl);
+    outCascadeCell = cCell;
+    outLightSlot = 0xFFFFFFFFu;
+    if (cCell == 0xFFFFFFFFu) {
+        outIdx = 0u;
+        outPdf = 0.0;
+        return false;
+    }
+
+    float wSum = 0.0;
+    uint selIdx = 0u;
+    uint selSlot = 0xFFFFFFFFu;
+    float selW = 0.0;
+
+    uint gCount = min(spatialLightGrid.header.gridDimsAndGlobalCount.w, SLG_MAX_GLOBAL_LIGHTS);
+    uint lCount = min(spatialLightCascades.cascadeCells[cCell].count, SLG_MAX_LIGHTS_PER_CELL);
+    uint totalCount = gCount + lCount;
+    for (uint k = 0u; k < totalCount; ++k) {
+        bool isLocal = (k >= gCount);
+        uint slot = isLocal ? (k - gCount) : 0xFFFFFFFFu;
+        uint idx = isLocal
+            ? spatialLightCascades.cascadeCells[cCell].lightIndices[slot]
+            : spatialLightGrid.header.globalLightIndices[k];
+        float w = evalSpatialGridLightWeightIdx(idx, x);
+        if (w > 0.0 && isLocal) {
+            SpatialLightVisFeedbackEntry fb = spatialLightVisFeedback.visFeedback[cCell * SLG_MAX_LIGHTS_PER_CELL + slot];
+            w *= evalSpatialLightVisWeight(fb.selectedCount, fb.visibleCount);
+        }
+        if (w > 0.0) {
+            wSum += w;
+            if (randFloat(seed) * wSum <= w) {
+                selIdx = idx;
+                selSlot = slot;
+                selW = w;
+            }
+        }
+    }
+
+    if (wSum <= 0.0 || selW <= 0.0) {
+        outIdx = 0u;
+        outPdf = 0.0;
+        return false;
+    }
+    outIdx = selIdx;
+    outLightSlot = selSlot;
+    outPdf = max(selW / wSum, 1e-20);
+    return true;
+}
+#endif
 
 #endif // SPATIAL_LIGHT_GRID_COMMON_GLSL

@@ -49,7 +49,17 @@ void main() {
         vec3(tet.invRestRow0.z, tet.invRestRow1.z, tet.invRestRow2.z)
     );
     vec3 v0 = vec3(tet.invRestRow0.w, tet.invRestRow1.w, tet.invRestRow2.w);
-    mat3 restBasis = inverse(invRest);
+    // Exact inverse via adjugate * restDet (zero division, avoids full inverse() per tet):
+    // Since det(invRest) = 1 / restDet, R = adj(invRest) * restDet.
+    float restDet = tet.centroidAndRestDet.w;
+    vec3 rRow0 = vec3(invRest[0].x, invRest[1].x, invRest[2].x);
+    vec3 rRow1 = vec3(invRest[0].y, invRest[1].y, invRest[2].y);
+    vec3 rRow2 = vec3(invRest[0].z, invRest[1].z, invRest[2].z);
+    mat3 restBasis = mat3(
+        cross(rRow1, rRow2) * restDet,
+        cross(rRow2, rRow0) * restDet,
+        cross(rRow0, rRow1) * restDet
+    );
 
     vec3 v1 = v0 + restBasis[0];
     vec3 v2 = v0 + restBasis[1];
@@ -97,7 +107,6 @@ void main() {
 
     mat3 curBasis = mat3(v1p - v0p, v2p - v0p, v3p - v0p);
     float detCur = determinant(curBasis);
-    float restDet = tet.centroidAndRestDet.w;
 
     // Singular / inverted tet volume guard: fall back to rest basis
     if (abs(restDet) < 1e-12 || (detCur / restDet) < inst.minDetRatio) {

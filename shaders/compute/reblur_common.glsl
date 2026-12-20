@@ -346,4 +346,18 @@ vec3 reblurClipAABB(vec3 aabbMin, vec3 aabbMax, vec3 hist) {
 
 const float REBLUR_ATROUS_1D[3] = float[3](0.25, 0.375, 0.25);
 
+// Normalized sparse direct-light temporal gradient (GPC 2026 Scalable Path Tracing / SVGF):
+// Normalizing by full denoised luminance prevents 0/0 NaNs in pure-indirect pixels while
+// enabling instant shadow/occluder history reset when dynamic lighting shifts.
+float reblurComputeNormalizedGradient(float currDirectLum, float prevDirectLum, float fullDenoisedLum) {
+    float num = abs(max(currDirectLum, 0.0) - max(prevDirectLum, 0.0));
+    float den = max(max(fullDenoisedLum, max(currDirectLum, prevDirectLum)), 1e-3);
+    return clamp(num / den, 0.0, 1.0);
+}
+
+float reblurModulateMaxHistoryByGradient(float baseMaxHistory, float normalizedGrad, float sensitivity) {
+    float decay = clamp(normalizedGrad * sensitivity, 0.0, 1.0);
+    return max(1.0, baseMaxHistory * (1.0 - decay));
+}
+
 #endif // REBLUR_COMMON_GLSL

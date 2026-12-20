@@ -25,6 +25,10 @@ layout(std430, binding = 1) coherent buffer SpatialLightGridBuffer {
     SpatialLightGridCell cells[];
 } grid;
 
+layout(std430, binding = 2) coherent buffer SpatialLightCascadeBuffer {
+    SpatialLightGridCell cascadeCells[];
+} cascades;
+
 layout(push_constant) uniform PushConstants {
     SpatialLightGridBuildPC pc;
 };
@@ -106,6 +110,45 @@ void main() {
                         localOverflows++;
                     }
                 }
+            }
+        }
+
+        // Optional nested camera-centered cascade binning (pc.pad0 bit 0).
+        // Camera world position is reconstructed from the snapped base grid center.
+        if ((pc.pad0 & 1u) != 0u) {
+            vec3 halfBase = vec3(float(SLG_GRID_DIM_X), float(SLG_GRID_DIM_Y), float(SLG_GRID_DIM_Z)) * 0.5;
+            vec3 camApprox = gridOrigin + halfBase * cellSize;
+            float baseCascadeSize = (pc.pad1 != 0u) ? uintBitsToFloat(pc.pad1) : SLG_CASCADE_BASE_CELL_SIZE;
+            vec3 halfCasc = vec3(float(SLG_CASCADE_DIM_X), float(SLG_CASCADE_DIM_Y), float(SLG_CASCADE_DIM_Z)) * 0.5;
+            ivec3 cascDims = ivec3(int(SLG_CASCADE_DIM_X), int(SLG_CASCADE_DIM_Y), int(SLG_CASCADE_DIM_Z));
+            float lvlSize = baseCascadeSize;
+            for (uint lvl = 0u; lvl < SLG_CASCADE_COUNT; ++lvl) {
+                vec3 cOrigin = (floor(camApprox / lvlSize) - halfCasc) * lvlSize;
+                ivec3 ccMin = ivec3(floor((center - vec3(r) - cOrigin) / lvlSize));
+                ivec3 ccMax = ivec3(floor((center + vec3(r) - cOrigin) / lvlSize));
+                if (!any(lessThan(ccMax, ivec3(0))) && !any(greaterThanEqual(ccMin, cascDims))) {
+                    ccMin = clamp(ccMin, ivec3(0), cascDims - ivec3(1));
+                    ccMax = clamp(ccMax, ivec3(0), cascDims - ivec3(1));
+                    uint lvlOffset = lvl * SLG_CASCADE_CELLS_PER_LEVEL;
+                    for (int kz = ccMin.z; kz <= ccMax.z; ++kz) {
+                        for (int ky = ccMin.y; ky <= ccMax.y; ++ky) {
+                            for (int kx = ccMin.x; kx <= ccMax.x; ++kx) {
+                                vec3 bMin = cOrigin + vec3(float(kx), float(ky), float(kz)) * lvlSize;
+                                vec3 closest = clamp(center, bMin, bMin + vec3(lvlSize));
+                                vec3 d = center - closest;
+                                if (dot(d, d) > rSq) {
+                                    continue;
+                                }
+                                uint cIdx = lvlOffset + (uint(kz) * SLG_CASCADE_DIM_Y + uint(ky)) * SLG_CASCADE_DIM_X + uint(kx);
+                                uint cSlot = atomicAdd(cascades.cascadeCells[cIdx].count, 1u);
+                                if (cSlot < SLG_MAX_LIGHTS_PER_CELL) {
+                                    cascades.cascadeCells[cIdx].lightIndices[cSlot] = idx;
+                                }
+                            }
+                        }
+                    }
+                }
+                lvlSize *= 2.0;
             }
         }
     }

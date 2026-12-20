@@ -275,7 +275,9 @@ void WavefrontPipeline::createDescriptorLayout() {
         { 56, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }, // proxyTopLevelAS
         { 57, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // SpatialLightGridBuffer
         { 58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },             // uAdaptiveRayBudgetImage (r8)
-        { 59, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr } // activeDynamicTlas
+        { 59, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }, // activeDynamicTlas
+        { 60, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },            // SpatialLightCascadesBuffer
+        { 61, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }             // SpatialLightVisFeedbackBuffer
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -590,7 +592,11 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
                                                VkAccelerationStructureKHR proxyTlas,
                                                VkBuffer spatialLightGridBuffer,
                                                VkDeviceSize spatialLightGridSize,
-                                               VkAccelerationStructureKHR dynamicTlas) {
+                                               VkAccelerationStructureKHR dynamicTlas,
+                                               VkBuffer spatialLightCascadeBuffer,
+                                               VkDeviceSize spatialLightCascadeSize,
+                                               VkBuffer spatialLightVisFeedbackBuffer,
+                                               VkDeviceSize spatialLightVisFeedbackSize) {
     if (frameSlot >= 2) frameSlot = 0;
     if (accumImageView == VK_NULL_HANDLE) return;
 
@@ -673,6 +679,14 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
     VkBuffer actualSpatialLightGrid = (spatialLightGridBuffer != VK_NULL_HANDLE) ? spatialLightGridBuffer : m_dummyReservoir->getBuffer();
     VkDeviceSize actualSpatialLightGridSize = (spatialLightGridBuffer != VK_NULL_HANDLE && spatialLightGridSize > 0) ? spatialLightGridSize : VK_WHOLE_SIZE;
     VkDescriptorBufferInfo spatialLightGridInfo{ actualSpatialLightGrid, 0, actualSpatialLightGridSize };
+
+    VkBuffer actualSpatialLightCascade = (spatialLightCascadeBuffer != VK_NULL_HANDLE) ? spatialLightCascadeBuffer : m_dummyReservoir->getBuffer();
+    VkDeviceSize actualSpatialLightCascadeSize = (spatialLightCascadeBuffer != VK_NULL_HANDLE && spatialLightCascadeSize > 0) ? spatialLightCascadeSize : VK_WHOLE_SIZE;
+    VkDescriptorBufferInfo spatialLightCascadeInfo{ actualSpatialLightCascade, 0, actualSpatialLightCascadeSize };
+
+    VkBuffer actualSpatialLightVisFb = (spatialLightVisFeedbackBuffer != VK_NULL_HANDLE) ? spatialLightVisFeedbackBuffer : m_dummyReservoir->getBuffer();
+    VkDeviceSize actualSpatialLightVisFbSize = (spatialLightVisFeedbackBuffer != VK_NULL_HANDLE && spatialLightVisFeedbackSize > 0) ? spatialLightVisFeedbackSize : VK_WHOLE_SIZE;
+    VkDescriptorBufferInfo spatialLightVisFbInfo{ actualSpatialLightVisFb, 0, actualSpatialLightVisFbSize };
 
     VkBuffer actualInstanceBuffer = (instanceBuffer != VK_NULL_HANDLE) ? instanceBuffer : m_dummyReservoir->getBuffer();
     VkDeviceSize actualInstanceSize = (instanceBuffer != VK_NULL_HANDLE && instanceSize > 0) ? instanceSize : VK_WHOLE_SIZE;
@@ -792,6 +806,8 @@ void WavefrontPipeline::updateSceneDescriptors(uint32_t frameSlot,
             writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 52, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mlSkipCompactImageInfo, nullptr, nullptr });
         }
         writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 57, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &spatialLightGridInfo, nullptr });
+        writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 60, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &spatialLightCascadeInfo, nullptr });
+        writes.push_back({ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 61, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &spatialLightVisFbInfo, nullptr });
 
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }

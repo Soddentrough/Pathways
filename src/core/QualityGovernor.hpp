@@ -14,11 +14,15 @@ struct GovernorConfig {
     uint32_t maxSpp = 16;            // Maximum allowable SPP
     uint32_t minBounces = 2;         // Minimum allowable bounce depth
     uint32_t maxBounces = 8;         // Maximum allowable bounce depth
+    float minLightingRateScale = 0.5f;   // Half-res lighting/denoising tier floor (GPC 2026)
+    float minTlasCullRadiusScale = 0.5f; // Two-tier TLAS outer-radius scaling floor
 };
 
 struct GovernorState {
     uint32_t currentSpp = 1;
     uint32_t currentBounces = 4;
+    float lightingRateScale = 1.0f;    // 1.0 = full-res lighting/denoising, 0.5 = half-res w/ full-res guides
+    float tlasCullRadiusScale = 1.0f;  // Multiplier applied to two-tier TLAS outer cull radius
     float effectiveSpp = 1.0f;       // Backwards-compatible SPP representation
     float fractionalSpp = 0.0f;      // Kept for interface compatibility (always 0.0 to prevent SIMD divergence)
     uint32_t primSpp = 1;            // GPU 0 sample count

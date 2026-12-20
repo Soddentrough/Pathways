@@ -157,7 +157,11 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
             params.proxyTlasHandle,
             params.spatialLightGridBuffers[slot] ? params.spatialLightGridBuffers[slot]->getBuffer() : VK_NULL_HANDLE,
             params.spatialLightGridBuffers[slot] ? params.spatialLightGridBuffers[slot]->getSize() : 0,
-            params.dynamicTlasHandle
+            params.dynamicTlasHandle,
+            params.spatialLightCascadeBuffers[slot] ? params.spatialLightCascadeBuffers[slot]->getBuffer() : VK_NULL_HANDLE,
+            params.spatialLightCascadeBuffers[slot] ? params.spatialLightCascadeBuffers[slot]->getSize() : 0,
+            params.spatialLightVisFeedbackBuffers[slot] ? params.spatialLightVisFeedbackBuffers[slot]->getBuffer() : VK_NULL_HANDLE,
+            params.spatialLightVisFeedbackBuffers[slot] ? params.spatialLightVisFeedbackBuffers[slot]->getSize() : 0
         );
     }
 

@@ -95,7 +95,23 @@ layout(push_constant) uniform PushConstants {
     float simTime;
     float prevSimTime;
     uint writeAnimPrevTransform;
+    float innerKeepRadius;
+    float outerCullRadius;
+    float minProjectedPx;
 } pc;
+
+// Two-tier radius + mid-band projected-size filter (GPC 2026 Scalable Path Tracing).
+bool passesTwoTierCull(vec3 worldCenter, float worldRadius) {
+    if (pc.outerCullRadius <= 0.0) return true;
+    float dist = max(length(worldCenter - vec3(pc.camPosX, pc.camPosY, pc.camPosZ)) - worldRadius, 0.0);
+    if (dist <= pc.innerKeepRadius) return true;
+    if (dist > pc.outerCullRadius) return false;
+    if (pc.minProjectedPx > 0.0) {
+        float projDiamPx = ((2.0 * worldRadius) / max(dist, 1e-3)) * pc.projScale;
+        if (projDiamPx < pc.minProjectedPx) return false;
+    }
+    return true;
+}
 
 mat4 evalGpuAnimTransform(mat4 baseMat, ClusterLodMetaGPU m, float t) {
     float seed = float(m.level & 65535u) * 0.000958738;
@@ -172,17 +188,22 @@ void main() {
                     outMask = 0u;
                     outBlas = uint64_t(0);
                 }
-            } else if (m.enabled == 2u && pc.frustumCullCos > -1.0) {
+            } else if (m.enabled == 2u) {
                 vec3 worldC = worldMat[3].xyz;
                 float worldR = m.selfBounds.w;
-                vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
-                float dist = length(toObj);
-                if (dist > m.selfError + worldR) {
-                    vec3 camFwd = vec3(pc.camFwdX, pc.camFwdY, pc.camFwdZ);
-                    float fwdProj = dot(toObj, camFwd);
-                    if (fwdProj + worldR < dist * pc.frustumCullCos) {
-                        outMask = 0u;
-                        outBlas = uint64_t(0);
+                if (!passesTwoTierCull(worldC, worldR)) {
+                    outMask = 0u;
+                    outBlas = uint64_t(0);
+                } else if (pc.frustumCullCos > -1.0) {
+                    vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+                    float dist = length(toObj);
+                    if (dist > m.selfError + worldR) {
+                        vec3 camFwd = vec3(pc.camFwdX, pc.camFwdY, pc.camFwdZ);
+                        float fwdProj = dot(toObj, camFwd);
+                        if (fwdProj + worldR < dist * pc.frustumCullCos) {
+                            outMask = 0u;
+                            outBlas = uint64_t(0);
+                        }
                     }
                 }
             } else if (m.enabled == 3u) {
@@ -195,9 +216,12 @@ void main() {
                     shaderInstances[src.customIndex].invTransform = prevMat;
                 }
 
-                if (pc.frustumCullCos > -1.0) {
-                    vec3 worldC = worldMat[3].xyz;
-                    float worldR = m.selfBounds.w;
+                vec3 worldC = worldMat[3].xyz;
+                float worldR = m.selfBounds.w;
+                if (!passesTwoTierCull(worldC, worldR)) {
+                    outMask = 0u;
+                    outBlas = uint64_t(0);
+                } else if (pc.frustumCullCos > -1.0) {
                     vec3 toObj = worldC - vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
                     float dist = length(toObj);
                     if (dist > m.selfError + worldR) {

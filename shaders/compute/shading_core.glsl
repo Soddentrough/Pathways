@@ -88,6 +88,47 @@ void traceSingleAsMasked(
     }
 }
 
+#ifdef ENABLE_RAY_TRACING_POSITION_FETCH
+// Exact object-space hit reconstruction using VK_KHR_ray_tracing_position_fetch (zero extra vertex buffer reads).
+void traceSingleAsWithPositionFetch(
+    in accelerationStructureEXT targetAS,
+    vec3 origin,
+    vec3 dir,
+    float tMin,
+    uint rayMask,
+    inout float closestT,
+    inout int closestTri,
+    inout vec2 closestBary,
+    inout uint hitInstIdx,
+    inout uint hitInstMatOffset,
+    inout mat4x3 hitO2w,
+    inout mat4x3 hitW2o,
+    out vec3 outExactWorldPos
+) {
+    outExactWorldPos = origin + dir * closestT;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, targetAS, gl_RayFlagsOpaqueEXT, rayMask, origin, tMin, dir, closestT);
+    rayQueryProceedEXT(rq);
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        closestT = rayQueryGetIntersectionTEXT(rq, true);
+        hitInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        InstanceGPU inst = instances[hitInstIdx];
+        hitInstMatOffset = inst.materialOffset;
+        closestTri = int(inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles)));
+        closestBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        hitO2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        hitW2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+        vec3 triVerts[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, triVerts);
+        float w = 1.0 - closestBary.x - closestBary.y;
+        vec3 objPos = w * triVerts[0] + closestBary.x * triVerts[1] + closestBary.y * triVerts[2];
+        outExactWorldPos = hitO2w * vec4(objPos, 1.0);
+    }
+}
+#endif
+
 void traceClosestSceneHitMasked(
     vec3 origin,
     vec3 dir,

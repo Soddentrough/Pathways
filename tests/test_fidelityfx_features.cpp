@@ -781,8 +781,8 @@ int main(int argc, char** argv) {
     if (supportsUpways) {
         check_true(upwaysSrRun.reportedUpscaler == "Upways", "Upways SR run must report upscaler_mode == 'Upways'");
         check_true(upwaysDenRun.reportedDenoiser == "Upways", "Upways Denoiser run must report denoiser_mode == 'Upways'");
-        check_true(upwaysDenRun.reportedUpwaysVersion == "6.3",
-                   "Upways Auto (--denoiser upways) must resolve to v6.3 ('6.3'), got '" + upwaysDenRun.reportedUpwaysVersion + "'");
+        check_true(upwaysDenRun.reportedUpwaysVersion == "student-v2",
+                   "Upways Auto (--denoiser upways) must resolve to 'student-v2', got '" + upwaysDenRun.reportedUpwaysVersion + "'");
         if (hasUpscalerProvider) {
             check_true(fsr3UpwaysDenRun.reportedUpscaler == "FSR 3.1" && fsr3UpwaysDenRun.reportedDenoiser == "Upways",
                        "FSR 3.1 + Upways Denoiser must report upscaler_mode == 'FSR 3.1' and denoiser_mode == 'Upways'");
@@ -970,8 +970,8 @@ int main(int argc, char** argv) {
             check_true(motionUpwaysSr.visual.laplacianNoiseVar < motionRaw1Spp.visual.laplacianNoiseVar * 0.45 &&
                        motionUpwaysSr.visual.psnrVsRefDb > motionRaw1Spp.visual.psnrVsRefDb + 2.5,
                        "Motion Upways SR must significantly reduce 1-SPP noise and boost PSNR under continuous camera motion");
-            check_true(motionUpwaysDen.reportedDenoiser == "Upways" && motionUpwaysDen.reportedUpwaysVersion == "6.3",
-                       "Motion Upways Denoiser (1.0x) must run Upways v6.3 ('6.3'), got denoiser='" +
+            check_true(motionUpwaysDen.reportedDenoiser == "Upways" && motionUpwaysDen.reportedUpwaysVersion == "student-v2",
+                       "Motion Upways Denoiser (1.0x) must run Upways 'student-v2', got denoiser='" +
                        motionUpwaysDen.reportedDenoiser + "', version='" + motionUpwaysDen.reportedUpwaysVersion + "'");
             check_true(motionUpwaysDen.visual.laplacianNoiseVar < motionRaw1Spp.visual.laplacianNoiseVar * 0.25 &&
                        motionUpwaysDen.visual.psnrVsRefDb > motionRaw1Spp.visual.psnrVsRefDb + 4.0,

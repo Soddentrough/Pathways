@@ -372,6 +372,9 @@ void main() {
             uint hitLodHalf;
             bool isUnindexedTriEmitter;
             vec3 localHitNormal;
+#if !IS_SECONDARY_BOUNCE
+            float hitKappaWorld = 0.0;
+#endif
             {
                 InstanceGPU hitInst = instances[instIdx];
                 Triangle hitTri = fetchInstanceTriangle(hitInst, triIdx);
@@ -380,6 +383,10 @@ void main() {
                 hitUv = getTriangleUV(hitTri, hitBary);
                 hitLodHalf = hitTri.tanSigns >> 16u;
                 isUnindexedTriEmitter = (hitTri.padding0 == TRI_LIGHT_NONE);
+#if !IS_SECONDARY_BOUNCE
+                float instScaleEst = (length(hitInst.transform[0].xyz) + length(hitInst.transform[1].xyz) + length(hitInst.transform[2].xyz)) * (1.0 / 3.0);
+                hitKappaWorld = abs(uintBitsToFloat(hitTri.reserved0)) / max(instScaleEst, 1e-4);
+#endif
             }
             hitNormal = transformNormalByMat3(mat3(instances[instIdx].transform), localHitNormal);
 
@@ -625,6 +632,14 @@ void main() {
                 metallic *= mrSample.b;
             }
             roughness = clamp(roughness, 0.04, 1.0);
+#if !IS_SECONDARY_BOUNCE
+            if (bounce == 0u && hitKappaWorld > 1e-4) {
+                float geomSpread = computeBouncePixelSpreadAngle(
+                    abs(ubo.projInverse[1][1]), pc.height, pc.displayHeight, 0u, 0u
+                );
+                roughness = computeGeometricRoughness(roughness, hitKappaWorld, hitT, geomSpread, dot(hitNormal, -rayDir));
+            }
+#endif
             metallic = clamp(metallic, 0.0, 1.0);
 
             if (matTransmissionTex > 0u && matTransmissionTex <= PATHWAYS_MAX_SCENE_TEXTURES) {

@@ -142,6 +142,38 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
+    // Test 2b: Hit-Based DAG Streaming & Ray-Cone Error Correction (GPC 2026)
+    // -------------------------------------------------------------------------
+    {
+        ContinuousBudgetConfig cfg{};
+        cfg.vramBudgetBytes = 64ull * 1024ull * 1024ull;
+        cfg.hitBasedStreaming = true;
+        cfg.unhitErrorScale = 0.05;
+        cfg.hitGraceFrames = 10u;
+        cfg.maxPageLoadsPerFrame = 8u;
+        cfg.maxPageEvictionsPerFrame = 8u;
+
+        ContinuousPageDagStreamer hitStreamer(cfg);
+        buildQuadtreePageDag(hitStreamer, 1024ull * 1024ull);
+
+        // Without hits, close camera keeps unhit pages strongly down-weighted
+        hitStreamer.update(glm::dvec3(0.0, 15.0, 0.0), 800.0, 0ull, true);
+        const uint64_t unhitBytes = hitStreamer.stats().residentBytes;
+
+        // Hit root + child 1 with a tight scope/mirror cone (0.25x error scale -> 4x priority)
+        for (int f = 0; f < 4; ++f) {
+            hitStreamer.recordHitDemand(1u, 0.25);
+            hitStreamer.update(glm::dvec3(0.0, 15.0, 0.0), 800.0, 0ull, true);
+        }
+        checkTrue(hitStreamer.stats().prefixInvariantValid, "Prefix invariant holds under hit-based streaming");
+        checkTrue(hitStreamer.stats().hitProtectedPages >= 2u, "Hit page and its root ancestor must be protected");
+        checkTrue(hitStreamer.stats().residentBytes >= unhitBytes, "Hit demand promotes or preserves hit pages");
+        std::cout << "[PASS] Test 2b: Hit-based DAG streaming & cone weighting (unhitMB="
+                  << (unhitBytes / (1024.0 * 1024.0))
+                  << ", hitProtected=" << hitStreamer.stats().hitProtectedPages << ")" << std::endl;
+    }
+
+    // -------------------------------------------------------------------------
     // Test 3: TerrainXorStampMap Bit-Exact Self-Inverse Round-Trip
     // -------------------------------------------------------------------------
     {

@@ -441,7 +441,7 @@ void GpuTlasUpdatePipeline::createPipeline(const std::vector<char>& compCode) {
     VkPushConstantRange pcRange{};
     pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pcRange.offset = 0;
-    pcRange.size = sizeof(uint32_t) * 15;
+    pcRange.size = sizeof(uint32_t) * 18;
 
     VkPipelineLayoutCreateInfo plInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     plInfo.setLayoutCount = 1;
@@ -744,6 +744,9 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         float simTime;
         float prevSimTime;
         uint32_t writeAnimPrevTransform;
+        float innerKeepRadius;
+        float outerCullRadius;
+        float minProjectedPx;
     } pc{
         m_tlasInstanceCount,
         shaderUpdateMode,
@@ -759,9 +762,12 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         lodCut ? lodCut->frustumCullCos : -2.0f,
         lodCut ? lodCut->simTimeSec : 0.0f,
         lodCut ? lodCut->prevSimTimeSec : 0.0f,
-        writeAnimPrevTransform ? 1u : 0u
+        writeAnimPrevTransform ? 1u : 0u,
+        lodCut ? std::max(0.0f, lodCut->innerKeepRadius) : 0.0f,
+        lodCut ? std::max(0.0f, lodCut->outerCullRadius) : 0.0f,
+        lodCut ? std::max(0.0f, lodCut->minProjectedPx) : 0.0f
     };
-    static_assert(sizeof(PushConstants) == 60, "TLAS push constants must be 60 bytes");
+    static_assert(sizeof(PushConstants) == 72, "TLAS push constants must be 72 bytes");
     vkCmdPushConstants(cmd, m_updateTlasPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
     const uint32_t groupCountX = (m_tlasInstanceCount + 63u) / 64u;

@@ -169,6 +169,19 @@ int main() {
               << ", Grid2x2=" << gridAsset.areaConservationRatio()
               << ", tets=" << gridAsset.tets.size() << ")" << std::endl;
 
+    // Test 1b: VoxelGrid3D empty-voxel pruning & watertight ribbon expansion (GPC 2026 / HPG 2026 AMD)
+    TetCageBuildConfig voxelCfg = TetCageBuildConfig::forLodLevel(1u, 1.0f / 64.0f);
+    const TetCageAsset voxelAsset = TetCageCooker::build(
+        canopy.positions, canopy.normals, canopy.tangents, canopy.uvs,
+        canopy.indices, canopy.materialIndices, voxelCfg);
+    checkTrue(voxelAsset.isValid(), "VoxelGrid3D asset must be valid");
+    checkTrue(voxelAsset.topology == TetCageTopology::VoxelGrid3D, "VoxelGrid3D topology preserved");
+    checkTrue(voxelAsset.areaConservationRatio() >= 0.99f,
+              "Watertight ribbon expansion must not lose surface area (>= 0.99)");
+    std::cout << "[PASS] Test 1b: VoxelGrid3D + ribbon expansion (areaRatio="
+              << voxelAsset.areaConservationRatio()
+              << ", tets=" << voxelAsset.tets.size() << ")" << std::endl;
+
     // -------------------------------------------------------------------------
     // Vulkan Headless Context + Pipelines Setup
     // -------------------------------------------------------------------------

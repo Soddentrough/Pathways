@@ -1333,6 +1333,11 @@ void VulkanContext::createLogicalDevice(const Config& config) {
         deviceExtensions.push_back(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
     }
 #endif
+#ifdef VK_AMDX_dense_geometry_format
+    if (m_hasDenseGeometryFormat) {
+        deviceExtensions.push_back(VK_AMDX_DENSE_GEOMETRY_FORMAT_EXTENSION_NAME);
+    }
+#endif
 #ifdef _WIN32
     if (m_hasExternalMemoryWin32) {
         deviceExtensions.push_back("VK_KHR_external_memory_win32");

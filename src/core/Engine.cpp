@@ -451,6 +451,8 @@ Engine::~Engine() {
     m_openWorldProxyTlasUpdate.reset();
     m_openWorldDynamicTlasUpdate.reset();
     m_spatialLightGrid.reset();
+    m_tetCageRuntime.reset();
+    m_windSim.reset();
 
     m_asyncAsManager.reset();
     m_sceneAsManager.reset();
@@ -1933,6 +1935,14 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
             m_spatialLightGrid->getGridBuffer(0),
             m_spatialLightGrid->getGridBuffer(1)
         };
+        wfParams.spatialLightCascadeBuffers = {
+            m_spatialLightGrid->getCascadeBuffer(0),
+            m_spatialLightGrid->getCascadeBuffer(1)
+        };
+        wfParams.spatialLightVisFeedbackBuffers = {
+            m_spatialLightGrid->getVisibilityFeedbackBuffer(0),
+            m_spatialLightGrid->getVisibilityFeedbackBuffer(1)
+        };
     }
     wfParams.environmentMap = m_environmentMap;
     wfParams.dummyWhite = m_dummyWhite;
@@ -2157,6 +2167,20 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
     );
     m_spatialLightGrid->setTimestampPeriod(m_context->getDeviceProperties().limits.timestampPeriod);
     m_spatialLightGrid->createPipeline(loadShaderSPIRV("build_light_grid.comp.spv"));
+
+    // Zero-idle-cost GPU wind + hierarchical AMD tetrahedral cage runtime:
+    // Pipelines are ready for open-world foliage; GPU buffers stay 0 bytes until instances are spawned.
+    m_windSim = std::make_unique<WindSimulationPipeline>(
+        device, allocator, m_context->hasSubgroupSizeControl(), m_context->getPipelineCache()
+    );
+    m_windSim->createPipeline(loadShaderSPIRV("wind_update.comp.spv"));
+    m_tetCageRuntime = std::make_unique<TetCageRuntimePipeline>(
+        device, allocator, m_dynamicScene.get(), m_context->hasSubgroupSizeControl(), m_context->getPipelineCache()
+    );
+    m_tetCageRuntime->createPipelines(
+        loadShaderSPIRV("tet_cage_deform.comp.spv"),
+        loadShaderSPIRV("tet_cage_emit_instances.comp.spv")
+    );
 
     std::shared_ptr<CookedBinarySectorSource> preloadedCookedSrc;
     if (spec.kind == SceneSourceKind::CookedWorld && m_config.cook_world_dir.empty()) {
@@ -2777,6 +2801,8 @@ void Engine::shutdownActiveScene() {
     m_openWorldProxyTlasUpdate.reset();
     m_openWorldDynamicTlasUpdate.reset();
     m_spatialLightGrid.reset();
+    m_tetCageRuntime.reset();
+    m_windSim.reset();
     m_useSpatialLightGrid = false;
     m_asyncAsManager.reset();
     m_sceneAsManager.reset();
@@ -4392,6 +4418,22 @@ void Engine::renderFrame() {
                     cmd, m_currentFrame, m_lightBuffer, m_numLights,
                     m_camera ? m_camera->getPosition() : glm::vec3(0.0f)
                 );
+            }
+            if (!skipRayTracing && m_windSim && m_tetCageRuntime && m_tetCageRuntime->getInstanceCount() > 0u) {
+                const glm::vec3 camPos = m_camera ? m_camera->getPosition() : glm::vec3(0.0f);
+                WindStepParams windParams{};
+                windParams.cameraPos = camPos;
+                windParams.dtSec = std::max(1.0f / 240.0f, m_openWorldSimTimeSec - m_prevOpenWorldSimTimeSec);
+                windParams.simTimeSec = m_openWorldSimTimeSec;
+                m_windSim->recordStep(cmd, m_currentFrame, windParams);
+
+                TetCageDispatchParams tetParams{};
+                tetParams.cameraPos = camPos;
+                tetParams.projScale = 0.5f * static_cast<float>(std::max(1u, renderH)) /
+                                      std::max(0.05f, std::tan(glm::radians(m_camera ? m_camera->getFov() : 60.0f) * 0.5f));
+                tetParams.frameIndex = m_frameIndex;
+                tetParams.dt = windParams.dtSec;
+                m_tetCageRuntime->recordDeformAndEmit(cmd, *m_windSim, tetParams, m_instanceBuffer, m_currentFrame);
             }
         } else {
             if (m_tlasUpdatePipeline && m_tlasUpdatePipeline->needsGpuUpdate() && m_tlas) {

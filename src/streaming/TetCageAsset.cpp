@@ -173,6 +173,7 @@ TetCageAsset TetCageCooker::build(
     TetCageAsset asset{};
     asset.topology = config.topology;
     asset.gridDimX = std::max(1u, config.gridDimX);
+    asset.gridDimY = (config.topology == TetCageTopology::VoxelGrid3D) ? std::max(1u, config.gridDimY) : 1u;
     asset.gridDimZ = std::max(1u, config.gridDimZ);
 
     if (positions.empty() || indices.size() < 3 || (indices.size() % 3) != 0) {
@@ -211,10 +212,42 @@ TetCageAsset TetCageCooker::build(
         }};
         asset.tets.push_back(makeEmptyTet(verts));
     } else {
-        // SubdividedGrid: gridDimX x gridDimZ cells, each decomposed into 6 Kuhn tetrahedra.
+        // SubdividedGrid (nx x 1 x nz) or VoxelGrid3D (nx x ny x nz) with empty-voxel pruning
+        // before splitting each occupied voxel into 6 Kuhn tetrahedra (GPC 2026 / HPG 2026 AMD).
         const uint32_t nx = asset.gridDimX;
+        const uint32_t ny = (config.topology == TetCageTopology::VoxelGrid3D) ? asset.gridDimY : 1u;
         const uint32_t nz = asset.gridDimZ;
-        asset.tets.reserve(static_cast<size_t>(nx) * nz * 6u);
+
+        std::vector<uint8_t> voxelOccupied(static_cast<size_t>(nx) * ny * nz,
+                                           (config.topology == TetCageTopology::VoxelGrid3D) ? 0u : 1u);
+        if (config.topology == TetCageTopology::VoxelGrid3D) {
+            const size_t triCnt = indices.size() / 3u;
+            const glm::vec3 invSpan = 1.0f / span;
+            for (size_t tri = 0; tri < triCnt; ++tri) {
+                const uint32_t i0 = indices[tri * 3 + 0];
+                const uint32_t i1 = indices[tri * 3 + 1];
+                const uint32_t i2 = indices[tri * 3 + 2];
+                if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size()) continue;
+                const glm::vec3 p0(positions[i0]), p1(positions[i1]), p2(positions[i2]);
+                const glm::vec3 tMin = glm::clamp((glm::min(p0, glm::min(p1, p2)) - pMin) * invSpan, glm::vec3(0.0f), glm::vec3(0.99999f));
+                const glm::vec3 tMax = glm::clamp((glm::max(p0, glm::max(p1, p2)) - pMin) * invSpan, glm::vec3(0.0f), glm::vec3(0.99999f));
+                const uint32_t xLo = std::min(nx - 1u, static_cast<uint32_t>(tMin.x * nx));
+                const uint32_t xHi = std::min(nx - 1u, static_cast<uint32_t>(tMax.x * nx));
+                const uint32_t yLo = std::min(ny - 1u, static_cast<uint32_t>(tMin.y * ny));
+                const uint32_t yHi = std::min(ny - 1u, static_cast<uint32_t>(tMax.y * ny));
+                const uint32_t zLo = std::min(nz - 1u, static_cast<uint32_t>(tMin.z * nz));
+                const uint32_t zHi = std::min(nz - 1u, static_cast<uint32_t>(tMax.z * nz));
+                for (uint32_t vz = zLo; vz <= zHi; ++vz) {
+                    for (uint32_t vy = yLo; vy <= yHi; ++vy) {
+                        for (uint32_t vx = xLo; vx <= xHi; ++vx) {
+                            voxelOccupied[(static_cast<size_t>(vz) * ny + vy) * nx + vx] = 1u;
+                        }
+                    }
+                }
+            }
+        }
+
+        asset.tets.reserve(static_cast<size_t>(nx) * ny * nz * 6u);
 
         static constexpr std::array<std::array<uint32_t, 4>, 6> kKuhn = {{
             {0, 1, 3, 7},
@@ -228,36 +261,47 @@ TetCageAsset TetCageCooker::build(
         for (uint32_t iz = 0; iz < nz; ++iz) {
             const float z0 = pMin.z + (static_cast<float>(iz) / static_cast<float>(nz)) * span.z;
             const float z1 = pMin.z + (static_cast<float>(iz + 1u) / static_cast<float>(nz)) * span.z;
-            for (uint32_t ix = 0; ix < nx; ++ix) {
-                const float x0 = pMin.x + (static_cast<float>(ix) / static_cast<float>(nx)) * span.x;
-                const float x1 = pMin.x + (static_cast<float>(ix + 1u) / static_cast<float>(nx)) * span.x;
-                const float y0 = pMin.y;
-                const float y1 = pMax.y;
+            for (uint32_t iy = 0; iy < ny; ++iy) {
+                const float y0 = pMin.y + (static_cast<float>(iy) / static_cast<float>(ny)) * span.y;
+                const float y1 = pMin.y + (static_cast<float>(iy + 1u) / static_cast<float>(ny)) * span.y;
+                for (uint32_t ix = 0; ix < nx; ++ix) {
+                    if (!voxelOccupied[(static_cast<size_t>(iz) * ny + iy) * nx + ix]) {
+                        continue;
+                    }
+                    const float x0 = pMin.x + (static_cast<float>(ix) / static_cast<float>(nx)) * span.x;
+                    const float x1 = pMin.x + (static_cast<float>(ix + 1u) / static_cast<float>(nx)) * span.x;
 
-                const std::array<glm::vec3, 8> corners = {{
-                    {x0, y0, z0}, // 0: 000
-                    {x1, y0, z0}, // 1: 100
-                    {x0, y1, z0}, // 2: 010
-                    {x1, y1, z0}, // 3: 110
-                    {x0, y0, z1}, // 4: 001
-                    {x1, y0, z1}, // 5: 101
-                    {x0, y1, z1}, // 6: 011
-                    {x1, y1, z1}, // 7: 111
-                }};
+                    const std::array<glm::vec3, 8> corners = {{
+                        {x0, y0, z0}, // 0: 000
+                        {x1, y0, z0}, // 1: 100
+                        {x0, y1, z0}, // 2: 010
+                        {x1, y1, z0}, // 3: 110
+                        {x0, y0, z1}, // 4: 001
+                        {x1, y0, z1}, // 5: 101
+                        {x0, y1, z1}, // 6: 011
+                        {x1, y1, z1}, // 7: 111
+                    }};
 
-                for (const auto& k : kKuhn) {
-                    asset.tets.push_back(makeEmptyTet({
-                        corners[k[0]], corners[k[1]], corners[k[2]], corners[k[3]]
-                    }));
+                    for (const auto& k : kKuhn) {
+                        asset.tets.push_back(makeEmptyTet({
+                            corners[k[0]], corners[k[1]], corners[k[2]], corners[k[3]]
+                        }));
+                    }
                 }
             }
         }
     }
 
-    // 2. Precompute tet inward planes
+    // 2. Precompute tet inward planes (+ optional outward ribbon expansion to prevent FP seam cracks)
     std::vector<std::array<TetPlane, 4>> tetPlanes(asset.tets.size());
+    const float ribbonDist = std::max(0.0f, config.ribbonExpand);
     for (size_t t = 0; t < asset.tets.size(); ++t) {
         tetPlanes[t] = buildTetPlanes(asset.tets[t].restVertices);
+        if (ribbonDist > 0.0f) {
+            for (auto& pl : tetPlanes[t]) {
+                pl.d += ribbonDist; // expands inward half-space dot(n, p) + d >= 0 outward by ribbonDist
+            }
+        }
     }
 
     // 3. Clip each source triangle against each tet via exact 4-plane Sutherland-Hodgman

@@ -286,6 +286,47 @@ int main() {
             }
         }
 
+        // Verify nested camera-centered cascades + visibility feedback helper invariants
+        std::cout << "[TEST 3] Nested Light Cascades & Visibility Feedback Weighting..." << std::endl;
+        checkTrue(sizeof(SpatialLightVisFeedbackEntry) == 8, "SpatialLightVisFeedbackEntry size == 8B");
+        checkTrue(std::abs(evalSpatialLightVisWeightCpu(0u, 0u) - 1.0f) < 1e-5f, "Unseen light has prior weight 1.0");
+        checkTrue(evalSpatialLightVisWeightCpu(100u, 0u) <= 0.101f, "Fully shadowed light clamped to floor 0.10");
+        checkTrue(evalSpatialLightVisWeightCpu(100u, 95u) > evalSpatialLightVisWeightCpu(100u, 10u),
+                  "Visible light strictly outweighs occluded light");
+
+        uint32_t lvlNear = 99u, lvlFar = 99u;
+        const uint32_t cellNear = computeSpatialLightCascadeCellCpu(glm::vec3(10.0f, 50.0f, 10.0f), camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlNear);
+        const uint32_t cellFar = computeSpatialLightCascadeCellCpu(glm::vec3(400.0f, 50.0f, 0.0f), camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlFar);
+        checkTrue(cellNear != UINT32_MAX && lvlNear == 0u, "Near point selects finest cascade 0");
+        checkTrue(cellFar != UINT32_MAX && lvlFar > lvlNear, "Far point selects coarser cascade");
+
+        Buffer cascReadbackBuf(
+            allocator,
+            SpatialLightGridPipeline::CASCADE_BUFFER_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+        );
+        vkResetCommandBuffer(cmd, 0u);
+        vkBeginCommandBuffer(cmd, &beginInfo);
+        slgPipeline.recordBuild(cmd, 0u, registry.getLightBuffer(), registry.getActiveLightCount(), camPos, SLG_DEFAULT_CELL_SIZE, true, SLG_CASCADE_BASE_CELL_SIZE);
+        VkBufferCopy copyCasc{ 0ull, 0ull, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES };
+        vkCmdCopyBuffer(cmd, slgPipeline.getCascadeBuffer(0u)->getBuffer(), cascReadbackBuf.getBuffer(), 1u, &copyCasc);
+        vkEndCommandBuffer(cmd);
+        checkTrue(vkQueueSubmit(queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS, "Cascade build submitted");
+        vkQueueWaitIdle(queue);
+        cascReadbackBuf.invalidate(0ull, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES);
+        const auto* cascCells = reinterpret_cast<const SpatialLightGridCell*>(cascReadbackBuf.map());
+        bool foundInCascade0 = false;
+        const uint32_t ccCnt = std::min<uint32_t>(cascCells[cellNear].count, SLG_MAX_LIGHTS_PER_CELL);
+        for (uint32_t i = 0u; i < ccCnt; ++i) {
+            if (cascCells[cellNear].lightIndices[i] == 1u) {
+                foundInCascade0 = true;
+                break;
+            }
+        }
+        checkTrue(foundInCascade0, "Light 1 at (10, 50, 10) must be binned into finest cascade 0");
+
         vkDestroyCommandPool(device, cmdPool, nullptr);
         deletionQueue.flushAll();
     }

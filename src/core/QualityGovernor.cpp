@@ -39,6 +39,8 @@ void QualityGovernor::init(const GovernorConfig& config) {
     m_config = config;
     m_state.currentSpp = std::clamp(1u, m_config.minSpp, m_config.maxSpp);
     m_state.currentBounces = std::clamp(4u, m_config.minBounces, m_config.maxBounces);
+    m_state.lightingRateScale = 1.0f;
+    m_state.tlasCullRadiusScale = 1.0f;
     m_state.effectiveSpp = static_cast<float>(m_state.currentSpp);
     m_state.fractionalSpp = 0.0f;
     m_state.primSpp = m_state.currentSpp;
@@ -198,6 +200,20 @@ void QualityGovernor::update(uint32_t slot, float measuredRtMs, float fixedOverh
     uint32_t nominalBounces = std::clamp(4u, m_config.minBounces, m_config.maxBounces);
 
     // 3. Emergency Downscale if overshooting budget
+    if (measuredRtMs > rtBudget) {
+        if (m_state.currentSpp <= m_config.minSpp && m_state.currentBounces <= m_config.minBounces) {
+            // Once SPP & bounce floors are hit, gracefully step down TLAS cull radius and lighting rate
+            m_state.tlasCullRadiusScale = std::max(m_config.minTlasCullRadiusScale, m_state.tlasCullRadiusScale - 0.1f);
+            if (m_state.tlasCullRadiusScale <= m_config.minTlasCullRadiusScale + 0.01f) {
+                m_state.lightingRateScale = std::max(m_config.minLightingRateScale, m_state.lightingRateScale - 0.25f);
+            }
+        }
+    } else if (measuredRtMs < 0.70f * rtBudget) {
+        m_state.lightingRateScale = std::min(1.0f, m_state.lightingRateScale + 0.25f);
+        if (m_state.lightingRateScale >= 0.99f) {
+            m_state.tlasCullRadiusScale = std::min(1.0f, m_state.tlasCullRadiusScale + 0.1f);
+        }
+    }
     if (measuredRtMs > 1.01f * rtBudget) {
         // Record this configuration as failed to prevent hunting
         m_failedSpp = dispSpp;

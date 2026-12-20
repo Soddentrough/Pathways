@@ -38,6 +38,8 @@
 #include "rt/GpuTlasUpdatePipeline.hpp"
 #include "rt/SpatialLightGridPipeline.hpp"
 #include "rt/GpuDeformBlasPipeline.hpp"
+#include "rt/WindSimulationPipeline.hpp"
+#include "rt/TetCageRuntimePipeline.hpp"
 #include "core/TelemetryReporter.hpp"
 #include "vulkan/RenderTargetManager.hpp"
 #include "vulkan/Texture.hpp"
@@ -315,6 +317,8 @@ private:
     std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldProxyTlasUpdate;
     std::unique_ptr<GpuTlasUpdatePipeline> m_openWorldDynamicTlasUpdate;
     std::unique_ptr<SpatialLightGridPipeline> m_spatialLightGrid;
+    std::unique_ptr<WindSimulationPipeline> m_windSim;
+    std::unique_ptr<TetCageRuntimePipeline> m_tetCageRuntime;
     std::unique_ptr<GpuDeformBlasPipeline> m_deformBlasPipeline;
     std::vector<MeshHandle> m_openWorldDeformMeshes;
     std::vector<InstanceHandle> m_openWorldDeformInstances;

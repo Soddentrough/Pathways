@@ -72,6 +72,29 @@ ContinuousPageState ContinuousPageDagStreamer::getPageState(uint32_t pageId) con
     return it->second.state;
 }
 
+void ContinuousPageDagStreamer::propagateHitDemandToAncestors(uint32_t pageId, double propagatedScale) noexcept {
+    uint32_t curId = pageId;
+    for (uint32_t depth = 0u; depth < 64u && curId != UINT32_MAX; ++depth) {
+        auto it = m_nodes.find(curId);
+        if (it == m_nodes.end()) {
+            break;
+        }
+        it->second.framesSinceHit = 0u;
+        it->second.hitDemandScale = std::max(it->second.hitDemandScale, propagatedScale);
+        curId = it->second.desc.parentPageId;
+    }
+}
+
+void ContinuousPageDagStreamer::recordHitDemand(uint32_t pageId, double coneErrorScale) {
+    auto it = m_nodes.find(pageId);
+    if (it == m_nodes.end()) {
+        return;
+    }
+    const double safeConeScale = std::clamp(coneErrorScale, 0.125, 16.0);
+    const double demand = 1.0 / safeConeScale;
+    propagateHitDemandToAncestors(pageId, demand);
+}
+
 void ContinuousPageDagStreamer::update(
     const glm::dvec3& cameraWorldPos,
     double projScale,
@@ -99,12 +122,25 @@ void ContinuousPageDagStreamer::update(
     m_stats.budgetBytes = m_config.vramBudgetBytes;
 
     // 2. Evaluate projected screen-space geometric error for all registered pages
+    uint32_t hitProtected = 0u;
     for (auto& [id, node] : m_nodes) {
         const double dist = std::max(
             glm::length(cameraWorldPos - node.desc.boundsCenter) - node.desc.boundsRadius,
             0.1);
-        node.lastErrPx = (node.desc.geomErrorMeters / dist) * projScale;
+        double errPx = (node.desc.geomErrorMeters / dist) * projScale;
+        if (m_config.hitBasedStreaming) {
+            if (node.framesSinceHit <= m_config.hitGraceFrames && node.hitDemandScale > 0.0) {
+                errPx *= std::max(node.hitDemandScale, m_config.unhitErrorScale);
+                ++hitProtected;
+            } else {
+                errPx *= m_config.unhitErrorScale;
+            }
+            node.framesSinceHit = (node.framesSinceHit < UINT32_MAX) ? (node.framesSinceHit + 1u) : UINT32_MAX;
+            node.hitDemandScale *= m_config.hitDemandDecay;
+        }
+        node.lastErrPx = errPx;
     }
+    m_stats.hitProtectedPages = hitProtected;
 
     // 3. Monotonic prefix eviction (only leaves of the resident/loading prefix)
     auto isLeafOfPrefix = [&](const NodeRuntime& node) -> bool {

@@ -763,6 +763,12 @@ void main() {
         if (isDynamic) {
             maxDiffN = min(maxDiffN, 12.0);
         }
+        // GPC 2026 normalized temporal gradient clamp: accelerates shadow/lighting convergence
+        // on real illumination changes while staying 0/0-safe in pure-indirect pixels.
+        if (antilagD > 0.05) {
+            float normGrad = reblurComputeNormalizedGradient(diffMeanLum, prevDiffLum, fastDiffLum);
+            maxDiffN = reblurModulateMaxHistoryByGradient(maxDiffN, normGrad, 0.75);
+        }
         if (cReactive) {
             maxDiffN = min(maxDiffN, 4.0);
         }
