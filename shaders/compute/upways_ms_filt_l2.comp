@@ -4,9 +4,9 @@
 
 #include "upways_ms_common.glsl"
 
-// Live Pathways L2 3x3 Learned Filter:
-//   PASS=1: id_filt_l2 (d=1, geom_strictness=0.8) from radL2 -> radL2Tmp
-//   PASS=2: id_filt_l2 (d=2, geom_strictness=0.85) from radL2Tmp + is_filt_l2 (d=1, geom_strictness=1.1) from radL2 -> radL2Filt
+// Live Pathways L2 3x3 Learned Filter (compact guidesL2 & 1 uvec4/px L2 filter outputs):
+//   PASS=1: id_filt_l2 (d=1, geom_strictness=0.8) from radL2 -> radL2Tmp [N]
+//   PASS=2: id_filt_l2 (d=2, geom_strictness=0.85) from radL2Tmp + is_filt_l2 (d=1, geom_strictness=1.1) from radL2 -> radL2Filt [N]
 layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(push_constant) uniform FiltL2Pc {
@@ -14,23 +14,33 @@ layout(push_constant) uniform FiltL2Pc {
     int h;
 } pc;
 
-layout(set = 0, binding = 0, std430) readonly  buffer RadIn     { uvec4 radIn[]; };     // [N * 2]
+layout(set = 0, binding = 0, std430) readonly  buffer RadIn     { uvec4 radIn[]; };     // PASS=1: [N*2], PASS=2: [N] (id1 in .xyz)
 layout(set = 0, binding = 1, std430) readonly  buffer LogitsIn  { uvec4 logitsIn[]; };  // [N * 4]
-layout(set = 0, binding = 2, std430) readonly  buffer GuidesIn  { uvec4 guidesIn[]; };  // [N * 2]
-layout(set = 0, binding = 3, std430) readonly  buffer RadAuxIn  { uvec4 radAuxIn[]; };  // [N * 2]
-layout(set = 0, binding = 4, std430) writeonly buffer RadOut    { uvec4 radOut[]; };    // [N * 2]
+layout(set = 0, binding = 2, std430) readonly  buffer GuidesIn  { uvec4 guidesIn[]; };  // [N] compact
+layout(set = 0, binding = 3, std430) readonly  buffer RadAuxIn  { uvec4 radAuxIn[]; };  // [N * 2] (radL2 for PASS=2)
+layout(set = 0, binding = 4, std430) writeonly buffer RadOut    { uvec4 radOut[]; };    // [N]
+
+vec3 readTap(uint ni, uint sigMode, bool useAux) {
+    if (sigMode == 0u && !useAux) {
+#if PASS == 1
+        vec4 ra, rb;
+        unpackUvec4(radIn[ni * 2u + 0u], ra, rb);
+        return vec3(ra.w, rb.xy);
+#else
+        vec4 ra, rb;
+        unpackUvec4(radIn[ni], ra, rb);
+        return ra.xyz;
+#endif
+    } else {
+        vec4 rc, rd;
+        unpackUvec4(radAuxIn[ni * 2u + 1u], rc, rd);
+        return rc.yzw;
+    }
+}
 
 vec3 apply3x3L2(ivec2 p, uint idx, float zC, vec3 nC, bool skyC, int dil, float strictness, uint sigMode, uint logitBase, bool useAux) {
     if (skyC) {
-        vec4 ra, rb, rc, rd;
-        if (useAux) {
-            unpackUvec4(radAuxIn[idx * 2u + 0u], ra, rb);
-            unpackUvec4(radAuxIn[idx * 2u + 1u], rc, rd);
-        } else {
-            unpackUvec4(radIn[idx * 2u + 0u], ra, rb);
-            unpackUvec4(radIn[idx * 2u + 1u], rc, rd);
-        }
-        return (sigMode == 0u) ? vec3(ra.w, rb.xy) : rc.yzw;
+        return readTap(idx, sigMode, useAux);
     }
 
     vec4 l0a, l0b, l1a, l1b, l2a, l2b, l3a, l3b;
@@ -62,7 +72,8 @@ vec3 apply3x3L2(ivec2 p, uint idx, float zC, vec3 nC, bool skyC, int dil, float 
             int k = (ky + 1) * 3 + (kx + 1);
             uint ni = uint(sy) * uint(pc.w) + uint(sx);
             vec4 nga, ngb;
-            unpackUvec4(guidesIn[ni * 2u + 0u], nga, ngb);
+            float nCond;
+            unpackGuideCoarse(guidesIn[ni], nga, ngb, nCond);
             float lp, wf;
             bool sm;
             computeGeom3x3Tap(zC, nC, skyC, nga.x, nga.yzw, ngb.z > 0.5, lp, wf, sm);
@@ -70,16 +81,7 @@ vec3 apply3x3L2(ivec2 p, uint idx, float zC, vec3 nC, bool skyC, int dil, float 
             float cb = (k == 4) ? 1.25 : 0.0;
             comb[k] = clamp(lg[k], -12.0, 12.0) + gLog + cb;
             maxL = max(maxL, comb[k]);
-
-            vec4 ra, rb, rc, rd;
-            if (useAux) {
-                unpackUvec4(radAuxIn[ni * 2u + 0u], ra, rb);
-                unpackUvec4(radAuxIn[ni * 2u + 1u], rc, rd);
-            } else {
-                unpackUvec4(radIn[ni * 2u + 0u], ra, rb);
-                unpackUvec4(radIn[ni * 2u + 1u], rc, rd);
-            }
-            taps[k] = (sigMode == 0u) ? vec3(ra.w, rb.xy) : rc.yzw;
+            taps[k] = readTap(ni, sigMode, useAux);
         }
     }
 
@@ -99,19 +101,18 @@ void main() {
     const uint idx = uint(p.y) * uint(pc.w) + uint(p.x);
 
     vec4 ga, gb;
-    unpackUvec4(guidesIn[idx * 2u + 0u], ga, gb);
+    float cCond;
+    unpackGuideCoarse(guidesIn[idx], ga, gb, cCond);
     const float zC = ga.x;
     const vec3 nC = ga.yzw;
     const bool skyC = gb.z > 0.5;
 
 #if PASS == 1
     vec3 id1 = apply3x3L2(p, idx, zC, nC, skyC, 1, 0.80, 0u, 0u, false);
-    radOut[idx * 2u + 0u] = packUvec4(vec4(0.0, 0.0, 0.0, id1.x), vec4(id1.yz, 0.0, 0.0));
-    radOut[idx * 2u + 1u] = uvec4(0u);
+    radOut[idx] = packUvec4(vec4(id1, 0.0), vec4(0.0));
 #else
     vec3 id2 = apply3x3L2(p, idx, zC, nC, skyC, 2, 0.85, 0u, 9u, false);
     vec3 is1 = apply3x3L2(p, idx, zC, nC, skyC, 1, 1.10, 1u, 18u, true);
-    radOut[idx * 2u + 0u] = packUvec4(vec4(id2, is1.x), vec4(is1.yz, 0.0, 0.0));
-    radOut[idx * 2u + 1u] = uvec4(0u);
+    radOut[idx] = packUvec4(vec4(id2, is1.x), vec4(is1.yz, 0.0, 0.0));
 #endif
 }

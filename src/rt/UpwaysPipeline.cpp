@@ -194,7 +194,6 @@ struct StHrPc {
 };
 static_assert(sizeof(StHrPc) == 64, "StHrPc size mismatch");
 
-struct MsDemodPc { int32_t w, h, stride, padH; };
 struct MsPrePc {
     int32_t w, h, stride, padH, fullW, fullH;
     uint32_t bandLrY0;
@@ -369,11 +368,9 @@ UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
     tryLoad("upways_student_lr_update.comp.spv", out.lrUpdateSpv);
     tryLoad("upways_student_lr_okmoments.comp.spv", out.lrOkMomentsSpv);
     tryLoad("upways_student_hr_resolve.comp.spv", out.hrResolveSpv);
-    tryLoad("upways_ms_demod.comp.spv", out.msDemodSpv);
     tryLoad("upways_ms_pre.comp.spv", out.msPreSpv);
     tryLoad("upways_ms_pool_1.comp.spv", out.msPool1Spv);
     tryLoad("upways_ms_pool_2.comp.spv", out.msPool2Spv);
-    tryLoad("upways_ms_pw_16_16_m0_a1.comp.spv", out.msPwStemSpv);
     tryLoad("upways_ms_pw_32_32_m1_a1.comp.spv", out.msPwL1DownSpv);
     tryLoad("upways_ms_block_32_48_d1.comp.spv", out.msBlkL1D1Spv);
     tryLoad("upways_ms_pw_48_48_m3_a0.comp.spv", out.msPwL2CatSpv);
@@ -382,8 +379,7 @@ UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
     tryLoad("upways_ms_pw_48_32_m0_a0.comp.spv", out.msPwL2HeadSpv);
     tryLoad("upways_ms_filt_l2_1.comp.spv", out.msFiltL2_1Spv);
     tryLoad("upways_ms_filt_l2_2.comp.spv", out.msFiltL2_2Spv);
-    tryLoad("upways_ms_up_l2_l1.comp.spv", out.msUpL2L1Spv);
-    tryLoad("upways_ms_pw_80_32_m0_a1.comp.spv", out.msPwL1DecSpv);
+    tryLoad("upways_ms_up_l2_l1_dec.comp.spv", out.msUpL2L1DecSpv);
     tryLoad("upways_ms_pw_32_32_m0_a0.comp.spv", out.msPwL1HeadSpv);
     tryLoad("upways_ms_filt_l1.comp.spv", out.msFiltL1Spv);
     tryLoad("upways_ms_l0_dec.comp.spv", out.msL0DecSpv);
@@ -1955,36 +1951,32 @@ void UpwaysPipeline::initStudentMsStaticResources(
 
     const auto img = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const auto buf = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    m_msSl2  = makeComputeSetLayout(m_device, { buf, buf });
-    m_msSl5  = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf });
-    m_msSl6  = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf });
-    m_msSl7  = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf });
-    m_msSl9  = makeComputeSetLayout(m_device, { img, img, img, img, img, img, buf, buf, buf });
-    m_msSl11 = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf, buf, buf, img, img });
-    m_msSl12 = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf, buf, buf, buf, buf, buf });
-    // Note: blk uses 9 bufs (m_stL1Sl/etc or dedicated 9-buf), hr uses 4 bufs + 1 img + 1 buf.
-    // Reuse m_stAtrSl (6 bufs), m_stMomSl (2 bufs), m_stHrSl (4 bufs + img + buf) and add 9-buf layout in m_stL1Sl:
-    m_stL1Sl = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf, buf, buf });
-    m_stHrSl = makeComputeSetLayout(m_device, { buf, buf, buf, buf, img, buf });
+    m_msSl2     = makeComputeSetLayout(m_device, { buf, buf });
+    m_msSl5     = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf });
+    m_msSl7     = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf });
+    m_msSlPre   = makeComputeSetLayout(m_device, { img, img, img, img, img, img, buf, buf, buf, buf, buf, buf, buf, buf, buf });
+    m_msSlResLr = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf, buf, buf, buf, buf, img, img });
+    m_msSl12    = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf, buf, buf, buf, buf, buf });
+    m_stL1Sl    = makeComputeSetLayout(m_device, { buf, buf, buf, buf, buf, buf, buf, buf, buf });
+    m_stHrSl    = makeComputeSetLayout(m_device, { buf, buf, buf, buf, img, buf });
 
-    m_msPlDemod = makeComputePipeLayout(m_device, m_msSl9,  sizeof(MsDemodPc));
-    m_msPlPre   = makeComputePipeLayout(m_device, m_msSl6,  sizeof(MsPrePc));
-    m_msPlPool  = makeComputePipeLayout(m_device, m_msSl7,  sizeof(MsPoolPc));
-    m_msPlPw    = makeComputePipeLayout(m_device, m_msSl5,  sizeof(MsPwPc));
-    m_msPlBlk   = makeComputePipeLayout(m_device, m_stL1Sl, sizeof(MsBlkPc));
-    m_msPlFilt  = makeComputePipeLayout(m_device, m_msSl5,  sizeof(MsFiltPc));
-    m_msPlUpL2  = makeComputePipeLayout(m_device, m_msSl7,  sizeof(MsUpL2Pc));
-    m_msPlL0Dec = makeComputePipeLayout(m_device, m_msSl12, sizeof(MsL0DecPc));
-    m_msPlResLr = makeComputePipeLayout(m_device, m_msSl11, sizeof(MsResLrPc));
-    m_msPlOkMom = makeComputePipeLayout(m_device, m_msSl2,  sizeof(MsOkMomPc));
-    m_msPlHr    = makeComputePipeLayout(m_device, m_stHrSl, sizeof(MsHrPc));
+    m_msPlPre   = makeComputePipeLayout(m_device, m_msSlPre,   sizeof(MsPrePc));
+    m_msPlPool  = makeComputePipeLayout(m_device, m_msSl7,     sizeof(MsPoolPc));
+    m_msPlPw    = makeComputePipeLayout(m_device, m_msSl5,     sizeof(MsPwPc));
+    m_msPlBlk   = makeComputePipeLayout(m_device, m_stL1Sl,    sizeof(MsBlkPc));
+    m_msPlFilt  = makeComputePipeLayout(m_device, m_msSl5,     sizeof(MsFiltPc));
+    m_msPlUpL2  = makeComputePipeLayout(m_device, m_stL1Sl,    sizeof(MsUpL2Pc));
+    m_msPlL0Dec = makeComputePipeLayout(m_device, m_msSl12,    sizeof(MsL0DecPc));
+    m_msPlResLr = makeComputePipeLayout(m_device, m_msSlResLr, sizeof(MsResLrPc));
+    m_msPlOkMom = makeComputePipeLayout(m_device, m_msSl2,     sizeof(MsOkMomPc));
+    m_msPlHr    = makeComputePipeLayout(m_device, m_stHrSl,    sizeof(MsHrPc));
 
     std::array<VkDescriptorPoolSize, 2> poolSizes{
         VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64u },
-        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 384u }
+        VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512u }
     };
     VkDescriptorPoolCreateInfo dpInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpInfo.maxSets = 46u;
+    dpInfo.maxSets = 40u;
     dpInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     dpInfo.pPoolSizes = poolSizes.data();
     if (vkCreateDescriptorPool(m_device, &dpInfo, nullptr, &m_msDescPool) != VK_SUCCESS) {
@@ -1992,17 +1984,17 @@ void UpwaysPipeline::initStudentMsStaticResources(
     }
 
     std::vector<VkDescriptorSetLayout> allocLayouts;
-    allocLayouts.reserve(46u);
+    allocLayouts.reserve(40u);
     for (int ph = 0; ph < 2; ++ph) {
         for (VkDescriptorSetLayout sl : {
-                m_msSl9, m_msSl6, m_msSl7, m_msSl7,
-                m_msSl5, m_msSl5, m_stL1Sl, m_msSl5, m_stL1Sl, m_stL1Sl, m_msSl5,
-                m_msSl5, m_msSl5, m_msSl7, m_msSl5, m_stL1Sl, m_msSl5, m_msSl5,
-                m_msSl12, m_msSl11, m_msSl2, m_stHrSl, m_stHrSl }) {
+                m_msSlPre, m_msSl7, m_msSl7,
+                m_msSl5, m_stL1Sl, m_msSl5, m_stL1Sl, m_stL1Sl, m_msSl5,
+                m_msSl5, m_msSl5, m_stL1Sl, m_stL1Sl, m_msSl5, m_msSl5,
+                m_msSl12, m_msSlResLr, m_msSl2, m_stHrSl, m_stHrSl }) {
             allocLayouts.push_back(sl);
         }
     }
-    m_msSets.resize(46u, VK_NULL_HANDLE);
+    m_msSets.resize(40u, VK_NULL_HANDLE);
     VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     allocInfo.descriptorPool = m_msDescPool;
     allocInfo.descriptorSetCount = static_cast<uint32_t>(allocLayouts.size());
@@ -2031,50 +2023,46 @@ void UpwaysPipeline::initStudentMsLrBuffers() {
         return std::make_unique<Buffer>(m_allocator, bytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
     };
 
-    m_stLrState[0] = mk(lrN * 3u * 16u, ssboZero);
-    m_stLrState[1] = mk(lrN * 3u * 16u, ssboZero);
-    m_msRadRaw     = mk(lrN * 16u);
-    m_msRadRemod   = mk(lrN * 2u * 16u);
-    m_msGuidesL0   = mk(lrN * 2u * 16u);
-    m_stXIn        = mk(lrN * 2u * 16u);
-    m_msRadBase    = mk(lrN * 3u * 16u);
-    m_msPreAux     = mk(lrN * 2u * 16u);
+    m_stLrState[0] = mk(lrN * 2u * 16u, ssboZero);
+    m_stLrState[1] = mk(lrN * 2u * 16u, ssboZero);
+    m_msRadRemod   = mk(lrN * 16u);
+    m_msGuidesL0   = mk(lrN * 16u);
+    m_msRadCurWarp = mk(lrN * 2u * 16u);
+    m_msRadAccBase = mk(lrN * 16u);
+    m_msPreAux     = mk(lrN * 16u);
     m_stF0         = mk(lrN * 2u * 16u);
-    m_msOutCh      = mk(lrN * 8u * 16u);
+    m_msH0         = mk(lrN * 4u * 16u);
     m_msRadAcc     = mk(lrN * 16u);
     m_stResPack    = mk(lrN * 2u * 16u);
     m_stMoments    = mk(lrN * 16u);
 
-    m_msGuidesL1   = mk(l1N * 2u * 16u);
+    m_msGuidesL1   = mk(l1N * 16u);
     m_msRadL1      = mk(l1N * 2u * 16u);
-    m_msAuxL1      = mk(l1N * 2u * 16u);
+    m_msAuxL1      = mk(l1N * 4u);
     m_msGL1        = mk(l1N * 2u * 16u);
     m_msL1A        = mk(l1N * 4u * 16u);
     m_msL1B        = mk(l1N * 4u * 16u);
-    m_msDec1In     = mk(l1N * 10u * 16u);
     m_msL2AtL1     = mk(l1N * 16u);
     m_msL1Head     = mk(l1N * 4u * 16u);
-    m_msRadFiltL1  = mk(l1N * 3u * 16u);
+    m_msRadFiltL1  = mk(l1N * 2u * 16u);
 
-    m_msGuidesL2   = mk(l2N * 2u * 16u);
+    m_msGuidesL2   = mk(l2N * 16u);
     m_msRadL2      = mk(l2N * 2u * 16u);
-    m_msAuxL2      = mk(l2N * 2u * 16u);
+    m_msAuxL2      = mk(l2N * 4u);
     m_msGL2        = mk(l2N * 2u * 16u);
     m_msL2A        = mk(l2N * 6u * 16u);
     m_msL2B        = mk(l2N * 6u * 16u);
     m_msL2Head     = mk(l2N * 4u * 16u);
-    m_msRadL2Tmp   = mk(l2N * 2u * 16u);
-    m_msRadL2Filt  = mk(l2N * 2u * 16u);
+    m_msRadL2Tmp   = mk(l2N * 16u);
+    m_msRadL2Filt  = mk(l2N * 16u);
 
     m_stLrBuffersZeroed = false;
 }
 
 void UpwaysPipeline::createStudentMsPipelines(const UpwaysStudentShaders& s) {
-    m_msDemodPipe    = makeWave32Pipeline(m_device, m_msPlDemod, s.msDemodSpv, false);
     m_msPrePipe      = makeWave32Pipeline(m_device, m_msPlPre,   s.msPreSpv, false);
     m_msPool1Pipe    = makeWave32Pipeline(m_device, m_msPlPool,  s.msPool1Spv, false);
     m_msPool2Pipe    = makeWave32Pipeline(m_device, m_msPlPool,  s.msPool2Spv, false);
-    m_msStemPipe     = makeWave32Pipeline(m_device, m_msPlPw,    s.msPwStemSpv, true);
     m_msL1DownPipe   = makeWave32Pipeline(m_device, m_msPlPw,    s.msPwL1DownSpv, true);
     m_msL1BlkD1Pipe  = makeWave32Pipeline(m_device, m_msPlBlk,   s.msBlkL1D1Spv, true);
     m_msL2CatPipe    = makeWave32Pipeline(m_device, m_msPlPw,    s.msPwL2CatSpv, true);
@@ -2083,12 +2071,11 @@ void UpwaysPipeline::createStudentMsPipelines(const UpwaysStudentShaders& s) {
     m_msL2HeadPipe   = makeWave32Pipeline(m_device, m_msPlPw,    s.msPwL2HeadSpv, true);
     m_msFiltL2_1Pipe = makeWave32Pipeline(m_device, m_msPlFilt,  s.msFiltL2_1Spv, false);
     m_msFiltL2_2Pipe = makeWave32Pipeline(m_device, m_msPlFilt,  s.msFiltL2_2Spv, false);
-    m_msUpL2Pipe     = makeWave32Pipeline(m_device, m_msPlUpL2,  s.msUpL2L1Spv, false);
-    m_msL1DecPwPipe  = makeWave32Pipeline(m_device, m_msPlPw,    s.msPwL1DecSpv, true);
+    m_msUpL2DecPipe  = makeWave32Pipeline(m_device, m_msPlUpL2,  s.msUpL2L1DecSpv, true);
     m_msL1HeadPipe   = makeWave32Pipeline(m_device, m_msPlPw,    s.msPwL1HeadSpv, true);
     m_msFiltL1Pipe   = makeWave32Pipeline(m_device, m_msPlFilt,  s.msFiltL1Spv, false);
     m_msL0DecPipe    = makeWave32Pipeline(m_device, m_msPlL0Dec, s.msL0DecSpv, true);
-    m_msResLrPipe    = makeWave32Pipeline(m_device, m_msPlResLr, s.msResolveLrSpv, false);
+    m_msResLrPipe    = makeWave32Pipeline(m_device, m_msPlResLr, s.msResolveLrSpv, true);
     m_msOkMomPipe    = makeWave32Pipeline(m_device, m_msPlOkMom, s.msOkMomentsSpv, false);
     m_msHrPipe       = makeWave32Pipeline(m_device, m_msPlHr,    s.msHrResolveSpv, false);
 }
@@ -2148,53 +2135,58 @@ void UpwaysPipeline::refreshStudentMsDescriptors() {
     };
 
     for (uint32_t ph = 0u; ph < 2u; ++ph) {
-        const uint32_t base = ph * 23u;
+        const uint32_t base = ph * 20u;
         const Buffer& lrPrev = *m_stLrState[ph];
         const Buffer& lrNext = *m_stLrState[1u - ph];
         const Buffer& hrPrev = *m_stHrState[ph];
         const Buffer& hrNext = *m_stHrState[1u - ph];
 
-        // 0: demod (9 bindings: 6 imgs + 3 bufs)
+        // 0: fused pre (6 imgs + 9 bufs)
         addImg(m_msSets[base + 0u], 0u, irrView);
         addImg(m_msSets[base + 0u], 1u, pgView);
         addImg(m_msSets[base + 0u], 2u, mvView);
         addImg(m_msSets[base + 0u], 3u, dhdView);
         addImg(m_msSets[base + 0u], 4u, vmvView);
         addImg(m_msSets[base + 0u], 5u, skipView);
-        addBuf(m_msSets[base + 0u], 6u, m_msRadRaw->getBuffer(), 0u, VK_WHOLE_SIZE);
-        addBuf(m_msSets[base + 0u], 7u, m_msRadRemod->getBuffer(), 0u, VK_WHOLE_SIZE);
-        addBuf(m_msSets[base + 0u], 8u, m_msGuidesL0->getBuffer(), 0u, VK_WHOLE_SIZE);
+        {
+            uint32_t b = 6u;
+            for (auto [buf, sz] : { whole(lrPrev), wSlice(0), wSlice(1), whole(*m_stF0), whole(*m_msGuidesL0), whole(*m_msRadRemod), whole(*m_msRadCurWarp), whole(*m_msRadAccBase), whole(*m_msPreAux) }) {
+                if (buf == m_stWeightsBuffer->getBuffer() && sz != VK_WHOLE_SIZE) {
+                    const auto& sl = m_msWeightSlices[static_cast<size_t>(sz)];
+                    addBuf(m_msSets[base + 0u], b++, buf, sl.offset, sl.size);
+                } else {
+                    addBuf(m_msSets[base + 0u], b++, buf, 0u, sz);
+                }
+            }
+        }
 
-        bindBufs(m_msSets[base + 1u],  { whole(*m_msRadRaw), whole(*m_msGuidesL0), whole(lrPrev), whole(*m_stXIn), whole(*m_msRadBase), whole(*m_msPreAux) });
-        bindBufs(m_msSets[base + 2u],  { whole(*m_msGuidesL0), whole(*m_msRadBase), whole(*m_msPreAux), whole(*m_msGuidesL1), whole(*m_msRadL1), whole(*m_msAuxL1), whole(*m_msGL1) });
-        bindBufs(m_msSets[base + 3u],  { whole(*m_msGuidesL1), whole(*m_msRadL1), whole(*m_msAuxL1), whole(*m_msGuidesL2), whole(*m_msRadL2), whole(*m_msAuxL2), whole(*m_msGL2) });
-        bindBufs(m_msSets[base + 4u],  { whole(*m_stXIn), whole(*m_stXIn), wSlice(0), wSlice(1), whole(*m_stF0) });
-        bindBufs(m_msSets[base + 5u],  { whole(*m_stF0), whole(*m_msGL1), wSlice(2), wSlice(3), whole(*m_msL1A) });
-        bindBufs(m_msSets[base + 6u],  { whole(*m_msL1A), wSlice(4), wSlice(5), wSlice(6), wSlice(7), wSlice(8), wSlice(9), wSlice(10), whole(*m_msL1B) });
-        bindBufs(m_msSets[base + 7u],  { whole(*m_msL1B), whole(*m_msGL2), wSlice(0), wSlice(1), whole(*m_msL2A) });
-        bindBufs(m_msSets[base + 8u],  { whole(*m_msL2A), wSlice(11), wSlice(12), wSlice(13), wSlice(14), wSlice(15), wSlice(16), wSlice(17), whole(*m_msL2B) });
-        bindBufs(m_msSets[base + 9u],  { whole(*m_msL2B), wSlice(18), wSlice(19), wSlice(20), wSlice(21), wSlice(22), wSlice(23), wSlice(24), whole(*m_msL2A) });
-        bindBufs(m_msSets[base + 10u], { whole(*m_msL2A), whole(*m_msL2A), wSlice(25), wSlice(26), whole(*m_msL2Head) });
-        bindBufs(m_msSets[base + 11u], { whole(*m_msRadL2), whole(*m_msL2Head), whole(*m_msGuidesL2), whole(*m_msRadL2), whole(*m_msRadL2Tmp) });
-        bindBufs(m_msSets[base + 12u], { whole(*m_msRadL2Tmp), whole(*m_msL2Head), whole(*m_msGuidesL2), whole(*m_msRadL2), whole(*m_msRadL2Filt) });
-        bindBufs(m_msSets[base + 13u], { whole(*m_msL1B), whole(*m_msL2A), whole(*m_msRadL2Filt), whole(*m_msGuidesL1), whole(*m_msGuidesL2), whole(*m_msDec1In), whole(*m_msL2AtL1) });
-        bindBufs(m_msSets[base + 14u], { whole(*m_msDec1In), whole(*m_msDec1In), wSlice(27), wSlice(28), whole(*m_msL1A) });
-        bindBufs(m_msSets[base + 15u], { whole(*m_msL1A), wSlice(29), wSlice(30), wSlice(31), wSlice(32), wSlice(33), wSlice(34), wSlice(35), whole(*m_msL1B) });
-        bindBufs(m_msSets[base + 16u], { whole(*m_msL1B), whole(*m_msL1B), wSlice(36), wSlice(37), whole(*m_msL1Head) });
-        bindBufs(m_msSets[base + 17u], { whole(*m_msRadL1), whole(*m_msL1Head), whole(*m_msGuidesL1), whole(*m_msL2AtL1), whole(*m_msRadFiltL1) });
-        bindBufs(m_msSets[base + 18u], { whole(*m_stF0), whole(*m_msL1B), whole(*m_msGuidesL0), whole(*m_msGuidesL1), wSlice(38), wSlice(39), wSlice(40), wSlice(41), whole(*m_msRadBase), whole(*m_msPreAux), whole(*m_msOutCh), whole(*m_msRadAcc) });
+        bindBufs(m_msSets[base + 1u],  { whole(*m_msGuidesL0), whole(*m_msRadAccBase), whole(*m_msPreAux), whole(*m_msGuidesL1), whole(*m_msRadL1), whole(*m_msAuxL1), whole(*m_msGL1) });
+        bindBufs(m_msSets[base + 2u],  { whole(*m_msGuidesL1), whole(*m_msRadL1), whole(*m_msAuxL1), whole(*m_msGuidesL2), whole(*m_msRadL2), whole(*m_msAuxL2), whole(*m_msGL2) });
+        bindBufs(m_msSets[base + 3u],  { whole(*m_stF0), whole(*m_msGL1), wSlice(2), wSlice(3), whole(*m_msL1A) });
+        bindBufs(m_msSets[base + 4u],  { whole(*m_msL1A), wSlice(4), wSlice(5), wSlice(6), wSlice(7), wSlice(8), wSlice(9), wSlice(10), whole(*m_msL1B) });
+        bindBufs(m_msSets[base + 5u],  { whole(*m_msL1B), whole(*m_msGL2), wSlice(0), wSlice(1), whole(*m_msL2A) });
+        bindBufs(m_msSets[base + 6u],  { whole(*m_msL2A), wSlice(11), wSlice(12), wSlice(13), wSlice(14), wSlice(15), wSlice(16), wSlice(17), whole(*m_msL2B) });
+        bindBufs(m_msSets[base + 7u],  { whole(*m_msL2B), wSlice(18), wSlice(19), wSlice(20), wSlice(21), wSlice(22), wSlice(23), wSlice(24), whole(*m_msL2A) });
+        bindBufs(m_msSets[base + 8u],  { whole(*m_msL2A), whole(*m_msL2A), wSlice(25), wSlice(26), whole(*m_msL2Head) });
+        bindBufs(m_msSets[base + 9u],  { whole(*m_msRadL2), whole(*m_msL2Head), whole(*m_msGuidesL2), whole(*m_msRadL2), whole(*m_msRadL2Tmp) });
+        bindBufs(m_msSets[base + 10u], { whole(*m_msRadL2Tmp), whole(*m_msL2Head), whole(*m_msGuidesL2), whole(*m_msRadL2), whole(*m_msRadL2Filt) });
+        bindBufs(m_msSets[base + 11u], { whole(*m_msL1B), whole(*m_msL2A), whole(*m_msRadL2Filt), whole(*m_msGuidesL1), whole(*m_msGuidesL2), wSlice(27), wSlice(28), whole(*m_msL1A), whole(*m_msL2AtL1) });
+        bindBufs(m_msSets[base + 12u], { whole(*m_msL1A), wSlice(29), wSlice(30), wSlice(31), wSlice(32), wSlice(33), wSlice(34), wSlice(35), whole(*m_msL1B) });
+        bindBufs(m_msSets[base + 13u], { whole(*m_msL1B), whole(*m_msL1B), wSlice(36), wSlice(37), whole(*m_msL1Head) });
+        bindBufs(m_msSets[base + 14u], { whole(*m_msRadL1), whole(*m_msL1Head), whole(*m_msGuidesL1), whole(*m_msL2AtL1), whole(*m_msRadFiltL1) });
+        bindBufs(m_msSets[base + 15u], { whole(*m_stF0), whole(*m_msL1B), whole(*m_msGuidesL0), whole(*m_msGuidesL1), wSlice(38), wSlice(39), wSlice(40), wSlice(41), whole(*m_msRadCurWarp), whole(*m_msPreAux), whole(*m_msH0), whole(*m_msRadAcc) });
 
-        // 19: resolve_lr (9 bufs + 2 imgs)
-        bindBufs(m_msSets[base + 19u], { whole(*m_msRadAcc), whole(*m_msOutCh), whole(*m_msGuidesL0), whole(*m_msGuidesL1), whole(*m_msRadFiltL1), whole(*m_msPreAux), whole(*m_msRadRemod), whole(lrNext), whole(*m_stResPack) });
-        addImg(m_msSets[base + 19u], 9u, m_cleanRadLrImage->getImageView());
-        addImg(m_msSets[base + 19u], 10u, m_adaptiveRayBudgetImage->getImageView());
+        // 16: resolve_lr (11 bufs + 2 imgs)
+        bindBufs(m_msSets[base + 16u], { whole(*m_msRadAcc), whole(*m_msH0), wSlice(40), wSlice(41), whole(*m_msGuidesL0), whole(*m_msGuidesL1), whole(*m_msRadFiltL1), whole(*m_msPreAux), whole(*m_msRadRemod), whole(lrNext), whole(*m_stResPack) });
+        addImg(m_msSets[base + 16u], 11u, m_cleanRadLrImage->getImageView());
+        addImg(m_msSets[base + 16u], 12u, m_adaptiveRayBudgetImage->getImageView());
 
-        // 20: okmoments
-        bindBufs(m_msSets[base + 20u], { whole(*m_stResPack), whole(*m_stMoments) });
+        // 17: okmoments
+        bindBufs(m_msSets[base + 17u], { whole(*m_stResPack), whole(*m_stMoments) });
 
-        // 21, 22: hr_resolve for bandPack slot 0 and 1
+        // 18, 19: hr_resolve for bandPack slot 0 and 1
         for (uint32_t p = 0u; p < 2u; ++p) {
-            const VkDescriptorSet hs = m_msSets[base + 21u + p];
+            const VkDescriptorSet hs = m_msSets[base + 18u + p];
             const VkBuffer packBuf = (m_bandPackBuffers[p] != VK_NULL_HANDLE)
                 ? m_bandPackBuffers[p]
                 : m_dummyBandPackBuf->getBuffer();
@@ -2224,15 +2216,15 @@ void UpwaysPipeline::destroyStudentMsResources() {
             if (sl != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(m_device, sl, nullptr); sl = VK_NULL_HANDLE; }
         };
         for (VkPipeline* p : {
-                &m_msDemodPipe, &m_msPrePipe, &m_msPool1Pipe, &m_msPool2Pipe,
-                &m_msStemPipe, &m_msL1DownPipe, &m_msL1BlkD1Pipe, &m_msL2CatPipe,
+                &m_msPrePipe, &m_msPool1Pipe, &m_msPool2Pipe,
+                &m_msL1DownPipe, &m_msL1BlkD1Pipe, &m_msL2CatPipe,
                 &m_msL2BlkD1Pipe, &m_msL2BlkD2Pipe, &m_msL2HeadPipe, &m_msFiltL2_1Pipe,
-                &m_msFiltL2_2Pipe, &m_msUpL2Pipe, &m_msL1DecPwPipe, &m_msL1HeadPipe,
+                &m_msFiltL2_2Pipe, &m_msUpL2DecPipe, &m_msL1HeadPipe,
                 &m_msFiltL1Pipe, &m_msL0DecPipe, &m_msResLrPipe, &m_msOkMomPipe, &m_msHrPipe }) {
             destroyPipe(*p);
         }
         for (VkPipelineLayout* pl : {
-                &m_msPlDemod, &m_msPlPre, &m_msPlPool, &m_msPlPw, &m_msPlBlk, &m_msPlFilt,
+                &m_msPlPre, &m_msPlPool, &m_msPlPw, &m_msPlBlk, &m_msPlFilt,
                 &m_msPlUpL2, &m_msPlL0Dec, &m_msPlResLr, &m_msPlOkMom, &m_msPlHr }) {
             destroyPl(*pl);
         }
@@ -2242,17 +2234,17 @@ void UpwaysPipeline::destroyStudentMsResources() {
         }
         m_msSets.clear();
         for (VkDescriptorSetLayout* sl : {
-                &m_msSl2, &m_msSl5, &m_msSl6, &m_msSl7, &m_msSl9, &m_msSl11, &m_msSl12 }) {
+                &m_msSl2, &m_msSl5, &m_msSl7, &m_msSlPre, &m_msSlResLr, &m_msSl12 }) {
             destroySl(*sl);
         }
     }
-    m_msRadRaw.reset(); m_msRadRemod.reset(); m_msGuidesL0.reset(); m_msRadBase.reset(); m_msPreAux.reset();
+    m_msRadRemod.reset(); m_msGuidesL0.reset(); m_msRadCurWarp.reset(); m_msRadAccBase.reset(); m_msPreAux.reset();
     m_msGuidesL1.reset(); m_msRadL1.reset(); m_msAuxL1.reset(); m_msGL1.reset();
     m_msGuidesL2.reset(); m_msRadL2.reset(); m_msAuxL2.reset(); m_msGL2.reset();
     m_msL1A.reset(); m_msL1B.reset(); m_msL2A.reset(); m_msL2B.reset();
     m_msL2Head.reset(); m_msRadL2Tmp.reset(); m_msRadL2Filt.reset();
-    m_msDec1In.reset(); m_msL2AtL1.reset(); m_msL1Head.reset(); m_msRadFiltL1.reset();
-    m_msOutCh.reset(); m_msRadAcc.reset();
+    m_msL2AtL1.reset(); m_msL1Head.reset(); m_msRadFiltL1.reset();
+    m_msH0.reset(); m_msRadAcc.reset();
 }
 
 void UpwaysPipeline::recordStudentMsFrame(
@@ -2268,7 +2260,7 @@ void UpwaysPipeline::recordStudentMsFrame(
 ) {
     const uint32_t stSlot = m_stSlot & 1u;
     const uint32_t packSlot = band.bandPackSlot % 2u;
-    const uint32_t base = stSlot * 23u;
+    const uint32_t base = stSlot * 20u;
     const uint32_t fullLrH = (band.fullLrHeight > 0u) ? band.fullLrHeight : m_inputHeight;
     const uint32_t fullHrH = (band.fullHrHeight > 0u) ? band.fullHrHeight : m_outputFullHeight;
     const float aspect = (cameraMotion.camMotionParams.x > 1e-4f)
@@ -2290,9 +2282,7 @@ void UpwaysPipeline::recordStudentMsFrame(
     const uint32_t gxL1 = (m_stL1W + 15u) / 16u, gyL1 = (m_stL1H + 7u) / 8u;
     const uint32_t gxL2 = (m_stL2W + 15u) / 16u, gyL2 = (m_stL2H + 7u) / 8u;
 
-    // 1. Demod + Pre (prepMs)
-    disp(0u, m_msDemodPipe, m_msPlDemod, gxLrPad, gyLrPad,
-         MsDemodPc{ int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride), int32_t(m_stPadH) });
+    // 1. Fused Demod + Pre + L0 Stem (prepMs)
     MsPrePc prePc{
         int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride), int32_t(m_stPadH),
         int32_t(m_inputWidth), int32_t(fullLrH), band.bandLrY0, aspect, resetHistory ? 1u : 0u, 0u,
@@ -2300,43 +2290,41 @@ void UpwaysPipeline::recordStudentMsFrame(
         { cameraMotion.prevToCurrViewQuat.x, cameraMotion.prevToCurrViewQuat.y, cameraMotion.prevToCurrViewQuat.z, cameraMotion.prevToCurrViewQuat.w },
         { cameraMotion.currToPrevTransView.x, cameraMotion.currToPrevTransView.y, cameraMotion.currToPrevTransView.z, cameraMotion.currToPrevTransView.w }
     };
-    disp(1u, m_msPrePipe, m_msPlPre, gxLrPad, gyLrPad, prePc);
+    disp(0u, m_msPrePipe, m_msPlPre, gxLrPad, gyLrPad, prePc);
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 1u);
     }
 
     // 2. Multiscale Pool + Encoder + L2 Bottleneck + Decoder + L1/L2 Filters (denoiserMs)
-    disp(2u, m_msPool1Pipe, m_msPlPool, gxL1, gyL1, MsPoolPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stLrStride), int32_t(m_stPadH) });
-    disp(3u, m_msPool2Pipe, m_msPlPool, gxL2, gyL2, MsPoolPc{ int32_t(m_stL2W), int32_t(m_stL2H), int32_t(m_stL1W), int32_t(m_stL1H) });
-    disp(4u, m_msStemPipe, m_msPlPw, m_stLrStride / 16u, m_stPadH, MsPwPc{ int32_t(m_stLrStride), int32_t(m_stPadH), int32_t(m_stLrStride), int32_t(m_stPadH) });
-    disp(5u, m_msL1DownPipe, m_msPlPw, m_stL1W / 16u, m_stL1H, MsPwPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stLrStride), int32_t(m_stPadH) });
-    disp(6u, m_msL1BlkD1Pipe, m_msPlBlk, m_stL1W / 16u, m_stL1H / 2u, MsBlkPc{ int32_t(m_stL1W), int32_t(m_stL1H), 1 });
-    disp(7u, m_msL2CatPipe, m_msPlPw, m_stL2W / 16u, m_stL2H, MsPwPc{ int32_t(m_stL2W), int32_t(m_stL2H), int32_t(m_stL1W), int32_t(m_stL1H) });
-    disp(8u, m_msL2BlkD1Pipe, m_msPlBlk, m_stL2W / 16u, m_stL2H / 2u, MsBlkPc{ int32_t(m_stL2W), int32_t(m_stL2H), 1 });
-    disp(9u, m_msL2BlkD2Pipe, m_msPlBlk, m_stL2W / 16u, m_stL2H / 2u, MsBlkPc{ int32_t(m_stL2W), int32_t(m_stL2H), 2 });
-    disp(10u, m_msL2HeadPipe, m_msPlPw, m_stL2W / 16u, m_stL2H, MsPwPc{ int32_t(m_stL2W), int32_t(m_stL2H), int32_t(m_stL2W), int32_t(m_stL2H) });
-    disp(11u, m_msFiltL2_1Pipe, m_msPlFilt, gxL2, gyL2, MsFiltPc{ int32_t(m_stL2W), int32_t(m_stL2H) });
-    disp(12u, m_msFiltL2_2Pipe, m_msPlFilt, gxL2, gyL2, MsFiltPc{ int32_t(m_stL2W), int32_t(m_stL2H) });
+    disp(1u, m_msPool1Pipe, m_msPlPool, gxL1, gyL1, MsPoolPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stLrStride), int32_t(m_stPadH) });
+    disp(2u, m_msPool2Pipe, m_msPlPool, gxL2, gyL2, MsPoolPc{ int32_t(m_stL2W), int32_t(m_stL2H), int32_t(m_stL1W), int32_t(m_stL1H) });
+    disp(3u, m_msL1DownPipe, m_msPlPw, m_stL1W / 16u, m_stL1H, MsPwPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stLrStride), int32_t(m_stPadH) });
+    disp(4u, m_msL1BlkD1Pipe, m_msPlBlk, m_stL1W / 16u, m_stL1H / 2u, MsBlkPc{ int32_t(m_stL1W), int32_t(m_stL1H), 1 });
+    disp(5u, m_msL2CatPipe, m_msPlPw, m_stL2W / 16u, m_stL2H, MsPwPc{ int32_t(m_stL2W), int32_t(m_stL2H), int32_t(m_stL1W), int32_t(m_stL1H) });
+    disp(6u, m_msL2BlkD1Pipe, m_msPlBlk, m_stL2W / 16u, m_stL2H / 2u, MsBlkPc{ int32_t(m_stL2W), int32_t(m_stL2H), 1 });
+    disp(7u, m_msL2BlkD2Pipe, m_msPlBlk, m_stL2W / 16u, m_stL2H / 2u, MsBlkPc{ int32_t(m_stL2W), int32_t(m_stL2H), 2 });
+    disp(8u, m_msL2HeadPipe, m_msPlPw, m_stL2W / 16u, m_stL2H, MsPwPc{ int32_t(m_stL2W), int32_t(m_stL2H), int32_t(m_stL2W), int32_t(m_stL2H) });
+    disp(9u, m_msFiltL2_1Pipe, m_msPlFilt, gxL2, gyL2, MsFiltPc{ int32_t(m_stL2W), int32_t(m_stL2H) });
+    disp(10u, m_msFiltL2_2Pipe, m_msPlFilt, gxL2, gyL2, MsFiltPc{ int32_t(m_stL2W), int32_t(m_stL2H) });
     MsUpL2Pc upL2Pc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stL2W), int32_t(m_stL2H),
                      { m_msPenL2[0], m_msPenL2[1], m_msPenL2[2], m_msPenL2[3], m_msPenL2[4], m_msPenL2[5] } };
-    disp(13u, m_msUpL2Pipe, m_msPlUpL2, gxL1, gyL1, upL2Pc);
-    disp(14u, m_msL1DecPwPipe, m_msPlPw, m_stL1W / 16u, m_stL1H, MsPwPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stL1W), int32_t(m_stL1H) });
-    disp(15u, m_msL1BlkD1Pipe, m_msPlBlk, m_stL1W / 16u, m_stL1H / 2u, MsBlkPc{ int32_t(m_stL1W), int32_t(m_stL1H), 1 });
-    disp(16u, m_msL1HeadPipe, m_msPlPw, m_stL1W / 16u, m_stL1H, MsPwPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stL1W), int32_t(m_stL1H) });
-    disp(17u, m_msFiltL1Pipe, m_msPlFilt, gxL1, gyL1, MsFiltPc{ int32_t(m_stL1W), int32_t(m_stL1H) });
+    disp(11u, m_msUpL2DecPipe, m_msPlUpL2, m_stL1W / 16u, m_stL1H / 2u, upL2Pc);
+    disp(12u, m_msL1BlkD1Pipe, m_msPlBlk, m_stL1W / 16u, m_stL1H / 2u, MsBlkPc{ int32_t(m_stL1W), int32_t(m_stL1H), 1 });
+    disp(13u, m_msL1HeadPipe, m_msPlPw, m_stL1W / 16u, m_stL1H, MsPwPc{ int32_t(m_stL1W), int32_t(m_stL1H), int32_t(m_stL1W), int32_t(m_stL1H) });
+    disp(14u, m_msFiltL1Pipe, m_msPlFilt, gxL1, gyL1, MsFiltPc{ int32_t(m_stL1W), int32_t(m_stL1H) });
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 2u);
     }
 
-    // 3. L0 Decoder + LR Resolve + Oklab Moments (upscalerMs)
+    // 3. L0 Decoder (h0 + radAcc) + Wave32 WMMA Resolve LR + Oklab Moments (upscalerMs)
     MsL0DecPc l0Pc{ int32_t(m_stLrStride), int32_t(m_stPadH), int32_t(m_stL1W), int32_t(m_stL1H), resetHistory ? 1u : 0u,
                     { m_msPenL1[0], m_msPenL1[1], m_msPenL1[2], m_msPenL1[3], m_msPenL1[4], m_msPenL1[5] } };
-    disp(18u, m_msL0DecPipe, m_msPlL0Dec, m_stLrStride / 16u, m_stPadH / 2u, l0Pc);
+    disp(15u, m_msL0DecPipe, m_msPlL0Dec, m_stLrStride / 16u, m_stPadH / 4u, l0Pc);
     MsResLrPc resLrPc{ int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride), int32_t(m_stPadH),
                        int32_t(m_stL1W), int32_t(m_stL1H), m_writeAdaptiveRayBudget ? 2u : 0u,
                        { m_msPenL1[0], m_msPenL1[1], m_msPenL1[2], m_msPenL1[3], m_msPenL1[4], m_msPenL1[5] } };
-    disp(19u, m_msResLrPipe, m_msPlResLr, gxLrPad, gyLrPad, resLrPc);
-    disp(20u, m_msOkMomPipe, m_msPlOkMom, gxLr, gyLr, MsOkMomPc{ int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride) });
+    disp(16u, m_msResLrPipe, m_msPlResLr, m_stLrStride / 16u, m_stPadH / 4u, resLrPc);
+    disp(17u, m_msOkMomPipe, m_msPlOkMom, gxLr, gyLr, MsOkMomPc{ int32_t(m_inputWidth), int32_t(m_inputHeight), int32_t(m_stLrStride) });
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 3u);
     }
@@ -2359,7 +2347,7 @@ void UpwaysPipeline::recordStudentMsFrame(
     hrPc.exposureScale = exposureScale;
     hrPc.flags = flags;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_msHrPipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_msPlHr, 0u, 1u, &m_msSets[base + 21u + packSlot], 0u, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_msPlHr, 0u, 1u, &m_msSets[base + 18u + packSlot], 0u, nullptr);
     vkCmdPushConstants(cmd, m_msPlHr, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(hrPc), &hrPc);
     vkCmdDispatch(cmd, (m_outputWidth + 15u) / 16u, (m_outputHeight + 7u) / 8u, 1u);
 

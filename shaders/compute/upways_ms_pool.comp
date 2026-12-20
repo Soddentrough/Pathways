@@ -4,7 +4,7 @@
 
 #include "upways_ms_common.glsl"
 
-// Live Pathways 2x2 Masked Pooling (LVL=1: L0 -> L1 reads RGB9E5 radBase; LVL=2: L1 -> L2 reads FP16 radL1).
+// Live Pathways 2x2 Masked Pooling (LVL=1: L0 -> L1 reads compact guidesL0/radAccBase/preAux; LVL=2: L1 -> L2 reads compact guidesL1/radL1/auxL1).
 layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(push_constant) uniform PoolPc {
@@ -14,12 +14,16 @@ layout(push_constant) uniform PoolPc {
     int inH;
 } pc;
 
-layout(set = 0, binding = 0, std430) readonly  buffer GuidesIn { uvec4 guidesIn[]; }; // [inN * 2]
-layout(set = 0, binding = 1, std430) readonly  buffer RadIn    { uvec4 radIn[]; };    // LVL=1: [inN * 3] RGB9E5; LVL=2: [inN * 2] FP16
-layout(set = 0, binding = 2, std430) readonly  buffer AuxIn    { uvec4 auxIn[]; };    // [inN * 2]
-layout(set = 0, binding = 3, std430) writeonly buffer GuidesOut{ uvec4 guidesOut[]; };// [outN * 2]
+layout(set = 0, binding = 0, std430) readonly  buffer GuidesIn { uvec4 guidesIn[]; }; // [inN]
+layout(set = 0, binding = 1, std430) readonly  buffer RadIn    { uvec4 radIn[]; };    // LVL=1: [inN] RGB9E5; LVL=2: [inN * 2] FP16
+#if LVL == 1
+layout(set = 0, binding = 2, std430) readonly  buffer AuxIn    { uvec4 auxIn[]; };    // [inN] compact preAux
+#else
+layout(set = 0, binding = 2, std430) readonly  buffer AuxIn    { uint  auxIn[]; };    // [inN] fp16x2(invNs, pHit)
+#endif
+layout(set = 0, binding = 3, std430) writeonly buffer GuidesOut{ uvec4 guidesOut[]; };// [outN]
 layout(set = 0, binding = 4, std430) writeonly buffer RadOut   { uvec4 radOut[]; };   // [outN * 2]
-layout(set = 0, binding = 5, std430) writeonly buffer AuxOut   { uvec4 auxOut[]; };   // [outN * 2]
+layout(set = 0, binding = 5, std430) writeonly buffer AuxOut   { uint  auxOut[]; };   // [outN] fp16x2(invNs, pHit)
 layout(set = 0, binding = 6, std430) writeonly buffer GOut     { uvec4 gOut[]; };     // [outN * 2] (16ch Oklab/guides)
 
 void main() {
@@ -41,9 +45,17 @@ void main() {
             int sx = min(p.x * 2 + dx, pc.inW - 1);
             uint ii = uint(sy) * uint(pc.inW) + uint(sx);
 
-            vec4 ga, gb, gc, gd;
-            unpackUvec4(guidesIn[ii * 2u + 0u], ga, gb);
-            unpackUvec4(guidesIn[ii * 2u + 1u], gc, gd);
+            vec4 ga, gb;
+            float condV;
+#if LVL == 1
+            float dhn, sh;
+            bool isCondB;
+            vec2 smv;
+            unpackGuideL0(guidesIn[ii], ga, gb, dhn, isCondB, smv, sh);
+            condV = isCondB ? 1.0 : 0.0;
+#else
+            unpackGuideCoarse(guidesIn[ii], ga, gb, condV);
+#endif
             bool sky = gb.z > 0.5;
             float wSurf = sky ? 0.0 : 1.0;
             wSum += wSurf;
@@ -51,12 +63,12 @@ void main() {
             gSumB += vec4(gb.x, gb.y, gb.w, 0.0) * wSurf;
             gAllA += ga;
             gAllB += vec4(gb.x, gb.y, gb.w, 0.0);
-            condSum += gc.x * wSurf;
-            condAll += gc.x;
+            condSum += condV * wSurf;
+            condAll += condV;
 
             vec3 ddv, idv, dsv, isv;
 #if LVL == 1
-            unpackRad4Rgb9e5(radIn[ii * 3u + 2u], ddv, idv, dsv, isv);
+            unpackRad4Rgb9e5(radIn[ii], ddv, idv, dsv, isv);
 #else
             vec4 ra, rb, rc, rd;
             unpackUvec4(radIn[ii * 2u + 0u], ra, rb);
@@ -66,15 +78,15 @@ void main() {
             ddSum += ddv * wSurf; idSum += idv * wSurf; dsSum += dsv * wSurf; isSum += isv * wSurf;
             ddAll += ddv;         idAll += idv;         dsAll += dsv;         isAll += isv;
 
-            vec4 aa, ab, ac, ad;
-            unpackUvec4(auxIn[ii * 2u + 0u], aa, ab);
-            unpackUvec4(auxIn[ii * 2u + 1u], ac, ad);
 #if LVL == 1
-            float invS = ac.z;
-            float pHit = aa.z;
+            uvec4 ax = auxIn[ii];
+            float histSurf = unpackHalf2x16(ax.x).x;
+            float invS = inversesqrt(max(histSurf, 1.0));
+            float pHit = unpackUnorm4x8(ax.w).x;
 #else
-            float invS = aa.x;
-            float pHit = aa.y;
+            vec2 ax = unpackHalf2x16(auxIn[ii]);
+            float invS = ax.x;
+            float pHit = ax.y;
 #endif
             invNsSum += invS * wSurf; invNsAll += invS;
             pHitSum += pHit * wSurf;  pHitAll += pHit;
@@ -96,14 +108,12 @@ void main() {
     const float invNsOut = allSky ? (invNsAll * 0.25) : (invNsSum * invRad);
     const float pHitOut = allSky ? (pHitAll * 0.25) : (pHitSum * invRad);
 
-    guidesOut[outIdx * 2u + 0u] = packUvec4(vec4(gpA.x, nNorm), vec4(gpB.x, gpB.y, allSky ? 1.0 : 0.0, gpB.z));
-    guidesOut[outIdx * 2u + 1u] = packUvec4(vec4(condP, 0.0, 0.0, 0.0), vec4(0.0));
+    guidesOut[outIdx] = packGuideCoarse(nNorm, gpA.x, gpB.x, gpB.y, allSky, gpB.z, condP);
 
     radOut[outIdx * 2u + 0u] = packUvec4(vec4(ddOut, idOut.x), vec4(idOut.yz, dsOut.xy));
     radOut[outIdx * 2u + 1u] = packUvec4(vec4(dsOut.z, isOut), vec4(0.0));
 
-    auxOut[outIdx * 2u + 0u] = packUvec4(vec4(invNsOut, pHitOut, 0.0, 0.0), vec4(0.0));
-    auxOut[outIdx * 2u + 1u] = uvec4(0u);
+    auxOut[outIdx] = packHalf2x16(vec2(invNsOut, pHitOut));
 
     const float logZ = clamp(log(1.0 + gpA.x) * 0.10, 0.0, 1.0);
     const vec3 okDd = hdrLogOklab(ddOut);

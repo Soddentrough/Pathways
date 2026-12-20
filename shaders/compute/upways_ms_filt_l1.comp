@@ -4,9 +4,9 @@
 
 #include "upways_ms_common.glsl"
 
-// Live Pathways L1 3x3 Learned Filter:
+// Live Pathways L1 3x3 Learned Filter with 18x10 LDS halo (compact guidesL1 & 2 uvec4/px radFiltL1):
 //   id_filt_l1 (0.9), ds_filt_l1 (1.4), is_filt_l1 (1.2)
-//   Packs radFiltL1 [l1N * 3] = (id_filt_l1(3), id_l2_at_l1(3), ds_filt_l1(3), is_filt_l1(3), is_l2_at_l1(3), up_conf_l1(1))
+//   Packs radFiltL1 [l1N * 2] = (id_filt_l1(3), id_l2_at_l1(3), ds_filt_l1(3), is_filt_l1(3), is_l2_at_l1(3), up_conf_l1(1))
 layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(push_constant) uniform FiltL1Pc {
@@ -16,17 +16,36 @@ layout(push_constant) uniform FiltL1Pc {
 
 layout(set = 0, binding = 0, std430) readonly  buffer RadL1In   { uvec4 radL1[]; };    // [N * 2]
 layout(set = 0, binding = 1, std430) readonly  buffer LogitsIn  { uvec4 logitsL1[]; }; // [N * 4]
-layout(set = 0, binding = 2, std430) readonly  buffer GuidesIn  { uvec4 guidesL1[]; }; // [N * 2]
+layout(set = 0, binding = 2, std430) readonly  buffer GuidesIn  { uvec4 guidesL1[]; }; // [N] compact
 layout(set = 0, binding = 3, std430) readonly  buffer L2AtL1In  { uvec4 l2AtL1[]; };   // [N]
-layout(set = 0, binding = 4, std430) writeonly buffer RadFiltOut{ uvec4 radFilt[]; };  // [N * 3]
+layout(set = 0, binding = 4, std430) writeonly buffer RadFiltOut{ uvec4 radFilt[]; };  // [N * 2]
+
+shared uvec4 shG1[180];
+shared uvec4 shR1[180 * 2u];
 
 void main() {
+    const uint li = gl_LocalInvocationIndex;
+    const ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8);
+    const ivec2 baseP = wgOrigin - ivec2(1, 1);
+    for (uint i = li; i < 180u; i += 128u) {
+        ivec2 sp = clamp(baseP + ivec2(int(i % 18u), int(i / 18u)), ivec2(0), ivec2(pc.w - 1, pc.h - 1));
+        uint si = uint(sp.y) * uint(pc.w) + uint(sp.x);
+        shG1[i] = guidesL1[si];
+        shR1[i * 2u + 0u] = radL1[si * 2u + 0u];
+        shR1[i * 2u + 1u] = radL1[si * 2u + 1u];
+    }
+    barrier();
+
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= pc.w || p.y >= pc.h) return;
     const uint idx = uint(p.y) * uint(pc.w) + uint(p.x);
+    const int lx = int(gl_LocalInvocationID.x) + 1;
+    const int ly = int(gl_LocalInvocationID.y) + 1;
+    const uint cSh = uint(ly * 18 + lx);
 
     vec4 ga, gb;
-    unpackUvec4(guidesL1[idx * 2u + 0u], ga, gb);
+    float cCond;
+    unpackGuideCoarse(shG1[cSh], ga, gb, cCond);
     const float zC = ga.x;
     const vec3 nC = ga.yzw;
     const bool skyC = gb.z > 0.5;
@@ -39,12 +58,11 @@ void main() {
 
     if (skyC) {
         vec4 ra, rb, rc, rd;
-        unpackUvec4(radL1[idx * 2u + 0u], ra, rb);
-        unpackUvec4(radL1[idx * 2u + 1u], rc, rd);
+        unpackUvec4(shR1[cSh * 2u + 0u], ra, rb);
+        unpackUvec4(shR1[cSh * 2u + 1u], rc, rd);
         vec3 id0 = vec3(ra.w, rb.xy), ds0 = vec3(rb.zw, rc.x), is0 = rc.yzw;
-        radFilt[idx * 3u + 0u] = packUvec4(vec4(id0, idL2.x), vec4(idL2.yz, ds0.xy));
-        radFilt[idx * 3u + 1u] = packUvec4(vec4(ds0.z, is0), vec4(isL2, confL1));
-        radFilt[idx * 3u + 2u] = uvec4(0u);
+        radFilt[idx * 2u + 0u] = packUvec4(vec4(id0, idL2.x), vec4(idL2.yz, ds0.xy));
+        radFilt[idx * 2u + 1u] = packUvec4(vec4(ds0.z, is0), vec4(isL2, confL1));
         return;
     }
 
@@ -63,13 +81,12 @@ void main() {
     float mId = -1e30, mDs = -1e30, mIs = -1e30;
 
     for (int ky = -1; ky <= 1; ++ky) {
-        int sy = clamp(p.y + ky, 0, pc.h - 1);
         for (int kx = -1; kx <= 1; ++kx) {
-            int sx = clamp(p.x + kx, 0, pc.w - 1);
             int k = (ky + 1) * 3 + (kx + 1);
-            uint ni = uint(sy) * uint(pc.w) + uint(sx);
+            uint nSh = uint((ly + ky) * 18 + (lx + kx));
             vec4 nga, ngb;
-            unpackUvec4(guidesL1[ni * 2u + 0u], nga, ngb);
+            float nCond;
+            unpackGuideCoarse(shG1[nSh], nga, ngb, nCond);
             float lp, wf;
             bool sm;
             computeGeom3x3Tap(zC, nC, skyC, nga.x, nga.yzw, ngb.z > 0.5, lp, wf, sm);
@@ -82,8 +99,8 @@ void main() {
             mIs = max(mIs, cIs[k]);
 
             vec4 ra, rb, rc, rd;
-            unpackUvec4(radL1[ni * 2u + 0u], ra, rb);
-            unpackUvec4(radL1[ni * 2u + 1u], rc, rd);
+            unpackUvec4(shR1[nSh * 2u + 0u], ra, rb);
+            unpackUvec4(shR1[nSh * 2u + 1u], rc, rd);
             tId[k] = vec3(ra.w, rb.xy);
             tDs[k] = vec3(rb.zw, rc.x);
             tIs[k] = rc.yzw;
@@ -101,7 +118,6 @@ void main() {
     vec3 dsF = clampFp16Rgb(aDs / max(wDs, 1e-8));
     vec3 isF = clampFp16Rgb(aIs / max(wIs, 1e-8));
 
-    radFilt[idx * 3u + 0u] = packUvec4(vec4(idF, idL2.x), vec4(idL2.yz, dsF.xy));
-    radFilt[idx * 3u + 1u] = packUvec4(vec4(dsF.z, isF), vec4(isL2, confL1));
-    radFilt[idx * 3u + 2u] = uvec4(0u);
+    radFilt[idx * 2u + 0u] = packUvec4(vec4(idF, idL2.x), vec4(idL2.yz, dsF.xy));
+    radFilt[idx * 2u + 1u] = packUvec4(vec4(dsF.z, isF), vec4(isL2, confL1));
 }
