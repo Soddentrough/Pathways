@@ -110,7 +110,7 @@ void main() {
         if (pc.width < fw) {
             // Multi-GPU Checkerboard Tiling: Half-screen packed even tiles (Primary GPU traces strictly 50% rays)
             uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
-            ivec2 packedCoord = (pc.useMorton != 0u) ? getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height) : globalID;
+            ivec2 packedCoord = getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height);
             uint tileSize = (pc.tileOffsetY == 0u) ? 64u : pc.tileOffsetY;
             uint ty = uint(packedCoord.y) / tileSize;
             uint tx_half = uint(packedCoord.x) / tileSize;
@@ -124,11 +124,7 @@ void main() {
         } else {
             // Multi-GPU Checkerboard Tiling: Full-screen primary RayGen to populate 100% G-buffers for FSR3/ML
             uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
-            if (pc.useMorton != 0u) {
-                pixelCoord = getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height);
-            } else {
-                pixelCoord = globalID;
-            }
+            pixelCoord = getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height);
             storeCoord = pixelCoord;
             storeWidth = fw;
             inBounds = (pixelCoord.x < int(fw) && pixelCoord.y < int(fh));
@@ -136,7 +132,7 @@ void main() {
     } else if (pc.tileOffsetX == 2u) {
         // Multi-GPU Checkerboard Tiling: Secondary GPU operates on packed odd tiles
         uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
-        ivec2 packedCoord = (pc.useMorton != 0u) ? getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height) : globalID;
+        ivec2 packedCoord = getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height);
         uint tileSize = (pc.tileOffsetY == 0u) ? 64u : pc.tileOffsetY;
         uint ty = uint(packedCoord.y) / tileSize;
         uint tx_half = uint(packedCoord.x) / tileSize;
@@ -150,7 +146,7 @@ void main() {
     } else if (pc.tileOffsetX == 3u) {
         // Horizontal Band-Parallel Dispatch: band Y start = pc.tileOffsetY, full width = fw
         uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
-        ivec2 localCoord = (pc.useMorton != 0u) ? getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height) : globalID;
+        ivec2 localCoord = getPixelCoordsMorton8x4(linearIdx, pc.width, pc.height);
         pixelCoord = ivec2(localCoord.x, localCoord.y + int(pc.tileOffsetY));
         storeCoord = localCoord;
         storeWidth = pc.width;
@@ -158,14 +154,9 @@ void main() {
                     pixelCoord.x < int(fw) && pixelCoord.y < int(fh));
     } else if (pc.tileSizeX > 0u && pc.tileSizeY > 0u) {
         uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
-        ivec2 localCoord;
-        if (pc.useMorton != 0u) {
-            uint tilePixels = pc.tileSizeX * pc.tileSizeY;
-            uint pixelIdx = (tilePixels > 0u) ? (linearIdx % tilePixels) : linearIdx;
-            localCoord = getPixelCoordsMorton8x4(pixelIdx, pc.tileSizeX, pc.tileSizeY);
-        } else {
-            localCoord = globalID;
-        }
+        uint tilePixels = pc.tileSizeX * pc.tileSizeY;
+        uint pixelIdx = (tilePixels > 0u) ? (linearIdx % tilePixels) : linearIdx;
+        ivec2 localCoord = getPixelCoordsMorton8x4(pixelIdx, pc.tileSizeX, pc.tileSizeY);
         pixelCoord = localCoord + ivec2(pc.tileOffsetX, pc.tileOffsetY);
         storeCoord = pixelCoord;
         storeWidth = fw;
@@ -173,13 +164,9 @@ void main() {
                     pixelCoord.x < int(fw) && pixelCoord.y < int(fh));
     } else {
         uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
-        if (pc.useMorton != 0u) {
-            uint totalPixels = pc.width * pc.height;
-            uint pixelIdx = (totalPixels > 0u) ? (linearIdx % totalPixels) : linearIdx;
-            pixelCoord = getPixelCoordsMorton8x4(pixelIdx, pc.width, pc.height);
-        } else {
-            pixelCoord = globalID;
-        }
+        uint totalPixels = pc.width * pc.height;
+        uint pixelIdx = (totalPixels > 0u) ? (linearIdx % totalPixels) : linearIdx;
+        pixelCoord = getPixelCoordsMorton8x4(pixelIdx, pc.width, pc.height);
         storeCoord = pixelCoord;
         storeWidth = fw;
         inBounds = (pixelCoord.x < int(fw) && pixelCoord.y < int(fh));
@@ -836,7 +823,7 @@ void main() {
         }
     }
 
-    if (pc.sortMode > 0u) {
+    {
         uvec4 activeBallot = subgroupBallot(isActive);
         uint activeCountInWave = subgroupBallotBitCount(activeBallot);
         uint firstActiveLane = (activeCountInWave > 0u) ? subgroupBallotFindLSB(activeBallot) : 0u;
@@ -898,109 +885,95 @@ void main() {
         uint totalWgs = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
         uint retired = atomicAdd(queueCounters.retiredWorkgroups, 1u);
         if (retired == totalWgs - 1u) {
-            if (pc.sortMode > 0u) {
-                uint stdCnt  = atomicExchange(queueCounters.diffuseCount, 0u);
-                uint compCnt = atomicExchange(queueCounters.complexCount, 0u);
-                uint dielCnt = atomicExchange(queueCounters.dielectricCount, 0u);
-                uint emisCnt = atomicExchange(queueCounters.emissiveCount, 0u);
+            uint stdCnt  = atomicExchange(queueCounters.diffuseCount, 0u);
+            uint compCnt = atomicExchange(queueCounters.complexCount, 0u);
+            uint dielCnt = atomicExchange(queueCounters.dielectricCount, 0u);
+            uint emisCnt = atomicExchange(queueCounters.emissiveCount, 0u);
 
-                queueCounters.currentMaterialCounts[0] = stdCnt;
-                queueCounters.currentMaterialCounts[1] = compCnt;
-                queueCounters.currentMaterialCounts[2] = dielCnt;
-                queueCounters.currentMaterialCounts[3] = emisCnt;
+            queueCounters.currentMaterialCounts[0] = stdCnt;
+            queueCounters.currentMaterialCounts[1] = compCnt;
+            queueCounters.currentMaterialCounts[2] = dielCnt;
+            queueCounters.currentMaterialCounts[3] = emisCnt;
 
-                uint stdGroups  = (stdCnt + 31u) / 32u;
-                uint compGroups = (compCnt + 31u) / 32u;
-                uint dielGroups = (dielCnt + 31u) / 32u;
-                uint emisGroups = (emisCnt + 31u) / 32u;
+            uint stdGroups  = (stdCnt + 31u) / 32u;
+            uint compGroups = (compCnt + 31u) / 32u;
+            uint dielGroups = (dielCnt + 31u) / 32u;
+            uint emisGroups = (emisCnt + 31u) / 32u;
 
-                // Bounce 0 Shading Commands (Sequence 0..3)
-                indirect.commands[0].x = stdGroups;
-                indirect.commands[0].y = 1u;
-                indirect.commands[0].z = 1u;
-                indirect.commands[0].pad = stdCnt;
+            // Bounce 0 Shading Commands (Sequence 0..3)
+            indirect.commands[0].x = stdGroups;
+            indirect.commands[0].y = 1u;
+            indirect.commands[0].z = 1u;
+            indirect.commands[0].pad = stdCnt;
 
-                indirect.commands[1].x = compGroups;
-                indirect.commands[1].y = 1u;
-                indirect.commands[1].z = 1u;
-                indirect.commands[1].pad = compCnt;
+            indirect.commands[1].x = compGroups;
+            indirect.commands[1].y = 1u;
+            indirect.commands[1].z = 1u;
+            indirect.commands[1].pad = compCnt;
 
-                indirect.commands[2].x = dielGroups;
-                indirect.commands[2].y = 1u;
-                indirect.commands[2].z = 1u;
-                indirect.commands[2].pad = dielCnt;
+            indirect.commands[2].x = dielGroups;
+            indirect.commands[2].y = 1u;
+            indirect.commands[2].z = 1u;
+            indirect.commands[2].pad = dielCnt;
 
-                indirect.commands[3].x = emisGroups;
-                indirect.commands[3].y = 1u;
-                indirect.commands[3].z = 1u;
-                indirect.commands[3].pad = emisCnt;
+            indirect.commands[3].x = emisGroups;
+            indirect.commands[3].y = 1u;
+            indirect.commands[3].z = 1u;
+            indirect.commands[3].pad = emisCnt;
 
-                indirect.commands[4].x = 0u;
-                indirect.commands[5].x = 0u;
+            indirect.commands[4].x = 0u;
+            indirect.commands[5].x = 0u;
 
-                uint activeSeq = 0u;
-                if (stdGroups > 0u) {
-                    dgcStream.commands[activeSeq].pipelineIndex = 0u; // Standard
-                    dgcStream.commands[activeSeq].x = stdGroups;
-                    dgcStream.commands[activeSeq].y = 1u;
-                    dgcStream.commands[activeSeq].z = 1u;
-                    activeSeq++;
-                }
+            uint activeSeq = 0u;
+            if (stdGroups > 0u) {
+                dgcStream.commands[activeSeq].pipelineIndex = 0u; // Standard
+                dgcStream.commands[activeSeq].x = stdGroups;
+                dgcStream.commands[activeSeq].y = 1u;
+                dgcStream.commands[activeSeq].z = 1u;
+                activeSeq++;
+            }
 
-                if (compGroups > 0u) {
-                    dgcStream.commands[activeSeq].pipelineIndex = 1u; // Complex
-                    dgcStream.commands[activeSeq].x = compGroups;
-                    dgcStream.commands[activeSeq].y = 1u;
-                    dgcStream.commands[activeSeq].z = 1u;
-                    activeSeq++;
-                }
+            if (compGroups > 0u) {
+                dgcStream.commands[activeSeq].pipelineIndex = 1u; // Complex
+                dgcStream.commands[activeSeq].x = compGroups;
+                dgcStream.commands[activeSeq].y = 1u;
+                dgcStream.commands[activeSeq].z = 1u;
+                activeSeq++;
+            }
 
-                if (dielGroups > 0u) {
-                    dgcStream.commands[activeSeq].pipelineIndex = 2u; // Dielectric
-                    dgcStream.commands[activeSeq].x = dielGroups;
-                    dgcStream.commands[activeSeq].y = 1u;
-                    dgcStream.commands[activeSeq].z = 1u;
-                    activeSeq++;
-                }
+            if (dielGroups > 0u) {
+                dgcStream.commands[activeSeq].pipelineIndex = 2u; // Dielectric
+                dgcStream.commands[activeSeq].x = dielGroups;
+                dgcStream.commands[activeSeq].y = 1u;
+                dgcStream.commands[activeSeq].z = 1u;
+                activeSeq++;
+            }
 
-                if (emisGroups > 0u) {
-                    dgcStream.commands[activeSeq].pipelineIndex = 3u; // Emissive
-                    dgcStream.commands[activeSeq].x = emisGroups;
-                    dgcStream.commands[activeSeq].y = 1u;
-                    dgcStream.commands[activeSeq].z = 1u;
-                    activeSeq++;
-                }
+            if (emisGroups > 0u) {
+                dgcStream.commands[activeSeq].pipelineIndex = 3u; // Emissive
+                dgcStream.commands[activeSeq].x = emisGroups;
+                dgcStream.commands[activeSeq].y = 1u;
+                dgcStream.commands[activeSeq].z = 1u;
+                activeSeq++;
+            }
 
-                for (uint c = activeSeq; c < 4u; ++c) {
-                    dgcStream.commands[c].pipelineIndex = 0u;
+            for (uint c = activeSeq; c < 4u; ++c) {
+                dgcStream.commands[c].pipelineIndex = 0u;
+                dgcStream.commands[c].x = 0u;
+                dgcStream.commands[c].y = 1u;
+                dgcStream.commands[c].z = 1u;
+            }
+
+            uint totalShadeWgs = stdGroups + compGroups + dielGroups + emisGroups;
+            queueCounters.totalShadeWorkgroups = totalShadeWgs;
+            queueCounters.activeMaterialSequenceCount = activeSeq;
+
+            if (totalShadeWgs == 0u) {
+                indirect.commands[6].x = 0u;
+                indirect.commands[7].x = 0u;
+                for (uint c = 0u; c < 4u; ++c) {
                     dgcStream.commands[c].x = 0u;
-                    dgcStream.commands[c].y = 1u;
-                    dgcStream.commands[c].z = 1u;
                 }
-
-                uint totalShadeWgs = stdGroups + compGroups + dielGroups + emisGroups;
-                queueCounters.totalShadeWorkgroups = totalShadeWgs;
-                queueCounters.activeMaterialSequenceCount = activeSeq;
-
-                if (totalShadeWgs == 0u) {
-                    indirect.commands[6].x = 0u;
-                    indirect.commands[7].x = 0u;
-                    for (uint c = 0u; c < 4u; ++c) {
-                        dgcStream.commands[c].x = 0u;
-                    }
-                }
-            } else {
-                uint activeCount = atomicAdd(queueCounters.activeRayCount, 0u);
-                uint shadeGroups = (activeCount + 31u) / 32u;
-                indirect.commands[0].x = shadeGroups;
-                indirect.commands[0].y = 1u;
-                indirect.commands[0].z = 1u;
-                indirect.commands[0].pad = activeCount;
-
-                dgcStream.commands[0].pipelineIndex = 2u; // Shade pipeline
-                dgcStream.commands[0].x = shadeGroups;
-                dgcStream.commands[0].y = 1u;
-                dgcStream.commands[0].z = 1u;
             }
 
             queueCounters.currentShadowCount = 0u;

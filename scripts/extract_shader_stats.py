@@ -35,8 +35,7 @@ ALL_SHADERS = [
     {"id": "wavefront_classify", "file": "wavefront_classify.comp", "category": "Ray Generation & Classification", "type": "compute", "aco_block": 14},
     {"id": "wavefront_intersect", "file": "wavefront_intersect.comp", "category": "Scene Traversal (Ray Query)", "type": "compute", "aco_block": 15},
     {"id": "wavefront_shadow", "file": "wavefront_shadow.comp", "category": "Shadow Ray Traversal", "type": "compute", "aco_block": 17},
-    # Material Evaluation (Monolithic & Specialized Archetypes)
-    {"id": "wavefront_shade", "file": "wavefront_shade.comp", "category": "Material Evaluation (Monolithic)", "type": "compute", "aco_block": 16},
+    # Material Evaluation (Specialized Archetypes)
     {"id": "wavefront_shade_diffuse", "file": "wavefront_shade_diffuse.comp", "category": "Material Evaluation (Primary)", "type": "compute", "aco_block": 18},
     {"id": "wavefront_shade_dielectric", "file": "wavefront_shade_dielectric.comp", "category": "Material Evaluation (Primary)", "type": "compute", "aco_block": 19},
     {"id": "wavefront_shade_conductor", "file": "wavefront_shade_conductor.comp", "category": "Material Evaluation (Primary)", "type": "compute", "aco_block": 20},

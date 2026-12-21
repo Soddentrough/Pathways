@@ -35,7 +35,6 @@ void RayTracingOrchestrator::initWavefrontPipeline(
     uint32_t height,
     const std::vector<char>& classifyCode,
     const std::vector<char>& intersectCode,
-    const std::vector<char>& shadeCode,
     const std::vector<char>& shadowCode,
     const std::vector<char>& shadeDiffuseCode,
     const std::vector<char>& shadeDielectricCode,
@@ -52,7 +51,7 @@ void RayTracingOrchestrator::initWavefrontPipeline(
     m_wavefrontPipeline = std::make_unique<WavefrontPipeline>(
         m_device, m_allocator,
         width, height,
-        classifyCode, intersectCode, shadeCode, shadowCode,
+        classifyCode, intersectCode, shadowCode,
         shadeDiffuseCode, shadeDielectricCode, shadeComplexCode,
         shadeEmissiveCode,
         hasDgcExecutionSet,
@@ -262,71 +261,6 @@ uint32_t RayTracingOrchestrator::getEffectiveBatchPixels(uint32_t renderW, uint3
     return maxW * maxH;
 }
 
-float RayTracingOrchestrator::getDivergentAreaRatio(const SceneData& sceneData) const {
-    if (m_cachedDivergentAreaRatio >= 0.0f) {
-        return m_cachedDivergentAreaRatio;
-    }
-    if (sceneData.materials.empty()) {
-        m_cachedDivergentAreaRatio = 0.0f;
-        return 0.0f;
-    }
-    if (sceneData.triangles.empty()) {
-        if (sceneData.hasDielectrics) {
-            m_cachedDivergentAreaRatio = 0.5f;
-            return 0.5f;
-        }
-        for (const auto& mat : sceneData.materials) {
-            uint32_t arch = computeMaterialArchetype(mat);
-            if (arch == MATERIAL_ARCHETYPE_COMPLEX || arch == MATERIAL_ARCHETYPE_DIELECTRIC) {
-                m_cachedDivergentAreaRatio = 0.5f;
-                return 0.5f;
-            }
-        }
-        m_cachedDivergentAreaRatio = 0.0f;
-        return 0.0f;
-    }
-    double totalArea = 0.0;
-    double divergentArea = 0.0;
-    const size_t numMats = sceneData.materials.size();
-    std::vector<uint8_t> isDivergent(numMats, 0);
-    for (size_t i = 0; i < numMats; ++i) {
-        uint32_t arch = computeMaterialArchetype(sceneData.materials[i]);
-        if (arch == MATERIAL_ARCHETYPE_COMPLEX || arch == MATERIAL_ARCHETYPE_DIELECTRIC) {
-            isDivergent[i] = 1;
-        }
-    }
-
-    for (const auto& tri : sceneData.triangles) {
-        glm::vec3 e1 = glm::vec3(tri.v1.position - tri.v0.position);
-        glm::vec3 e2 = glm::vec3(tri.v2.position - tri.v0.position);
-        double area = 0.5 * glm::length(glm::cross(e1, e2));
-        totalArea += area;
-        if (tri.materialId < numMats && isDivergent[tri.materialId]) {
-            divergentArea += area;
-        }
-    }
-    m_cachedDivergentAreaRatio = (totalArea > 1e-6) ? static_cast<float>(divergentArea / totalArea) : 0.0f;
-    return m_cachedDivergentAreaRatio;
-}
-
-WavefrontSortMode RayTracingOrchestrator::getEffectiveWavefrontSortMode(const Config& config, const SceneData& sceneData, uint32_t numMaterials) const {
-    if (config.wavefront_sort_mode != WavefrontSortMode::Auto) {
-        return config.wavefront_sort_mode;
-    }
-
-    if (config.enable_restir) {
-        return WavefrontSortMode::Dual;
-    }
-
-    if (numMaterials == 0u && sceneData.materials.empty()) {
-        return WavefrontSortMode::None;
-    }
-
-    // Pure Archetype sorting consistently outperforms 12-bit Dual Morton sorting across
-    // non-ReSTIR scenes without spatial shuffle scatter penalties (10/11 sorted scenes faster).
-    return WavefrontSortMode::Archetype;
-}
-
 void RayTracingOrchestrator::resize(uint32_t width, uint32_t height, const Config& config) {
     if (m_nrcManager) {
         m_nrcManager->resize(width, height);
@@ -520,11 +454,8 @@ void RayTracingOrchestrator::recordRayTracing(
         wfSceneData.hasEnvMap = hasEnvMap;
         wfSceneData.envMapIntensity = envIntensity;
         wfSceneData.frameIndex = params.frameIndex;
-        wfSceneData.useMorton = config.use_morton ? 1u : 0u;
         wfSceneData.accumulateHistory = (config.progressive_accumulation && !params.accumReset) ? 1u : 0u;
-        wfSceneData.sortMode = static_cast<uint32_t>(getEffectiveWavefrontSortMode(config, sceneData, numMaterials));
         wfSceneData.numOpaqueTriangles = numOpaqueTriangles;
-        wfSceneData.secondarySortMode = static_cast<uint32_t>(config.secondary_sort_mode);
         wfSceneData.cameraFlags = params.cameraFlags;
 
         bool enableNrcThisFrame = config.enable_nrc;

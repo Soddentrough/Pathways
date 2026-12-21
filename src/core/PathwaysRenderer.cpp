@@ -110,31 +110,40 @@ PathwaysRenderer::PathwaysRenderer(const RendererCreateInfo& info)
 
     const std::vector<char> classifySpv = loadShaderBinary("wavefront_classify.comp.spv");
     const std::vector<char> intersectSpv = loadShaderBinary("wavefront_intersect.comp.spv");
-    const std::vector<char> shadeSpv = loadShaderBinary("wavefront_shade.comp.spv");
     const std::vector<char> shadowSpv = loadShaderBinary("wavefront_shadow.comp.spv");
-    if (classifySpv.empty() || intersectSpv.empty() || shadeSpv.empty() || shadowSpv.empty()) {
+    const std::vector<char> shadeDiffSpv = loadShaderBinary("wavefront_shade_diffuse.comp.spv");
+    const std::vector<char> shadeDielSpv = loadShaderBinary("wavefront_shade_dielectric.comp.spv");
+    const std::vector<char> shadeCompSpv = loadShaderBinary("wavefront_shade_complex.comp.spv");
+    const std::vector<char> shadeEmisSpv = loadShaderBinary("wavefront_shade_emissive.comp.spv");
+    if (classifySpv.empty() || intersectSpv.empty() || shadowSpv.empty() ||
+        shadeDiffSpv.empty() || shadeDielSpv.empty() || shadeCompSpv.empty() || shadeEmisSpv.empty()) {
         throw std::runtime_error("PathwaysRenderer: failed to load core wavefront SPIR-V binaries");
     }
+    (void)m_enableMaterialSort;
 
-    std::vector<char> shadeDiffSpv, shadeDielSpv, shadeCompSpv, shadeEmisSpv;
-    if (m_enableMaterialSort) {
-        shadeDiffSpv = loadShaderBinary("wavefront_shade_diffuse.comp.spv");
-        shadeDielSpv = loadShaderBinary("wavefront_shade_dielectric.comp.spv");
-        shadeCompSpv = loadShaderBinary("wavefront_shade_complex.comp.spv");
-        shadeEmisSpv = loadShaderBinary("wavefront_shade_emissive.comp.spv");
-    }
+    const std::vector<char> shadeDiffSecSpv = loadShaderBinary("wavefront_shade_diffuse_sec.comp.spv");
+    const std::vector<char> shadeCompSecSpv = loadShaderBinary("wavefront_shade_complex_sec.comp.spv");
+    const std::vector<char> shadeDielSecSpv = loadShaderBinary("wavefront_shade_dielectric_sec.comp.spv");
 
     m_wavefront = std::make_unique<WavefrontPipeline>(
         device, allocator, m_width, m_height,
-        classifySpv, intersectSpv, shadeSpv, shadowSpv,
+        classifySpv, intersectSpv, shadowSpv,
         shadeDiffSpv, shadeDielSpv, shadeCompSpv, shadeEmisSpv,
         m_context->supportsDgcExecutionSet(),
-        std::vector<char>{}, std::vector<char>{},
+        shadeDiffSecSpv, shadeCompSecSpv,
         true,
         m_context->hasSubgroupSizeControl(),
         0u,
-        m_context->getPipelineCache()
+        m_context->getPipelineCache(),
+        shadeDielSecSpv
     );
+    const std::vector<char> cohPrepSpv = loadShaderBinary("wavefront_coherence_sort_prep.comp.spv");
+    const std::vector<char> cohHistSpv = loadShaderBinary("wavefront_coherence_sort_hist.comp.spv");
+    const std::vector<char> cohPrefixSpv = loadShaderBinary("wavefront_coherence_sort_prefix.comp.spv");
+    const std::vector<char> cohScatterSpv = loadShaderBinary("wavefront_coherence_sort_scatter.comp.spv");
+    if (!cohPrepSpv.empty() && !cohHistSpv.empty() && !cohPrefixSpv.empty() && !cohScatterSpv.empty()) {
+        m_wavefront->initCoherenceSortPipelines(cohPrepSpv, cohHistSpv, cohPrefixSpv, cohScatterSpv);
+    }
     m_scene->attachWavefrontPipeline(m_wavefront.get());
 
     for (auto& ubo : m_cameraUbos) {
@@ -406,8 +415,6 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
     sceneData.envMapIntensity = 0.0f;
     sceneData.frameIndex = static_cast<uint32_t>(params.frameIndex);
     sceneData.accumulateHistory = params.accumulate ? 1u : 0u;
-    sceneData.sortMode = (m_enableMaterialSort && m_wavefront->supportsExecutionSet()) ? 1u
-                       : (m_enableMaterialSort ? 1u : 0u);
     sceneData.numOpaqueTriangles = m_scene->getTotalOpaqueTriangleCount();
     sceneData.cameraFlags = camUbo.flags;
     sceneData.boundsMin = glm::vec3(-500.0f);

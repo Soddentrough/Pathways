@@ -181,7 +181,6 @@ int main() {
                 device, allocator, kWidth, kHeight,
                 loadSpv("wavefront_classify.comp.spv"),
                 loadSpv("wavefront_intersect.comp.spv"),
-                loadSpv("wavefront_shade.comp.spv"),
                 loadSpv("wavefront_shadow.comp.spv"),
                 loadSpv("wavefront_shade_diffuse.comp.spv"),
                 loadSpv("wavefront_shade_dielectric.comp.spv"),
@@ -343,7 +342,6 @@ int main() {
                 sceneData.envMapIntensity = 0.0f;
                 sceneData.frameIndex = frameIdx;
                 sceneData.accumulateHistory = 0u;
-                sceneData.sortMode = 1u;
                 sceneData.numOpaqueTriangles = registry.getTotalOpaqueTriangleCount();
                 sceneData.cameraFlags = camData.flags;
                 sceneData.boundsMin = glm::vec3(-25.0f);

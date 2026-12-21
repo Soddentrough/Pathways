@@ -216,14 +216,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
                 ? m_engine->m_sceneEnvironment->getEffectiveEnvIntensity()
                 : ((!m_engine->m_config.custom_hdri && m_engine->m_sceneData.hasDomeLight) ? m_engine->m_sceneData.domeLightIntensity : 1.0f);
             wfSceneData.envNeeEnabled = m_engine->m_envNeeEnabled;
-            wfSceneData.useMorton = m_engine->m_config.use_morton ? 1u : 0u;
             wfSceneData.accumulateHistory = 1u;
-            wfSceneData.sortMode = static_cast<uint32_t>(m_engine->getEffectiveWavefrontSortMode());
             wfSceneData.numOpaqueTriangles = m_engine->m_numOpaqueTriangles;
-            wfSceneData.secondarySortMode = static_cast<uint32_t>(m_engine->m_config.secondary_sort_mode);
-            if (m_engine->m_config.secondary_sort_mode == SecondarySortMode::DirectionalDGC && m_engine->m_wavefrontPipeline) {
-                m_engine->m_wavefrontPipeline->ensureSecondaryIndexQueue();
-            }
             wfSceneData.cameraFlags = flags;
             wfSceneData.boundsMin = m_engine->m_sceneData.boundsMin;
             wfSceneData.boundsMax = m_engine->m_sceneData.boundsMax;
@@ -541,14 +535,8 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             : ((!m_engine->m_config.custom_hdri && m_engine->m_sceneData.hasDomeLight) ? m_engine->m_sceneData.domeLightIntensity : 1.0f);
         wfSceneData.envNeeEnabled = m_engine->m_envNeeEnabled;
         wfSceneData.frameIndex = frameIdx;
-        wfSceneData.useMorton = m_engine->m_config.use_morton ? 1u : 0u;
         wfSceneData.accumulateHistory = 0u;
-        wfSceneData.sortMode = static_cast<uint32_t>(m_engine->getEffectiveWavefrontSortMode());
         wfSceneData.numOpaqueTriangles = m_engine->m_numOpaqueTriangles;
-        wfSceneData.secondarySortMode = static_cast<uint32_t>(m_engine->m_config.secondary_sort_mode);
-        if (m_engine->m_config.secondary_sort_mode == SecondarySortMode::DirectionalDGC && m_engine->m_wavefrontPipeline) {
-            m_engine->m_wavefrontPipeline->ensureSecondaryIndexQueue();
-        }
         wfSceneData.cameraFlags = flags;
         const bool hasFocalBounds =
             (m_engine->m_sceneData.focalBoundsMin.x < m_engine->m_sceneData.focalBoundsMax.x) &&

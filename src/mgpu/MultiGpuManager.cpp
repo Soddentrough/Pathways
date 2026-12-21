@@ -1980,7 +1980,6 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
         try {
             auto wfClassifyCode = loadShaderSPIRV("wavefront_classify.comp.spv");
             auto wfIntersectCode = loadShaderSPIRV("wavefront_intersect.comp.spv");
-            auto wfShadeCode = loadShaderSPIRV("wavefront_shade.comp.spv");
             auto wfShadowCode = loadShaderSPIRV("wavefront_shadow.comp.spv");
             auto wfShadeDiffuseCode = loadShaderSPIRV("wavefront_shade_diffuse.comp.spv");
             auto wfShadeDielectricCode = loadShaderSPIRV("wavefront_shade_dielectric.comp.spv");
@@ -1995,7 +1994,7 @@ void MultiGpuManager::initSecondaryDevice(const Config& config, const SceneData&
             secNode->wavefrontPipeline = std::make_unique<WavefrontPipeline>(
                 secDevice, secAlloc,
                 secWidth, secHeight,
-                wfClassifyCode, wfIntersectCode, wfShadeCode, wfShadowCode,
+                wfClassifyCode, wfIntersectCode, wfShadowCode,
                 wfShadeDiffuseCode, wfShadeDielectricCode, wfShadeComplexCode,
                 wfShadeEmissiveCode,
                 enableSecExecSet,
@@ -2856,9 +2855,6 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
     }
     node->cameraUBOs[slot]->copyFrom(&uboSecCopy, sizeof(CameraUniform));
 
-    if (m_config.secondary_sort_mode == SecondarySortMode::DirectionalDGC && node->wavefrontPipeline) {
-        node->wavefrontPipeline->ensureSecondaryIndexQueue();
-    }
     if (node->wavefrontPipeline && !node->wavefrontPipeline->hasAlphaTraversalPipelines()) {
         const uint32_t camFlags = packet.cameraUniform.flags;
         const bool needAlphaTraversal =
@@ -3047,11 +3043,8 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
         wfSceneData.hasEnvMap = packet.hasEnvMap;
         wfSceneData.envMapIntensity = packet.envMapIntensity;
         wfSceneData.frameIndex = packet.cameraUniform.frameIndex;
-        wfSceneData.useMorton = m_config.use_morton ? 1u : 0u;
         wfSceneData.accumulateHistory = packet.accumulateHistory;
-        wfSceneData.sortMode = packet.sortMode;
         wfSceneData.numOpaqueTriangles = packet.numOpaqueTriangles;
-        wfSceneData.secondarySortMode = static_cast<uint32_t>(m_config.secondary_sort_mode);
         wfSceneData.cameraFlags = packet.cameraUniform.flags;
         const bool enableSecNrc = m_config.enable_nrc && node->nrcManager && node->nrcManager->isInitialized();
         wfSceneData.enableNrc = enableSecNrc;
@@ -3970,7 +3963,6 @@ void MultiGpuManager::launchSecondaryWork(const CameraUniform& cameraUniform,
                                          bool enableSharpening,
                                          float sharpness,
                                          uint32_t totalSamples,
-                                         uint32_t sortMode,
                                          bool isUpwaysBandParallel,
                                          UpwaysBandSplit upwaysBand,
                                          bool upwaysResetHistory,
@@ -4014,7 +4006,6 @@ void MultiGpuManager::launchSecondaryWork(const CameraUniform& cameraUniform,
         m_pendingWork.enableSharpening = enableSharpening;
         m_pendingWork.sharpness = sharpness;
         m_pendingWork.totalSamples = totalSamples;
-        m_pendingWork.sortMode = sortMode;
         m_pendingWork.isUpwaysBandParallel = isUpwaysBandParallel;
         m_pendingWork.isReblurBandParallel = isReblurBandParallel;
         m_pendingWork.isBandParallel = isUpwaysBandParallel || isReblurBandParallel;

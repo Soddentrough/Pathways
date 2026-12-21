@@ -1142,8 +1142,8 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     if (m_mgpuCoordinator) {
         m_mgpuCoordinator->resetUpwaysBandBalance();
     }
-    if (m_rtOrchestrator) {
-        m_rtOrchestrator->invalidateDivergentAreaCache();
+    if (m_wavefrontPipeline) {
+        m_wavefrontPipeline->resetAdaptiveCoherence();
     }
 
     // Build per-scene demo camera trajectory BEFORE host memory reclamation clears scene triangles
@@ -1270,16 +1270,6 @@ uint32_t Engine::getEffectiveBatchCount(uint32_t renderW, uint32_t renderH) cons
 
 uint32_t Engine::getEffectiveBatchPixels(uint32_t renderW, uint32_t renderH, uint32_t batchCount) const {
     return m_rtOrchestrator ? m_rtOrchestrator->getEffectiveBatchPixels(renderW, renderH, batchCount) : (renderW * renderH);
-}
-
-float Engine::getDivergentAreaRatio() const {
-    const SceneData& srcScene = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
-    return m_rtOrchestrator ? m_rtOrchestrator->getDivergentAreaRatio(srcScene) : 0.0f;
-}
-
-WavefrontSortMode Engine::getEffectiveWavefrontSortMode() const {
-    const SceneData& srcScene = (!isOpenWorldActive() && m_sceneManager) ? m_sceneManager->getSceneData() : m_sceneData;
-    return m_rtOrchestrator ? m_rtOrchestrator->getEffectiveWavefrontSortMode(m_config, srcScene, m_numMaterials) : WavefrontSortMode::None;
 }
 
 void Engine::ensureNrcInitialized() {
@@ -1429,7 +1419,6 @@ void Engine::initPipelines() {
     // 6. Wavefront Path Tracing Pipeline (Ray Queues & DGC)
     auto wfClassifyCode = loadShaderSPIRV("wavefront_classify.comp.spv");
     auto wfIntersectCode = loadShaderSPIRV("wavefront_intersect.comp.spv");
-    auto wfShadeCode = loadShaderSPIRV("wavefront_shade.comp.spv");
     auto wfShadowCode = loadShaderSPIRV("wavefront_shadow.comp.spv");
     auto wfShadeDiffuseCode = loadShaderSPIRV("wavefront_shade_diffuse.comp.spv");
     auto wfShadeDielectricCode = loadShaderSPIRV("wavefront_shade_dielectric.comp.spv");
@@ -1457,7 +1446,7 @@ void Engine::initPipelines() {
 
     m_rtOrchestrator->initWavefrontPipeline(
         initRenderW, initRenderH,
-        wfClassifyCode, wfIntersectCode, wfShadeCode, wfShadowCode,
+        wfClassifyCode, wfIntersectCode, wfShadowCode,
         wfShadeDiffuseCode, wfShadeDielectricCode, wfShadeComplexCode,
         wfShadeEmissiveCode,
         enableExecSet,
@@ -2695,11 +2684,7 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
     m_sceneHasNonOpaque = false;
     m_sceneHasAlphaMask = false;
     m_sceneHasAlphaShadow = false;
-    m_openWorldSetSecondaryDist = false;
-    if (m_config.distance_clamping && m_config.max_secondary_distance <= 0.0f) {
-        m_config.max_secondary_distance = 200.0f;
-        m_openWorldSetSecondaryDist = true;
-    }
+    m_openWorldSetSecondaryDist = (m_config.distance_clamping && m_config.max_secondary_distance <= 0.0f);
 
     m_openWorldOrigin = glm::dvec3(0.0, 0.0, 0.0);
     m_openWorldSimTimeSec = 0.0f;
@@ -2732,6 +2717,12 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+
+    if (m_openWorldSetSecondaryDist) {
+        const double horizonM = m_worldStreamer ? m_worldStreamer->stats().horizonDrawDistanceMeters : 0.0;
+        const float sectorReachM = static_cast<float>(std::max(1, m_config.world_load_radius) * 2 + 1) * m_config.world_sector_size * 1.25f;
+        m_config.max_secondary_distance = std::max({ 2500.0f, sectorReachM, static_cast<float>(horizonM * 1.15) });
     }
 
     syncDynamicScenePointers();
@@ -2940,8 +2931,8 @@ void Engine::switchToStreamingWorldScene(const ResolvedSceneSpec& spec) {
     if (m_mgpuCoordinator) {
         m_mgpuCoordinator->resetUpwaysBandBalance();
     }
-    if (m_rtOrchestrator) {
-        m_rtOrchestrator->invalidateDivergentAreaCache();
+    if (m_wavefrontPipeline) {
+        m_wavefrontPipeline->resetAdaptiveCoherence();
     }
 
     Logger::info("Switched to Streaming World scene '{}' (Index: {}).", spec.displayName, m_currentSceneIndex);
@@ -4219,9 +4210,6 @@ void Engine::renderFrame() {
     if (isRestirActive()) {
         ensureWavefrontRestirPipelines();
     }
-    if (m_config.secondary_sort_mode == SecondarySortMode::DirectionalDGC && m_wavefrontPipeline) {
-        m_wavefrontPipeline->ensureSecondaryIndexQueue();
-    }
 
     // Lazy reservoir allocation: the grid only exists while ReSTIR has been
     // enabled at least once, keeping 152 B/pixel (DI 64B + GI 64B + X1 ctx 24B) out of the idle footprint.
@@ -4775,7 +4763,6 @@ void Engine::renderFrame() {
             envIntensity,
             resetTemporal,
             m_accumulatedSamples,
-            getEffectiveWavefrontSortMode(),
             m_envNeeEnabled,
             reblurCamMats,
             upwaysCamMotion

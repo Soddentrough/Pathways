@@ -64,7 +64,6 @@ public:
         uint32_t height,
         const std::vector<char>& classifyCode,
         const std::vector<char>& intersectCode,
-        const std::vector<char>& shadeCode,
         const std::vector<char>& shadowCode,
         const std::vector<char>& shadeDiffuseCode,
         const std::vector<char>& shadeDielectricCode,
@@ -144,13 +143,6 @@ public:
     uint32_t getEffectiveBatchCount(uint32_t renderW, uint32_t renderH, const Config& config) const;
     uint32_t getEffectiveBatchPixels(uint32_t renderW, uint32_t renderH, uint32_t batchCount) const;
 
-    /// Evaluates divergent surface area ratio.
-    float getDivergentAreaRatio(const SceneData& sceneData) const;
-    void invalidateDivergentAreaCache() const noexcept { m_cachedDivergentAreaRatio = -1.0f; }
-
-    /// Evaluates effective sorting mode.
-    WavefrontSortMode getEffectiveWavefrontSortMode(const Config& config, const SceneData& sceneData, uint32_t numMaterials = 0u) const;
-
     /// Resizes all ray tracing subsystems.
     void resize(uint32_t width, uint32_t height, const Config& config);
 
@@ -215,7 +207,6 @@ private:
 
     uint32_t m_currentBatchCount = 0;
     uint32_t m_currentBatchPixels = 0;
-    mutable float m_cachedDivergentAreaRatio = -1.0f;
 };
 
 } // namespace pathways

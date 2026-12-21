@@ -35,10 +35,10 @@ struct QueueCountersBuffer {
     wf_uint nextConductorCount; // Reserved
     wf_uint nextAlphamaskCount; // Reserved
     wf_uint currentMaterialCounts[4];
-    wf_uint padMat[2];
+    wf_uint activeQueueSlot;
+    wf_uint padMat0;
     wf_uint totalShadeWorkgroups;
-    wf_uint octantCounts[8];
-    wf_uint currentOctantCounts[8];
+    wf_uint reservedOctant[16];
     wf_uint totalIntersectWorkgroups;
     wf_uint secondaryRayCount;
     wf_uint activeMaterialSequenceCount;
@@ -60,7 +60,6 @@ struct WavefrontClassifyPC {
     wf_uint numLights;
     wf_uint width;
     wf_uint height;
-    wf_uint useMorton;
     wf_uint hasEnvMap;
     float envMapIntensity;
     wf_uint maxQueueCapacity;
@@ -69,7 +68,6 @@ struct WavefrontClassifyPC {
     wf_uint tileOffsetY;
     wf_uint tileSizeX;
     wf_uint tileSizeY;
-    wf_uint sortMode;
     wf_uint numOpaqueTriangles;
     wf_uint fullWidth;
     wf_uint fullHeight;
@@ -91,7 +89,6 @@ struct WavefrontShadePC {
     wf_uint sppSampleIndex;
     wf_uint hasEnvMap;
     float envMapIntensity;
-    wf_uint secondarySortMode;
     wf_uint enableNrc;
     wf_uint nrcBounce;
     float nrcTrainRatio;
@@ -135,46 +132,26 @@ struct WavefrontIntersectPC {
     wf_uint sppSampleIndex;
     wf_uint hasEnvMap;
     float envMapIntensity;
-    wf_uint sortMode;
     wf_uint numOpaqueTriangles;
-    wf_uint secondarySortMode;
-    wf_uint octantBin;
     float maxRayDistance;
     wf_uint minRayThreshold;
-    float boundsMinX;
-    float boundsMinY;
-    float boundsMinZ;
-    float boundsInvExtentX;
-    float boundsInvExtentY;
-    float boundsInvExtentZ;
-    wf_uint useCoherenceSort;
 };
 
 struct WavefrontCoherenceSortPC {
     wf_uint sourceMode;
-    wf_uint queueSlot;
     wf_uint maxQueueCapacity;
     wf_uint minSortCount;
-    wf_uint keyMode;
-    wf_uint longAxis0;
-    wf_uint longAxis1;
-    wf_uint pad0;
-    float boundsMinX;
-    float boundsMinY;
-    float boundsMinZ;
-    float boundsInvExtentX;
-    float boundsInvExtentY;
-    float boundsInvExtentZ;
+    wf_uint indirectSlotPlus1;
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(QueueCountersBuffer) == 256, "QueueCountersBuffer must be 256 bytes");
 static_assert(offsetof(QueueCountersBuffer, activeMaterialSequenceCount) == 172, "activeMaterialSequenceCount offset must be 172");
-static_assert(sizeof(WavefrontClassifyPC) == 88, "WavefrontClassifyPC must be 88 bytes");
-static_assert(sizeof(WavefrontShadePC) == 104, "WavefrontShadePC must be 104 bytes");
+static_assert(sizeof(WavefrontClassifyPC) == 80, "WavefrontClassifyPC must be 80 bytes");
+static_assert(sizeof(WavefrontShadePC) == 100, "WavefrontShadePC must be 100 bytes");
 static_assert(sizeof(WavefrontShadowPC) == 48, "WavefrontShadowPC must be 48 bytes");
-static_assert(sizeof(WavefrontIntersectPC) == 96, "WavefrontIntersectPC must be 96 bytes");
-static_assert(sizeof(WavefrontCoherenceSortPC) == 56, "WavefrontCoherenceSortPC must be 56 bytes");
+static_assert(sizeof(WavefrontIntersectPC) == 56, "WavefrontIntersectPC must be 56 bytes");
+static_assert(sizeof(WavefrontCoherenceSortPC) == 16, "WavefrontCoherenceSortPC must be 16 bytes");
 } // namespace pathways
 #else
 #undef wf_uint

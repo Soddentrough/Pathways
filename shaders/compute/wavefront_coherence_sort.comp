@@ -2,7 +2,6 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_EXT_shader_16bit_storage : enable
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
 #extension GL_EXT_control_flow_attributes : enable
 
 #ifndef COHERENCE_SORT_STAGE
@@ -19,6 +18,18 @@
 #include "wavefront_common.glsl"
 
 layout(local_size_x = 256) in;
+
+layout(binding = 1) uniform CameraUBO {
+    mat4 viewInverse;
+    mat4 projInverse;
+    mat4 prevViewProj;
+    vec4 position;
+    vec4 viewParams;
+    uint frameIndex;
+    uint spp;
+    uint maxBounces;
+    uint flags;
+} ubo;
 
 WAVEFRONT_QUEUE_COUNTERS_BINDING(11);
 
@@ -55,24 +66,38 @@ layout(push_constant) uniform PushConstants {
 #if COHERENCE_SORT_STAGE == 1
 shared uint s_hist[COHERENCE_NUM_BINS];
 
-uint computeCoherenceKey(vec3 origin, vec3 dir, vec3 boundsMin, vec3 boundsInvExtent) {
-    vec3 pNorm = clamp((origin - boundsMin) * boundsInvExtent, vec3(0.0), vec3(1.0));
-    vec2 octUv = octEncode(dir) * 0.5 + 0.5;
-#if COHERENCE_SORT_BITS >= 12
-    uint pos6 = morton3D_10bit(uvec3(clamp(pNorm * 4.0, vec3(0.0), vec3(3.0)))) & 0x3Fu;
-    uint dir6 = morton2D_8bit(uvec2(clamp(octUv * 8.0, vec2(0.0), vec2(7.0)))) & 0x3Fu;
-    return (pc.keyMode == 1u) ? ((dir6 << 6u) | pos6) : ((pos6 << 6u) | dir6);
-#else
-    if (pc.keyMode == 1u) {
-        vec2 p2 = vec2(pNorm[pc.longAxis0], pNorm[pc.longAxis1]);
-        uint pos4 = morton2D_8bit(uvec2(clamp(p2 * 4.0, vec2(0.0), vec2(3.0)))) & 0x0Fu;
-        uint dir6 = morton2D_8bit(uvec2(clamp(octUv * 8.0, vec2(0.0), vec2(7.0)))) & 0x3Fu;
-        return (pos4 << 6u) | dir6;
-    } else {
-        uint pos6 = morton3D_10bit(uvec3(clamp(pNorm * 4.0, vec3(0.0), vec3(3.0)))) & 0x3Fu;
-        uint dir4 = morton2D_8bit(uvec2(clamp(octUv * 4.0, vec2(0.0), vec2(3.0)))) & 0x0Fu;
-        return (pos6 << 4u) | dir4;
+// Scale-invariant camera-centric Chebyshev log-clipmap + octahedral direction phase-space key.
+// Spans 0.1m indoor close-ups (1m 3D cells in shell 0) continuously to 32.8km aerial horizons
+// (8x8 terrain sectors in shell 7) with zero dependency on scene AABB bounds.
+uint computeCoherenceKey(vec3 origin, vec3 dir, vec3 camPos) {
+    vec3 rel = origin - camPos;
+    float rInf = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
+    uint shell = 0u;
+    if (rInf >= 2.0) {
+        uint expBits = (floatBitsToUint(rInf) >> 23u) & 0xFFu;
+        uint e = (expBits > 128u) ? (expBits - 128u) : 0u;
+        shell = min((e >> 1u) + 1u, 7u);
     }
+    // Exact IEEE-754 power-of-two reciprocal 0.5 / R_shell = 2^(-(2*shell + 2))
+    float invSpan = uintBitsToFloat((125u - 2u * shell) << 23u);
+    vec3 pNorm = clamp(rel * invSpan + vec3(0.5), vec3(0.0), vec3(0.999999));
+
+    uint pos6;
+    if (shell <= 3u) {
+        // Near / Indoor (< 128m): Isotropic 3D 4x4x4 Morton cell (1m -> 4m -> 16m -> 64m)
+        pos6 = morton3D_10bit(uvec3(pNorm * 4.0)) & 0x3Fu;
+    } else {
+        // Far / Open-World Horizon (128m .. 32.8km): Anisotropic 2D (X, Z) 8x8 terrain sector
+        pos6 = morton2D_8bit(uvec2(pNorm.xz * 8.0)) & 0x3Fu;
+    }
+
+#if COHERENCE_SORT_BITS >= 13
+    vec2 octUv = clamp(octEncode(dir) * 0.5 + 0.5, vec2(0.0), vec2(0.999999));
+    uint dir4 = morton2D_8bit(uvec2(octUv * 4.0)) & 0x0Fu;
+    return (shell << 10u) | (pos6 << 4u) | dir4;
+#else
+    uint dir3 = getDirectionalOctant(dir) & 0x07u;
+    return (shell << 9u) | (pos6 << 3u) | dir3;
 #endif
 }
 #elif COHERENCE_SORT_STAGE == 2
@@ -91,8 +116,8 @@ void main() {
     }
     if (tid == 0u) {
         uint rawCount = 0u;
-        if (pc.pad0 != 0u) {
-            rawCount = indirect.commands[pc.pad0 - 1u].pad;
+        if (pc.indirectSlotPlus1 != 0u) {
+            rawCount = indirect.commands[pc.indirectSlotPlus1 - 1u].pad;
         } else {
             rawCount = (pc.sourceMode == 1u) ? queueCounters.currentShadowCount : queueCounters.activeRayCount;
             if (pc.sourceMode == 1u && queueCounters.totalShadeWorkgroups == 0u) {
@@ -105,6 +130,13 @@ void main() {
         cohMeta.indirectCmd = uvec4(wgCount, 1u, 1u, doSort ? count : 0u);
         cohMeta.activeCount = doSort ? count : 0u;
         cohMeta.activeFlag = doSort ? 1u : 0u;
+        if (pc.sourceMode == 0u) {
+            uint srcSlot = queueCounters.activeQueueSlot & 1u;
+            cohMeta.pad0 = srcSlot;
+            if (doSort) {
+                queueCounters.activeQueueSlot = srcSlot ^ 1u;
+            }
+        }
     }
 
 #elif COHERENCE_SORT_STAGE == 1
@@ -116,8 +148,8 @@ void main() {
 
     uint count = cohMeta.activeCount;
     uint wgBase = gl_WorkGroupID.x * 2048u;
-    vec3 boundsMin = vec3(pc.boundsMinX, pc.boundsMinY, pc.boundsMinZ);
-    vec3 boundsInv = vec3(pc.boundsInvExtentX, pc.boundsInvExtentY, pc.boundsInvExtentZ);
+    vec3 camPos = ubo.position.xyz;
+    uint srcSlot = subgroupBroadcastFirst(cohMeta.pad0) & 1u;
 
     [[unroll]]
     for (uint r = 0u; r < 8u; ++r) {
@@ -130,11 +162,11 @@ void main() {
                 origin = sr.originDist.xyz;
                 dir = unpackOct32(sr.dirPixelRad.x);
             } else {
-                RayGeometry rg = wfInGeomQueues[pc.queueSlot].d[idx];
+                RayGeometry rg = wfInGeomQueues[srcSlot].d[idx];
                 origin = rg.originPackedDir.xyz;
                 dir = unpackOct32(floatBitsToUint(rg.originPackedDir.w));
             }
-            uint k = computeCoherenceKey(origin, dir, boundsMin, boundsInv);
+            uint k = computeCoherenceKey(origin, dir, camPos);
             cohSortKeys.keys[idx] = uint16_t(k);
             atomicAdd(s_hist[k], 1u);
         }
@@ -195,16 +227,16 @@ void main() {
 
     uint count = cohMeta.activeCount;
     uint wgBase = gl_WorkGroupID.x * 2048u;
-    uint16_t myKeys[8];
+    uint myKeys[8];
     uint myRanks[8];
 
     [[unroll]]
     for (uint r = 0u; r < 8u; ++r) {
         uint idx = wgBase + r * 256u + tid;
         if (idx < count) {
-            uint16_t k = cohSortKeys.keys[idx];
+            uint k = uint(cohSortKeys.keys[idx]);
             myKeys[r] = k;
-            myRanks[r] = atomicAdd(s_bins[uint(k)], 1u);
+            myRanks[r] = atomicAdd(s_bins[k], 1u);
         }
     }
     barrier();
@@ -217,12 +249,19 @@ void main() {
     }
     barrier();
 
+    uint srcSlot = subgroupBroadcastFirst(cohMeta.pad0) & 1u;
+    uint dstSlot = srcSlot ^ 1u;
     [[unroll]]
     for (uint r = 0u; r < 8u; ++r) {
         uint idx = wgBase + r * 256u + tid;
         if (idx < count) {
-            uint dst = s_bins[uint(myKeys[r])] + myRanks[r];
-            cohSortedIndices.indices[dst] = idx;
+            uint dst = s_bins[myKeys[r]] + myRanks[r];
+            if (pc.sourceMode == 1u) {
+                cohSortedIndices.indices[dst] = idx;
+            } else {
+                wfOutGeomQueues[dstSlot].d[dst] = wfInGeomQueues[srcSlot].d[idx];
+                wfOutStateQueues[dstSlot].d[dst] = wfInStateQueues[srcSlot].d[idx];
+            }
         }
     }
 #endif

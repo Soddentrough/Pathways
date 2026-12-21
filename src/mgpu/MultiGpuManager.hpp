@@ -241,7 +241,6 @@ public:
                              bool enableSharpening = false,
                              float sharpness = 0.0f,
                              uint32_t totalSamples = 1u,
-                             uint32_t sortMode = 0,
                              bool isUpwaysBandParallel = false,
                              UpwaysBandSplit upwaysBand = {},
                              bool upwaysResetHistory = false,
@@ -343,7 +342,6 @@ private:
         bool enableSharpening = false;
         float sharpness = 0.0f;
         uint32_t totalSamples = 1u;
-        uint32_t sortMode = 0;
         bool isUpwaysBandParallel = false;
         bool isReblurBandParallel = false;
         bool isBandParallel = false;

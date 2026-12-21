@@ -132,10 +132,6 @@ layout(std430, binding = 18) readonly buffer MaterialIndexQueue {
     uint materialIndices[];
 };
 
-layout(std430, binding = 19) writeonly buffer SecondaryIndexQueue {
-    uint secondaryIndices[];
-};
-
 #if ENABLE_NRC
 layout(std430, binding = 20) writeonly buffer OutNRCQueryQueue {
     NRCQuery nrcQueries[];
@@ -409,6 +405,7 @@ bool writeDielectricPsrSurfaceGuides(
 #endif
 
 void main() {
+    WF_LATCH_QUEUE_SLOTS();
     uint captureMlData = WF_EFFECTIVE_CAPTURE_ML(pc.captureMlData);
     uint idx = gl_GlobalInvocationID.x;
     uint activeCount = queueCounters.currentMaterialCounts[2]; // Dielectric queue
@@ -1428,36 +1425,6 @@ void main() {
         if (targetIdx < pc.maxQueueCapacity) {
             outGeoms[targetIdx] = nextGeom;
             outStates[targetIdx] = nextState;
-        }
-    }
-
-    if (pc.secondarySortMode == 1u && waveActiveCount > 0u) {
-        // Producer-Side Binning: Record compacted ray indices into 8 directional octant queues
-        vec3 binnedDir = survivesToNext ? unpackOct32(floatBitsToUint(nextGeom.originPackedDir.w)) : vec3(0.0);
-        uint oct = survivesToNext ? getDirectionalOctant(binnedDir) : 0u;
-        uvec4 activeBallot = subgroupBallot(survivesToNext);
-        while (subgroupBallotBitCount(activeBallot) > 0u) {
-            uint leaderLane = subgroupBallotFindLSB(activeBallot);
-            uint k = subgroupBroadcast(oct, leaderLane);
-            bool isOct = survivesToNext && (oct == k);
-            uvec4 octBallot = subgroupBallot(isOct);
-            uint octCount = subgroupBallotBitCount(octBallot);
-            uint octSlot = subgroupBallotExclusiveBitCount(octBallot);
-            uint octBase = 0u;
-            if (gl_SubgroupInvocationID == leaderLane) {
-                octBase = atomicAdd(queueCounters.octantCounts[k], octCount);
-            }
-            octBase = subgroupBroadcast(octBase, leaderLane);
-            if (isOct) {
-                uint dest = k * pc.maxQueueCapacity + (octBase + octSlot);
-                if (octBase + octSlot < pc.maxQueueCapacity) {
-                    secondaryIndices[dest] = targetIdx;
-                }
-            }
-            activeBallot.x &= ~octBallot.x;
-            activeBallot.y &= ~octBallot.y;
-            activeBallot.z &= ~octBallot.z;
-            activeBallot.w &= ~octBallot.w;
         }
     }
 

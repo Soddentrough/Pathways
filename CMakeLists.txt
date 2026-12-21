@@ -148,7 +148,6 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/accum_tonemap_fused.comp
     ${SHADER_DIR}/compute/wavefront_classify.comp
     ${SHADER_DIR}/compute/wavefront_intersect.comp
-    ${SHADER_DIR}/compute/wavefront_shade.comp
     ${SHADER_DIR}/compute/wavefront_shade_diffuse.comp
     ${SHADER_DIR}/compute/wavefront_shade_dielectric.comp
     ${SHADER_DIR}/compute/wavefront_shade_complex.comp
@@ -288,10 +287,11 @@ function(add_specialized_wf_shader OUT_NAME SRC_FILE)
     set(SPV_FILES ${SPV_FILES} ${OUT_SPV} PARENT_SCOPE)
 endfunction()
 
-add_specialized_wf_shader(wavefront_coherence_sort_prep.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=0 -DCOHERENCE_SORT_BITS=12)
-add_specialized_wf_shader(wavefront_coherence_sort_hist.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=1 -DCOHERENCE_SORT_BITS=12)
-add_specialized_wf_shader(wavefront_coherence_sort_prefix.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=2 -DCOHERENCE_SORT_BITS=12)
-add_specialized_wf_shader(wavefront_coherence_sort_scatter.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=3 -DCOHERENCE_SORT_BITS=12)
+set(PATHWAYS_COHERENCE_SORT_BITS "13" CACHE STRING "Bit width of camera log-clipmap coherence sort key (12 or 13)")
+add_specialized_wf_shader(wavefront_coherence_sort_prep.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=0 -DCOHERENCE_SORT_BITS=${PATHWAYS_COHERENCE_SORT_BITS})
+add_specialized_wf_shader(wavefront_coherence_sort_hist.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=1 -DCOHERENCE_SORT_BITS=${PATHWAYS_COHERENCE_SORT_BITS})
+add_specialized_wf_shader(wavefront_coherence_sort_prefix.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=2 -DCOHERENCE_SORT_BITS=${PATHWAYS_COHERENCE_SORT_BITS})
+add_specialized_wf_shader(wavefront_coherence_sort_scatter.comp wavefront_coherence_sort.comp -DCOHERENCE_SORT_STAGE=3 -DCOHERENCE_SORT_BITS=${PATHWAYS_COHERENCE_SORT_BITS})
 add_specialized_wf_shader(wavefront_shade_dielectric_sec.comp wavefront_shade_dielectric.comp -DIS_SECONDARY_BOUNCE=1)
 
 # NRC specialized material shading variants (isolates NRC VGPR/descriptor pressure from Pure MC paths)

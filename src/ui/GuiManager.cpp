@@ -1034,16 +1034,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             ImGui::BulletText("VK_KHR_deferred_host_operations (Host Build)");
             ImGui::Text("Pipeline:           Wavefront Path Tracing (Ray Queues & DGC)");
             {
-                const char* wfSortStr = "Auto (Adaptive)";
-                if (config.wavefront_sort_mode == WavefrontSortMode::None) wfSortStr = "None (Monolithic)";
-                else if (config.wavefront_sort_mode == WavefrontSortMode::Archetype) wfSortStr = "Archetype (BSDF Buckets)";
-                else if (config.wavefront_sort_mode == WavefrontSortMode::Dual) wfSortStr = "Dual (Spatial-Morton + Material)";
-
-                const char* secSortStr = "None (Linear Queue)";
-                if (config.secondary_sort_mode == SecondarySortMode::DirectionalDGC) secSortStr = "Directional DGC (Producer-Side Binning)";
-
-                ImGui::Text("Material Sort:      %s", wfSortStr);
-                ImGui::Text("Secondary Sort:     %s", secSortStr);
+                ImGui::Text("Primary Swizzle:    8x4 2D Morton Subtile");
+                ImGui::Text("Material Sort:      Archetype (4 Specialized Microkernels)");
+                ImGui::Text("Ray Coherence:      13-Bit Camera Log-Clipmap (Adaptive)");
                 ImGui::Text("Secondary Shading:  %s", config.streamline_secondary_shading ? "Streamlined (1-Sample NEE + Lambertian)" : "Full Primary Math (4-Cand RIS + GGX)");
                 ImGui::Text("Distance Clamping:  %s", config.distance_clamping ? "Scene-Scale Invariant (D_scene * 1.25)" : "Disabled (10,000m)");
             }
@@ -3112,56 +3105,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
 
             {
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "Wavefront Material Sorting:");
-                const char* sortModes[] = {
-                    "Auto (Scene & Architecture Adaptive)",
-                    "None (Monolithic Shading Kernel)",
-                    "Archetype (BSDF Buckets via Wave-Ballot)",
-                    "Dual (3D Spatial-Morton + Material Dual-Binning)"
-                };
-                int currentSort = 0;
-                if (config.wavefront_sort_mode == WavefrontSortMode::Auto) currentSort = 0;
-                else if (config.wavefront_sort_mode == WavefrontSortMode::None) currentSort = 1;
-                else if (config.wavefront_sort_mode == WavefrontSortMode::Archetype) currentSort = 2;
-                else if (config.wavefront_sort_mode == WavefrontSortMode::Dual) currentSort = 3;
-
-                if (ImGui::Combo("Material Sort Mode##WfSort", &currentSort, sortModes, IM_ARRAYSIZE(sortModes))) {
-                    if (currentSort == 0) config.wavefront_sort_mode = WavefrontSortMode::Auto;
-                    else if (currentSort == 1) config.wavefront_sort_mode = WavefrontSortMode::None;
-                    else if (currentSort == 2) config.wavefront_sort_mode = WavefrontSortMode::Archetype;
-                    else if (currentSort == 3) config.wavefront_sort_mode = WavefrontSortMode::Dual;
-                    settingsChanged = true;
-                }
-
+                ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "Unified Ray Coherence Architecture:");
+                ImGui::TextDisabled("  -> Primary: 8x4 2D Morton + 4 Specialized BSDF Microkernels");
+                ImGui::TextDisabled("  -> Secondary & Shadow: 13-Bit Camera Log-Clipmap (Cache-Thrash Adaptive)");
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "Secondary Ray Coherency Sort:");
-                const char* secSortModes[] = {
-                    "None (Linear Unsorted Queue)",
-                    "Directional DGC (Producer-Side Binning, 8 Bins)",
-                    "Direct Coherent (Xiang 2023, 4-Lane Cluster)",
-                    "Direct Coherent (Xiang 2023, 8-Lane Cluster)"
-                };
-                int currentSecSort = 0;
-                if (config.secondary_sort_mode == SecondarySortMode::None) currentSecSort = 0;
-                else if (config.secondary_sort_mode == SecondarySortMode::DirectionalDGC) currentSecSort = 1;
-                else if (config.secondary_sort_mode == SecondarySortMode::DirectCoherent) currentSecSort = 2;
-                else if (config.secondary_sort_mode == SecondarySortMode::DirectCoherentK8) currentSecSort = 3;
-
-                if (ImGui::Combo("Secondary Ray Sort##SecSort", &currentSecSort, secSortModes, IM_ARRAYSIZE(secSortModes))) {
-                    if (currentSecSort == 0) config.secondary_sort_mode = SecondarySortMode::None;
-                    else if (currentSecSort == 1) config.secondary_sort_mode = SecondarySortMode::DirectionalDGC;
-                    else if (currentSecSort == 2) config.secondary_sort_mode = SecondarySortMode::DirectCoherent;
-                    else if (currentSecSort == 3) config.secondary_sort_mode = SecondarySortMode::DirectCoherentK8;
-                    settingsChanged = true;
-                }
-
-                if (config.secondary_sort_mode == SecondarySortMode::DirectionalDGC) {
-                    ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "  -> 8 Dedicated Octant Sub-Queues (Zero Indirection Buffer, Contiguous)");
-                } else if (config.secondary_sort_mode == SecondarySortMode::DirectCoherent || config.secondary_sort_mode == SecondarySortMode::DirectCoherentK8) {
-                    ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.45f, 1.0f), "  -> On-Chip Subgroup Tangent-Space Coherent Sampling (0 VRAM sorting overhead)");
-                } else {
-                    ImGui::TextDisabled("  -> Standard in-flight ray order (no sorting overhead)");
-                }
 
                 if (ImGui::Checkbox("Streamline Secondary Shading##SecShade", &config.streamline_secondary_shading)) {
                     settingsChanged = true;

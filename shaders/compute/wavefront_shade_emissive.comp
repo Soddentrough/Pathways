@@ -111,15 +111,12 @@ layout(std430, binding = 18) readonly buffer MaterialIndexQueue {
     uint materialIndices[];
 };
 
-layout(std430, binding = 19) writeonly buffer SecondaryIndexQueue {
-    uint secondaryIndices[];
-};
-
 layout(push_constant) uniform PushConstants {
     WavefrontShadePC pc;
 };
 
 void main() {
+    WF_LATCH_QUEUE_SLOTS();
     uint captureMlData = WF_EFFECTIVE_CAPTURE_ML(pc.captureMlData);
     uint idx = gl_GlobalInvocationID.x;
     uint activeCount = queueCounters.currentMaterialCounts[3]; // Emissive queue

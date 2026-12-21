@@ -663,12 +663,19 @@ struct RayState {
     // w: pixelIndex | specularFlag | causticApplied
 };
 
-// Ping-pong RayState and RayGeometry queues indexed via uniform scalar bounce parity (single descriptor set)
+// Ping-pong RayState and RayGeometry queues indexed via GPU-autonomous scalar queue parity (single descriptor set)
+#if defined(WF_IN_QUEUE_IDX) && defined(WF_OUT_QUEUE_IDX)
+#define WF_LATCH_QUEUE_SLOTS()
+#else
+#define WF_LATCH_QUEUE_SLOTS() \
+    const uint wfInQueueIdx_ = subgroupBroadcastFirst(queueCounters.activeQueueSlot) & 1u; \
+    const uint wfOutQueueIdx_ = wfInQueueIdx_ ^ 1u
 #ifndef WF_IN_QUEUE_IDX
-#define WF_IN_QUEUE_IDX (pc.currentBounce & 1u)
+#define WF_IN_QUEUE_IDX wfInQueueIdx_
 #endif
 #ifndef WF_OUT_QUEUE_IDX
-#define WF_OUT_QUEUE_IDX ((pc.currentBounce & 1u) ^ 1u)
+#define WF_OUT_QUEUE_IDX wfOutQueueIdx_
+#endif
 #endif
 
 #undef WAVEFRONT_QUEUE_COUNTERS_BINDING
@@ -1185,106 +1192,6 @@ vec3 sampleCosineHemisphere(vec3 normal, inout uint seed) {
     return sampleCosineHemisphereVec2(normal, randVec2(seed));
 }
 
-// Direct Coherent Cosine-Weighted Hemisphere Sampling (Xiang et al. 2023)
-// Interleaved Subgroup Grouping: Partitions 32-lane wave into 8 disjoint groups of 4 lanes (or 4 of 8)
-// 2D Spatial Stride Leader Lane Computation for On-Chip Subgroup Shuffle
-// Uses a 2D spatial stride (min pixel dist >= 2.23) to eliminate spatial correlation in 3x3 filter windows
-// while preserving SIMD execution coherence during BVH traversal.
-uint getCoherentLeaderLane(uint clusterSize, uint frameIndex) {
-    uint k = (clusterSize == 8u) ? 8u : 4u;
-    uint lane = gl_SubgroupInvocationID;
-    uint lane32 = lane & 31u;
-    uint waveBase = lane & ~31u;
-    uint row = lane32 >> 3u;
-    uint col = lane32 & 7u;
-
-    uvec4 activeLanes = subgroupBallot(true);
-
-    uint leaderLane = lane;
-    if (k == 4u) {
-        // 8 groups of 4 lanes. Spatial stride: (col + row * 5) % 8
-        uint g = (col + row * 5u) & 7u;
-        uint rot = frameIndex & 3u;
-        const uint colShifts[4] = uint[4](0u, 3u, 6u, 1u);
-        uint preferred = waveBase + ((g + colShifts[rot]) & 7u) + (rot << 3u);
-
-        bool prefActive = ((activeLanes[preferred >> 5u] >> (preferred & 31u)) & 1u) != 0u;
-        if (prefActive) {
-            leaderLane = preferred;
-        } else {
-            leaderLane = preferred;
-            for (uint i = 1u; i < 4u; ++i) {
-                uint tryRot = (rot + i) & 3u;
-                uint cand = waveBase + ((g + colShifts[tryRot]) & 7u) + (tryRot << 3u);
-                if (((activeLanes[cand >> 5u] >> (cand & 31u)) & 1u) != 0u) {
-                    leaderLane = cand;
-                    break;
-                }
-            }
-        }
-    } else {
-        // 4 groups of 8 lanes. Spatial stride: (col + row * 3) % 4
-        uint g = (col + row * 3u) & 3u;
-        uint rot = frameIndex & 7u;
-        uint rotRow = rot >> 1u;
-        uint rotColBase = (g + (rotRow * 1u)) & 3u;
-        uint rotCol = rotColBase + ((rot & 1u) << 2u);
-        uint preferred = waveBase + (rotRow << 3u) + rotCol;
-
-        bool prefActive = ((activeLanes[preferred >> 5u] >> (preferred & 31u)) & 1u) != 0u;
-        if (prefActive) {
-            leaderLane = preferred;
-        } else {
-            leaderLane = preferred;
-            for (uint i = 1u; i < 8u; ++i) {
-                uint tryRot = (rot + i) & 7u;
-                uint tryRow = tryRot >> 1u;
-                uint tryCol = ((g + (tryRow * 1u)) & 3u) + ((tryRot & 1u) << 2u);
-                uint cand = waveBase + (tryRow << 3u) + tryCol;
-                if (((activeLanes[cand >> 5u] >> (cand & 31u)) & 1u) != 0u) {
-                    leaderLane = cand;
-                    break;
-                }
-            }
-        }
-    }
-    return leaderLane;
-}
-
-// Coherent Cosine Hemisphere Sampling via On-Chip Subgroup Shuffle (Xiang et al. 2023)
-// Uses Duff et al. continuous orthonormal basis to eliminate tangent frame boundary flips.
-vec3 sampleCosineHemisphereCoherent(vec3 normal, inout uint seed, uint clusterSize, uint frameIndex) {
-    uint leaderLane = getCoherentLeaderLane(clusterSize, frameIndex);
-
-    // Advance PRNG for every lane (guarantees cross-bounce randomness)
-    vec2 rLocal = randVec2(seed);
-
-    // Broadcast leader's tangent-space sample across the coherent cluster
-    vec2 rLeader;
-    rLeader.x = subgroupShuffle(rLocal.x, leaderLane);
-    rLeader.y = subgroupShuffle(rLocal.y, leaderLane);
-    vec2 r = rLeader;
-
-    // Continuous orthonormal basis projection (Duff et al.)
-    float phi = TWO_PI * r.x;
-    float cosTheta = sqrt(r.y);
-    float sinTheta = sqrt(max(0.0, 1.0 - r.y));
-
-    vec3 b1, b2;
-    buildOrthonormalBasis(normal, b1, b2);
-
-    return normalize(b1 * (cos(phi) * sinTheta) +
-                     b2 * (sin(phi) * sinTheta) +
-                     normal * cosTheta);
-}
-
-// Coherent PRNG Float Sample via Subgroup Shuffle (for coherent Fresnel reflection/refraction coin-flips)
-float randFloatCoherent(inout uint seed, uint clusterSize, uint frameIndex) {
-    uint leaderLane = getCoherentLeaderLane(clusterSize, frameIndex);
-    float rLocal = randFloat(seed);
-    return subgroupShuffle(rLocal, leaderLane);
-}
-
 // Schlick's approximation for Fresnel reflectance
 float fresnelSchlick(float cosTheta, float refIdx) {
     float r0 = (1.0 - refIdx) / (1.0 + refIdx);
@@ -1398,47 +1305,6 @@ float distributionAnisotropicGGX(float TdotH, float BdotH, float NdotH, float ax
 // Sample Anisotropic GGX microfacet normal
 vec3 sampleAnisotropicGGX(vec3 N, vec3 T, vec3 B, float ax, float ay, inout uint seed) {
     vec2 xi = randVec2(seed);
-    float phi = atan(ay * sin(TWO_PI * xi.x), ax * cos(TWO_PI * xi.x));
-    if (phi < 0.0) phi += TWO_PI;
-    float cosTheta = sqrt(clamp((1.0 - xi.y) / max(xi.y * (ax * cos(phi) * ax * cos(phi) + ay * sin(phi) * ay * sin(phi) - 1.0) + 1.0, 1e-7), 0.0, 1.0));
-    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-    vec3 H_local = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
-    return normalize(T * H_local.x + B * H_local.y + N * H_local.z);
-}
-
-// Coherent GGX Microfacet Sampling via Subgroup Shuffle (Xiang et al. 2023)
-vec3 sampleGGXCoherent(vec3 N, float alpha, inout uint seed, uint clusterSize, uint frameIndex) {
-    uint leaderLane = getCoherentLeaderLane(clusterSize, frameIndex);
-    vec2 rLocal = randVec2(seed);
-
-    vec2 rLeader;
-    rLeader.x = subgroupShuffle(rLocal.x, leaderLane);
-    rLeader.y = subgroupShuffle(rLocal.y, leaderLane);
-    vec2 xi = rLeader;
-
-    float a2 = max(alpha * alpha, 1e-6);
-    float phi = TWO_PI * xi.x;
-    float cosTheta = sqrt(clamp((1.0 - xi.y) / max(1.0 + (a2 - 1.0) * xi.y, 1e-7), 0.0, 1.0));
-    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-
-    vec3 H_local = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
-
-    vec3 b1, b2;
-    buildOrthonormalBasis(N, b1, b2);
-
-    return normalize(b1 * H_local.x + b2 * H_local.y + N * H_local.z);
-}
-
-// Coherent Anisotropic GGX Microfacet Sampling via Subgroup Shuffle
-vec3 sampleAnisotropicGGXCoherent(vec3 N, vec3 T, vec3 B, float ax, float ay, inout uint seed, uint clusterSize, uint frameIndex) {
-    uint leaderLane = getCoherentLeaderLane(clusterSize, frameIndex);
-    vec2 rLocal = randVec2(seed);
-
-    vec2 rLeader;
-    rLeader.x = subgroupShuffle(rLocal.x, leaderLane);
-    rLeader.y = subgroupShuffle(rLocal.y, leaderLane);
-    vec2 xi = rLeader;
-
     float phi = atan(ay * sin(TWO_PI * xi.x), ax * cos(TWO_PI * xi.x));
     if (phi < 0.0) phi += TWO_PI;
     float cosTheta = sqrt(clamp((1.0 - xi.y) / max(xi.y * (ax * cos(phi) * ax * cos(phi) + ay * sin(phi) * ay * sin(phi) - 1.0) + 1.0, 1e-7), 0.0, 1.0));
@@ -1607,41 +1473,8 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
                 dgcStream.commands[b_ * 16u + 7u].y = 1u; \
                 dgcStream.commands[b_ * 16u + 7u].z = 1u; \
                 \
-                uint totalIntersectWgs_ = 0u; \
-                uint totalOctantRays_ = 0u; \
-                if (pc.secondarySortMode == 1u) { \
-                    for (uint k_ = 0u; k_ < 8u; ++k_) { \
-                        uint octCnt_ = queueCounters.octantCounts[k_]; \
-                        queueCounters.currentOctantCounts[k_] = canContinue_ ? octCnt_ : 0u; \
-                        uint octGroups_ = canContinue_ ? ((octCnt_ + 31u) / 32u) : 0u; \
-                        totalIntersectWgs_ += octGroups_; \
-                        totalOctantRays_ += octCnt_; \
-                        \
-                        indirect.commands[b_ * 16u + 8u + k_].x = octGroups_; \
-                        indirect.commands[b_ * 16u + 8u + k_].y = 1u; \
-                        indirect.commands[b_ * 16u + 8u + k_].z = 1u; \
-                        indirect.commands[b_ * 16u + 8u + k_].pad = canContinue_ ? octCnt_ : 0u; \
-                        \
-                        dgcStream.commands[b_ * 16u + 8u + k_].pipelineIndex = 1u; \
-                        dgcStream.commands[b_ * 16u + 8u + k_].x = octGroups_; \
-                        dgcStream.commands[b_ * 16u + 8u + k_].y = 1u; \
-                        dgcStream.commands[b_ * 16u + 8u + k_].z = 1u; \
-                        \
-                        queueCounters.octantCounts[k_] = 0u; \
-                    } \
-                } else { \
-                    totalIntersectWgs_ = intersectGroups_; \
-                    totalOctantRays_ = nextCount_; \
-                } \
-                queueCounters.totalIntersectWorkgroups = totalIntersectWgs_; \
-                queueCounters.secondaryRayCount = canContinue_ ? totalOctantRays_ : 0u; \
-                \
-                if (pc.secondarySortMode == 2u) { \
-                    indirect.commands[b_ * 16u + 8u].x = intersectGroups_; \
-                    indirect.commands[b_ * 16u + 8u].y = 1u; \
-                    indirect.commands[b_ * 16u + 8u].z = 1u; \
-                    indirect.commands[b_ * 16u + 8u].pad = canContinue_ ? nextCount_ : 0u; \
-                } \
+                queueCounters.totalIntersectWorkgroups = intersectGroups_; \
+                queueCounters.secondaryRayCount = canContinue_ ? nextCount_ : 0u; \
                 \
                 if (!canContinue_ && b_ + 1u < pc.maxBounces) { \
                     uint nextB_ = b_ + 1u; \
@@ -1657,7 +1490,8 @@ bool applyRussianRoulette16(inout f16vec3 throughput, float pathLum, uint bounce
                 } \
                 \
                 queueCounters.currentShadowCount = shadowCount_; \
-                queueCounters.activeRayCount = canContinue_ ? totalOctantRays_ : 0u; \
+                queueCounters.activeRayCount = canContinue_ ? nextCount_ : 0u; \
+                queueCounters.activeQueueSlot = wfOutQueueIdx_; \
                 queueCounters.nextActiveCount = 0u; \
                 queueCounters.shadowRayCount = 0u; \
                 queueCounters.retiredWorkgroups = 0u; \

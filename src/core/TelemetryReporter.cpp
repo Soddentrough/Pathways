@@ -502,22 +502,8 @@ FrameStats TelemetryReporter::getStats() const {
     stats.pipeline_type_str = "wavefront";
 
     {
-        WavefrontSortMode effectiveSort = m_engine->getEffectiveWavefrontSortMode();
-        switch (m_engine->m_config.wavefront_sort_mode) {
-            case WavefrontSortMode::Archetype: stats.wavefront_stats.sort_mode_str = "archetype"; break;
-            case WavefrontSortMode::Dual: stats.wavefront_stats.sort_mode_str = "dual"; break;
-            case WavefrontSortMode::None: stats.wavefront_stats.sort_mode_str = "none"; break;
-            case WavefrontSortMode::Auto:
-                stats.wavefront_stats.sort_mode_str = (effectiveSort == WavefrontSortMode::Dual) ? "auto (dual)" :
-                                                      (effectiveSort == WavefrontSortMode::Archetype) ? "auto (archetype)" : "auto (none)";
-                break;
-        }
-        switch (m_engine->m_config.secondary_sort_mode) {
-            case SecondarySortMode::DirectionalDGC: stats.wavefront_stats.secondary_sort_mode_str = "directional"; break;
-            case SecondarySortMode::DirectCoherent: stats.wavefront_stats.secondary_sort_mode_str = "direct-coherent"; break;
-            case SecondarySortMode::DirectCoherentK8: stats.wavefront_stats.secondary_sort_mode_str = "direct-coherent-k8"; break;
-            default: stats.wavefront_stats.secondary_sort_mode_str = "none"; break;
-        }
+        stats.wavefront_stats.sort_mode_str = "archetype";
+        stats.wavefront_stats.secondary_sort_mode_str = "log-clipmap-13b";
         if (m_engine->m_lastWavefrontProfile.valid) {
             stats.wavefront_stats.valid = true;
             stats.wavefront_stats.total_ms = m_engine->m_lastWavefrontProfile.totalMs;

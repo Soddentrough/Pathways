@@ -81,7 +81,6 @@ struct MultiGpuPlanParams {
     float envIntensity = 1.0f;
     bool temporalResetRequested = false;
     uint32_t accumulatedSamples = 1;
-    WavefrontSortMode effectiveWavefrontSortMode = WavefrontSortMode::None;
     bool envNeeEnabled = false;
     ReblurDenoiserPipeline::CameraMatrices reblurCameraMatrices{};
     UpwaysCameraMotion upwaysCameraMotion{};

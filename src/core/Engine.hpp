@@ -256,8 +256,6 @@ private:
     uint32_t getTargetBatchPixels() const;
     uint32_t getEffectiveBatchCount(uint32_t renderW, uint32_t renderH) const;
     uint32_t getEffectiveBatchPixels(uint32_t renderW, uint32_t renderH, uint32_t batchCount) const;
-    float getDivergentAreaRatio() const;
-    WavefrontSortMode getEffectiveWavefrontSortMode() const;
 
     // Effective (post-capability) DGC explicit-preprocess state, recorded during
     // pipeline init; telemetry must report this, never a hardcoded true.

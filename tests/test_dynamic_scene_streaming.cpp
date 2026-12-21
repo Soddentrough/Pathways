@@ -237,18 +237,18 @@ int main() {
 
         const auto classifySpv = loadSpvFile("wavefront_classify.comp.spv");
         const auto intersectSpv = loadSpvFile("wavefront_intersect.comp.spv");
-        const auto shadeSpv = loadSpvFile("wavefront_shade.comp.spv");
         const auto shadowSpv = loadSpvFile("wavefront_shadow.comp.spv");
         const auto shadeDiffSpv = loadSpvFile("wavefront_shade_diffuse.comp.spv");
         const auto shadeDielSpv = loadSpvFile("wavefront_shade_dielectric.comp.spv");
         const auto shadeCompSpv = loadSpvFile("wavefront_shade_complex.comp.spv");
         const auto shadeEmisSpv = loadSpvFile("wavefront_shade_emissive.comp.spv");
-        check_true(!classifySpv.empty() && !intersectSpv.empty() && !shadeSpv.empty() && !shadowSpv.empty(),
+        check_true(!classifySpv.empty() && !intersectSpv.empty() && !shadowSpv.empty() &&
+                   !shadeDiffSpv.empty() && !shadeDielSpv.empty() && !shadeCompSpv.empty() && !shadeEmisSpv.empty(),
                    "Wavefront SPIR-V binaries must be loadable");
 
         WavefrontPipeline wavefront(
             device, allocator, kWidth, kHeight,
-            classifySpv, intersectSpv, shadeSpv, shadowSpv,
+            classifySpv, intersectSpv, shadowSpv,
             shadeDiffSpv, shadeDielSpv, shadeCompSpv, shadeEmisSpv,
             context.supportsDgcExecutionSet(), {}, {}, true, context.hasSubgroupSizeControl()
         );
@@ -398,7 +398,6 @@ int main() {
             sceneData.envMapIntensity = 0.0f;
             sceneData.frameIndex = frameIdx;
             sceneData.accumulateHistory = 0u;
-            sceneData.sortMode = 1u;
             sceneData.numOpaqueTriangles = registry.getTotalOpaqueTriangleCount();
             sceneData.cameraFlags = camData.flags;
             sceneData.boundsMin = glm::vec3(-5.0f);

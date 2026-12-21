@@ -385,9 +385,6 @@ void Config::printUsage(const char* progName) {
               << "  --tile-size <int>       Tile size for tile mode: 16, 32, 64, or 128 (default: 64)\n"
               << "  --visualize-split       Visualize real-time workload split between Dual GPUs (overlay)\n\n"
               << "Wavefront Architecture:\n"
-              << "  --wavefront-sort <mode> Wavefront material sorting mode: 'auto' [default], 'dual' (D), 'none', or 'archetype' (A & B)\n"
-              << "  --use-morton            Enable 2D Morton Z-curve mapping for wavefront classification (default: disabled / linear raster)\n"
-              << "  --sec-sort <mode>       Secondary ray coherency mode: 'coherent-k8' (Xiang 2023, K=8) [default], 'direct'/'coherent' (K=4), 'directional'/'octant' (On-chip 8-bin Directional DGC), or 'none'\n"
               << "  --no-streamlined-secondary Disable streamlined secondary bounce shading (keep primary shading math on all bounces)\n"
               << "  --no-distance-clamping  Disable scene-scale intelligent secondary ray distance clamping\n"
               << "  --sec-max-dist <float>  Override maximum secondary ray distance in world units (default: 0 = auto)\n"
@@ -1378,39 +1375,25 @@ Config Config::parse(int argc, char* argv[]) {
             continue;
         }
         if ((arg == "--wavefront-sort" || arg == "--wf-sort" || arg == "--material-sort") && i + 1 < argc) {
-            std::string s = argv[++i];
-            if (s == "auto" || s == "adaptive" || s == "default") cfg.wavefront_sort_mode = WavefrontSortMode::Auto;
-            else if (s == "archetype" || s == "a" || s == "b" || s == "ab") cfg.wavefront_sort_mode = WavefrontSortMode::Archetype;
-            else if (s == "dual" || s == "d") cfg.wavefront_sort_mode = WavefrontSortMode::Dual;
-            else cfg.wavefront_sort_mode = WavefrontSortMode::None;
+            ++i;
+            Logger::warn("CLI flag '{}' is deprecated and ignored (unified 4-archetype wavefront sorting is always active).", arg);
             continue;
         }
         if (arg.starts_with("--wavefront-sort=") || arg.starts_with("--wf-sort=") || arg.starts_with("--material-sort=")) {
-            std::string s = arg.substr(arg.find('=') + 1);
-            if (s == "auto" || s == "adaptive" || s == "default") cfg.wavefront_sort_mode = WavefrontSortMode::Auto;
-            else if (s == "archetype" || s == "a" || s == "b" || s == "ab") cfg.wavefront_sort_mode = WavefrontSortMode::Archetype;
-            else if (s == "dual" || s == "d") cfg.wavefront_sort_mode = WavefrontSortMode::Dual;
-            else cfg.wavefront_sort_mode = WavefrontSortMode::None;
+            Logger::warn("CLI flag '{}' is deprecated and ignored (unified 4-archetype wavefront sorting is always active).", arg);
             continue;
         }
         if (arg == "--use-morton" || arg == "--morton") {
-            cfg.use_morton = true;
+            Logger::warn("CLI flag '{}' is deprecated and ignored (8x4 2D Morton primary swizzling is always active).", arg);
             continue;
         }
         if ((arg == "--sec-sort" || arg == "--secondary-sort" || arg == "-ss") && i + 1 < argc) {
-            std::string s = argv[++i];
-            if (s == "directional" || s == "dir" || s == "dgc" || s == "octant" || s == "1") cfg.secondary_sort_mode = SecondarySortMode::DirectionalDGC;
-            else if (s == "coherent" || s == "direct" || s == "direct-coherent" || s == "xiang" || s == "2") cfg.secondary_sort_mode = SecondarySortMode::DirectCoherent;
-            else if (s == "coherent-k8" || s == "direct-k8" || s == "3") cfg.secondary_sort_mode = SecondarySortMode::DirectCoherentK8;
-            else cfg.secondary_sort_mode = SecondarySortMode::None;
+            ++i;
+            Logger::warn("CLI flag '{}' is deprecated and ignored (unified 13-bit camera log-clipmap coherence sorting is active).", arg);
             continue;
         }
         if (arg.starts_with("--sec-sort=") || arg.starts_with("--secondary-sort=") || arg.starts_with("-ss=")) {
-            std::string s = arg.substr(arg.find('=') + 1);
-            if (s == "directional" || s == "dir" || s == "dgc" || s == "octant" || s == "1") cfg.secondary_sort_mode = SecondarySortMode::DirectionalDGC;
-            else if (s == "coherent" || s == "direct" || s == "direct-coherent" || s == "xiang" || s == "2") cfg.secondary_sort_mode = SecondarySortMode::DirectCoherent;
-            else if (s == "coherent-k8" || s == "direct-k8" || s == "3") cfg.secondary_sort_mode = SecondarySortMode::DirectCoherentK8;
-            else cfg.secondary_sort_mode = SecondarySortMode::None;
+            Logger::warn("CLI flag '{}' is deprecated and ignored (unified 13-bit camera log-clipmap coherence sorting is active).", arg);
             continue;
         }
         if ((arg == "--instance-density" || arg == "--density") && i + 1 < argc) {

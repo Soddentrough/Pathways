@@ -334,7 +334,6 @@ MultiGpuFramePlan MultiGpuCoordinator::planAndLaunchSecondary(
                                          jitterSec, (params.hardReset || params.temporalResetRequested), isSecMotion, params.frameIndex,
                                          params.config.upscaler_sharpening, params.config.upscaler_sharpening ? params.config.upscaler_sharpness : 0.0f,
                                          (params.config.progressive_accumulation && inOutAccumulatedSamples > 0) ? inOutAccumulatedSamples : 1u,
-                                         static_cast<uint32_t>(params.effectiveWavefrontSortMode),
                                          plan.isUpwaysBandParallel, plan.upwaysBand,
                                          (params.hardReset || params.temporalResetRequested), 1.0f,
                                          plan.isReblurBandParallel, params.reblurCameraMatrices, params.upwaysCameraMotion);

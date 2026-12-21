@@ -26,20 +26,6 @@ enum class AccumFormat {
     R11G11B10_UFLOAT // 32-bit Packed Float HDR (Maximum PCIe bandwidth efficiency, 50% transfer payload vs RGBA16)
 };
 
-enum class WavefrontSortMode {
-    None = 0,      // Monolithic shade kernel, no material partitioning
-    Archetype = 1, // Multi-queue wave-ballot partitioning with DGC Execution Sets
-    Dual = 2,      // 3D Spatial-Morton intra-wave sort + Archetype dual-binning
-    Auto = 3       // Scene & hardware adaptive sorting mode (Default)
-};
-
-enum class SecondarySortMode {
-    None = 0,           // Standard unsorted secondary rays (Default)
-    DirectionalDGC = 1, // Option 1: On-Chip Directional Multi-Queue Binning via DGC & subgroup ballots
-    DirectCoherent = 2, // Direct Coherent Ray Generation via Tangent Space Reuse (Xiang et al. 2023, K=4)
-    DirectCoherentK8 = 3 // Direct Coherent Ray Generation via Tangent Space Reuse (Xiang et al. 2023, K=8)
-};
-
 enum class DenoiserMode {
     None = 0,               // Raw stochastic path traced output (unfiltered progressive)
     Upways = 1,             // Upways Neural Reconstruction & Super-Resolution (Wave32 WMMA)
@@ -107,11 +93,8 @@ enum class CaptureCameraMode {
 };
 
 struct Config {
-    WavefrontSortMode wavefront_sort_mode = WavefrontSortMode::Auto; // Default: Scene & hardware adaptive sorting
-    bool use_morton = false; // 2D Morton Z-curve mapping for wavefront classification (default: false / linear raster)
     uint32_t batch_count = 0;    // Coarse batch count (0 = auto-detect based on GPU profile, 1 = monolithic, 2, 4, 8, etc.)
     uint32_t batch_pixels = 0;   // Coarse batch ray budget in pixels (0 = auto-detect based on GPU profile)
-    SecondarySortMode secondary_sort_mode = SecondarySortMode::DirectCoherentK8; // Direct Coherent Ray Generation via Tangent Space Reuse (Xiang et al. 2023, K=8) [Default: 100% coalesced SIMD reads]
     bool enable_macro_blas = false;        // Merge static instance clusters into spatial Macro-BLASes [Default: false on APU to preserve L2 cache locality]
     uint32_t macro_blas_max_tris = 250000; // Maximum geometry expansion budget for Macro-BLAS merging (250k tris ~ 32 MB VRAM)
     uint32_t macro_blas_max_prop_tris = 800; // Maximum prototype triangle count to be considered a prop candidate for merging

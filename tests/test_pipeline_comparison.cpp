@@ -76,7 +76,6 @@ int main() {
 
         // Default pipeline configuration
         Config cfgDef;
-        check_true(cfgDef.wavefront_sort_mode == WavefrontSortMode::Auto, "Default sort mode is Auto");
 
         // Removed legacy --pipeline flag (both rtp and wavefront) must be rejected
         check_true(parseRejected({ "pathways", "--pipeline", "rtp" }),
@@ -84,22 +83,18 @@ int main() {
         check_true(parseRejected({ "pathways", "--pipeline", "wavefront" }),
                    "Removed --pipeline wavefront must throw std::runtime_error");
 
-        // Wavefront sort modes: auto, none, archetype, dual
-        const char* argvSortAuto[] = { "pathways", "--wavefront-sort", "auto" };
-        Config cSortAuto = Config::parse(3, const_cast<char**>(argvSortAuto));
-        check_true(cSortAuto.wavefront_sort_mode == WavefrontSortMode::Auto, "Sort mode Auto parsed correctly");
-
-        const char* argvSortNone[] = { "pathways", "--wavefront-sort", "none" };
-        Config cSortNone = Config::parse(3, const_cast<char**>(argvSortNone));
-        check_true(cSortNone.wavefront_sort_mode == WavefrontSortMode::None, "Sort mode None parsed correctly");
-
-        const char* argvSortArch[] = { "pathways", "--wavefront-sort", "archetype" };
-        Config cSortArch = Config::parse(3, const_cast<char**>(argvSortArch));
-        check_true(cSortArch.wavefront_sort_mode == WavefrontSortMode::Archetype, "Sort mode Archetype parsed correctly");
-
-        const char* argvSortDual[] = { "pathways", "--wavefront-sort", "dual" };
-        Config cSortDual = Config::parse(3, const_cast<char**>(argvSortDual));
-        check_true(cSortDual.wavefront_sort_mode == WavefrontSortMode::Dual, "Sort mode Dual parsed correctly");
+        // Deprecated legacy sorting flags are accepted as backward-compatible no-ops without throwing
+        const char* argvSortCompat[] = {
+            "pathways",
+            "--wavefront-sort", "auto",
+            "--wavefront-sort=archetype",
+            "--sec-sort", "directional",
+            "--sec-sort=coherent-k8",
+            "--use-morton",
+            "--spp", "3"
+        };
+        Config cSortCompat = Config::parse(static_cast<int>(std::size(argvSortCompat)), const_cast<char**>(argvSortCompat));
+        check_true(cSortCompat.spp == 3u, "Deprecated sorting flags parse cleanly as backward-compatible no-ops");
 
         // Indirect / secondary bounce radiance clamping
         check_true(cfgDef.indirect_clamp == 35.0f, "Default indirect clamp is 35.0 cd/m2");
@@ -243,14 +238,10 @@ int main() {
 
         // Tier 1 default alignment checks
         check_true(cfgDef.delta_unroll == 4u, "Default delta_unroll must be 4");
-        check_true(cfgDef.secondary_sort_mode == SecondarySortMode::DirectCoherentK8,
-                   "Default secondary_sort_mode must be DirectCoherentK8");
 
         const char* argvSecOv[] = { "pathways", "--delta-unroll", "2", "--sec-sort", "direct" };
         Config cTier1Ov = Config::parse(5, const_cast<char**>(argvSecOv));
-        check_true(cTier1Ov.delta_unroll == 2u, "--delta-unroll 2 overrides default");
-        check_true(cTier1Ov.secondary_sort_mode == SecondarySortMode::DirectCoherent,
-                   "--sec-sort direct overrides default");
+        check_true(cTier1Ov.delta_unroll == 2u, "--delta-unroll 2 overrides default alongside deprecated --sec-sort");
 
         const char* argvUnrollOff[] = { "pathways", "--delta-unroll", "0" };
         Config cUnrollOff = Config::parse(3, const_cast<char**>(argvUnrollOff));
@@ -311,11 +302,11 @@ int main() {
 
         // Verify shared C++/GLSL push-constant & counter ABI sizes from wavefront_shared.glsl
         check_true(sizeof(QueueCountersBuffer) == 256, "QueueCountersBuffer must be 256 bytes");
-        check_true(sizeof(WavefrontClassifyPC) == 88, "WavefrontClassifyPC must be 88 bytes");
-        check_true(sizeof(WavefrontShadePC) == 104, "WavefrontShadePC must be 104 bytes");
+        check_true(sizeof(WavefrontClassifyPC) == 80, "WavefrontClassifyPC must be 80 bytes");
+        check_true(sizeof(WavefrontShadePC) == 100, "WavefrontShadePC must be 100 bytes");
         check_true(sizeof(WavefrontShadowPC) == 48, "WavefrontShadowPC must be 48 bytes");
-        check_true(sizeof(WavefrontIntersectPC) == 96, "WavefrontIntersectPC must be 96 bytes");
-        check_true(sizeof(WavefrontCoherenceSortPC) == 56, "WavefrontCoherenceSortPC must be 56 bytes");
+        check_true(sizeof(WavefrontIntersectPC) == 56, "WavefrontIntersectPC must be 56 bytes");
+        check_true(sizeof(WavefrontCoherenceSortPC) == 16, "WavefrontCoherenceSortPC must be 16 bytes");
 
         // Actual WavefrontPipeline::allocateQueues per-slot ray queue sizes:
         // RayGeometry (16 B x 2 ping-pong) + RayState (16 B x 2 ping-pong) +

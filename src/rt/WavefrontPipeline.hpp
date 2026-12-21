@@ -22,11 +22,8 @@ struct WavefrontSceneData {
     uint32_t hasEnvMap = 0;
     float envMapIntensity = 1.0f;
     uint32_t frameIndex = 0;
-    uint32_t useMorton = 0;
     uint32_t accumulateHistory = 1;
-    uint32_t sortMode = 0; // 0: None, 1: Archetype, 2: BDA, 3: Dual
     uint32_t numOpaqueTriangles = 0;
-    uint32_t secondarySortMode = 0; // 0: None, 1: Directional DGC, 2: Spatial Index
     uint32_t cameraFlags = 0;
     bool enableNrc = false;
     uint32_t nrcBounce = 2;
@@ -67,7 +64,6 @@ public:
                       uint32_t width, uint32_t height,
                       const std::vector<char>& classifyCode,
                       const std::vector<char>& intersectCode,
-                      const std::vector<char>& shadeCode,
                       const std::vector<char>& shadowCode,
                       const std::vector<char>& shadeDiffuseCode = {},
                       const std::vector<char>& shadeDielectricCode = {},
@@ -204,11 +200,6 @@ public:
         const std::vector<char>& shadeDielectricRestirNrcCode = {},
         const std::vector<char>& shadeDielectricSecRestirNrcCode = {});
 
-    void ensureSecondaryIndexQueue();
-    [[nodiscard]] bool hasSecondaryIndexQueue() const noexcept {
-        return m_secondaryIndexQueue[0] != nullptr && m_secondaryIndexQueue[1] != nullptr;
-    }
-
     bool hasAlphaIntersectPipeline() const noexcept { return m_intersectAlphaPipeline != VK_NULL_HANDLE; }
     bool hasAlphaTraversalPipelines() const noexcept {
         return m_intersectAlphaPipeline != VK_NULL_HANDLE &&
@@ -227,8 +218,9 @@ public:
     void recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t width, uint32_t height,
                      uint32_t spp, uint32_t maxBounces,
                      const WavefrontSceneData& sceneData);
-    void setWarmupSppOverride(uint32_t spp) { m_warmupSppOverride = spp; }
+    void setWarmupSppOverride(uint32_t spp);
     uint32_t getWarmupSppOverride() const { return m_warmupSppOverride; }
+    void resetAdaptiveCoherence() noexcept;
 
     struct BounceProfilingData {
         uint32_t bounce = 0;
@@ -265,8 +257,7 @@ public:
         std::vector<BounceProfilingData> bounces;
         double queueMemoryFootprintMb = 0.0;
         double estimatedVramTrafficMb = 0.0;
-        uint32_t sortMode = 0;
-        uint32_t secondarySortMode = 0;
+        uint32_t coherenceSortMask = 0;
         uint32_t numBatches = 1;
     };
 
@@ -292,7 +283,6 @@ private:
     void updateQueueDescriptors();
     void createPipelines(const std::vector<char>& classifyCode,
                          const std::vector<char>& intersectCode,
-                         const std::vector<char>& shadeCode,
                          const std::vector<char>& shadowCode,
                          const std::vector<char>& shadeDiffuseCode,
                          const std::vector<char>& shadeDielectricCode,
@@ -305,9 +295,7 @@ private:
     uint32_t getActiveCoherenceSortMask() const;
     void updateAdaptiveCoherence(uint32_t frameSlot, const WavefrontProfilingData& data);
     void recordCoherenceSort(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t sourceMode,
-                             uint32_t queueSlot, uint32_t maxCapacity,
-                             const glm::vec3& boundsMin, const glm::vec3& boundsMax,
-                             uint32_t indirectSlot = UINT32_MAX);
+                             uint32_t maxCapacity, uint32_t indirectSlot = UINT32_MAX);
 
     struct ComputePipelineSpec {
         const std::vector<char>* code = nullptr;
@@ -332,8 +320,6 @@ private:
     uint32_t m_height = 0;
     uint32_t m_maxCapacity = 0;
     uint32_t m_maxBatchPixels = 0;
-    uint32_t m_sortMode = 0;
-    uint32_t m_secondarySortMode = 0;
     bool m_supportsExecutionSet = false;
     bool m_enableDgcPreprocess = true;
 
@@ -343,8 +329,7 @@ private:
     std::array<std::unique_ptr<Buffer>, 2> m_rayStateQueueA; // 16B PackedRayState
     std::array<std::unique_ptr<Buffer>, 2> m_rayStateQueueB; // 16B PackedRayState
     std::array<std::unique_ptr<Buffer>, 2> m_rayHitQueue;    // 32B PackedRayHit
-    std::array<std::unique_ptr<Buffer>, 2> m_materialIndexQueue; // 4B index * 6 archetypes (Index-Based Material Queues)
-    std::array<std::unique_ptr<Buffer>, 2> m_secondaryIndexQueue; // 4B index * 8 octants (Directional DGC Queues)
+    std::array<std::unique_ptr<Buffer>, 2> m_materialIndexQueue; // 4B index * 4 archetypes (Index-Based Material Queues)
     std::array<std::unique_ptr<Buffer>, 2> m_shadowQueue;    // 32B PackedShadowRay
     std::array<std::unique_ptr<Buffer>, 2> m_queueCounters;
     std::array<std::unique_ptr<Buffer>, 2> m_indirectArgs;     // Pure DEVICE_LOCAL indirect dispatch commands
@@ -367,7 +352,6 @@ private:
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_classifyPipeline = VK_NULL_HANDLE;
     VkPipeline m_intersectPipeline = VK_NULL_HANDLE;
-    VkPipeline m_shadePipeline = VK_NULL_HANDLE;
     VkPipeline m_shadowPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDiffusePipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricPipeline = VK_NULL_HANDLE;
@@ -482,19 +466,17 @@ private:
     std::unique_ptr<Image> m_dummyRg32uiImage;
     std::unique_ptr<Image> m_dummyRgba32uiImage;
     std::unique_ptr<Image> m_dummyR8Image;
-    std::unique_ptr<Buffer> m_dummyReservoir; // 128B fallback target for ReSTIR reservoir bindings 32/36 & inactive binding 19
+    std::unique_ptr<Buffer> m_dummyReservoir; // 128B fallback target for ReSTIR reservoir bindings 32/36
     bool m_dummyImageTransitioned = false;
     bool m_supportsSubgroupSizeControl = true;
-    bool m_secondaryIndexQueueEnabled = false;
     uint32_t m_warmupSppOverride = 0;
     bool m_coherenceEnvOverride = false;
-    uint32_t m_coherenceSortMask = 2u; // Shadow (2): avoids scrambling B0 Intersect's materialIndices locality
-    uint32_t m_coherenceKeyMode = 0u;
+    uint32_t m_coherenceSortMask = 0u;
     uint32_t m_coherenceMinRays = 65536u;
 
     struct AdaptiveCoherenceStage {
-        enum class Phase : uint8_t { MeasureOff, MeasureOn, Steady };
-        Phase phase = Phase::MeasureOff;
+        enum class Phase : uint8_t { Steady, MeasureOff, MeasureOn };
+        Phase phase = Phase::Steady;
         bool enabled = false;
         uint32_t sampleCount = 0;
         uint32_t steadyFrames = 0;
@@ -505,6 +487,7 @@ private:
         double emaMs = 0.0;
     };
     AdaptiveCoherenceStage m_adaptShadow;
+    AdaptiveCoherenceStage m_adaptIntersect;
     uint64_t m_recordFrameSeq = 0;
     std::array<uint64_t, 2> m_slotFrameSeq = { 0, 0 };
     std::array<uint32_t, 2> m_slotCoherenceSortMask = { 0, 0 };
