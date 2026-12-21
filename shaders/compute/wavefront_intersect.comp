@@ -22,6 +22,10 @@ layout(binding = 1) uniform CameraUBO {
     uint spp;
     uint maxBounces;
     uint flags;
+    mat4 unjitteredViewProj;
+    vec4 jitterOffset;
+    vec4 prevJitterOffset;
+    vec4 dualTlasParams;
 } ubo;
 
 layout(std430, binding = 2) readonly buffer TrianglesBuffer {
@@ -72,7 +76,7 @@ layout(push_constant) uniform PushConstants {
 void main() {
     WF_LATCH_QUEUE_SLOTS();
     uint idx = gl_GlobalInvocationID.x;
-    uint activeCount = queueCounters.activeRayCount;
+    uint activeCount = min(queueCounters.activeRayCount, pc.maxQueueCapacity);
     bool inRange = (idx < activeCount);
     uint rayIdx = idx;
 
@@ -145,9 +149,9 @@ void main() {
             waveQueueBase = subgroupBroadcast(waveQueueBase, firstActiveLane);
 
             if (inRange) {
-                uint targetIdx = leaderArchetype * pc.maxQueueCapacity + (waveQueueBase + laneSlot);
-                if (waveQueueBase + laneSlot < pc.maxQueueCapacity) {
-                    materialIndices[targetIdx] = sourceIdx;
+                uint slot = waveQueueBase + laneSlot;
+                if (slot < pc.maxQueueCapacity) {
+                    materialIndices[wfMaterialQueueWriteIndex(leaderArchetype, slot, pc.maxQueueCapacity)] = sourceIdx;
                 }
             }
         } else if (!isUniformWave) {
@@ -170,9 +174,9 @@ void main() {
                     waveQueueBase = subgroupBroadcast(waveQueueBase, leader);
 
                     if (isMatch) {
-                        uint targetIdx = k * pc.maxQueueCapacity + (waveQueueBase + laneSlot);
-                        if (waveQueueBase + laneSlot < pc.maxQueueCapacity) {
-                            materialIndices[targetIdx] = sourceIdx;
+                        uint slot = waveQueueBase + laneSlot;
+                        if (slot < pc.maxQueueCapacity) {
+                            materialIndices[wfMaterialQueueWriteIndex(k, slot, pc.maxQueueCapacity)] = sourceIdx;
                         }
                     }
                 }

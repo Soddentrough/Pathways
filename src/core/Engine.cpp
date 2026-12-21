@@ -1197,7 +1197,7 @@ void Engine::clusterInstancesToMacroBlas(SceneData& scene) {
 
 void Engine::partitionSceneGeometry() {
     if (m_geometryPipeline) {
-        m_geometryPipeline->partitionSceneGeometry(m_sceneData, m_numOpaqueTriangles);
+        m_geometryPipeline->partitionSceneGeometry(m_sceneData, m_numOpaqueTriangles, m_config.alpha_far_stochastic_lod);
     }
 }
 
@@ -1920,6 +1920,10 @@ void Engine::updateWavefrontSceneDescriptors(int32_t singleFrameSlot) {
         ? m_dynamicScene->getDynamicTlasHandle()
         : VK_NULL_HANDLE;
     if (m_useSpatialLightGrid && m_spatialLightGrid) {
+        wfParams.spatialLightTreeBuffers = {
+            m_spatialLightGrid->getLightTreeBuffer(0),
+            m_spatialLightGrid->getLightTreeBuffer(1)
+        };
         wfParams.spatialLightGridBuffers = {
             m_spatialLightGrid->getGridBuffer(0),
             m_spatialLightGrid->getGridBuffer(1)
@@ -2304,6 +2308,7 @@ void Engine::initStreamingWorldScene(const ResolvedSceneSpec& spec) {
                 : ((isNight || isDusk) ? 8u : 0u);
             procCfg.localLightsPerSector = effLightsPerSector;
             procCfg.useFiniteRadiusLights = true;
+            procCfg.emitHorizonAnalyticalLights = true;
             procCfg.lowResTexSize = 16u;
             procCfg.highResTexSize = 128u;
             procCfg.includeHighResTextureUpgrade = true;
@@ -4129,7 +4134,8 @@ void Engine::renderFrame() {
     if (isOpenWorldActive() && m_config.world_aerial_perspective) {
         flags |= (1u << 15);
     }
-    if (isOpenWorldActive() && m_config.world_stochastic_lod) {
+    if ((isOpenWorldActive() && m_config.world_stochastic_lod) ||
+        (!isOpenWorldActive() && m_config.alpha_far_stochastic_lod && m_dynamicScene && m_dynamicScene->hasAlphaFarStochasticClusters())) {
         flags |= (1u << 16);
     }
     if (isOpenWorldActive() && m_config.world_cluster_debug_mode == 1u) {
@@ -4253,6 +4259,39 @@ void Engine::renderFrame() {
     CameraUniform ubo = m_camera->getUniformData(m_frameIndex, uboSpp, activeBounces, flags,
                                                  enableJitter, renderW, renderH, 0, /*updatePrev=*/false,
                                                  jitterSeqLen);
+    if ((flags & (1u << 19)) != 0u && m_worldStreamer) {
+        const WorldStreamerStats& ws = m_worldStreamer->stats();
+        const float fovDeg = std::clamp(m_camera->getFov(), 5.0f, 170.0f);
+        const float projScale = (static_cast<float>(std::max(1u, renderH)) * 0.5f) /
+                                std::tan(glm::radians(fovDeg) * 0.5f);
+        const float effectiveTauPx = std::max({
+            0.5f, m_config.world_lod_error_px, static_cast<float>(ws.currentSlidingTauPx)
+        });
+        const float shadowStretch = m_dynamicScene ? m_dynamicScene->getDirectionalShadowStretch() : 2.0f;
+        const float overlapMargin = std::max(ws.proxyOverlapMarginMeters, 0.05f);
+        const float keepR = std::max(ws.lod0KeepRadiusMeters, overlapMargin * 2.0f);
+        const float rawSpan = (ws.detailOccluderSpanMeters > 0.0f)
+            ? (ws.detailOccluderSpanMeters * shadowStretch)
+            : keepR;
+        const float detailRayMax = std::clamp(rawSpan, overlapMargin * 2.0f, keepR);
+        const float featR = (ws.detailFeatureRadiusMeters > 0.0f) ? ws.detailFeatureRadiusMeters : (0.15f * detailRayMax);
+        const float tanHalfFov = std::max(0.05f, std::tan(glm::radians(fovDeg) * 0.5f));
+        // Bounce 1+ diffuse/glossy GI cone resolution cutoff: where a DetailOnly feature's horizontal radius
+        // subtends < 5% of viewport half-angle (beyond which proxyTopLevelAS captures indirect radiosity).
+        const float giConeCutoff = featR / (0.05f * tanHalfFov * std::sqrt(effectiveTauPx));
+        const float detailSecCutoff = std::clamp(std::max(detailRayMax * 1.25f, giConeCutoff), detailRayMax, keepR);
+        // Bounce 0 direct shadow cutoff: where a DetailOnly crown/tower radius subtends < 6 * effectiveTauPx
+        // on screen (beyond which canopy-tinted proxy terrain + LOD 1..2 proxy structures take over).
+        const float projCutoff = (featR * projScale) / (6.0f * effectiveTauPx);
+        const float maxResidentR = std::max(ws.maxDetailResidentRadiusMeters, detailSecCutoff);
+        const float detailPrimShdCutoff = std::clamp(
+            ws.cameraClearanceToDetailMeters + projCutoff,
+            detailSecCutoff,
+            maxResidentR
+        );
+        ubo.position.w = ws.cameraClearanceToDetailMeters;
+        ubo.dualTlasParams = glm::vec4(detailRayMax, overlapMargin, detailSecCutoff, detailPrimShdCutoff);
+    }
     m_cameraUBOs[m_currentFrame]->copyFrom(&ubo, sizeof(CameraUniform));
 
     // Track exact sub-pixel camera jitter in UV units across frames for ReBLUR / FFX RR
@@ -4403,9 +4442,14 @@ void Engine::renderFrame() {
                 skipRayTracing = true;
                 m_slotSkippedRayTracing[m_currentFrame] = true;
             } else if (m_spatialLightGrid && m_numLights > 0u && !skipRayTracing) {
+                const glm::dvec3 wOrig = m_dynamicScene ? m_dynamicScene->getWorldOrigin() : glm::dvec3(0.0);
                 m_spatialLightGrid->recordBuild(
                     cmd, m_currentFrame, m_lightBuffer, m_numLights,
-                    m_camera ? m_camera->getPosition() : glm::vec3(0.0f)
+                    m_camera ? m_camera->getPosition() : glm::vec3(0.0f),
+                    SLG_DEFAULT_CELL_SIZE,
+                    true,
+                    SLG_CASCADE_BASE_CELL_SIZE,
+                    glm::vec2(static_cast<float>(wOrig.x), static_cast<float>(wOrig.z))
                 );
             }
             if (!skipRayTracing && m_windSim && m_tetCageRuntime && m_tetCageRuntime->getInstanceCount() > 0u) {
@@ -4425,8 +4469,31 @@ void Engine::renderFrame() {
                 m_tetCageRuntime->recordDeformAndEmit(cmd, *m_windSim, tetParams, m_instanceBuffer, m_currentFrame);
             }
         } else {
-            if (m_tlasUpdatePipeline && m_tlasUpdatePipeline->needsGpuUpdate() && m_tlas) {
-                recordGpuTlasUpdate(cmd, m_currentFrame, true);
+            const bool alphaStochasticActive = m_config.alpha_far_stochastic_lod &&
+                                               m_dynamicScene &&
+                                               m_dynamicScene->hasAlphaFarStochasticClusters();
+            if (m_tlasUpdatePipeline && m_tlas) {
+                if (alphaStochasticActive) {
+                    const float fovDeg = m_camera ? std::clamp(m_camera->getFov(), 5.0f, 170.0f) : 60.0f;
+                    const float projScale = (static_cast<float>(std::max(1u, renderH)) * 0.5f) /
+                                            std::tan(glm::radians(fovDeg) * 0.5f);
+                    const bool temporalDitherActive = m_config.progressive_accumulation ||
+                                                      m_config.denoiser_mode != DenoiserMode::None ||
+                                                      m_config.upscaler_mode != UpscalerMode::None;
+                    const float ditherPhase = temporalDitherActive ? static_cast<float>(m_frameIndex) : 0.0f;
+                    GpuLodCutParams alphaLodCut{};
+                    alphaLodCut.enableGpuLodCut = true;
+                    alphaLodCut.errorThresholdPx = m_config.alpha_far_stochastic_px;
+                    alphaLodCut.cameraPos = m_camera ? m_camera->getPosition() : glm::vec3(0.0f);
+                    alphaLodCut.projScale = projScale;
+                    alphaLodCut.compactActiveInstances = false;
+                    alphaLodCut.simTimeSec = ditherPhase;
+                    alphaLodCut.prevSimTimeSec = ditherPhase;
+                    m_tlasUpdatePipeline->recordGpuTlasUpdate(
+                        cmd, m_currentFrame, m_asManager, m_tlas, false, &alphaLodCut);
+                } else if (m_tlasUpdatePipeline->needsGpuUpdate()) {
+                    recordGpuTlasUpdate(cmd, m_currentFrame, true);
+                }
             }
             if (m_dynamicScene) {
                 m_dynamicScene->recordDynamicLightUpload(cmd, m_currentFrame);

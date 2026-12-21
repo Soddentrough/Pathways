@@ -144,7 +144,7 @@ struct SectorSharedMeshInstance {
     uint32_t instanceSeed = 0u;
     bool gpuAnimated = false;
     glm::vec3 animParams{0.0f}; // x = orbitRadius (m), y = bobAmplitude (m), z = angularSpeed (rad/s)
-    float cullProtectDist = 550.0f;
+    float cullProtectDist = 0.0f; // 0 = derive dynamically from streamer LOD 0 keep radius
 };
 
 struct MergedTreeSubclusterBounds {

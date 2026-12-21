@@ -1,9 +1,24 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #include "spatial_light_grid_shared.glsl"
 
-layout(local_size_x = 64) in;
+// Specialization-driven multi-stage GPU hierarchical light builder:
+//   Stage 0: Extract directional lights + camera-centric asinh Log-Morton 30-bit keys for local lights
+//   Stage 1: 10-bit Radix Sort per-workgroup histogram
+//   Stage 2: 10-bit Radix Sort global prefix sum across workgroups & bins
+//   Stage 3: 10-bit Radix Sort deterministic Wave32 stable scatter
+//   Stage 4: Initialize sorted LightTree leaf nodes, lightRank[lightIdx], and SpatialLightGridHeader
+//   Stage 5: Bottom-up 4-ary LightTree AABB + flux + orientation cone + maxEffectiveRadius pull-up
+//   Stage 6: 14-level (1m -> ±32.8km) top-down greedy LightTree cluster-cut + double-banked visFeedback snapshot/decay
+layout(constant_id = 0) const uint LIGHT_GRID_STAGE = 0u;
+
+layout(local_size_x = 256) in;
+
+#define LIGHT_TREE_INVALID_CHILD   0x7FFFFFFFu
+#define LIGHT_TREE_LEAF_BIT        0x80000000u
+#define LIGHT_TREE_SINGLE_LEAF_BIT 0x40000000u
 
 struct Light {
     vec4 position;
@@ -16,156 +31,662 @@ struct Light {
     vec4 pad1;
 };
 
+struct LightTreeNode {
+    vec4 centerFlux;
+    uvec4 extentConeChild;
+};
+
 layout(std430, binding = 0) readonly buffer LightsBuffer {
     Light lights[];
 };
 
 layout(std430, binding = 1) coherent buffer SpatialLightGridBuffer {
     SpatialLightGridHeader header;
-    SpatialLightGridCell cells[];
+    uint lightRank[];
 } grid;
 
 layout(std430, binding = 2) coherent buffer SpatialLightCascadeBuffer {
     SpatialLightGridCell cascadeCells[];
 } cascades;
 
+layout(std430, binding = 3) coherent buffer SpatialLightTreeBuffer {
+    LightTreeNode lightNodes[];
+};
+
+layout(std430, binding = 4) coherent buffer SpatialLightVisFeedbackBuffer {
+    SpatialLightVisFeedbackEntry visFeedback[];
+};
+
+layout(std430, binding = 5) coherent buffer SpatialLightSortScratchBuffer {
+    uint localCount;
+    uint clusterCount;
+    uint padMeta0;
+    uint padMeta1;
+    uvec2 sortBufA[SLG_MAX_HIERARCHY_LIGHTS];
+    uvec2 sortBufB[SLG_MAX_HIERARCHY_LIGHTS];
+    uint wgHist[1024u * 256u];
+    float nodeMaxRad[SLG_MAX_LIGHT_TREE_NODES];
+} scratch;
+
 layout(push_constant) uniform PushConstants {
     SpatialLightGridBuildPC pc;
 };
 
+// Shared on-chip LDS reused across specialized stages (31 * 256 * 4 = 31,744 B <= 32 KB RDNA4 WG limit -> 0 VGPR scratch spills):
+//   Stages 1 & 3: s_lds[0..1023] = 10-bit radix histogram / offsets
+//   Stage 2:      s_lds[0..7]    = per-subgroup prefix totals
+//   Stage 6:      s_lds[s*256 + tid] = strided bank-conflict-free packed (score14 << 17 | nodeIdx17) Lightcut priority entries
+shared uint s_lds[SLG_MAX_LIGHTS_PER_CELL * 256u];
+
+uint expandBits10(uint v) {
+    v &= 0x3FFu;
+    v = (v * 0x00010001u) & 0xFF0000FFu;
+    v = (v * 0x00000101u) & 0x0F00F00Fu;
+    v = (v * 0x00000011u) & 0xC30C30C3u;
+    v = (v * 0x00000005u) & 0x49249249u;
+    return v;
+}
+
+uint packOct32Cone(vec3 v) {
+    float len = length(v);
+    v = (len > 1e-6) ? (v / len) : vec3(0.0, 1.0, 0.0);
+    float l1 = abs(v.x) + abs(v.y) + abs(v.z);
+    v = (l1 > 1e-6) ? (v / l1) : vec3(0.0, 1.0, 0.0);
+    vec2 enc = v.xy;
+    if (v.z < 0.0) {
+        vec2 s = vec2((enc.x >= 0.0) ? 1.0 : -1.0, (enc.y >= 0.0) ? 1.0 : -1.0);
+        enc = (vec2(1.0) - abs(v.yx)) * s;
+    }
+    return packSnorm2x16(enc);
+}
+
+vec3 unpackOct32Cone(uint p) {
+    vec2 e = unpackSnorm2x16(p);
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2((v.x >= 0.0) ? 1.0 : -1.0, (v.y >= 0.0) ? 1.0 : -1.0);
+        v.xy = (vec2(1.0) - abs(v.yx)) * s;
+    }
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-12) ? (v * inversesqrt(lenSq)) : vec3(0.0, 1.0, 0.0);
+}
+
+void combineBoundingCones(vec3 axisA, float cosA, vec3 axisB, float cosB, out vec3 outAxis, out float outCos) {
+    if (cosA <= -0.999 || cosB <= -0.999) {
+        outAxis = vec3(0.0, 1.0, 0.0);
+        outCos = -1.0;
+        return;
+    }
+    float dotVal = clamp(dot(axisA, axisB), -1.0, 1.0);
+    float angleAB = acos(dotVal);
+    float thetaA = acos(clamp(cosA, -1.0, 1.0));
+    float thetaB = acos(clamp(cosB, -1.0, 1.0));
+    if (angleAB + thetaB <= thetaA) {
+        outAxis = axisA;
+        outCos = cosA;
+        return;
+    }
+    if (angleAB + thetaA <= thetaB) {
+        outAxis = axisB;
+        outCos = cosB;
+        return;
+    }
+    float newTheta = 0.5 * (thetaA + thetaB + angleAB);
+    if (newTheta >= 3.14159265) {
+        outAxis = vec3(0.0, 1.0, 0.0);
+        outCos = -1.0;
+        return;
+    }
+    float rotAngle = newTheta - thetaA;
+    vec3 ortho = axisB - dotVal * axisA;
+    float orthoLen = length(ortho);
+    if (orthoLen > 1e-5) {
+        outAxis = normalize(axisA * cos(rotAngle) + (ortho / orthoLen) * sin(rotAngle));
+    } else {
+        outAxis = axisA;
+    }
+    outCos = clamp(cos(newTheta), -1.0, 1.0);
+}
+
+float estimateLightIrradianceWeight(in Light light, uint lightType) {
+    float lum = dot(light.emission.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float storedFlux = light.sampling.w;
+    if (lightType == 1u) {
+        // Normalize spot/point solid-angle flux to pi * intensity so DIRECTIONAL (pi * E),
+        // AREA (pi * L * A), and SPOT (pi * I) share identical irradiance units [pi * W/m^2].
+        if (lum > 1e-7) return lum * 3.14159265;
+        float outerCos = clamp(light.v.w, -1.0, 1.0);
+        float solidOverPi = (outerCos <= -0.99) ? 4.0 : max(2.0 * (1.0 - outerCos), 0.05);
+        return max(storedFlux / solidOverPi, 0.0);
+    }
+    if (storedFlux > 1e-7) return storedFlux;
+    if (lum <= 1e-7) return 0.0;
+    if (lightType == 0u || lightType == 3u) {
+        float area = max(light.emission.w, 1e-4);
+        return lum * area * 3.14159265;
+    }
+    return lum * 3.14159265;
+}
+
+void pullUpLightTreeNode(uint nodeIdx) {
+    uint firstChild = 4u * nodeIdx + 1u;
+    vec3 bMin = vec3(1e30);
+    vec3 bMax = vec3(-1e30);
+    float totalFlux = 0.0;
+    vec3 mergedAxis = vec3(0.0, 1.0, 0.0);
+    float mergedCos = 1.0;
+    float maxRad = -1.0;
+    bool anyValid = false;
+
+    for (uint c = 0u; c < 4u; ++c) {
+        uint cIdx = firstChild + c;
+        LightTreeNode cn = lightNodes[cIdx];
+        if (cn.extentConeChild.w == LIGHT_TREE_INVALID_CHILD || cn.centerFlux.w <= 1e-7) {
+            continue;
+        }
+        vec2 heXY = unpackHalf2x16(cn.extentConeChild.x);
+        vec2 heZC = unpackHalf2x16(cn.extentConeChild.y);
+        vec3 he = vec3(heXY.x, heXY.y, heZC.x);
+        vec3 cCenter = cn.centerFlux.xyz;
+        vec3 cAxis = unpackOct32Cone(cn.extentConeChild.z);
+        float cCos = heZC.y;
+        float cRad = scratch.nodeMaxRad[cIdx];
+
+        bMin = min(bMin, cCenter - he);
+        bMax = max(bMax, cCenter + he);
+        totalFlux += cn.centerFlux.w;
+        maxRad = max(maxRad, cRad);
+
+        if (!anyValid) {
+            mergedAxis = cAxis;
+            mergedCos = cCos;
+            anyValid = true;
+        } else {
+            vec3 nextAxis;
+            float nextCos;
+            combineBoundingCones(mergedAxis, mergedCos, cAxis, cCos, nextAxis, nextCos);
+            mergedAxis = nextAxis;
+            mergedCos = nextCos;
+        }
+    }
+
+    if (!anyValid || totalFlux <= 1e-7) {
+        lightNodes[nodeIdx].centerFlux = vec4(0.0);
+        lightNodes[nodeIdx].extentConeChild = uvec4(0u, 0u, 0u, LIGHT_TREE_INVALID_CHILD);
+        scratch.nodeMaxRad[nodeIdx] = -1.0;
+        return;
+    }
+
+    vec3 center = 0.5 * (bMin + bMax);
+    vec3 rawHalf = max(bMax - center, center - bMin);
+    vec3 paddedHalf = clamp(rawHalf * 1.002 + vec3(1e-4), vec3(0.0), vec3(65000.0));
+
+    // Pack maxEffectiveRadius in bits [30:17] of internal node child descriptor:
+    // 0u means unbounded (> 65000 m); 1..16383 encodes unsigned fp16 >> 1 (0.1% precision across 0.01m..65km).
+    uint radCode14 = 0u;
+    if (maxRad > 0.0 && maxRad <= 65000.0) {
+        uint h15 = packHalf2x16(vec2(maxRad, 0.0)) & 0x7FFFu;
+        radCode14 = clamp(h15 >> 1u, 1u, 0x3FFFu);
+    }
+    uint childDesc = (firstChild & 0x1FFFFu) | (radCode14 << 17u);
+
+    LightTreeNode outNode;
+    outNode.centerFlux = vec4(center, totalFlux);
+    outNode.extentConeChild.x = packHalf2x16(paddedHalf.xy);
+    outNode.extentConeChild.y = packHalf2x16(vec2(paddedHalf.z, clamp(mergedCos, -1.0, 1.0)));
+    outNode.extentConeChild.z = packOct32Cone(mergedAxis);
+    outNode.extentConeChild.w = childDesc;
+    lightNodes[nodeIdx] = outNode;
+    scratch.nodeMaxRad[nodeIdx] = maxRad;
+}
+
+bool nodeAffectsCascadeCell(uint nodeIdx, vec3 cellMin, vec3 cellMax, out LightTreeNode outNode, out vec3 outHalfExt) {
+    outNode = lightNodes[nodeIdx];
+    outHalfExt = vec3(0.0);
+    if (outNode.extentConeChild.w == LIGHT_TREE_INVALID_CHILD || outNode.centerFlux.w <= 1e-7) {
+        return false;
+    }
+    vec2 heXY = unpackHalf2x16(outNode.extentConeChild.x);
+    vec2 heZC = unpackHalf2x16(outNode.extentConeChild.y);
+    outHalfExt = vec3(heXY.x, heXY.y, heZC.x);
+
+    float maxRad = scratch.nodeMaxRad[nodeIdx];
+    if (maxRad <= 0.0) {
+        return false;
+    }
+    if (maxRad < 1e8) {
+        vec3 nMin = outNode.centerFlux.xyz - outHalfExt;
+        vec3 nMax = outNode.centerFlux.xyz + outHalfExt;
+        vec3 sep = max(max(cellMin - nMax, nMin - cellMax), vec3(0.0));
+        if (dot(sep, sep) > maxRad * maxRad) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint packClusterCutCandidate(uint nodeIdx, in LightTreeNode n, vec3 halfExt, vec3 cellCenter, float cellSize, float cellHalfDiag) {
+    if ((n.extentConeChild.w & LIGHT_TREE_LEAF_BIT) != 0u) {
+        return nodeIdx & 0x1FFFFu;
+    }
+    float nodeDiag = length(halfExt);
+    float dist = max(length(n.centerFlux.xyz - cellCenter) - cellHalfDiag, 0.25 * cellSize);
+    float score = clamp((n.centerFlux.w * (nodeDiag + 0.25 * cellSize)) / max(dist * dist, 1e-3), 0.0, 65000.0);
+    uint h15 = packHalf2x16(vec2(score, 0.0)) & 0x7FFFu;
+    uint score14 = clamp(h15 >> 1u, 1u, 0x3FFFu);
+    return (score14 << 17u) | (nodeIdx & 0x1FFFFu);
+}
+
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx == 0u) {
-        grid.header.gridOriginAndCellSize = pc.gridOriginAndCellSize;
-        grid.header.gridDimsAndGlobalCount.xyz = uvec3(SLG_GRID_DIM_X, SLG_GRID_DIM_Y, SLG_GRID_DIM_Z);
-        grid.header.statsAndParams.x = pc.numLights;
-    }
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
 
-    bool binLocal = false;
-    vec3 center = vec3(0.0);
-    float r = 0.0;
-    vec3 gridOrigin = pc.gridOriginAndCellSize.xyz;
-    float cellSize = pc.gridOriginAndCellSize.w;
-    ivec3 dims = ivec3(SLG_GRID_DIM_X, SLG_GRID_DIM_Y, SLG_GRID_DIM_Z);
-    ivec3 cMin = ivec3(0);
-    ivec3 cMax = ivec3(-1);
+    if (LIGHT_GRID_STAGE == 0u) {
+        // Stage 0: Extract directional lights & Log-Morton keys for active local lights
+        bool emitLocal = false;
+        uint morton30 = 0u;
 
-    if (idx < pc.numLights) {
-        Light light = lights[idx];
-        float lum = dot(light.emission.rgb, vec3(0.2126, 0.7152, 0.0722));
-        if (lum > 1e-7) {
-            uint lightType = uint(light.position.w + 0.5);
-            float effRadius = light.pad1.x;
-            if (lightType == 2u || effRadius <= 0.0) {
-                uint slot = atomicAdd(grid.header.gridDimsAndGlobalCount.w, 1u);
-                if (slot < SLG_MAX_GLOBAL_LIGHTS) {
-                    grid.header.globalLightIndices[slot] = idx;
-                }
-            } else if (cellSize > 0.0) {
-                center = light.position.xyz;
-                r = effRadius;
-                if (lightType == 0u) {
-                    center += 0.5 * (light.u.xyz + light.v.xyz);
-                    r += 0.5 * length(light.u.xyz + light.v.xyz);
-                } else if (lightType == 3u) {
-                    center += (light.u.xyz + light.v.xyz) * 0.33333334;
-                    r += max(length(light.u.xyz), length(light.v.xyz));
-                }
-
-                cMin = ivec3(floor((center - vec3(r) - gridOrigin) / cellSize));
-                cMax = ivec3(floor((center + vec3(r) - gridOrigin) / cellSize));
-                if (!any(lessThan(cMax, ivec3(0))) && !any(greaterThanEqual(cMin, dims))) {
-                    cMin = clamp(cMin, ivec3(0), dims - ivec3(1));
-                    cMax = clamp(cMax, ivec3(0), dims - ivec3(1));
-                    binLocal = true;
+        if (gid < pc.numLights) {
+            if (gid < SLG_MAX_HIERARCHY_LIGHTS) {
+                grid.lightRank[gid] = 0xFFFFFFFFu;
+            }
+            Light light = lights[gid];
+            float lum = dot(light.emission.rgb, vec3(0.2126, 0.7152, 0.0722));
+            if (lum > 1e-7) {
+                uint lightType = uint(light.position.w + 0.5);
+                if (lightType == 2u) {
+                    uint gSlot = atomicAdd(grid.header.gridDimsAndGlobalCount.w, 1u);
+                    if (gSlot < SLG_MAX_GLOBAL_LIGHTS) {
+                        grid.header.globalLightIndices[gSlot] = gid;
+                    }
+                } else {
+                    float flux = estimateLightIrradianceWeight(light, lightType);
+                    if (flux > 1e-7) {
+                        vec3 center = light.position.xyz;
+                        if (lightType == 0u) {
+                            center += 0.5 * (light.u.xyz + light.v.xyz);
+                        } else if (lightType == 3u) {
+                            center += (light.u.xyz + light.v.xyz) * 0.33333334;
+                        }
+                        vec3 rel = center - pc.gridOriginAndCellSize.xyz;
+                        vec3 logP = asinh(rel * 4.0);
+                        vec3 u = clamp(logP * (0.5 / 13.5) + vec3(0.5), vec3(0.0), vec3(0.999999));
+                        uvec3 q = uvec3(u * 1024.0);
+                        morton30 = expandBits10(q.x) | (expandBits10(q.y) << 1u) | (expandBits10(q.z) << 2u);
+                        emitLocal = true;
+                    }
                 }
             }
         }
+
+        uvec4 mask = subgroupBallot(emitLocal);
+        uint cnt = subgroupBallotBitCount(mask);
+        uint baseSlot = 0u;
+        if (cnt > 0u && subgroupElect()) {
+            baseSlot = atomicAdd(scratch.localCount, cnt);
+        }
+        baseSlot = subgroupBroadcastFirst(baseSlot);
+        uint dstSlot = baseSlot + subgroupBallotExclusiveBitCount(mask);
+        if (emitLocal && dstSlot < SLG_MAX_HIERARCHY_LIGHTS) {
+            scratch.sortBufA[dstSlot] = uvec2(morton30, gid);
+        }
+        return;
     }
 
-    uint localBinned = 0u;
-    uint localOverflows = 0u;
-    uint localMaxOcc = 0u;
+    if (LIGHT_GRID_STAGE == 1u) {
+        // Stage 1: 10-bit Radix Sort per-workgroup histogram
+        for (uint b = tid; b < 1024u; b += 256u) {
+            s_lds[b] = 0u;
+        }
+        barrier();
 
-    if (binLocal) {
-        float rSq = r * r;
-        for (int cz = cMin.z; cz <= cMax.z; ++cz) {
-            for (int cy = cMin.y; cy <= cMax.y; ++cy) {
-                for (int cx = cMin.x; cx <= cMax.x; ++cx) {
-                    vec3 boxMin = gridOrigin + vec3(float(cx), float(cy), float(cz)) * cellSize;
-                    vec3 boxMax = boxMin + vec3(cellSize);
-                    vec3 closest = clamp(center, boxMin, boxMax);
-                    vec3 d = center - closest;
-                    if (dot(d, d) > rSq) {
-                        continue;
+        uint shift = pc.pad0 & 0xFFu;
+        bool srcIsB = ((pc.pad0 >> 8u) & 1u) != 0u;
+        uint count = min(scratch.localCount, SLG_MAX_HIERARCHY_LIGHTS);
+        if (gid < count) {
+            uvec2 kv = srcIsB ? scratch.sortBufB[gid] : scratch.sortBufA[gid];
+            uint digit = (kv.x >> shift) & 1023u;
+            atomicAdd(s_lds[digit], 1u);
+        }
+        barrier();
+
+        uint wg = gl_WorkGroupID.x;
+        for (uint b = tid; b < 1024u; b += 256u) {
+            scratch.wgHist[b * 256u + wg] = s_lds[b];
+        }
+        return;
+    }
+
+    if (LIGHT_GRID_STAGE == 2u) {
+        // Stage 2: 10-bit Radix Sort global prefix sum (1 WG of 256 threads, 4 bins per thread)
+        uint numWGs = clamp((pc.pad1 >> 16u) & 0xFFFFu, 1u, 256u);
+        uint baseBin = tid * 4u;
+        uint binTotals[4];
+        uint threadSum = 0u;
+
+        for (uint i = 0u; i < 4u; ++i) {
+            uint b = baseBin + i;
+            uint run = 0u;
+            for (uint w = 0u; w < numWGs; ++w) {
+                uint c = scratch.wgHist[b * 256u + w];
+                scratch.wgHist[b * 256u + w] = run;
+                run += c;
+            }
+            binTotals[i] = run;
+            threadSum += run;
+        }
+
+        uint waveExcl = subgroupExclusiveAdd(threadSum);
+        uint waveTot = subgroupAdd(threadSum);
+        if (subgroupElect()) {
+            s_lds[gl_SubgroupID] = waveTot;
+        }
+        barrier();
+
+        if (gl_SubgroupID == 0u) {
+            uint lane = gl_SubgroupInvocationID;
+            uint wVal = (lane < gl_NumSubgroups) ? s_lds[lane] : 0u;
+            uint wExcl = subgroupExclusiveAdd(wVal);
+            if (lane < gl_NumSubgroups) {
+                s_lds[lane] = wExcl;
+            }
+        }
+        barrier();
+
+        uint globalBase = s_lds[gl_SubgroupID] + waveExcl;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint b = baseBin + i;
+            for (uint w = 0u; w < numWGs; ++w) {
+                scratch.wgHist[b * 256u + w] += globalBase;
+            }
+            globalBase += binTotals[i];
+        }
+        return;
+    }
+
+    if (LIGHT_GRID_STAGE == 3u) {
+        // Stage 3: 10-bit Radix Sort deterministic Wave32 stable scatter
+        uint wg = gl_WorkGroupID.x;
+        for (uint b = tid; b < 1024u; b += 256u) {
+            s_lds[b] = scratch.wgHist[b * 256u + wg];
+        }
+        barrier();
+
+        uint shift = pc.pad0 & 0xFFu;
+        bool srcIsB = ((pc.pad0 >> 8u) & 1u) != 0u;
+        uint count = min(scratch.localCount, SLG_MAX_HIERARCHY_LIGHTS);
+        bool inRange = (gid < count);
+        uvec2 kv = inRange ? (srcIsB ? scratch.sortBufB[gid] : scratch.sortBufA[gid]) : uvec2(0u);
+        uint digit = (kv.x >> shift) & 1023u;
+        uint dstOffset = 0u;
+        uint lane = gl_SubgroupInvocationID;
+
+        for (uint w = 0u; w < 8u; ++w) {
+            if (gl_SubgroupID == w) {
+                bool done = !inRange;
+                for (uint iter = 0u; iter < 64u; ++iter) {
+                    uvec4 todo = subgroupBallot(!done);
+                    if (subgroupBallotBitCount(todo) == 0u) {
+                        break;
                     }
+                    uint leader = subgroupBallotFindLSB(todo);
+                    uint dLeader = subgroupBroadcast(digit, leader);
+                    bool isMatch = (!done) && (digit == dLeader);
+                    uvec4 mBallot = subgroupBallot(isMatch);
+                    uint mRank = subgroupBallotExclusiveBitCount(mBallot);
+                    uint mCount = subgroupBallotBitCount(mBallot);
+                    uint baseOff = 0u;
+                    if (lane == leader) {
+                        baseOff = s_lds[dLeader];
+                        s_lds[dLeader] = baseOff + mCount;
+                    }
+                    baseOff = subgroupBroadcast(baseOff, leader);
+                    if (isMatch) {
+                        dstOffset = baseOff + mRank;
+                        done = true;
+                    }
+                }
+            }
+            barrier();
+        }
 
-                    uint cellIdx = (uint(cz) * SLG_GRID_DIM_Y + uint(cy)) * SLG_GRID_DIM_X + uint(cx);
-                    uint slot = atomicAdd(grid.cells[cellIdx].count, 1u);
-                    localMaxOcc = max(localMaxOcc, slot + 1u);
-                    if (slot < SLG_MAX_LIGHTS_PER_CELL) {
-                        grid.cells[cellIdx].lightIndices[slot] = idx;
-                        localBinned++;
+        if (inRange) {
+            if (srcIsB) {
+                scratch.sortBufA[dstOffset] = kv;
+            } else {
+                scratch.sortBufB[dstOffset] = kv;
+            }
+        }
+        return;
+    }
+
+    if (LIGHT_GRID_STAGE == 4u) {
+        // Stage 4: Initialize sorted LightTree leaves, lightRank[], and header metadata
+        uint treeDepth = min(pc.pad1 & 0xFFFFu, SLG_MAX_TREE_DEPTH);
+        uint leafOffset = slgTreeLevelOffset(treeDepth);
+        uint numLeafSlots = 1u << (2u * treeDepth);
+        uint localCnt = min(scratch.localCount, min(numLeafSlots, SLG_MAX_HIERARCHY_LIGHTS));
+
+        if (gid == 0u) {
+            int ox4 = bitfieldExtract(int(pc.pad2), 0, 16);
+            int oz4 = bitfieldExtract(int(pc.pad2), 16, 16);
+            grid.header.gridOriginAndCellSize = pc.gridOriginAndCellSize;
+            grid.header.gridDimsAndGlobalCount.xyz = uvec3(treeDepth, leafOffset, localCnt);
+            grid.header.gridDimsAndGlobalCount.w = min(grid.header.gridDimsAndGlobalCount.w, SLG_MAX_GLOBAL_LIGHTS);
+            grid.header.statsAndParams.x = pc.numLights;
+            grid.header.pad[0] = floatBitsToUint(float(ox4) * 4.0);
+            grid.header.pad[1] = floatBitsToUint(float(oz4) * 4.0);
+            grid.header.pad[2] = 0u;
+            grid.header.pad[3] = leafOffset + numLeafSlots;
+        }
+
+        if (gid < numLeafSlots) {
+            uint nodeIdx = leafOffset + gid;
+            if (gid < localCnt) {
+                uint lightIdx = scratch.sortBufB[gid].y;
+                if (lightIdx < SLG_MAX_HIERARCHY_LIGHTS) {
+                    grid.lightRank[lightIdx] = gid;
+                }
+                Light light = lights[lightIdx];
+                uint lightType = uint(light.position.w + 0.5);
+                float flux = max(estimateLightIrradianceWeight(light, lightType), 1e-6);
+
+                vec3 bMin = light.position.xyz - vec3(0.05);
+                vec3 bMax = light.position.xyz + vec3(0.05);
+                vec3 coneAxis = vec3(0.0, 1.0, 0.0);
+                float coneCos = -1.0;
+
+                if (lightType == 0u || lightType == 3u) {
+                    vec3 p0 = light.position.xyz;
+                    vec3 p1 = p0 + light.u.xyz;
+                    vec3 p2 = p0 + light.v.xyz;
+                    if (lightType == 3u) {
+                        bMin = min(min(p0, p1), p2) - vec3(0.01);
+                        bMax = max(max(p0, p1), p2) + vec3(0.01);
                     } else {
-                        localOverflows++;
+                        vec3 p3 = p0 + light.u.xyz + light.v.xyz;
+                        bMin = min(min(p0, p1), min(p2, p3)) - vec3(0.01);
+                        bMax = max(max(p0, p1), max(p2, p3)) + vec3(0.01);
                     }
+                    float nLen = length(light.normal.xyz);
+                    coneAxis = (nLen > 1e-6) ? (light.normal.xyz / nLen) : vec3(0.0, 1.0, 0.0);
+                    coneCos = 0.0;
+                } else if (lightType == 1u) {
+                    float softR = max(light.pad1.y, 0.05);
+                    bMin = light.position.xyz - vec3(softR);
+                    bMax = light.position.xyz + vec3(softR);
+                    float nLen = length(light.normal.xyz);
+                    coneAxis = (nLen > 1e-6) ? (light.normal.xyz / nLen) : vec3(0.0, -1.0, 0.0);
+                    coneCos = (light.v.w > -0.99) ? clamp(light.v.w, -1.0, 1.0) : -1.0;
                 }
+
+                vec3 center = 0.5 * (bMin + bMax);
+                vec3 paddedHalf = clamp(max(bMax - center, center - bMin) * 1.002 + vec3(1e-4), vec3(0.0), vec3(65000.0));
+
+                LightTreeNode leaf;
+                leaf.centerFlux = vec4(center, flux);
+                leaf.extentConeChild.x = packHalf2x16(paddedHalf.xy);
+                leaf.extentConeChild.y = packHalf2x16(vec2(paddedHalf.z, coneCos));
+                leaf.extentConeChild.z = packOct32Cone(coneAxis);
+                leaf.extentConeChild.w = LIGHT_TREE_LEAF_BIT | LIGHT_TREE_SINGLE_LEAF_BIT | (lightIdx & 0x3FFFFFFFu);
+                lightNodes[nodeIdx] = leaf;
+
+                float effR = light.pad1.x;
+                scratch.nodeMaxRad[nodeIdx] = (effR > 0.0) ? effR : 1e9;
+            } else {
+                lightNodes[nodeIdx].centerFlux = vec4(0.0);
+                lightNodes[nodeIdx].extentConeChild = uvec4(0u, 0u, 0u, LIGHT_TREE_INVALID_CHILD);
+                scratch.nodeMaxRad[nodeIdx] = -1.0;
+            }
+        }
+        return;
+    }
+
+    if (LIGHT_GRID_STAGE == 5u) {
+        // Stage 5: Bottom-up 4-ary LightTree pull-up
+        uint treeDepth = min(pc.pad1 & 0xFFFFu, SLG_MAX_TREE_DEPTH);
+        if (treeDepth == 0u) {
+            return;
+        }
+        if (pc.pad0 >= 5u) {
+            // Single deep level d in {7, 6, 5}
+            uint d = pc.pad0;
+            uint lvlNodes = 1u << (2u * d);
+            if (gid < lvlNodes) {
+                pullUpLightTreeNode(slgTreeLevelOffset(d) + gid);
+            }
+        } else {
+            // Fused top-of-tree pull-up for levels d = min(treeDepth, 5) - 1 .. 0 inside 1 WG (256 threads)
+            uint startD = min(treeDepth, 5u);
+            for (int d = int(startD) - 1; d >= 0; --d) {
+                uint ud = uint(d);
+                uint lvlNodes = 1u << (2u * ud);
+                if (tid < lvlNodes) {
+                    pullUpLightTreeNode(slgTreeLevelOffset(ud) + tid);
+                }
+                barrier();
+            }
+        }
+        return;
+    }
+
+    if (LIGHT_GRID_STAGE == 6u) {
+        // Stage 6: Snapshot & EMA-decay double-banked visibility feedback + build 14-level Cluster-Cut Cascades
+        for (uint h = gid; h < SLG_VIS_HASH_ENTRIES; h += SLG_CASCADE_TOTAL_CELLS) {
+            SpatialLightVisFeedbackEntry live = visFeedback[SLG_VIS_HASH_ENTRIES + h];
+            visFeedback[h] = live;
+            if (live.selectedCount >= 256u) {
+                live.selectedCount >>= 1u;
+                live.visibleCount >>= 1u;
+                visFeedback[SLG_VIS_HASH_ENTRIES + h] = live;
             }
         }
 
-        // Optional nested camera-centered cascade binning (pc.pad0 bit 0).
-        // Camera world position is reconstructed from the snapped base grid center.
-        if ((pc.pad0 & 1u) != 0u) {
-            vec3 halfBase = vec3(float(SLG_GRID_DIM_X), float(SLG_GRID_DIM_Y), float(SLG_GRID_DIM_Z)) * 0.5;
-            vec3 camApprox = gridOrigin + halfBase * cellSize;
-            float baseCascadeSize = (pc.pad1 != 0u) ? uintBitsToFloat(pc.pad1) : SLG_CASCADE_BASE_CELL_SIZE;
-            vec3 halfCasc = vec3(float(SLG_CASCADE_DIM_X), float(SLG_CASCADE_DIM_Y), float(SLG_CASCADE_DIM_Z)) * 0.5;
-            ivec3 cascDims = ivec3(int(SLG_CASCADE_DIM_X), int(SLG_CASCADE_DIM_Y), int(SLG_CASCADE_DIM_Z));
-            float lvlSize = baseCascadeSize;
-            for (uint lvl = 0u; lvl < SLG_CASCADE_COUNT; ++lvl) {
-                vec3 cOrigin = (floor(camApprox / lvlSize) - halfCasc) * lvlSize;
-                ivec3 ccMin = ivec3(floor((center - vec3(r) - cOrigin) / lvlSize));
-                ivec3 ccMax = ivec3(floor((center + vec3(r) - cOrigin) / lvlSize));
-                if (!any(lessThan(ccMax, ivec3(0))) && !any(greaterThanEqual(ccMin, cascDims))) {
-                    ccMin = clamp(ccMin, ivec3(0), cascDims - ivec3(1));
-                    ccMax = clamp(ccMax, ivec3(0), cascDims - ivec3(1));
-                    uint lvlOffset = lvl * SLG_CASCADE_CELLS_PER_LEVEL;
-                    for (int kz = ccMin.z; kz <= ccMax.z; ++kz) {
-                        for (int ky = ccMin.y; ky <= ccMax.y; ++ky) {
-                            for (int kx = ccMin.x; kx <= ccMax.x; ++kx) {
-                                vec3 bMin = cOrigin + vec3(float(kx), float(ky), float(kz)) * lvlSize;
-                                vec3 closest = clamp(center, bMin, bMin + vec3(lvlSize));
-                                vec3 d = center - closest;
-                                if (dot(d, d) > rSq) {
-                                    continue;
-                                }
-                                uint cIdx = lvlOffset + (uint(kz) * SLG_CASCADE_DIM_Y + uint(ky)) * SLG_CASCADE_DIM_X + uint(kx);
-                                uint cSlot = atomicAdd(cascades.cascadeCells[cIdx].count, 1u);
-                                if (cSlot < SLG_MAX_LIGHTS_PER_CELL) {
-                                    cascades.cascadeCells[cIdx].lightIndices[cSlot] = idx;
-                                }
-                            }
+        uint localCnt = min(scratch.localCount, SLG_MAX_HIERARCHY_LIGHTS);
+        uint cutCount = 0u;
+        uint localClusters = 0u;
+
+        if (gid < SLG_CASCADE_TOTAL_CELLS) {
+            if (localCnt > 0u) {
+                uint lvl = gid / SLG_CASCADE_CELLS_PER_LEVEL;
+                uint rem = gid - lvl * SLG_CASCADE_CELLS_PER_LEVEL;
+                uint cx = rem & 7u;
+                uint cy = (rem >> 3u) & 3u;
+                uint cz = rem >> 5u;
+
+                vec3 camPos = pc.gridOriginAndCellSize.xyz;
+                float baseCellSize = (pc.gridOriginAndCellSize.w > 0.0) ? pc.gridOriginAndCellSize.w : SLG_CASCADE_BASE_CELL_SIZE;
+                float cellSize = baseCellSize * float(1u << lvl);
+                vec3 halfCasc = vec3(float(SLG_CASCADE_DIM_X), float(SLG_CASCADE_DIM_Y), float(SLG_CASCADE_DIM_Z)) * 0.5;
+                vec3 cOrigin = (floor(camPos / cellSize) - halfCasc) * cellSize;
+                vec3 cellMin = cOrigin + vec3(float(cx), float(cy), float(cz)) * cellSize;
+                vec3 cellMax = cellMin + vec3(cellSize);
+                vec3 cellCenter = 0.5 * (cellMin + cellMax);
+                float cellHalfDiag = 0.8660254 * cellSize;
+
+                LightTreeNode rootNode;
+                vec3 rootHalf;
+                if (nodeAffectsCascadeCell(0u, cellMin, cellMax, rootNode, rootHalf)) {
+                    s_lds[tid] = packClusterCutCandidate(0u, rootNode, rootHalf, cellCenter, cellSize, cellHalfDiag);
+                    cutCount = 1u;
+                }
+
+                // Greedy priority Lightcut refinement in strided on-chip LDS (0 VGPR scratch spills, 0 overflows)
+                for (uint iter = 0u; iter < 96u && cutCount > 0u; ++iter) {
+                    int bestSlot = -1;
+                    uint bestPacked = 0x1FFFFu; // entries <= 0x1FFFFu have score14 == 0 (leaves / frozen clusters)
+                    for (uint s = 0u; s < cutCount; ++s) {
+                        uint pVal = s_lds[s * 256u + tid];
+                        if (pVal > bestPacked) {
+                            bestPacked = pVal;
+                            bestSlot = int(s);
                         }
                     }
+                    if (bestSlot < 0) {
+                        break;
+                    }
+
+                    uint bestOff = uint(bestSlot) * 256u + tid;
+                    uint parentIdx = bestPacked & 0x1FFFFu;
+                    uint firstChild = 4u * parentIdx + 1u;
+                    uint validPacked[4];
+                    uint kValid = 0u;
+
+                    for (uint c = 0u; c < 4u; ++c) {
+                        uint cIdx = firstChild + c;
+                        LightTreeNode cNode;
+                        vec3 cHalf;
+                        if (nodeAffectsCascadeCell(cIdx, cellMin, cellMax, cNode, cHalf)) {
+                            validPacked[kValid] = packClusterCutCandidate(cIdx, cNode, cHalf, cellCenter, cellSize, cellHalfDiag);
+                            ++kValid;
+                        }
+                    }
+
+                    if (kValid == 0u) {
+                        uint last = cutCount - 1u;
+                        s_lds[bestOff] = s_lds[last * 256u + tid];
+                        --cutCount;
+                    } else if ((cutCount - 1u + kValid) <= SLG_MAX_LIGHTS_PER_CELL) {
+                        s_lds[bestOff] = validPacked[0];
+                        for (uint j = 1u; j < kValid; ++j) {
+                            s_lds[cutCount * 256u + tid] = validPacked[j];
+                            ++cutCount;
+                        }
+                    } else {
+                        // Freeze as macro-cluster entry (score14 = 0 -> guarantees 0 dropped lights!)
+                        s_lds[bestOff] = parentIdx;
+                    }
                 }
-                lvlSize *= 2.0;
+
+                cascades.cascadeCells[gid].count = cutCount;
+                for (uint s = 0u; s < cutCount; ++s) {
+                    uint nIdx = s_lds[s * 256u + tid] & 0x1FFFFu;
+                    uint cw = lightNodes[nIdx].extentConeChild.w;
+                    if ((cw & LIGHT_TREE_LEAF_BIT) != 0u) {
+                        cascades.cascadeCells[gid].lightIndices[s] = cw & 0x3FFFFFFFu;
+                    } else {
+                        cascades.cascadeCells[gid].lightIndices[s] = SLG_CLUSTER_ENTRY_BIT | nIdx;
+                        ++localClusters;
+                    }
+                }
+            } else {
+                cascades.cascadeCells[gid].count = 0u;
             }
         }
-    }
 
-    // Uniform subgroup control flow: reduce per-thread stats across the wave before updating global header
-    uint waveBinned = subgroupAdd(localBinned);
-    uint waveOverflows = subgroupAdd(localOverflows);
-    uint waveMaxOcc = subgroupMax(localMaxOcc);
-    if (subgroupElect()) {
-        if (waveBinned > 0u) {
-            atomicAdd(grid.header.statsAndParams.z, waveBinned);
-        }
-        if (waveOverflows > 0u) {
-            atomicAdd(grid.header.statsAndParams.y, waveOverflows);
-        }
-        if (waveMaxOcc > 0u) {
-            atomicMax(grid.header.statsAndParams.w, waveMaxOcc);
+        uint waveEntries = subgroupAdd(cutCount);
+        uint waveClusters = subgroupAdd(localClusters);
+        uint waveMaxOcc = subgroupMax(cutCount);
+        if (subgroupElect()) {
+            if (waveEntries > 0u) {
+                atomicAdd(grid.header.statsAndParams.z, waveEntries);
+            }
+            if (waveClusters > 0u) {
+                atomicAdd(grid.header.pad[2], waveClusters);
+            }
+            if (waveMaxOcc > 0u) {
+                atomicMax(grid.header.statsAndParams.w, waveMaxOcc);
+            }
         }
     }
 }

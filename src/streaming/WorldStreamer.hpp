@@ -74,6 +74,12 @@ struct WorldStreamerStats {
     uint64_t sectorsUnloadedTotal = 0u;
     uint64_t originRebasesTotal = 0u;
     double currentSlidingTauPx = 1.0;
+    float detailOccluderSpanMeters = 0.0f;
+    float detailFeatureRadiusMeters = 0.0f;
+    float proxyOverlapMarginMeters = 0.0f;
+    float lod0KeepRadiusMeters = 0.0f;
+    float cameraClearanceToDetailMeters = 0.0f;
+    float maxDetailResidentRadiusMeters = 0.0f;
     SectorCoord currentCameraSector{};
     glm::dvec3 currentWorldOrigin{0.0};
 };
@@ -161,6 +167,11 @@ private:
     struct SharedPrototypeRuntime {
         const ClusterDag* dag = nullptr;
         std::vector<MeshHandle> nodeMeshes;
+        glm::vec3 localMin{0.0f};
+        glm::vec3 localMax{0.0f};
+        float verticalSpan = 0.0f;
+        float featureRadius = 0.0f;
+        float maxSelfError = 0.0f;
     };
 
     struct SharedMeshRuntime {
@@ -168,6 +179,10 @@ private:
         uint32_t lodTier = 0u;
         uint32_t treeCount = 0u;
         float footprintRadius = 0.0f;
+        glm::vec3 localMin{0.0f};
+        glm::vec3 localMax{0.0f};
+        float verticalSpan = 0.0f;
+        float featureRadius = 0.0f;
     };
 
     struct SharedMeshInstRuntime {
@@ -206,6 +221,7 @@ private:
         std::vector<MaterialHandle> materials;
         std::vector<MeshHandle> meshes;
         std::vector<InstanceHandle> instances;
+        std::vector<SectorLightAsset> lightAssets;
         std::vector<LightHandle> lights;
         std::vector<ClusterGroupRuntime> clusterGroups;
         std::vector<DagInstanceRuntime> dagInstances;
@@ -214,6 +230,12 @@ private:
         std::vector<glm::dvec3> heroTreePositions;
         uint32_t detailCellMeshes = 0u;
         uint32_t proxyCellMeshes = 0u;
+        bool hasDetailOnly = false;
+        glm::dvec3 detailOnlyAabbMin{0.0};
+        glm::dvec3 detailOnlyAabbMax{0.0};
+        float maxDetailOccluderSpan = 0.0f;
+        float maxDetailFeatureRadius = 0.0f;
+        float maxProxyDiscrepancy = 0.0f;
     };
 
     void workerLoop();

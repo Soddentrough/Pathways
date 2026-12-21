@@ -24,6 +24,22 @@ layout(constant_id = 4) const uint WF_SPEC_COMPACT_PRIMARY = 0u;
 
 #define WF_EFFECTIVE_CAPTURE_ML(pcCaptureMl) ((WF_SPEC_NO_ML_CAPTURE != 0u) ? 0u : (pcCaptureMl))
 
+// Dual-Ended 2-Arena Material Index Queue Addressing (2 * maxCap total capacity, 0 overflow):
+// Arena 0 [0 .. maxCap - 1]: DIFFUSE (0) grows upward from 0; COMPLEX (1) grows downward from maxCap - 1.
+// Arena 1 [maxCap .. 2*maxCap - 1]: DIELECTRIC (2) grows upward from maxCap; EMISSIVE (3) grows downward from 2*maxCap - 1.
+uint wfMaterialQueueWriteIndex(uint archetype, uint slot, uint maxCap) {
+    uint arenaBase = (archetype >> 1u) * maxCap;
+    uint localOffset = ((archetype & 1u) == 0u) ? slot : ((maxCap - 1u) - slot);
+    return arenaBase + localOffset;
+}
+
+// Forward-coalesced ascending read address across wave32 lanes (idx in [0 .. activeCount - 1])
+uint wfMaterialQueueReadIndex(uint archetype, uint idx, uint activeCount, uint maxCap) {
+    uint arenaBase = (archetype >> 1u) * maxCap;
+    uint startOffset = ((archetype & 1u) == 0u) ? 0u : (maxCap - activeCount);
+    return arenaBase + startOffset + idx;
+}
+
 #ifdef WAVEFRONT_HAS_TEX_MAX_MIPS
 layout(std140, binding = 62) uniform SceneTexMaxMipsUBO {
     uvec4 sceneTexMaxMipsPacked[256];
@@ -44,6 +60,10 @@ uint sceneTexMaxMip(uint idx) {
         uint idx = texId - 1u; \
         return textureLod(sceneTextures[nonuniformEXT(idx)], uv, 0.0); \
     } \
+    float sampleSceneTextureAlphaMip(uint texId, vec2 uv, float alphaMip) { \
+        uint idx = texId - 1u; \
+        return textureLod(sceneTextures[nonuniformEXT(idx)], uv, alphaMip).a; \
+    } \
     vec4 sampleSceneTextureLod(uint texId, vec2 uv, float baseLod) { \
         uint idx = texId - 1u; \
         vec4 result = vec4(0.0); \
@@ -59,6 +79,7 @@ uint sceneTexMaxMip(uint idx) {
     }
 
 #define SAMPLE_SCENE_TEXTURE(texId, uv) sampleSceneTexture((texId), (uv))
+#define SAMPLE_SCENE_TEXTURE_ALPHA_MIP(texId, uv, mip) sampleSceneTextureAlphaMip((texId), (uv), (mip))
 #define SAMPLE_SCENE_TEXTURE_LOD(texId, uv, baseLod) sampleSceneTextureLod((texId), (uv), (baseLod))
 
 // Ray Cone texture LOD base offset (Akenine-Möller et al. / RTXPT RayCones.hlsli):
@@ -113,6 +134,35 @@ float computeGeometricRoughness(float baseRoughness, float absKappaWorld, float 
 vec3 offsetRayOrigin(vec3 p, vec3 n) {
     float maxCoord = max(1.0, max(abs(p.x), max(abs(p.y), abs(p.z))) * 0.03125);
     return p + n * (EPSILON * maxCoord);
+}
+
+// Dynamic Dual-TLAS Handoff Segment Calculator (zero hardcoded distance constants):
+// dualParams: .x = detailRayMax, .y = overlapMargin, .z = detailSecCutoff, .w = detailPrimShdCutoff
+void computeDynamicDualTlasWindow(
+    vec3 rayOrigin,
+    vec3 camPos,
+    vec4 dualParams,
+    bool isPrimaryShadow,
+    float tMin,
+    float tMax,
+    out bool traceDetail,
+    out float outDetailTMax,
+    out float outHandoffT
+) {
+    float detailRayMax = dualParams.x;
+    float overlapMargin = max(dualParams.y, EPSILON * 4.0);
+    float originCutoff = isPrimaryShadow ? dualParams.w : dualParams.z;
+    float rCam = length(rayOrigin - camPos);
+    float rem = originCutoff - rCam;
+    if (detailRayMax <= tMin || rem <= tMin) {
+        traceDetail = false;
+        outDetailTMax = tMin;
+        outHandoffT = tMin;
+        return;
+    }
+    outDetailTMax = min(tMax, min(detailRayMax, rem));
+    traceDetail = (outDetailTMax > tMin);
+    outHandoffT = max(tMin, outDetailTMax - overlapMargin);
 }
 
 // Pull normal-mapped shading normal toward view vector at extreme grazing angles

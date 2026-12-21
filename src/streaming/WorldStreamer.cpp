@@ -73,15 +73,56 @@ WorldStreamer::WorldStreamer(DynamicSceneRegistry& registry,
     m_config.workerThreadCount = std::max(1u, m_config.workerThreadCount);
     m_config.maxCompletedSectorsIngestedPerFrame = std::max(1u, m_config.maxCompletedSectorsIngestedPerFrame);
 
+    auto measurePositionsAabb = [](const std::vector<glm::vec4>& positions,
+                                   glm::vec3& outMin, glm::vec3& outMax) noexcept -> bool {
+        if (positions.empty()) {
+            outMin = glm::vec3(0.0f);
+            outMax = glm::vec3(0.0f);
+            return false;
+        }
+        glm::vec3 bMin(positions[0]);
+        glm::vec3 bMax(positions[0]);
+        for (size_t i = 1; i < positions.size(); ++i) {
+            const glm::vec3 p(positions[i]);
+            bMin = glm::min(bMin, p);
+            bMax = glm::max(bMax, p);
+        }
+        outMin = bMin;
+        outMax = bMax;
+        return true;
+    };
+
     uint32_t sharedBlasCount = 0u;
     for (const SharedDagPrototype& proto : m_source.sharedDagPrototypes()) {
         SharedPrototypeRuntime rt{};
         rt.dag = &proto.dag;
         rt.nodeMeshes.reserve(proto.dag.nodes.size());
+        bool hasBounds = false;
+        glm::vec3 pMin(0.0f), pMax(0.0f);
         for (const ClusterDagNode& node : proto.dag.nodes) {
+            rt.maxSelfError = std::max(rt.maxSelfError, node.selfError);
+            glm::vec3 nMin(0.0f), nMax(0.0f);
+            if (measurePositionsAabb(node.mesh.positions, nMin, nMax)) {
+                if (!hasBounds) {
+                    pMin = nMin;
+                    pMax = nMax;
+                    hasBounds = true;
+                } else {
+                    pMin = glm::min(pMin, nMin);
+                    pMax = glm::max(pMax, nMax);
+                }
+            }
             MeshHandle mh = m_registry.requestMeshAsync(MeshDesc(node.mesh), 5000u, /*evictable=*/false);
             rt.nodeMeshes.push_back(mh);
             sharedBlasCount++;
+        }
+        if (hasBounds) {
+            rt.localMin = pMin;
+            rt.localMax = pMax;
+            rt.verticalSpan = std::max(0.0f, pMax.y - pMin.y);
+            // Horizontal silhouette cross-section radius governs screen-projected width of upright occluders
+            const float horizSpan = std::max(pMax.x - pMin.x, pMax.z - pMin.z);
+            rt.featureRadius = 0.5f * std::max(horizSpan, 0.25f * rt.verticalSpan);
         }
         m_sharedPrototypes.emplace(proto.prototypeId, std::move(rt));
     }
@@ -90,6 +131,11 @@ WorldStreamer::WorldStreamer(DynamicSceneRegistry& registry,
     uint32_t sharedGroveCount = 0u;
     for (const SharedMeshPrototype& smp : m_source.sharedMeshPrototypes()) {
         SharedMeshRuntime rt{};
+        if (measurePositionsAabb(smp.mesh.positions, rt.localMin, rt.localMax)) {
+            rt.verticalSpan = std::max(0.0f, rt.localMax.y - rt.localMin.y);
+            const float horizSpan = std::max(rt.localMax.x - rt.localMin.x, rt.localMax.z - rt.localMin.z);
+            rt.featureRadius = 0.5f * std::max(horizSpan, 0.25f * rt.verticalSpan);
+        }
         rt.mesh = m_registry.requestMeshAsync(MeshDesc(smp.mesh), 5000u, /*evictable=*/false);
         rt.lodTier = smp.lodTier;
         rt.treeCount = smp.treeCount;
@@ -233,17 +279,65 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
         entry.materials.push_back(m_registry.createMaterial(matAsset.material));
     }
 
+    struct LocalAabb {
+        glm::vec3 bMin{0.0f};
+        glm::vec3 bMax{0.0f};
+        bool valid = false;
+    };
+    auto computeMeshLocalAabb = [](const MeshDesc& m) noexcept -> LocalAabb {
+        LocalAabb box{};
+        if (m.positions.empty()) return box;
+        box.bMin = glm::vec3(m.positions[0]);
+        box.bMax = box.bMin;
+        for (size_t i = 1; i < m.positions.size(); ++i) {
+            const glm::vec3 p(m.positions[i]);
+            box.bMin = glm::min(box.bMin, p);
+            box.bMax = glm::max(box.bMax, p);
+        }
+        box.valid = true;
+        return box;
+    };
+    auto expandDetailAabb = [&](const glm::dmat4& xf, const glm::vec3& lMin, const glm::vec3& lMax) noexcept {
+        for (int c = 0; c < 8; ++c) {
+            const glm::dvec3 lp(
+                (c & 1) ? lMax.x : lMin.x,
+                (c & 2) ? lMax.y : lMin.y,
+                (c & 4) ? lMax.z : lMin.z);
+            const glm::dvec3 wp = glm::dvec3(xf * glm::dvec4(lp, 1.0));
+            if (!entry.hasDetailOnly) {
+                entry.detailOnlyAabbMin = wp;
+                entry.detailOnlyAabbMax = wp;
+                entry.hasDetailOnly = true;
+            } else {
+                entry.detailOnlyAabbMin = glm::min(entry.detailOnlyAabbMin, wp);
+                entry.detailOnlyAabbMax = glm::max(entry.detailOnlyAabbMax, wp);
+            }
+        }
+    };
+    const float sectorSizeF = static_cast<float>(std::max(1.0, m_source.sectorSizeMeters()));
+    // Omnidirectional behind-camera guard radius: 1 sector width around the camera protects backward
+    // sun-shadow and GI casters while allowing behind-frustum instances >1 sector behind the lens to cull.
+    const float behindFrustumKeepRadius = sectorSizeF;
+    const float lod0KeepRadius = (static_cast<float>(m_config.loadRadiusSectors) + 0.5f) * sectorSizeF;
+
+    std::vector<LocalAabb> meshLocalAabbs;
+    meshLocalAabbs.reserve(payload.meshes.size());
     entry.meshes.reserve(payload.meshes.size());
     for (SectorMeshAsset& meshAsset : payload.meshes) {
+        meshLocalAabbs.push_back(computeMeshLocalAabb(meshAsset.mesh));
         entry.meshes.push_back(m_registry.requestMeshAsync(std::move(meshAsset.mesh), basePrio, true));
     }
 
+    std::vector<bool> meshSharedWithProxy(payload.meshes.size(), false);
+    for (const SectorInstanceAsset& ia : payload.instances) {
+        if (ia.domain == BvhDomain::ProxyOnly && ia.meshIndex < meshSharedWithProxy.size()) {
+            meshSharedWithProxy[ia.meshIndex] = true;
+        }
+    }
     const bool payloadHasProxy = std::any_of(
-        payload.instances.begin(),
-        payload.instances.end(),
-        [](const SectorInstanceAsset& instAsset) noexcept {
-            return instAsset.domain == BvhDomain::ProxyOnly;
-        });
+        meshSharedWithProxy.begin(),
+        meshSharedWithProxy.end(),
+        [](bool shared) noexcept { return shared; });
 
     entry.detailCellMeshes = 0u;
     entry.proxyCellMeshes = 0u;
@@ -259,6 +353,32 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
         idesc.flags = instAsset.flags;
         idesc.domain = instAsset.domain;
         idesc.clusterLodMeta = instAsset.clusterLodMeta;
+        if ((idesc.clusterLodMeta.enabled == 2u || idesc.clusterLodMeta.enabled == 3u) &&
+            idesc.clusterLodMeta.selfError <= 0.0f) {
+            idesc.clusterLodMeta.selfError = behindFrustumKeepRadius;
+        }
+        // Only measure true DetailOnly-exclusive geometry (exclude terrain BLASes also instanced in ProxyOnly)
+        if (instAsset.domain == BvhDomain::DetailOnly &&
+            instAsset.meshIndex < meshLocalAabbs.size() &&
+            !meshSharedWithProxy[instAsset.meshIndex] &&
+            meshLocalAabbs[instAsset.meshIndex].valid) {
+            const LocalAabb& lb = meshLocalAabbs[instAsset.meshIndex];
+            expandDetailAabb(instAsset.worldTransform, lb.bMin, lb.bMax);
+            if (entry.lod == 0u && payload.mergedTreeClusters.empty()) {
+                const double sx = glm::length(glm::dvec3(instAsset.worldTransform[0]));
+                const double sy = glm::length(glm::dvec3(instAsset.worldTransform[1]));
+                const double sz = glm::length(glm::dvec3(instAsset.worldTransform[2]));
+                const float vSpan = static_cast<float>(std::max(0.0, static_cast<double>(lb.bMax.y - lb.bMin.y) * sy));
+                const float hSpan = static_cast<float>(std::max(
+                    static_cast<double>(lb.bMax.x - lb.bMin.x) * sx,
+                    static_cast<double>(lb.bMax.z - lb.bMin.z) * sz));
+                // Ignore sector-wide merged meshes when sizing single-occluder silhouette radius
+                if (hSpan <= 0.5f * sectorSizeF) {
+                    entry.maxDetailOccluderSpan = std::max(entry.maxDetailOccluderSpan, vSpan);
+                    entry.maxDetailFeatureRadius = std::max(entry.maxDetailFeatureRadius, 0.5f * hSpan);
+                }
+            }
+        }
         InstanceHandle ih = m_registry.createInstanceWorld(idesc, instAsset.worldTransform);
         if (ih.isValid()) {
             entry.instances.push_back(ih);
@@ -270,11 +390,14 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
         }
     }
 
-    entry.lights.reserve(payload.lights.size());
-    for (const SectorLightAsset& lightAsset : payload.lights) {
-        LightHandle lh = m_registry.createLightWorld(lightAsset.light, lightAsset.worldPosition);
-        if (lh.isValid()) {
-            entry.lights.push_back(lh);
+    entry.lightAssets = std::move(payload.lights);
+    if (!createHidden && !entry.lightAssets.empty()) {
+        entry.lights.reserve(entry.lightAssets.size());
+        for (const SectorLightAsset& lightAsset : entry.lightAssets) {
+            LightHandle lh = m_registry.createLightWorld(lightAsset.light, lightAsset.worldPosition);
+            if (lh.isValid()) {
+                entry.lights.push_back(lh);
+            }
         }
     }
 
@@ -353,6 +476,17 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
         if (dinst.prototypeId == 1u) {
             entry.heroTreePositions.push_back(glm::dvec3(dinst.worldTransform[3]));
         }
+        const double dsx = glm::length(glm::dvec3(dinst.worldTransform[0]));
+        const double dsy = glm::length(glm::dvec3(dinst.worldTransform[1]));
+        const double dsz = glm::length(glm::dvec3(dinst.worldTransform[2]));
+        const float dHorizScale = static_cast<float>(std::max(dsx, dsz));
+        const float dMaxScale = static_cast<float>(std::max({ dsx, dsy, dsz }));
+        entry.maxProxyDiscrepancy = std::max(entry.maxProxyDiscrepancy, proto.maxSelfError * dMaxScale);
+        if (dinst.domain == BvhDomain::DetailOnly && proto.featureRadius > 0.0f) {
+            expandDetailAabb(dinst.worldTransform, proto.localMin, proto.localMax);
+            entry.maxDetailOccluderSpan = std::max(entry.maxDetailOccluderSpan, proto.verticalSpan * static_cast<float>(dsy));
+            entry.maxDetailFeatureRadius = std::max(entry.maxDetailFeatureRadius, proto.featureRadius * dHorizScale);
+        }
         entry.dagInstances.push_back(std::move(dr));
     }
 
@@ -373,6 +507,15 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
 
         const uint32_t effBaseMask = createHidden ? 0u : inlineDag.visibilityMask;
         for (ClusterDagNode& node : inlineDag.dag.nodes) {
+            entry.maxProxyDiscrepancy = std::max(entry.maxProxyDiscrepancy, node.selfError);
+            if (inlineDag.domain == BvhDomain::DetailOnly && node.isRoot) {
+                const LocalAabb nb = computeMeshLocalAabb(node.mesh);
+                if (nb.valid) {
+                    expandDetailAabb(inlineDag.worldTransform, nb.bMin, nb.bMax);
+                    entry.maxDetailOccluderSpan = std::max(entry.maxDetailOccluderSpan, nb.bMax.y - nb.bMin.y);
+                    entry.maxDetailFeatureRadius = std::max(entry.maxDetailFeatureRadius, 0.5f * glm::length(nb.bMax - nb.bMin));
+                }
+            }
             const ClusterLodCutMetadata activeMeta = node.makeLodMetadata(true);
             const ClusterLodCutMetadata initialMeta = node.makeLodMetadata(false);
             const uint32_t initMask = node.isRoot ? effBaseMask : 0u;
@@ -408,27 +551,48 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
         const double sx = glm::length(glm::dvec3(smi.worldTransform[0]));
         const double sy = glm::length(glm::dvec3(smi.worldTransform[1]));
         const double sz = glm::length(glm::dvec3(smi.worldTransform[2]));
-        const double xzExtent = std::max(1.0, static_cast<double>(sm.footprintRadius) * std::max(sx, sz));
-        const double yExtent = std::max(12.0, std::abs(smi.worldTransform[0].y) * sm.footprintRadius +
-                                               std::abs(smi.worldTransform[2].y) * sm.footprintRadius +
-                                               18.0 * sy);
+        const double xzExtent = std::max(0.5, static_cast<double>(sm.footprintRadius) * std::max(sx, sz));
+        const double rawVertSpan = (sm.verticalSpan > 0.0f) ? static_cast<double>(sm.verticalSpan) : static_cast<double>(sm.footprintRadius * 2.0f);
+        const double yExtent = std::max(0.5, std::abs(smi.worldTransform[0].y) * sm.footprintRadius +
+                                             std::abs(smi.worldTransform[2].y) * sm.footprintRadius +
+                                             rawVertSpan * sy);
         const float boundsR = static_cast<float>(std::sqrt(2.0 * xzExtent * xzExtent + yExtent * yExtent));
+        const float effCullProtect = (smi.cullProtectDist > 0.0f) ? smi.cullProtectDist : behindFrustumKeepRadius;
 
         InstanceDesc idesc{};
         idesc.mesh = sm.mesh;
         idesc.material = matHandle;
         idesc.visibilityMask = createHidden ? 0u : smi.visibilityMask;
         idesc.flags = ((sm.lodTier + 1u) << 8u) | ((smi.instanceSeed & 0xFFFFu) << 16u);
-        idesc.domain = payloadHasProxy ? BvhDomain::DetailOnly : BvhDomain::Both;
+        // Multi-tree forest groves are proxied by canopy-tinted ProxyOnly terrain; standalone dynamic/prop
+        // meshes (treeCount == 0, e.g. boulders/outposts/gliders) have no separate proxy and stay in Both.
+        idesc.domain = (payloadHasProxy && sm.treeCount > 0u) ? BvhDomain::DetailOnly : BvhDomain::Both;
         if (smi.gpuAnimated) {
             idesc.clusterLodMeta.enabled = 3u;
             idesc.clusterLodMeta.selfBounds = glm::vec4(smi.animParams, boundsR);
-            idesc.clusterLodMeta.selfError = smi.cullProtectDist;
+            idesc.clusterLodMeta.selfError = effCullProtect;
             idesc.clusterLodMeta.level = smi.instanceSeed;
         } else {
             idesc.clusterLodMeta.enabled = 2u;
             idesc.clusterLodMeta.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
-            idesc.clusterLodMeta.selfError = 550.0f;
+            idesc.clusterLodMeta.selfError = effCullProtect;
+        }
+
+        if (idesc.domain == BvhDomain::DetailOnly) {
+            const glm::dvec3 wc(smi.worldTransform[3]);
+            const glm::dvec3 radVec(static_cast<double>(boundsR + (smi.gpuAnimated ? smi.animParams.x : 0.0f)));
+            if (!entry.hasDetailOnly) {
+                entry.detailOnlyAabbMin = wc - radVec;
+                entry.detailOnlyAabbMax = wc + radVec;
+                entry.hasDetailOnly = true;
+            } else {
+                entry.detailOnlyAabbMin = glm::min(entry.detailOnlyAabbMin, wc - radVec);
+                entry.detailOnlyAabbMax = glm::max(entry.detailOnlyAabbMax, wc + radVec);
+            }
+            const float singleSpan = static_cast<float>(rawVertSpan * sy);
+            const float singleFeatR = static_cast<float>(xzExtent) / std::sqrt(static_cast<float>(std::max(1u, sm.treeCount)));
+            entry.maxDetailOccluderSpan = std::max(entry.maxDetailOccluderSpan, singleSpan);
+            entry.maxDetailFeatureRadius = std::max(entry.maxDetailFeatureRadius, singleFeatR);
         }
 
         InstanceHandle ih = m_registry.createInstanceWorld(idesc, smi.worldTransform);
@@ -445,6 +609,12 @@ void WorldStreamer::ingestPayload(SectorEntry& entry, SectorPayload&& payload, u
     }
 
     entry.mergedTreeClusters = std::move(payload.mergedTreeClusters);
+    for (const MergedTreeSubclusterBounds& tc : entry.mergedTreeClusters) {
+        // An N-tree horizontal sub-cell patch of radius R covers ~pi*R^2 area; mean single-tree crown radius is ~R / (2*sqrt(N))
+        const float singleTreeR = 0.5f * tc.boundsRadius / std::sqrt(static_cast<float>(std::max(1u, tc.treeCount)));
+        entry.maxDetailFeatureRadius = std::max(entry.maxDetailFeatureRadius, singleTreeR);
+        entry.maxDetailOccluderSpan = std::max(entry.maxDetailOccluderSpan, 3.0f * singleTreeR);
+    }
     entry.stage = SectorStage::Streaming;
 }
 
@@ -501,6 +671,22 @@ void WorldStreamer::applyEntryVisibilityMask(SectorEntry& entry, uint32_t mask, 
     }
     for (const SharedMeshInstRuntime& sm : entry.sharedMeshInstances) {
         m_registry.setInstanceVisibilityMask(sm.handle, clampedMask & sm.visibilityMask);
+    }
+    if (!wasVisible && nowVisible) {
+        if (entry.lights.empty() && !entry.lightAssets.empty()) {
+            entry.lights.reserve(entry.lightAssets.size());
+            for (const SectorLightAsset& lightAsset : entry.lightAssets) {
+                LightHandle lh = m_registry.createLightWorld(lightAsset.light, lightAsset.worldPosition);
+                if (lh.isValid()) {
+                    entry.lights.push_back(lh);
+                }
+            }
+        }
+    } else if (wasVisible && !nowVisible) {
+        for (LightHandle lh : entry.lights) {
+            m_registry.destroyLight(lh, 0ull);
+        }
+        entry.lights.clear();
     }
     if (countSwap && (wasVisible != nowVisible)) {
         m_stats.horizonSwapsTotal++;
@@ -888,6 +1074,7 @@ void WorldStreamer::releaseSectorResources(SectorEntry& entry, uint64_t retireTi
     }
 
     entry.instances.clear();
+    entry.lightAssets.clear();
     entry.lights.clear();
     entry.materials.clear();
     entry.meshes.clear();
@@ -1818,6 +2005,15 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
     m_stats.proxyCellBlasCount = 0u;
     m_stats.forestGroveInstances = 0u;
     m_stats.visibleTrees = 0u;
+    m_stats.lod0KeepRadiusMeters = (static_cast<float>(m_config.loadRadiusSectors) + 0.5f) * static_cast<float>(S);
+    float maxLod0Span = 0.0f;
+    float maxAnySpan = 0.0f;
+    float maxFeatR = 0.0f;
+    float maxDiscrepancy = 0.0f;
+    double minDetailDistSq = 1e30;
+    double maxDetailDistSq = 0.0;
+    bool sawDetailEntry = false;
+
     auto tallyVisibleTrees = [&](const SectorEntry& entry) noexcept {
         if (!entry.visible || entry.visibilityMask == 0u || entry.stage != SectorStage::Resident) {
             return;
@@ -1832,6 +2028,29 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
         for (const MergedTreeSubclusterBounds& tc : entry.mergedTreeClusters) {
             m_stats.visibleTrees += static_cast<uint64_t>(tc.treeCount);
         }
+        maxDiscrepancy = std::max(maxDiscrepancy, entry.maxProxyDiscrepancy);
+        if (entry.hasDetailOnly) {
+            if (entry.lod == 0u) {
+                sawDetailEntry = true;
+                maxLod0Span = std::max(maxLod0Span, entry.maxDetailOccluderSpan);
+                maxFeatR = std::max(maxFeatR, entry.maxDetailFeatureRadius);
+                const glm::dvec3 clamped = glm::clamp(cameraWorldPos, entry.detailOnlyAabbMin, entry.detailOnlyAabbMax);
+                const glm::dvec3 nearDelta = cameraWorldPos - clamped;
+                minDetailDistSq = std::min(minDetailDistSq, glm::dot(nearDelta, nearDelta));
+            }
+            if (entry.lod <= 1u) {
+                maxAnySpan = std::max(maxAnySpan, entry.maxDetailOccluderSpan);
+                const glm::dvec3 farCorner(
+                    (std::abs(cameraWorldPos.x - entry.detailOnlyAabbMin.x) > std::abs(cameraWorldPos.x - entry.detailOnlyAabbMax.x))
+                        ? entry.detailOnlyAabbMin.x : entry.detailOnlyAabbMax.x,
+                    (std::abs(cameraWorldPos.y - entry.detailOnlyAabbMin.y) > std::abs(cameraWorldPos.y - entry.detailOnlyAabbMax.y))
+                        ? entry.detailOnlyAabbMin.y : entry.detailOnlyAabbMax.y,
+                    (std::abs(cameraWorldPos.z - entry.detailOnlyAabbMin.z) > std::abs(cameraWorldPos.z - entry.detailOnlyAabbMax.z))
+                        ? entry.detailOnlyAabbMin.z : entry.detailOnlyAabbMax.z);
+                const glm::dvec3 farDelta = cameraWorldPos - farCorner;
+                maxDetailDistSq = std::max(maxDetailDistSq, glm::dot(farDelta, farDelta));
+            }
+        }
     };
     for (const auto& [coord, entry] : m_sectors) {
         (void)coord;
@@ -1841,6 +2060,12 @@ void WorldStreamer::update(const glm::dvec3& cameraWorldPos, uint64_t frameIndex
         (void)tc;
         tallyVisibleTrees(entry);
     }
+
+    m_stats.detailOccluderSpanMeters = (maxLod0Span > 0.0f) ? maxLod0Span : maxAnySpan;
+    m_stats.detailFeatureRadiusMeters = maxFeatR;
+    m_stats.proxyOverlapMarginMeters = maxDiscrepancy;
+    m_stats.cameraClearanceToDetailMeters = sawDetailEntry ? static_cast<float>(std::sqrt(std::max(0.0, minDetailDistSq))) : 0.0f;
+    m_stats.maxDetailResidentRadiusMeters = sawDetailEntry ? static_cast<float>(std::sqrt(std::max(0.0, maxDetailDistSq))) : m_stats.lod0KeepRadiusMeters;
 
     m_stats.currentCameraSector = camSector;
     m_stats.currentWorldOrigin = m_registry.getWorldOrigin();

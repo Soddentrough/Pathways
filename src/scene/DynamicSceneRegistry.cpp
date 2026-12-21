@@ -225,6 +225,8 @@ DynamicSceneRegistry::~DynamicSceneRegistry() {
     releaseAllTableSlots(m_textures);
     releaseAllTableSlots(m_meshes);
     m_meshInstances.clear();
+    m_activeDynamicInstanceCount = 0u;
+    m_proxyOnlyInstanceCount = 0u;
 
     m_dummyWhiteTexture.reset();
     m_dummySsbo.reset();
@@ -556,7 +558,10 @@ void DynamicSceneRegistry::ingestStaticScene(const StaticSceneIngestInput& input
         uint32_t numOpaqueField = 0;
         bool isGeomOpaque = true;
         uint8_t mask = 0x01;
+        bool hasStochasticAlphaMeta = false;
+        ClusterLodCutMetadata lodMeta{};
     };
+    m_hasAlphaFarStochasticClusters = false;
     const bool isMultiBlas = (!sceneData.blasRanges.empty() && !sceneData.instanceData.empty());
     std::vector<MonoBucket> monoBuckets;
     if (!isMultiBlas) {
@@ -579,22 +584,47 @@ void DynamicSceneRegistry::ingestStaticScene(const StaticSceneIngestInput& input
         }
         const uint32_t numAlphaNonOpaque = numNonOpaque - numSolidNonOpaque;
         if (numTriangles > 0u && numOpaqueTriangles > 0u) {
-            monoBuckets.push_back({ 0u, numOpaqueTriangles, numOpaqueTriangles, true, 0x01 });
+            monoBuckets.push_back({ 0u, numOpaqueTriangles, numOpaqueTriangles, true, 0x01, false, {} });
         }
         if (numSolidNonOpaque > 0u) {
-            monoBuckets.push_back({ numOpaqueTriangles, numSolidNonOpaque, 0u, true, 0x02 });
+            monoBuckets.push_back({ numOpaqueTriangles, numSolidNonOpaque, 0u, true, 0x02, false, {} });
         }
         if (numAlphaNonOpaque > 0u) {
-            monoBuckets.push_back({ numOpaqueTriangles + numSolidNonOpaque, numAlphaNonOpaque, 0u, false, 0x02 });
+            if (!sceneData.alphaClusterRanges.empty()) {
+                monoBuckets.reserve(monoBuckets.size() + sceneData.alphaClusterRanges.size());
+                for (const auto& cr : sceneData.alphaClusterRanges) {
+                    if (cr.triangleCount == 0u || cr.firstTriangle >= numTriangles) continue;
+                    const uint32_t clampedCnt = std::min(cr.triangleCount, numTriangles - cr.firstTriangle);
+                    MonoBucket mb{};
+                    mb.firstTri = cr.firstTriangle;
+                    mb.triCount = clampedCnt;
+                    mb.numOpaqueField = 0u;
+                    mb.isGeomOpaque = false;
+                    mb.mask = 0x02;
+                    // Support optional far-field stochastic 6-bit FORCE_OPAQUE promotion for both ALPHA_MODE_MASK
+                    // and mis-authored legacy glTF ALPHA_MODE_BLEND foliage cutout clusters.
+                    mb.hasStochasticAlphaMeta = true;
+                    mb.lodMeta.selfBounds = glm::vec4(cr.boundsCenter, cr.boundsRadius);
+                    mb.lodMeta.selfError = cr.meanTriRadius;
+                    mb.lodMeta.parentError = cr.meanCoverage;
+                    mb.lodMeta.enabled = 4u;
+                    mb.lodMeta.level = static_cast<uint32_t>(monoBuckets.size());
+                    m_hasAlphaFarStochasticClusters = true;
+                    monoBuckets.push_back(mb);
+                }
+            } else {
+                monoBuckets.push_back({ numOpaqueTriangles + numSolidNonOpaque, numAlphaNonOpaque, 0u, false, 0x02, false, {} });
+            }
         }
         if (monoBuckets.empty()) {
-            monoBuckets.push_back({ 0u, 0u, 0u, true, 0x02 });
+            monoBuckets.push_back({ 0u, 0u, 0u, true, 0x02, false, {} });
         }
     }
 
     std::vector<MeshHandle> meshHandles;
+    std::vector<bool> blasHasAlphaCutout;
     if (isMultiBlas) {
-        std::vector<bool> blasHasAlphaCutout(sceneData.blasRanges.size(), false);
+        blasHasAlphaCutout.assign(sceneData.blasRanges.size(), false);
         for (size_t b = 0; b < sceneData.blasRanges.size(); ++b) {
             const auto& range = sceneData.blasRanges[b];
             const uint32_t numNonOpaque = (range.triangleCount > range.numOpaqueTriangles) ? (range.triangleCount - range.numOpaqueTriangles) : 0u;
@@ -753,7 +783,9 @@ void DynamicSceneRegistry::ingestStaticScene(const StaticSceneIngestInput& input
             const auto& range = sceneData.blasRanges[bIdx];
             if (range.triangleCount == range.numOpaqueTriangles) {
                 asInst.mask = 0x01;
-            } else if (range.numOpaqueTriangles == 0u) {
+            } else if (range.numOpaqueTriangles == 0u || (bIdx < blasHasAlphaCutout.size() && blasHasAlphaCutout[bIdx])) {
+                // Keep bit 0 (RAY_MASK_OPAQUE) strictly clear on any BLAS containing alpha cutouts
+                // so hardware gl_RayFlagsOpaqueEXT opaque-first shadow queries never force cutouts solid.
                 asInst.mask = 0x02;
             } else {
                 asInst.mask = 0x03;
@@ -838,6 +870,15 @@ void DynamicSceneRegistry::ingestStaticScene(const StaticSceneIngestInput& input
         m_tlasUpdate->setAllowTlasUpdate(input.allowTlasUpdate);
         m_tlasUpdate->initBuffers(asInstances, m_services.asManager);
         m_tlasUpdate->initShaderInstances(m_instanceBuffer.get(), m_gpuInstances);
+        if (!isMultiBlas && m_hasAlphaFarStochasticClusters) {
+            for (size_t idx = 0; idx < monoBuckets.size(); ++idx) {
+                if (monoBuckets[idx].hasStochasticAlphaMeta) {
+                    m_tlasUpdate->setInstanceClusterLodMeta(static_cast<uint32_t>(idx), monoBuckets[idx].lodMeta);
+                }
+            }
+            // Keep dirty flags clear at baseline unless stochastic LOD cut is actively evaluated
+            m_tlasUpdate->clearDirty();
+        }
     }
 
     m_totalTriangleCount = numTriangles;
@@ -1811,6 +1852,9 @@ InstanceHandle DynamicSceneRegistry::createInstanceWorld(const InstanceDesc& des
     if (stored->activityClass == ActivityClass::ActiveDynamic) {
         m_activeDynamicInstanceCount++;
     }
+    if (stored->domain == BvhDomain::ProxyOnly) {
+        m_proxyOnlyInstanceCount++;
+    }
 
     ASInstanceInput asIn{};
     asIn.blasAddress = meshReady ? meshRec->cachedBlasAddress : 0ull;
@@ -2048,6 +2092,9 @@ bool DynamicSceneRegistry::destroyInstance(InstanceHandle inst, uint64_t /*retir
     if (old.activityClass == ActivityClass::ActiveDynamic && m_activeDynamicInstanceCount > 0u) {
         m_activeDynamicInstanceCount--;
     }
+    if (old.domain == BvhDomain::ProxyOnly && m_proxyOnlyInstanceCount > 0u) {
+        m_proxyOnlyInstanceCount--;
+    }
 
     if (old.tlasSlot != UINT32_MAX) {
         if (m_tlasUpdate) {
@@ -2071,6 +2118,22 @@ bool DynamicSceneRegistry::destroyInstance(InstanceHandle inst, uint64_t /*retir
         m_instancesDirty = true;
     }
     return true;
+}
+
+float DynamicSceneRegistry::getDirectionalShadowStretch() const noexcept {
+    float maxStretch = 0.0f;
+    m_lights.forEachAlive([&](LightHandle /*lh*/, const DynamicLightRecord& rec) {
+        const uint32_t type = static_cast<uint32_t>(rec.light.position.w);
+        if (type == LIGHT_DIRECTIONAL) {
+            const glm::vec3 d = glm::vec3(rec.light.normal);
+            const float len = glm::length(d);
+            if (len > 1e-5f) {
+                const float sinElev = std::clamp(std::abs(d.y / len), 0.35f, 1.0f);
+                maxStretch = std::max(maxStretch, 1.0f / sinElev);
+            }
+        }
+    });
+    return (maxStretch > 0.0f) ? maxStretch : 2.0f;
 }
 
 void DynamicSceneRegistry::setWorldOrigin(const glm::dvec3& origin) {

@@ -21,6 +21,7 @@ struct ProceduralWorldConfig {
     bool enablePartitionedCellBvh = true;
     bool enableProxyBvh = true;
     bool useFiniteRadiusLights = false;
+    bool emitHorizonAnalyticalLights = false;
     uint32_t dynamicSwarmPerSector = 0u;
 };
 

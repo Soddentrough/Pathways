@@ -123,7 +123,7 @@ void main() {
     bool inRange = (idx < activeCount);
 
     if (inRange) {
-        uint rayIdx = materialIndices[3u * pc.maxQueueCapacity + idx];
+        uint rayIdx = materialIndices[wfMaterialQueueReadIndex(3u, idx, activeCount, pc.maxQueueCapacity)];
         RayGeometry geom = inGeoms[rayIdx];
         RayHit hit = inHits[rayIdx];
         RayState state = inStates[rayIdx];

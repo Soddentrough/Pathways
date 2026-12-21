@@ -389,6 +389,8 @@ public:
     [[nodiscard]] ActivityClass getInstanceActivityClass(InstanceHandle inst) const noexcept;
     [[nodiscard]] HierarchyGroupHandle getInstanceHierarchyGroup(InstanceHandle inst) const noexcept;
     [[nodiscard]] uint32_t getActiveDynamicInstanceCount() const noexcept { return m_activeDynamicInstanceCount; }
+    [[nodiscard]] bool hasProxyOnlyInstances() const noexcept { return m_proxyOnlyInstanceCount > 0u; }
+    [[nodiscard]] float getDirectionalShadowStretch() const noexcept;
     [[nodiscard]] bool validateLeafOnlyMaskInvariant(std::string* outReason = nullptr) const;
 
     void setWorldOrigin(const glm::dvec3& origin);
@@ -480,6 +482,7 @@ public:
     [[nodiscard]] uint32_t getInstanceSlotCount() const noexcept { return m_instances.slotCapacity(); }
     [[nodiscard]] uint32_t getTotalTriangleCount() const noexcept { return m_totalTriangleCount; }
     [[nodiscard]] uint32_t getTotalOpaqueTriangleCount() const noexcept { return m_totalOpaqueTriangleCount; }
+    [[nodiscard]] bool hasAlphaFarStochasticClusters() const noexcept { return m_hasAlphaFarStochasticClusters; }
 
 private:
     struct PendingImageAcquire {
@@ -532,6 +535,7 @@ private:
     SlotTable<InstanceHandle, DynamicInstanceRecord> m_instances;
     SlotTable<HierarchyGroupHandle, DynamicHierarchyGroupRecord> m_hierarchyGroups;
     uint32_t m_activeDynamicInstanceCount = 0u;
+    uint32_t m_proxyOnlyInstanceCount = 0u;
 
     // Bindless texture descriptor array mirror (0-based, matching sceneTextures[texId - 1])
     std::vector<VkDescriptorImageInfo> m_bindlessTexInfos;
@@ -580,6 +584,7 @@ private:
     std::vector<std::vector<InstanceHandle>> m_meshInstances;
     uint32_t m_totalTriangleCount = 0;
     uint32_t m_totalOpaqueTriangleCount = 0;
+    bool m_hasAlphaFarStochasticClusters = false;
 
     glm::dvec3 m_worldOrigin{0.0, 0.0, 0.0};
     StreamingBudgetConfig m_budget{};

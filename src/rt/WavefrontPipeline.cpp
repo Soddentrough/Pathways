@@ -181,6 +181,7 @@ WavefrontPipeline::~WavefrontPipeline() {
     if (m_shadeDiffuseSecFastPipeline) vkDestroyPipeline(m_device, m_shadeDiffuseSecFastPipeline, nullptr);
     if (m_shadeComplexSecFastPipeline) vkDestroyPipeline(m_device, m_shadeComplexSecFastPipeline, nullptr);
     if (m_shadeDielectricSecFastPipeline) vkDestroyPipeline(m_device, m_shadeDielectricSecFastPipeline, nullptr);
+    if (m_shadeDielectricSecFastProxyPipeline) vkDestroyPipeline(m_device, m_shadeDielectricSecFastProxyPipeline, nullptr);
     if (m_restirDiReusePipeline) vkDestroyPipeline(m_device, m_restirDiReusePipeline, nullptr);
     if (m_restirGiReusePipeline) vkDestroyPipeline(m_device, m_restirGiReusePipeline, nullptr);
     if (m_cohSortPrepPipeline) vkDestroyPipeline(m_device, m_cohSortPrepPipeline, nullptr);
@@ -391,20 +392,25 @@ void WavefrontPipeline::allocateQueues(uint32_t capacity) {
     // PackedShadowRay = 32 bytes (packed originDist + dirPixelRad)
     VkDeviceSize shadowQueueSize = static_cast<VkDeviceSize>(m_maxCapacity) * 32;
 
-    // MaterialIndexQueue = 4 archetypes * 4 bytes * maxCapacity (Index-Based Material Queues)
-    VkDeviceSize matIndexQueueSize = static_cast<VkDeviceSize>(m_maxCapacity) * 4 * sizeof(uint32_t);
+    // Dual-ended 2-arena MaterialIndexQueue:
+    // Arena 0 [0..N): DIFFUSE upward, COMPLEX downward; Arena 1 [N..2N): DIELECTRIC upward, EMISSIVE downward
+    VkDeviceSize matIndexQueueSize = static_cast<VkDeviceSize>(m_maxCapacity) * 2 * sizeof(uint32_t);
+    VkDeviceSize cohKeyBytes = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(m_maxCapacity) * sizeof(uint16_t), 256);
+    VkDeviceSize cohIdxBytes = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(m_maxCapacity) * sizeof(uint32_t), 256);
 
-    // Double-buffered queues per in-flight frame slot
+    // Single-instance transient compute scratch queues (never overlap on sequential single-queue timeline)
+    m_rayGeomQueueA = std::make_unique<Buffer>(m_allocator, geomQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_rayGeomQueueB = std::make_unique<Buffer>(m_allocator, geomQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_rayStateQueueA = std::make_unique<Buffer>(m_allocator, stateQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_rayStateQueueB = std::make_unique<Buffer>(m_allocator, stateQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_rayHitQueue = std::make_unique<Buffer>(m_allocator, hitQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_shadowQueue = std::make_unique<Buffer>(m_allocator, shadowQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_materialIndexQueue = std::make_unique<Buffer>(m_allocator, matIndexQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_coherenceSortKeys = std::make_unique<Buffer>(m_allocator, cohKeyBytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    m_coherenceSortedIndices = std::make_unique<Buffer>(m_allocator, cohIdxBytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+
+    // Double-buffered control, indirect dispatch, and host-readback buffers per in-flight frame slot
     for (uint32_t slot = 0; slot < 2; ++slot) {
-        m_rayGeomQueueA[slot] = std::make_unique<Buffer>(m_allocator, geomQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        m_rayGeomQueueB[slot] = std::make_unique<Buffer>(m_allocator, geomQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        m_rayStateQueueA[slot] = std::make_unique<Buffer>(m_allocator, stateQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        m_rayStateQueueB[slot] = std::make_unique<Buffer>(m_allocator, stateQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-
-        m_rayHitQueue[slot] = std::make_unique<Buffer>(m_allocator, hitQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        m_shadowQueue[slot] = std::make_unique<Buffer>(m_allocator, shadowQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        m_materialIndexQueue[slot] = std::make_unique<Buffer>(m_allocator, matIndexQueueSize, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-
         // QueueCounters = 256 bytes (pure DEVICE_LOCAL so shaders never atomicAdd across PCIe)
         m_queueCounters[slot] = std::make_unique<Buffer>(
             m_allocator, 256, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
@@ -426,12 +432,8 @@ void WavefrontPipeline::allocateQueues(uint32_t capacity) {
         // DGCStream = 65536 bytes
         m_dgcStream[slot] = std::make_unique<Buffer>(m_allocator, 65536, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
 
-        // Decoupled 12/13-bit (4096/8192-bin) camera log-clipmap ray coherence sort buffers
+        // Coherence sort indirect dispatch & histogram metadata buffer
         m_coherenceSortMeta[slot] = std::make_unique<Buffer>(m_allocator, 131072, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        VkDeviceSize cohKeyBytes = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(m_maxCapacity) * sizeof(uint16_t), 256);
-        VkDeviceSize cohIdxBytes = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(m_maxCapacity) * sizeof(uint32_t), 256);
-        m_coherenceSortKeys[slot] = std::make_unique<Buffer>(m_allocator, cohKeyBytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        m_coherenceSortedIndices[slot] = std::make_unique<Buffer>(m_allocator, cohIdxBytes, usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
         if (!m_texMaxMipBuffers[slot]) {
             m_texMaxMipBuffers[slot] = std::make_unique<Buffer>(
                 m_allocator, 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -446,24 +448,25 @@ void WavefrontPipeline::allocateQueues(uint32_t capacity) {
 }
 
 void WavefrontPipeline::updateQueueDescriptors() {
+    VkDescriptorBufferInfo stateQueueInfos[2] = {
+        { m_rayStateQueueA->getBuffer(), 0, m_rayStateQueueA->getSize() },
+        { m_rayStateQueueB->getBuffer(), 0, m_rayStateQueueB->getSize() }
+    };
+    VkDescriptorBufferInfo geomQueueInfos[2] = {
+        { m_rayGeomQueueA->getBuffer(), 0, m_rayGeomQueueA->getSize() },
+        { m_rayGeomQueueB->getBuffer(), 0, m_rayGeomQueueB->getSize() }
+    };
+    VkDescriptorBufferInfo hitInfo{ m_rayHitQueue->getBuffer(), 0, m_rayHitQueue->getSize() };
+    VkDescriptorBufferInfo matIndexInfo{ m_materialIndexQueue->getBuffer(), 0, m_materialIndexQueue->getSize() };
+    VkDescriptorBufferInfo shadowQueueInfo{ m_shadowQueue->getBuffer(), 0, m_shadowQueue->getSize() };
+    VkDescriptorBufferInfo cohKeysInfo{ m_coherenceSortKeys->getBuffer(), 0, m_coherenceSortKeys->getSize() };
+    VkDescriptorBufferInfo cohIndicesInfo{ m_coherenceSortedIndices->getBuffer(), 0, m_coherenceSortedIndices->getSize() };
+
     for (uint32_t slot = 0; slot < 2; ++slot) {
-        VkDescriptorBufferInfo stateQueueInfos[2] = {
-            { m_rayStateQueueA[slot]->getBuffer(), 0, m_rayStateQueueA[slot]->getSize() },
-            { m_rayStateQueueB[slot]->getBuffer(), 0, m_rayStateQueueB[slot]->getSize() }
-        };
-        VkDescriptorBufferInfo geomQueueInfos[2] = {
-            { m_rayGeomQueueA[slot]->getBuffer(), 0, m_rayGeomQueueA[slot]->getSize() },
-            { m_rayGeomQueueB[slot]->getBuffer(), 0, m_rayGeomQueueB[slot]->getSize() }
-        };
-        VkDescriptorBufferInfo hitInfo{ m_rayHitQueue[slot]->getBuffer(), 0, m_rayHitQueue[slot]->getSize() };
-        VkDescriptorBufferInfo matIndexInfo{ m_materialIndexQueue[slot]->getBuffer(), 0, m_materialIndexQueue[slot]->getSize() };
         VkDescriptorBufferInfo countersInfo{ m_queueCounters[slot]->getBuffer(), 0, m_queueCounters[slot]->getSize() };
-        VkDescriptorBufferInfo shadowQueueInfo{ m_shadowQueue[slot]->getBuffer(), 0, m_shadowQueue[slot]->getSize() };
         VkDescriptorBufferInfo dgcStreamInfo{ m_dgcStream[slot]->getBuffer(), 0, m_dgcStream[slot]->getSize() };
         VkDescriptorBufferInfo indirectInfo{ m_indirectArgs[slot]->getBuffer(), 0, m_indirectArgs[slot]->getSize() };
         VkDescriptorBufferInfo cohMetaInfo{ m_coherenceSortMeta[slot]->getBuffer(), 0, m_coherenceSortMeta[slot]->getSize() };
-        VkDescriptorBufferInfo cohKeysInfo{ m_coherenceSortKeys[slot]->getBuffer(), 0, m_coherenceSortKeys[slot]->getSize() };
-        VkDescriptorBufferInfo cohIndicesInfo{ m_coherenceSortedIndices[slot]->getBuffer(), 0, m_coherenceSortedIndices[slot]->getSize() };
         VkDescriptorBufferInfo texMaxMipInfo{ m_texMaxMipBuffers[slot]->getBuffer(), 0, m_texMaxMipBuffers[slot]->getSize() };
 
         VkImageView budgetView = (m_adaptiveRayBudgetViews[slot] != VK_NULL_HANDLE)
@@ -895,6 +898,7 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
     constexpr std::array<uint32_t, 5> kPrimFastProxySpec       = { 1u, 1u, 0u, 1u, 0u };
     constexpr std::array<uint32_t, 5> kDielFastProxySpec       = { 0u, 1u, 0u, 1u, 0u };
     constexpr std::array<uint32_t, 5> kSecFastSpec             = { 0u, 0u, 1u, 1u, 0u };
+    constexpr std::array<uint32_t, 5> kSecDielFastProxySpec    = { 0u, 0u, 0u, 1u, 0u };
 
     buildComputePipelinesBatch({
         { &classifyCode,            "classify",            &m_classifyPipeline },
@@ -918,7 +922,8 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
         { &shadeEmissiveCode,       "shade_emissive_fast", &m_shadeEmissiveFastPipeline,       kSecFastSpec,       true },
         { &shadeDiffuseSecCode,     "shade_diffuse_sec_fast",  &m_shadeDiffuseSecFastPipeline,  kSecFastSpec,      true },
         { &shadeComplexSecCode,     "shade_complex_sec_fast",  &m_shadeComplexSecFastPipeline,  kSecFastSpec,      true },
-        { &shadeDielectricSecCode,  "shade_dielectric_sec_fast",&m_shadeDielectricSecFastPipeline, kSecFastSpec,   true }
+        { &shadeDielectricSecCode,  "shade_dielectric_sec_fast",&m_shadeDielectricSecFastPipeline, kSecFastSpec,   true },
+        { &shadeDielectricSecCode,  "shade_dielectric_sec_fast_proxy",&m_shadeDielectricSecFastProxyPipeline, kSecDielFastProxySpec, true }
     });
 
     // Initialize DGCManager with Execution Set support flag:
@@ -976,6 +981,14 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
                 secFastDiel,
                 m_shadeEmissiveFastPipeline
             };
+            if (m_shadeDielectricSecFastProxyPipeline) {
+                m_secondaryFastProxyMatPipelines = {
+                    secFastDiff,
+                    secFastComp,
+                    m_shadeDielectricSecFastProxyPipeline,
+                    m_shadeEmissiveFastPipeline
+                };
+            }
         }
 
         rebuildMaterialExecutionSets();
@@ -1277,7 +1290,8 @@ void WavefrontPipeline::rebuildMaterialExecutionSets() {
             m_secondaryFastMatPipelines,
             m_restirPrimaryNrcMatPipelines,
             m_restirBounce1NrcMatPipelines,
-            m_primaryFastProxyMatPipelines
+            m_primaryFastProxyMatPipelines,
+            m_secondaryFastProxyMatPipelines
         });
     }
 }
@@ -1762,7 +1776,10 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                             matPipelinesPtr = &m_nrcPrimaryMatPipelines;
                         }
                     } else if (sceneData.streamlineSecondaryShading && !m_secondaryMatPipelines.empty()) {
-                        if (usePureMcFast && !m_secondaryFastMatPipelines.empty()) {
+                        if (usePureMcFast && wfHasProxyBvh && !m_secondaryFastProxyMatPipelines.empty()) {
+                            execSetIdx = 11u;
+                            matPipelinesPtr = &m_secondaryFastProxyMatPipelines;
+                        } else if (usePureMcFast && !m_secondaryFastMatPipelines.empty()) {
                             execSetIdx = 7u;
                             matPipelinesPtr = &m_secondaryFastMatPipelines;
                         } else {
@@ -1779,7 +1796,10 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                         matPipelinesPtr = &m_nrcPrimaryMatPipelines;
                     }
                 } else if (b >= 1u && sceneData.streamlineSecondaryShading && !m_secondaryMatPipelines.empty()) {
-                    if (usePureMcFast && !m_secondaryFastMatPipelines.empty()) {
+                    if (usePureMcFast && wfHasProxyBvh && !m_secondaryFastProxyMatPipelines.empty()) {
+                        execSetIdx = 11u;
+                        matPipelinesPtr = &m_secondaryFastProxyMatPipelines;
+                    } else if (usePureMcFast && !m_secondaryFastMatPipelines.empty()) {
                         execSetIdx = 7u;
                         matPipelinesPtr = &m_secondaryFastMatPipelines;
                     } else {
@@ -2045,10 +2065,10 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
     writeTimestamp(cmd, frameSlot, &tsRecord.frameEnd);
 
-    // 5. Final Barrier: Accumulation Image Writes -> Downstream Postprocessing & Tonemapping
+    // 5. Final Barrier: Accumulation Image Writes & Shared Scratch Queues -> Downstream Postprocessing & Next Frame
     recordMemoryBarrier2(cmd,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
 }
@@ -2089,17 +2109,20 @@ uint64_t WavefrontPipeline::getLastTotalBounce0ActiveRays(uint32_t frameSlot) co
 
 double WavefrontPipeline::getQueueMemoryFootprintMb() const {
     VkDeviceSize totalBytes = 0;
+    if (m_rayGeomQueueA) totalBytes += m_rayGeomQueueA->getSize();
+    if (m_rayGeomQueueB) totalBytes += m_rayGeomQueueB->getSize();
+    if (m_rayStateQueueA) totalBytes += m_rayStateQueueA->getSize();
+    if (m_rayStateQueueB) totalBytes += m_rayStateQueueB->getSize();
+    if (m_rayHitQueue) totalBytes += m_rayHitQueue->getSize();
+    if (m_shadowQueue) totalBytes += m_shadowQueue->getSize();
+    if (m_materialIndexQueue) totalBytes += m_materialIndexQueue->getSize();
+    if (m_coherenceSortKeys) totalBytes += m_coherenceSortKeys->getSize();
+    if (m_coherenceSortedIndices) totalBytes += m_coherenceSortedIndices->getSize();
     for (uint32_t slot = 0; slot < 2; ++slot) {
-        if (m_rayGeomQueueA[slot]) totalBytes += m_rayGeomQueueA[slot]->getSize();
-        if (m_rayGeomQueueB[slot]) totalBytes += m_rayGeomQueueB[slot]->getSize();
-        if (m_rayStateQueueA[slot]) totalBytes += m_rayStateQueueA[slot]->getSize();
-        if (m_rayStateQueueB[slot]) totalBytes += m_rayStateQueueB[slot]->getSize();
-        if (m_rayHitQueue[slot]) totalBytes += m_rayHitQueue[slot]->getSize();
-        if (m_shadowQueue[slot]) totalBytes += m_shadowQueue[slot]->getSize();
-        if (m_materialIndexQueue[slot]) totalBytes += m_materialIndexQueue[slot]->getSize();
         if (m_queueCounters[slot]) totalBytes += m_queueCounters[slot]->getSize();
         if (m_indirectArgs[slot]) totalBytes += m_indirectArgs[slot]->getSize();
         if (m_dgcStream[slot]) totalBytes += m_dgcStream[slot]->getSize();
+        if (m_coherenceSortMeta[slot]) totalBytes += m_coherenceSortMeta[slot]->getSize();
     }
     return static_cast<double>(totalBytes) / (1024.0 * 1024.0);
 }
@@ -2302,10 +2325,21 @@ void WavefrontPipeline::updateAdaptiveCoherence(uint32_t frameSlot, const Wavefr
         case Phase::Steady:
             if (wasOn != st.enabled) return;
             if (!st.enabled) {
-                if (passRays >= m_coherenceMinRays && triggerMs >= minFloorMs && msPerMRay >= minMsPerMRay) {
-                    st.phase = Phase::MeasureOff;
-                    st.offSumMs = metricMs;
-                    st.sampleCount = 1u;
+                if (!st.probedOnce) {
+                    if (passRays >= m_coherenceMinRays && triggerMs >= minFloorMs && msPerMRay >= minMsPerMRay) {
+                        st.phase = Phase::MeasureOff;
+                        st.offSumMs = metricMs;
+                        st.sampleCount = 1u;
+                    }
+                } else if (metricMs > 0.001) {
+                    st.emaMs = 0.9 * st.emaMs + 0.1 * metricMs;
+                    ++st.steadyFrames;
+                    if (passRays >= m_coherenceMinRays && triggerMs >= minFloorMs && msPerMRay >= minMsPerMRay &&
+                        st.steadyFrames >= 90u && std::abs(st.emaMs - st.refMs) > std::max(st.refMs * 0.35, 0.75)) {
+                        st.phase = Phase::MeasureOff;
+                        st.offSumMs = metricMs;
+                        st.sampleCount = 1u;
+                    }
                 }
             } else {
                 if (metricMs <= 0.001) return;
@@ -2328,6 +2362,7 @@ void WavefrontPipeline::updateAdaptiveCoherence(uint32_t frameSlot, const Wavefr
                 if (passRays < m_coherenceMinRays || triggerMs < minFloorMs || msPerMRay < minMsPerMRay) {
                     st.phase = Phase::Steady;
                     st.enabled = false;
+                    st.probedOnce = true;
                     st.refMs = st.offAvgMs;
                     st.emaMs = st.offAvgMs;
                     st.steadyFrames = 0u;
@@ -2345,6 +2380,7 @@ void WavefrontPipeline::updateAdaptiveCoherence(uint32_t frameSlot, const Wavefr
             if (st.sampleCount >= 2u) {
                 const double onAvgMs = st.onSumMs / static_cast<double>(st.sampleCount);
                 st.enabled = (onAvgMs < st.offAvgMs * winRatio);
+                st.probedOnce = true;
                 st.refMs = st.enabled ? onAvgMs : st.offAvgMs;
                 st.emaMs = st.refMs;
                 st.phase = Phase::Steady;

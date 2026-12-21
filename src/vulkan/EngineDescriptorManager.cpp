@@ -120,6 +120,9 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
         Buffer* giCurrBuf = params.restirManager ? params.restirManager->getGiReservoirBuffer(slot) : nullptr;
         Buffer* giPrevBuf = params.restirManager ? params.restirManager->getGiReservoirBuffer(1 - slot) : nullptr;
         Buffer* x1CtxBuf = params.restirManager ? params.restirManager->getX1ContextBuffer() : nullptr;
+        Buffer* slotLightTreeBuf = params.spatialLightTreeBuffers[slot]
+            ? params.spatialLightTreeBuffers[slot]
+            : params.lightTreeBuffer;
         params.wavefrontPipeline->setSceneTextureMaxMips(texMaxMips, static_cast<int32_t>(slot));
         params.wavefrontPipeline->updateSceneDescriptors(
             slot,
@@ -136,8 +139,8 @@ void EngineDescriptorManager::updateWavefrontDescriptors(const WavefrontDescript
             nrcCountBuf,
             params.motionVectorImage ? params.motionVectorImage->getImageView() : VK_NULL_HANDLE,
             params.normalDepthImage ? params.normalDepthImage->getImageView() : VK_NULL_HANDLE,
-            params.lightTreeBuffer ? params.lightTreeBuffer->getBuffer() : VK_NULL_HANDLE,
-            params.lightTreeBuffer ? params.lightTreeBuffer->getSize() : 0,
+            slotLightTreeBuf ? slotLightTreeBuf->getBuffer() : VK_NULL_HANDLE,
+            slotLightTreeBuf ? slotLightTreeBuf->getSize() : 0,
             params.mlAlbedoRoughnessImage ? params.mlAlbedoRoughnessImage->getImageView() : VK_NULL_HANDLE,
             params.mlSpecularMotionImage ? params.mlSpecularMotionImage->getImageView() : VK_NULL_HANDLE,
             params.mlDiffuseImage ? params.mlDiffuseImage->getImageView() : VK_NULL_HANDLE,

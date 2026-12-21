@@ -10,6 +10,65 @@
 #define SIMPLE_OPAQUE_INLINE_SHADOW 0
 #endif
 
+#if !SIMPLE_OPAQUE_INLINE_SHADOW
+bool traceInlineAlphaShadowSingleAs(
+    accelerationStructureEXT targetAS,
+    uint rqFlags,
+    uint rayMask,
+    vec3 origin,
+    float tMin,
+    vec3 dir,
+    float tMax,
+    bool transparentShadows,
+    bool enableCaustics
+) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, targetAS, rqFlags, rayMask, origin, tMin, dir, tMax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+            uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            InstanceGPU inst = instances[instIdx];
+            uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
+            Triangle candTri = fetchInstanceTriangle(inst, triIdx);
+            uint matId = candTri.materialId + inst.materialOffset;
+            uint arch = materialArchetypes[matId];
+            ShadeMaterial sm = shadeMaterials[matId];
+            if (transparentShadows) {
+                if (arch == 3u || (!enableCaustics && arch == 2u)) {
+                    continue;
+                }
+                if (enableCaustics && arch == 2u && smIsThin(sm)) {
+                    continue;
+                }
+            }
+            uint alphaMode = smGetAlphaMode(sm);
+            if (alphaMode != 0u) {
+                vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                float cw = 1.0 - bary.x - bary.y;
+                vec2 cuv = cw * vec2(candTri.uv0x, candTri.uv0y)
+                         + bary.x * vec2(candTri.uv1x, candTri.uv1y)
+                         + bary.y * vec2(candTri.uv2x, candTri.uv2y);
+                float calpha = sm.albedo.a;
+                uint albTex = smGetAlbedoTex(sm);
+                if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                    float alphaMip = clamp(rayQueryGetIntersectionTEXT(rq, false) * 0.125 - 0.5, 0.0, 2.0);
+                    calpha *= SAMPLE_SCENE_TEXTURE_ALPHA_MIP(albTex, cuv, alphaMip);
+                }
+                float cutoff = (alphaMode == 1u) ? smGetAlphaCutoff(sm) : 0.5;
+                if (calpha < cutoff) {
+                    continue;
+                }
+            }
+            rayQueryConfirmIntersectionEXT(rq);
+            rayQueryTerminateEXT(rq);
+        }
+    }
+    return (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+}
+#endif
+
 bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaque, uint numOpaqueTriangles) {
     bool transparentShadows = (ubo.flags & (1u << 26)) != 0u;
     uint shadowLodHash = floatBitsToUint(origin.x) ^ (floatBitsToUint(origin.z) * 1664525u) ^ (ubo.frameIndex * 2654435761u);
@@ -34,13 +93,16 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
         bool occluded = false;
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
         if (WF_SPEC_NO_PROXY_BVH == 0u && (ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
-            vec3 camDelta = origin - ubo.position.xyz;
-            if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
+            bool traceDetail = false;
+            float nearMax = EPSILON;
+            float handoffT = EPSILON;
+            computeDynamicDualTlasWindow(origin, ubo.position.xyz, ubo.dualTlasParams, true, EPSILON, segMax,
+                                         traceDetail, nearMax, handoffT);
+            if (!traceDetail) {
                 rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
                 rayQueryProceedEXT(rq);
                 occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
             } else {
-                float nearMax = min(segMax, 64.0);
                 rayQueryInitializeEXT(rq, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, nearMax);
                 rayQueryProceedEXT(rq);
                 occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
@@ -51,8 +113,8 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
                     occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
                 }
 #endif
-                if (!occluded && segMax > 64.0) {
-                    rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, rayMask, origin, 62.0, dir, segMax);
+                if (!occluded && segMax > nearMax) {
+                    rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, rayMask, origin, handoffT, dir, segMax);
                     rayQueryProceedEXT(rq);
                     occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
                 }
@@ -89,93 +151,35 @@ bool traceShadowRayInline(vec3 origin, vec3 dir, float maxDist, bool hasNonOpaqu
 #else
     uint rqFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT
                  | (transparentShadows ? gl_RayFlagsNoOpaqueEXT : 0u);
-    rayQueryInitializeEXT(rq, topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-    while (rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-            uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-            uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
-            uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-            InstanceGPU inst = instances[instIdx];
-            uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
-            Triangle candTri = fetchInstanceTriangle(inst, triIdx);
-            uint matId = candTri.materialId + inst.materialOffset;
-            uint arch = materialArchetypes[matId];
-            ShadeMaterial sm = shadeMaterials[matId];
-            if (transparentShadows) {
-                if (arch == 3u || (!enableCaustics && arch == 2u)) {
-                    continue;
-                }
-                if (enableCaustics && arch == 2u) {
-                    if (smIsThin(sm)) {
-                        continue;
-                    }
-                }
-            }
-            uint alphaMode = smGetAlphaMode(sm);
-            if (alphaMode != 0u) {
-                vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                float cw = 1.0 - bary.x - bary.y;
-                vec2 cuv = cw * vec2(candTri.uv0x, candTri.uv0y)
-                         + bary.x * vec2(candTri.uv1x, candTri.uv1y)
-                         + bary.y * vec2(candTri.uv2x, candTri.uv2y);
-                float calpha = sm.albedo.a;
-                uint albTex = smGetAlbedoTex(sm);
-                if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                    calpha *= SAMPLE_SCENE_TEXTURE(albTex, cuv).a;
-                }
-                float cutoff = (alphaMode == 1u) ? smGetAlphaCutoff(sm) : 0.5;
-                if (calpha < cutoff) {
-                    continue;
-                }
-            }
-            rayQueryConfirmIntersectionEXT(rq);
-            rayQueryTerminateEXT(rq);
-        }
+    float detailMax = segMax;
+    bool traceDetail = true;
+    float handoffT = segMax;
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+    if (WF_SPEC_NO_PROXY_BVH == 0u && (ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
+        computeDynamicDualTlasWindow(origin, ubo.position.xyz, ubo.dualTlasParams, true, EPSILON, segMax,
+                                     traceDetail, detailMax, handoffT);
     }
-    bool occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+#endif
+    bool occluded = false;
+    if (traceDetail) {
+        occluded = traceInlineAlphaShadowSingleAs(topLevelAS, rqFlags, rayMask, origin, EPSILON, dir, detailMax,
+                                                  transparentShadows, enableCaustics);
 #ifdef WAVEFRONT_HAS_DYNAMIC_TLAS
-    if (!occluded && ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u)) {
-        rayQueryInitializeEXT(rq, activeDynamicTlas, rqFlags, rayMask, origin, EPSILON, dir, segMax);
-        while (rayQueryProceedEXT(rq)) {
-            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-                uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
-                uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-                InstanceGPU inst = instances[instIdx];
-                uint triIdx = inst.firstTriangle + ((geomIdx == 0u) ? primIdx : (primIdx + inst.numOpaqueTriangles));
-                Triangle candTri = fetchInstanceTriangle(inst, triIdx);
-                uint matId = candTri.materialId + inst.materialOffset;
-                uint arch = materialArchetypes[matId];
-                ShadeMaterial sm = shadeMaterials[matId];
-                if (transparentShadows) {
-                    if (arch == 3u || (!enableCaustics && arch == 2u)) {
-                        continue;
-                    }
-                    if (enableCaustics && arch == 2u && smIsThin(sm)) {
-                        continue;
-                    }
-                }
-                uint alphaMode = smGetAlphaMode(sm);
-                if (alphaMode != 0u) {
-                    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                    float cw = 1.0 - bary.x - bary.y;
-                    vec2 cuv = cw * vec2(candTri.uv0x, candTri.uv0y)
-                             + bary.x * vec2(candTri.uv1x, candTri.uv1y)
-                             + bary.y * vec2(candTri.uv2x, candTri.uv2y);
-                    float calpha = sm.albedo.a;
-                    uint albTex = smGetAlbedoTex(sm);
-                    if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                        calpha *= SAMPLE_SCENE_TEXTURE(albTex, cuv).a;
-                    }
-                    float cutoff = (alphaMode == 1u) ? smGetAlphaCutoff(sm) : 0.5;
-                    if (calpha < cutoff) {
-                        continue;
-                    }
-                }
-                rayQueryConfirmIntersectionEXT(rq);
-                rayQueryTerminateEXT(rq);
-            }
+        if (!occluded && ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u)) {
+            const uint dynFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
+            rayQueryInitializeEXT(rq, activeDynamicTlas, dynFlags, rayMask, origin, EPSILON, dir, detailMax);
+            rayQueryProceedEXT(rq);
+            occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
         }
+#endif
+    }
+#ifdef WAVEFRONT_HAS_PROXY_TLAS
+    if (!occluded && WF_SPEC_NO_PROXY_BVH == 0u && (ubo.flags & UBO_FLAG_PROXY_BVH) != 0u && (!traceDetail || segMax > detailMax)) {
+        // Proxy TLAS geometry is strictly opaque HLOD/terrain: use hardware opaque query to avoid I-cache bloat
+        const float proxyTMin = traceDetail ? handoffT : EPSILON;
+        const uint proxyFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
+        rayQueryInitializeEXT(rq, proxyTopLevelAS, proxyFlags, rayMask, origin, proxyTMin, dir, segMax);
+        rayQueryProceedEXT(rq);
         occluded = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
     }
 #endif

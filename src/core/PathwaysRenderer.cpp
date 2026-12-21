@@ -281,8 +281,20 @@ void PathwaysRenderer::recordRender(const RenderFrameParams& params) {
     if (!params.accumulate)            flags |= (1u << 23);
     if (params.clusterDebugMode == 1u) flags |= (1u << 17);
     else if (params.clusterDebugMode == 2u) flags |= (1u << 18);
-    if (params.enableProxyBvh && m_scene->getProxyTlasInstanceCount() > 0u) {
+    if (params.enableProxyBvh && m_scene->getProxyTlasInstanceCount() > 0u && m_scene->hasProxyOnlyInstances()) {
         flags |= (1u << 19);
+        const float fovDeg = std::clamp(params.camera.fovDegrees, 5.0f, 170.0f);
+        const float projScale = (static_cast<float>(std::max(1u, m_height)) * 0.5f) /
+                                std::tan(glm::radians(fovDeg) * 0.5f);
+        const float tauPx = std::max(0.5f, params.lodErrorThresholdPx);
+        const float shadowStretch = m_scene->getDirectionalShadowStretch();
+        const float farPlane = std::max(100.0f, params.camera.farPlane);
+        const float overlapMargin = std::max(0.05f, farPlane * 1e-4f);
+        const float detailRayMax = std::clamp(overlapMargin * 25.0f * shadowStretch, overlapMargin * 2.0f, farPlane * 0.25f);
+        const float detailSecCutoff = std::max(detailRayMax * 2.0f, (detailRayMax * 0.25f * projScale) / (4.0f * tauPx));
+        const float detailPrimShdCutoff = std::max(detailSecCutoff, (detailRayMax * 0.25f * projScale) / (2.0f * tauPx));
+        camUbo.position.w = 0.0f;
+        camUbo.dualTlasParams = glm::vec4(detailRayMax, overlapMargin, detailSecCutoff, detailPrimShdCutoff);
     }
     if (m_scene->getDynamicTlasInstanceCount() > 0u) {
         flags |= (1u << 30);

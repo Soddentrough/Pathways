@@ -48,6 +48,7 @@ layout(binding = 1) uniform CameraUBO {
     mat4 unjitteredViewProj;
     vec4 jitterOffset;
     vec4 prevJitterOffset;
+    vec4 dualTlasParams;
 } ubo;
 
 layout(std430, binding = 2) readonly buffer TrianglesBuffer {
@@ -215,7 +216,7 @@ void main() {
 #endif
 
     if (inRange) {
-        uint rayIdx = materialIndices[1u * pc.maxQueueCapacity + idx];
+        uint rayIdx = materialIndices[wfMaterialQueueReadIndex(1u, idx, activeCount, pc.maxQueueCapacity)];
         RayGeometry geom = inGeoms[rayIdx];
         RayHit hit = inHits[rayIdx];
         RayState state = inStates[rayIdx];

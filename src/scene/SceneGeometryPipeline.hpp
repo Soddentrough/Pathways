@@ -29,7 +29,9 @@ public:
     static void clusterInstancesToMacroBlas(SceneData& scene, const Config& config);
 
     /// Partitions scene triangles into opaque and non-opaque ranges for two-level ray traversal / any-hit bypassing.
-    static void partitionSceneGeometry(SceneData& sceneData, uint32_t& outNumOpaqueTriangles);
+    /// When splitAlphaClusters is true (--alpha-far-stochastic), legacy alpha geometry is partitioned into localized
+    /// 3D spatial BLAS clusters for GPU distance-based stochastic FORCE_OPAQUE promotion.
+    static void partitionSceneGeometry(SceneData& sceneData, uint32_t& outNumOpaqueTriangles, bool splitAlphaClusters = false);
 
     /// Checks if any material in the scene possesses non-opaque properties (transmission, dielectrics, alpha mask / alpha shadow).
     static void updateSceneTransparency(const std::vector<MaterialGPU>& materials, bool& outHasNonOpaque, bool& outHasAlphaMask);

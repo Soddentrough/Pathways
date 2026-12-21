@@ -18,6 +18,7 @@ struct CameraUniform {
     glm::mat4 unjitteredViewProj;
     glm::vec4 jitterOffset; // xy = pixel jitter [-0.5, 0.5], zw = NDC jitter
     glm::vec4 prevJitterOffset{ 0.0f }; // xy = prev pixel jitter, zw = (curr - prev) pixel jitter delta
+    glm::vec4 dualTlasParams{ 0.0f };   // x = detailRayMax, y = overlapMargin, z = detailSecCutoff, w = detailPrimShdCutoff
 };
 
 // Standard Halton sequence generator for low-discrepancy subpixel jittering

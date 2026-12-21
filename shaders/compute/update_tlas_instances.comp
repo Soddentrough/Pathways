@@ -158,6 +158,7 @@ void main() {
         mat4 T = transpose(worldMat);
 
         uint outMask = src.mask & 0xFFu;
+        uint outFlags = src.flags & 0xFFu;
         uint64_t outBlas = (outMask != 0u) ? src.blasAddress : uint64_t(0);
 
         if (pc.enableGpuLodCut != 0u && outMask != 0u && outBlas != uint64_t(0)) {
@@ -233,6 +234,27 @@ void main() {
                         }
                     }
                 }
+            } else if (m.enabled == 4u) {
+                // Optional far-field stochastic 6-bit FORCE_OPAQUE promotion for legacy ALPHA_MODE_MASK clusters:
+                // m.selfBounds = vec4(worldCenter, worldRadius), m.selfError = meanTriRadius, m.parentError = meanCoverage.
+                vec3 camPos = vec3(pc.camPosX, pc.camPosY, pc.camPosZ);
+                float dist = max(length(camPos - m.selfBounds.xyz) - m.selfBounds.w, 1e-3);
+                float triRadiusPx = (m.selfError / dist) * pc.projScale;
+                if (triRadiusPx < pc.errorThresholdPx) {
+                    float cov = clamp(m.parentError, 0.02, 0.98);
+                    float golden = fract(pc.simTime * 0.61803398875 + float(m.level & 65535u) * 0.00390625);
+                    int s = clamp(int(floor(cov * 6.0 + golden)), 0, 6);
+                    if (s <= 0) {
+                        outMask = 0u;
+                        outBlas = uint64_t(0);
+                    } else {
+                        uint baseBits = (1u << uint(s)) - 1u;
+                        uint rot = (uint(max(pc.simTime, 0.0)) + m.level) % 6u;
+                        uint rotBits = ((baseBits << rot) | (baseBits >> (6u - rot))) & 0x3Fu;
+                        outMask = rotBits << 2u; // Bits 2..7 only (stochastic ray bucket controls hit probability)
+                        outFlags |= 0x4u;        // VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR (hardware traversal, 0 callbacks)
+                    }
+                }
             }
         }
 
@@ -244,7 +266,7 @@ void main() {
             uint customIndex = src.customIndex & 0x00FFFFFFu;
             packedInst.instanceCustomIndexAndMask = customIndex | ((outMask & 0xFFu) << 24u);
             uint sbtOffset = src.hitGroupId & 0x00FFFFFFu;
-            packedInst.instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | ((src.flags & 0xFFu) << 24u);
+            packedInst.instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | ((outFlags & 0xFFu) << 24u);
             packedInst.accelerationStructureReference = outBlas;
         } else {
             isInactive = true;
@@ -256,7 +278,7 @@ void main() {
                 uint customIndex = src.customIndex & 0x00FFFFFFu;
                 packedInst.instanceCustomIndexAndMask = customIndex;
                 uint sbtOffset = src.hitGroupId & 0x00FFFFFFu;
-                packedInst.instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | ((src.flags & 0xFFu) << 24u);
+                packedInst.instanceShaderBindingTableRecordOffsetAndFlags = sbtOffset | ((outFlags & 0xFFu) << 24u);
                 packedInst.accelerationStructureReference = uint64_t(0);
             }
         }

@@ -59,7 +59,8 @@ void traceSingleAsMasked(
                     float cAlpha = sm.albedo.a;
                     uint albTex = smGetAlbedoTex(sm);
                     if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                        cAlpha *= SAMPLE_SCENE_TEXTURE(albTex, cUv).a;
+                        float alphaMip = clamp(rayQueryGetIntersectionTEXT(rq, false) * 0.125 - 0.5, 0.0, 2.0);
+                        cAlpha *= SAMPLE_SCENE_TEXTURE_ALPHA_MIP(albTex, cUv, alphaMip);
                     }
                     if (cAlpha < smGetAlphaCutoff(sm)) {
                         continue;
@@ -169,7 +170,8 @@ void traceSingleAsCompactMasked(
                     float cAlpha = sm.albedo.a;
                     uint albTex = smGetAlbedoTex(sm);
                     if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                        cAlpha *= SAMPLE_SCENE_TEXTURE(albTex, cUv).a;
+                        float alphaMip = clamp(rayQueryGetIntersectionTEXT(rq, false) * 0.125 - 0.5, 0.0, 2.0);
+                        cAlpha *= SAMPLE_SCENE_TEXTURE_ALPHA_MIP(albTex, cUv, alphaMip);
                     }
                     if (cAlpha < smGetAlphaCutoff(sm)) {
                         continue;
@@ -220,33 +222,34 @@ void traceClosestSceneHitCompactMasked(
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
     const bool useProxyBvh = (WF_SPEC_NO_PROXY_BVH == 0u) && ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u);
     if (useProxyBvh) {
-        vec3 camDelta = origin - ubo.position.xyz;
-        if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
+        bool traceDetail = false;
+        float detailTMax = tMin;
+        float handoffT = tMin;
+        computeDynamicDualTlasWindow(origin, ubo.position.xyz, ubo.dualTlasParams, false, tMin, tMax,
+                                     traceDetail, detailTMax, handoffT);
+        if (!traceDetail) {
             traceSingleAsCompactMasked(proxyTopLevelAS, origin, dir, tMin, rayMask,
                                        closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
             return;
         }
-        closestT = min(tMax, 64.0);
-        if (closestT > tMin) {
+        closestT = detailTMax;
 #ifdef WAVEFRONT_HAS_DYNAMIC_TLAS
-            if ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u) {
-                traceSingleAsCompactMasked(activeDynamicTlas, origin, dir, tMin, rayMask,
-                                           closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
-            }
-#endif
-            traceSingleAsCompactMasked(topLevelAS, origin, dir, tMin, rayMask,
+        if ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u) {
+            traceSingleAsCompactMasked(activeDynamicTlas, origin, dir, tMin, rayMask,
                                        closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
         }
-        if (closestTri >= 0 && closestT <= 62.0) {
+#endif
+        traceSingleAsCompactMasked(topLevelAS, origin, dir, tMin, rayMask,
+                                   closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
+        if (closestTri >= 0 && closestT <= handoffT) {
             return;
         }
-        if (tMax > 62.0) {
-            float proxyTMin = max(tMin, 62.0);
+        if (tMax > handoffT) {
             if (closestTri < 0) {
                 closestT = tMax;
             }
-            if (closestT > proxyTMin) {
-                traceSingleAsCompactMasked(proxyTopLevelAS, origin, dir, proxyTMin, rayMask,
+            if (closestT > handoffT) {
+                traceSingleAsCompactMasked(proxyTopLevelAS, origin, dir, handoffT, rayMask,
                                            closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitTriBufAddr);
             }
         }
@@ -288,33 +291,34 @@ void traceClosestSceneHitMasked(
 #ifdef WAVEFRONT_HAS_PROXY_TLAS
     const bool useProxyBvh = (WF_SPEC_NO_PROXY_BVH == 0u) && ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u);
     if (useProxyBvh) {
-        vec3 camDelta = origin - ubo.position.xyz;
-        if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
+        bool traceDetail = false;
+        float detailTMax = tMin;
+        float handoffT = tMin;
+        computeDynamicDualTlasWindow(origin, ubo.position.xyz, ubo.dualTlasParams, false, tMin, tMax,
+                                     traceDetail, detailTMax, handoffT);
+        if (!traceDetail) {
             traceSingleAsMasked(proxyTopLevelAS, origin, dir, tMin, rayMask,
                                 closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
             return;
         }
-        closestT = min(tMax, 64.0);
-        if (closestT > tMin) {
+        closestT = detailTMax;
 #ifdef WAVEFRONT_HAS_DYNAMIC_TLAS
-            if ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u) {
-                traceSingleAsMasked(activeDynamicTlas, origin, dir, tMin, rayMask,
-                                    closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
-            }
-#endif
-            traceSingleAsMasked(topLevelAS, origin, dir, tMin, rayMask,
+        if ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u) {
+            traceSingleAsMasked(activeDynamicTlas, origin, dir, tMin, rayMask,
                                 closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
         }
-        if (closestTri >= 0 && closestT <= 62.0) {
+#endif
+        traceSingleAsMasked(topLevelAS, origin, dir, tMin, rayMask,
+                            closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
+        if (closestTri >= 0 && closestT <= handoffT) {
             return;
         }
-        if (tMax > 62.0) {
-            float proxyTMin = max(tMin, 62.0);
+        if (tMax > handoffT) {
             if (closestTri < 0) {
                 closestT = tMax;
             }
-            if (closestT > proxyTMin) {
-                traceSingleAsMasked(proxyTopLevelAS, origin, dir, proxyTMin, rayMask,
+            if (closestT > handoffT) {
+                traceSingleAsMasked(proxyTopLevelAS, origin, dir, handoffT, rayMask,
                                     closestT, closestTri, closestBary, hitInstIdx, hitInstMatOffset, hitO2w, hitW2o);
             }
         }

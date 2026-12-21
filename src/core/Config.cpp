@@ -400,7 +400,9 @@ void Config::printUsage(const char* progName) {
               << "                            reliable path; avoids driver dynamic switching stalls on Mesa RADV).\n\n"
               << "Asset Ingestion & Point Instancing:\n"
               << "  --instance-density <float> Scale factor for point instancing (default: 1.0, alias: --density)\n"
-              << "  --cull-distance <float> Max camera distance in meters to cull instances (default: 0 = disabled, alias: --cull-dist)\n\n"
+              << "  --cull-distance <float> Max camera distance in meters to cull instances (default: 0 = disabled, alias: --cull-dist)\n"
+              << "  --alpha-far-stochastic  Promote far-field legacy alpha-cutout clusters to stochastic 6-bit FORCE_OPAQUE [default: off]\n"
+              << "  --alpha-far-stochastic-px <px> Cutout triangle radius threshold in px for far-field stochastic promotion (default: 1.5)\n\n"
               << "Streaming World Options:\n"
               << "  --cook-world <dir>      Cook streaming world sectors & horizon cascades to .pwchunk/.pwmanifest\n"
               << "  --world-radius <int>    Sector streaming radius around camera [1..8] (default: 2 -> 5x5 sectors)\n"
@@ -1490,6 +1492,24 @@ Config Config::parse(int argc, char* argv[]) {
         }
         if (arg == "--no-inline-shadows") {
             cfg.inline_primary_shadows = false;
+            continue;
+        }
+        if (arg == "--alpha-far-stochastic") {
+            cfg.alpha_far_stochastic_lod = true;
+            continue;
+        }
+        if (arg == "--no-alpha-far-stochastic") {
+            cfg.alpha_far_stochastic_lod = false;
+            continue;
+        }
+        if (arg == "--alpha-far-stochastic-px" && i + 1 < argc) {
+            cfg.alpha_far_stochastic_px = std::clamp(std::stof(argv[++i]), 0.1f, 32.0f);
+            cfg.alpha_far_stochastic_lod = true;
+            continue;
+        }
+        if (arg.starts_with("--alpha-far-stochastic-px=")) {
+            cfg.alpha_far_stochastic_px = std::clamp(std::stof(arg.substr(arg.find('=') + 1)), 0.1f, 32.0f);
+            cfg.alpha_far_stochastic_lod = true;
             continue;
         }
         if (arg == "--dgc-execset") {

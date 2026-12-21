@@ -269,8 +269,8 @@ public:
     DGCManager* getDGCManager() const { return m_dgcManager.get(); }
     bool supportsExecutionSet() const { return m_supportsExecutionSet; }
 
-    Buffer* getRayGeomQueue(uint32_t slot) const { return m_rayGeomQueueA[slot].get(); }
-    Buffer* getRayHitQueue(uint32_t slot) const { return m_rayHitQueue[slot].get(); }
+    Buffer* getRayGeomQueue(uint32_t /*slot*/) const { return m_rayGeomQueueA.get(); }
+    Buffer* getRayHitQueue(uint32_t /*slot*/) const { return m_rayHitQueue.get(); }
 
     using PostClassifyCallback = std::function<void(VkCommandBuffer cmd, uint32_t frameSlot)>;
     void setPostClassifyCallback(PostClassifyCallback cb) { m_postClassifyCallback = std::move(cb); }
@@ -323,21 +323,23 @@ private:
     bool m_supportsExecutionSet = false;
     bool m_enableDgcPreprocess = true;
 
-    // Ray Work Queues & Counter SSBOs (SoA Layout) - Double-buffered per in-flight frame slot
-    std::array<std::unique_ptr<Buffer>, 2> m_rayGeomQueueA;  // 16B RayGeometry
-    std::array<std::unique_ptr<Buffer>, 2> m_rayGeomQueueB;  // 16B RayGeometry
-    std::array<std::unique_ptr<Buffer>, 2> m_rayStateQueueA; // 16B PackedRayState
-    std::array<std::unique_ptr<Buffer>, 2> m_rayStateQueueB; // 16B PackedRayState
-    std::array<std::unique_ptr<Buffer>, 2> m_rayHitQueue;    // 32B PackedRayHit
-    std::array<std::unique_ptr<Buffer>, 2> m_materialIndexQueue; // 4B index * 4 archetypes (Index-Based Material Queues)
-    std::array<std::unique_ptr<Buffer>, 2> m_shadowQueue;    // 32B PackedShadowRay
+    // Ray Work Queues & Counter SSBOs (SoA Layout):
+    // Transient intra-frame compute scratch queues are single-instance (sequential single-queue GPU timeline);
+    // per-frame-slot control, indirect command, and host-mapped readback/UBO buffers remain double-buffered.
+    std::unique_ptr<Buffer> m_rayGeomQueueA;      // 16B RayGeometry
+    std::unique_ptr<Buffer> m_rayGeomQueueB;      // 16B RayGeometry
+    std::unique_ptr<Buffer> m_rayStateQueueA;     // 16B PackedRayState
+    std::unique_ptr<Buffer> m_rayStateQueueB;     // 16B PackedRayState
+    std::unique_ptr<Buffer> m_rayHitQueue;        // 16B PackedRayHit
+    std::unique_ptr<Buffer> m_materialIndexQueue; // 4B index * 2 dual-ended arenas (4 archetypes)
+    std::unique_ptr<Buffer> m_shadowQueue;        // 32B PackedShadowRay
+    std::unique_ptr<Buffer> m_coherenceSortKeys;
+    std::unique_ptr<Buffer> m_coherenceSortedIndices;
     std::array<std::unique_ptr<Buffer>, 2> m_queueCounters;
     std::array<std::unique_ptr<Buffer>, 2> m_indirectArgs;     // Pure DEVICE_LOCAL indirect dispatch commands
     std::array<std::unique_ptr<Buffer>, 2> m_indirectReadback; // Host-cached telemetry readback per frame slot
     std::array<std::unique_ptr<Buffer>, 2> m_dgcStream;
     std::array<std::unique_ptr<Buffer>, 2> m_coherenceSortMeta;
-    std::array<std::unique_ptr<Buffer>, 2> m_coherenceSortKeys;
-    std::array<std::unique_ptr<Buffer>, 2> m_coherenceSortedIndices;
     std::array<std::unique_ptr<Buffer>, 2> m_texMaxMipBuffers;
     std::array<uint8_t*, 2> m_texMaxMipMapped = { nullptr, nullptr };
 
@@ -392,6 +394,7 @@ private:
     VkPipeline m_shadeDiffuseSecFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeComplexSecFastPipeline = VK_NULL_HANDLE;
     VkPipeline m_shadeDielectricSecFastPipeline = VK_NULL_HANDLE;
+    VkPipeline m_shadeDielectricSecFastProxyPipeline = VK_NULL_HANDLE;
     VkPipeline m_restirDiReusePipeline = VK_NULL_HANDLE;
     VkPipeline m_restirGiReusePipeline = VK_NULL_HANDLE;
     VkPipeline m_cohSortPrepPipeline = VK_NULL_HANDLE;
@@ -404,6 +407,7 @@ private:
     std::vector<VkPipeline> m_primaryFastMatPipelines;
     std::vector<VkPipeline> m_primaryFastProxyMatPipelines;
     std::vector<VkPipeline> m_secondaryFastMatPipelines;
+    std::vector<VkPipeline> m_secondaryFastProxyMatPipelines;
     std::vector<VkPipeline> m_restirPrimaryMatPipelines;
     std::vector<VkPipeline> m_restirBounce1MatPipelines;
     std::vector<VkPipeline> m_nrcPrimaryMatPipelines;
@@ -478,6 +482,7 @@ private:
         enum class Phase : uint8_t { Steady, MeasureOff, MeasureOn };
         Phase phase = Phase::Steady;
         bool enabled = false;
+        bool probedOnce = false;
         uint32_t sampleCount = 0;
         uint32_t steadyFrames = 0;
         double offSumMs = 0.0;

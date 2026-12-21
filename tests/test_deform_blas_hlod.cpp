@@ -510,6 +510,15 @@ int main() {
                 checkTrue(p.meshes.size() >= 2u, "LOD 3..4 valley tile must include baked tapered tower/monument HLOD mesh");
             }
         }
+        {
+            ProceduralWorldConfig hLightCfg = wcfg;
+            hLightCfg.emitHorizonAnalyticalLights = true;
+            ProceduralWorldGenerator hGen(hLightCfg);
+            const SectorPayload p1Lit = hGen.generateHorizonTile(HorizonTileCoord{ 0, 0, 1u });
+            const SectorPayload p3Baked = hGen.generateHorizonTile(HorizonTileCoord{ 0, 0, 3u });
+            checkTrue(!p1Lit.lights.empty(), "Opt-in emitHorizonAnalyticalLights must emit analytical LOD 1..2 beacons for 14-level cascades");
+            checkTrue(p3Baked.lights.empty(), "LOD 3+ ultra-far horizon tiles remain baked-only");
+        }
         std::cout << "  -> Baked LOD 1..4 HLOD continuity verified cleanly." << std::endl;
     }
 

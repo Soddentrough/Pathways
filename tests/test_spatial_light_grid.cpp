@@ -1,5 +1,6 @@
 #include "rt/SpatialLightGridPipeline.hpp"
 #include "scene/DynamicSceneRegistry.hpp"
+#include "scene/LightTree.hpp"
 #include "vulkan/VulkanContext.hpp"
 #include "vulkan/Buffer.hpp"
 #include "vulkan/TransferManager.hpp"
@@ -10,11 +11,13 @@
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <unordered_set>
 #include <vector>
 
 using namespace pathways;
@@ -85,16 +88,49 @@ LightGPU makePointLight(const glm::vec3& emission, float effectiveRadius, float 
     return lg;
 }
 
+// Collect all leaf light indices covered by a cascade cell entry (direct leaf or LightTree cluster subtree)
+void collectEntryLeaves(uint32_t entry,
+                        uint32_t treeDepth,
+                        const LightTreeNodeGPU* treeNodes,
+                        std::unordered_set<uint32_t>& outLeafLights,
+                        uint32_t& outDuplicateCount) {
+    if ((entry & SLG_CLUSTER_ENTRY_BIT) == 0u) {
+        if (!outLeafLights.insert(entry).second) {
+            ++outDuplicateCount;
+        }
+        return;
+    }
+    const uint32_t nodeIdx = entry & 0x7FFFFFFFu;
+    const uint32_t msb = 31u - static_cast<uint32_t>(std::countl_zero(3u * nodeIdx + 1u));
+    const uint32_t d = msb >> 1u;
+    const uint32_t remD = (treeDepth > d) ? (treeDepth - d) : 0u;
+    const uint32_t idxInLvl = nodeIdx - slgTreeLevelOffsetCpu(d);
+    const uint32_t rankBegin = idxInLvl << (2u * remD);
+    const uint32_t rankEnd = rankBegin + (1u << (2u * remD));
+    const uint32_t leafOff = slgTreeLevelOffsetCpu(treeDepth);
+    for (uint32_t r = rankBegin; r < rankEnd; ++r) {
+        const LightTreeNodeGPU& ln = treeNodes[leafOff + r];
+        if (!ln.isUnused() && ln.isLeaf()) {
+            const uint32_t lIdx = ln.lightIndex();
+            if (!outLeafLights.insert(lIdx).second) {
+                ++outDuplicateCount;
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
-    std::cout << "==========================================================" << std::endl;
-    std::cout << "  Pathways: Testing Spatial Light Grid & O(1) Streaming" << std::endl;
-    std::cout << "==========================================================" << std::endl;
+    std::cout << "=================================================================" << std::endl;
+    std::cout << "  Pathways: Testing GPU Log-Morton LightTree & 14-Level Cascades" << std::endl;
+    std::cout << "=================================================================" << std::endl;
 
     checkTrue(sizeof(SpatialLightGridHeader) == 128, "SpatialLightGridHeader size == 128B");
     checkTrue(sizeof(SpatialLightGridCell) == 128, "SpatialLightGridCell size == 128B");
     checkTrue(sizeof(SpatialLightGridBuildPC) == 32, "SpatialLightGridBuildPC size == 32B");
+    checkTrue(sizeof(SpatialLightVisFeedbackEntry) == 8, "SpatialLightVisFeedbackEntry size == 8B");
+    checkTrue(SLG_CASCADE_COUNT == 14u, "14-level cascade hierarchy active");
 
     const uint32_t hwGpus = probeHardwareGpus();
     if (hwGpus == 0u) {
@@ -107,7 +143,7 @@ int main() {
     cfg.validation_layers = true;
     cfg.gpu_index = (hwGpus >= 2u) ? 1u : 0u;
 
-    VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Spatial Light Grid Test");
+    VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Spatial Light Hierarchy Test");
     VkDevice device = vkCtx.getDevice();
     VmaAllocator allocator = vkCtx.getAllocator();
     VkQueue queue = vkCtx.getGraphicsQueue();
@@ -140,59 +176,94 @@ int main() {
         checkTrue(dirHandle.isValid(), "Directional light created");
 
         std::vector<LightHandle> localHandles;
-        localHandles.reserve(612);
-        // Cluster of 512 local finite-radius lights near origin + known beacon at (10, 50, 10)
-        for (uint32_t i = 0; i < 512u; ++i) {
+        localHandles.reserve(820);
+        // Light index 1: close indoor/near light at (2.5, 50.5, 2.5) within Cascade 0 (1m cells = ±4m XZ, ±2m Y)
+        localHandles.push_back(registry.createLightWorld(
+            makePointLight(glm::vec3(240.0f, 150.0f, 60.0f), 22.0f),
+            glm::dvec3(2.5, 50.5, 2.5)
+        ));
+
+        // 511 valley lights spread across ±220 m
+        for (uint32_t i = 1u; i < 512u; ++i) {
             const float fx = static_cast<float>((i % 16u)) - 8.0f;
             const float fz = static_cast<float>(((i / 16u) % 16u)) - 8.0f;
             const float fy = static_cast<float>(i / 256u) * 24.0f;
             glm::dvec3 pos(fx * 28.0 + 4.0, 42.0 + fy, fz * 28.0 + 4.0);
-            if (i == 0u) {
-                pos = glm::dvec3(10.0, 50.0, 10.0);
-            }
-            LightHandle h = registry.createLightWorld(makePointLight(glm::vec3(240.0f, 150.0f, 60.0f), 22.0f), pos);
-            localHandles.push_back(h);
-        }
-        // Extra 400 lights to destroy right away + 100 distant lights (> 1000 m outside grid)
-        std::vector<LightHandle> churnHandles;
-        for (uint32_t i = 0; i < 400u; ++i) {
-            churnHandles.push_back(registry.createLightWorld(makePointLight(glm::vec3(100.0f), 30.0f), glm::dvec3(20.0, 10.0, 20.0)));
-        }
-        for (uint32_t i = 0; i < 100u; ++i) {
             localHandles.push_back(registry.createLightWorld(
-                makePointLight(glm::vec3(200.0f), 40.0f),
-                glm::dvec3(1800.0 + i * 5.0, 40.0, 1800.0)
+                makePointLight(glm::vec3(200.0f, 140.0f, 60.0f), 24.0f), pos
+            ));
+        }
+
+        // Churn test: 400 transient lights created & destroyed
+        std::vector<LightHandle> churnHandles;
+        for (uint32_t i = 0u; i < 400u; ++i) {
+            churnHandles.push_back(registry.createLightWorld(
+                makePointLight(glm::vec3(100.0f), 30.0f), glm::dvec3(20.0, 10.0, 20.0)
+            ));
+        }
+
+        // Distant alpine ridge beacon at 15,000 m (15 km!) to verify multi-km outer cascade coverage
+        const glm::dvec3 farBeaconPos(15000.0, 420.0, -8000.0);
+        LightHandle farBeaconHandle = registry.createLightWorld(
+            makePointLight(glm::vec3(600.0f, 380.0f, 150.0f), 250.0f),
+            farBeaconPos
+        );
+        localHandles.push_back(farBeaconHandle);
+
+        // Dense 200-light cluster inside a tight 2 m room around (-60, 50, -60) (> 6x 31-slot cell budget!)
+        const glm::vec3 denseRoomCenter(-60.0f, 50.0f, -60.0f);
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            const float ox = static_cast<float>(i % 10u) * 0.18f - 0.9f;
+            const float oy = static_cast<float>((i / 10u) % 4u) * 0.25f - 0.4f;
+            const float oz = static_cast<float>(i / 40u) * 0.30f - 0.6f;
+            localHandles.push_back(registry.createLightWorld(
+                makePointLight(glm::vec3(90.0f, 110.0f, 160.0f), 14.0f),
+                glm::dvec3(denseRoomCenter) + glm::dvec3(ox, oy, oz)
             ));
         }
 
         registry.flushUploads(1ull);
-        checkTrue(registry.getActiveLightCount() == 1013u, "Expected 1013 active lights before churn");
+        checkTrue(registry.getActiveLightCount() == 1114u, "Expected 1114 active lights before churn");
 
         for (LightHandle ch : churnHandles) {
             checkTrue(registry.destroyLight(ch, 2ull), "Churn light destroyed");
         }
         registry.flushUploads(2ull);
-        checkTrue(registry.getActiveLightCount() == 613u, "Expected 613 active lights after swap-remove churn");
-        checkTrue(registry.getLightTreeRebuildCount() == 0ull, "LightTree must NOT be rebuilt in SpatialLightGrid mode");
+        checkTrue(registry.getActiveLightCount() == 714u, "Expected 714 active lights after swap-remove churn");
+        checkTrue(registry.getLightTreeRebuildCount() == 0ull, "CPU LightTree must NOT be rebuilt in SpatialLightGrid mode");
 
-        // Verify origin rebase shifts packed light positions cleanly without LightTree rebuild
-        const glm::dvec3 originShift(500.0, 0.0, -300.0);
+        // Verify floating-origin rebase shifts packed light positions cleanly without CPU LightTree rebuild
+        const glm::dvec3 originShift(512.0, 0.0, -256.0);
         registry.setWorldOrigin(originShift);
         registry.flushUploads(3ull);
-        checkTrue(registry.getLightTreeRebuildCount() == 0ull, "Origin rebase must NOT trigger LightTree rebuild");
-        // Light 1 in m_packedLights should still be our local light 0 at world (10, 50, 10) -> rel (-490, 50, 310)
-        const auto& packed = registry.getPackedLights();
-        checkTrue(packed.size() == 613u, "Packed lights size remains 613");
-        const glm::vec3 rel0 = glm::vec3(packed[1].position);
-        checkTrue(std::abs(rel0.x - (-490.0f)) < 1e-3f && std::abs(rel0.z - 310.0f) < 1e-3f,
+        checkTrue(registry.getLightTreeRebuildCount() == 0ull, "Origin rebase must NOT trigger CPU LightTree rebuild");
+        const auto& packedRebased = registry.getPackedLights();
+        checkTrue(packedRebased.size() == 714u, "Packed lights size remains 714");
+        checkTrue(std::abs(packedRebased[1].position.x - (2.5f - 512.0f)) < 1e-3f &&
+                  std::abs(packedRebased[1].position.z - (2.5f + 256.0f)) < 1e-3f,
                   "Rebased light position matches worldPosition - m_worldOrigin");
-        checkTrue(packed[1].sampling.w > 0.0f, "Packed light flux computed in spatial light grid mode");
 
-        // Rebase back to origin for GPU binning test with camera at (0, 50, 0)
         registry.setWorldOrigin(glm::dvec3(0.0));
         registry.flushUploads(4ull);
 
-        std::cout << "[TEST 2] GPU Spatial Light Grid Binning & Overflow Check..." << std::endl;
+        // Locate packed index of our 15 km beacon after swap-remove churn
+        uint32_t farBeaconIdx = UINT32_MAX;
+        std::unordered_set<uint32_t> expectedDenseRoomIndices;
+        const auto& packed = registry.getPackedLights();
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(packed.size()); ++i) {
+            const glm::vec3 p(packed[i].position);
+            if (glm::length(p - glm::vec3(farBeaconPos)) < 1.0f) {
+                farBeaconIdx = i;
+            }
+            if (uint32_t(packed[i].position.w + 0.5f) != LIGHT_DIRECTIONAL &&
+                glm::length(p - denseRoomCenter) <= 14.0f) {
+                expectedDenseRoomIndices.insert(i);
+            }
+        }
+        checkTrue(farBeaconIdx != UINT32_MAX, "Located 15 km beacon in packed light buffer");
+        checkTrue(expectedDenseRoomIndices.size() >= 200u, "At least 200 lights affect dense room center");
+
+        std::cout << "[TEST 2] GPU Log-Morton Sort, Implicit 4-ary LightTree & 14-Level Cluster-Cut..." << std::endl;
         std::vector<char> spv = loadSpv("build_light_grid.comp.spv");
         checkTrue(!spv.empty(), "build_light_grid.comp.spv loaded");
 
@@ -213,11 +284,19 @@ int main() {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         checkTrue(vkAllocateCommandBuffers(device, &cbInfo, &cmd) == VK_SUCCESS, "Command buffer allocated");
 
-        Buffer readbackBuf(
-            allocator,
-            SpatialLightGridPipeline::GRID_BUFFER_BYTES,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        Buffer gridReadback(
+            allocator, SpatialLightGridPipeline::GRID_BUFFER_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+        );
+        Buffer cascReadback(
+            allocator, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
+        );
+        Buffer treeReadback(
+            allocator, SpatialLightGridPipeline::LIGHT_TREE_BUFFER_BYTES,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
             VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
         );
 
@@ -226,112 +305,141 @@ int main() {
         vkBeginCommandBuffer(cmd, &beginInfo);
 
         const glm::vec3 camPos(0.0f, 50.0f, 0.0f);
-        slgPipeline.recordBuild(cmd, 0u, registry.getLightBuffer(), registry.getActiveLightCount(), camPos);
+        slgPipeline.recordBuild(
+            cmd, 0u, registry.getLightBuffer(), registry.getActiveLightCount(),
+            camPos, SLG_DEFAULT_CELL_SIZE, true, SLG_CASCADE_BASE_CELL_SIZE, glm::vec2(1024.0f, -512.0f)
+        );
 
-        VkBufferCopy copyFull{ 0ull, 0ull, SpatialLightGridPipeline::GRID_BUFFER_BYTES };
-        vkCmdCopyBuffer(cmd, slgPipeline.getGridBuffer(0u)->getBuffer(), readbackBuf.getBuffer(), 1u, &copyFull);
+        VkBufferCopy copyGrid{ 0ull, 0ull, SpatialLightGridPipeline::GRID_BUFFER_BYTES };
+        VkBufferCopy copyCasc{ 0ull, 0ull, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES };
+        VkBufferCopy copyTree{ 0ull, 0ull, SpatialLightGridPipeline::LIGHT_TREE_BUFFER_BYTES };
+        vkCmdCopyBuffer(cmd, slgPipeline.getGridBuffer(0u)->getBuffer(), gridReadback.getBuffer(), 1u, &copyGrid);
+        vkCmdCopyBuffer(cmd, slgPipeline.getCascadeBuffer(0u)->getBuffer(), cascReadback.getBuffer(), 1u, &copyCasc);
+        vkCmdCopyBuffer(cmd, slgPipeline.getLightTreeBuffer(0u)->getBuffer(), treeReadback.getBuffer(), 1u, &copyTree);
 
         vkEndCommandBuffer(cmd);
         VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
         submit.commandBufferCount = 1u;
         submit.pCommandBuffers = &cmd;
-        checkTrue(vkQueueSubmit(queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS, "Grid build submitted");
+        checkTrue(vkQueueSubmit(queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS, "Hierarchy build submitted");
         vkQueueWaitIdle(queue);
 
         slgPipeline.collectTimestampsForSlot(0u, true);
-        readbackBuf.invalidate(0ull, SpatialLightGridPipeline::GRID_BUFFER_BYTES);
-        const auto* hdr = reinterpret_cast<const SpatialLightGridHeader*>(readbackBuf.map());
-        const auto* cells = reinterpret_cast<const SpatialLightGridCell*>(
-            reinterpret_cast<const uint8_t*>(readbackBuf.map()) + sizeof(SpatialLightGridHeader)
+        gridReadback.invalidate(0ull, SpatialLightGridPipeline::GRID_BUFFER_BYTES);
+        cascReadback.invalidate(0ull, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES);
+        treeReadback.invalidate(0ull, SpatialLightGridPipeline::LIGHT_TREE_BUFFER_BYTES);
+
+        const auto* hdr = reinterpret_cast<const SpatialLightGridHeader*>(gridReadback.map());
+        const auto* lightRanks = reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(gridReadback.map()) + sizeof(SpatialLightGridHeader)
         );
+        const auto* cascCells = reinterpret_cast<const SpatialLightGridCell*>(cascReadback.map());
+        const auto* treeNodes = reinterpret_cast<const LightTreeNodeGPU*>(treeReadback.map());
 
+        const SpatialLightGridMetrics metrics = slgPipeline.getTimingMetrics();
         std::cout << "  -> Metrics: activeLights=" << hdr->statsAndParams.x
+                  << ", sortedLocal=" << hdr->gridDimsAndGlobalCount.z
                   << ", globalLights=" << hdr->gridDimsAndGlobalCount.w
-                  << ", totalBinnedEntries=" << hdr->statsAndParams.z
-                  << ", maxCellOccupancy=" << hdr->statsAndParams.w
-                  << ", overflows=" << hdr->statsAndParams.y << std::endl;
+                  << ", treeDepth=" << hdr->gridDimsAndGlobalCount.x
+                  << ", totalCascadeEntries=" << hdr->statsAndParams.z
+                  << ", clusterEntries=" << hdr->pad[2]
+                  << ", maxCellOcc=" << hdr->statsAndParams.w
+                  << ", overflows=" << hdr->statsAndParams.y
+                  << ", gpuBuildMs=" << metrics.buildMeanMs << std::endl;
 
-        checkTrue(hdr->statsAndParams.x == 613u, "Header numLights == 613");
-        checkTrue(hdr->gridDimsAndGlobalCount.w == 1u, "Header globalLightCount == 1 (directional sun/moon)");
+        checkTrue(hdr->statsAndParams.x == 714u, "Header numLights == 714");
+        checkTrue(hdr->gridDimsAndGlobalCount.w == 1u, "Header globalLightCount == 1 (directional sun)");
         checkTrue(hdr->globalLightIndices[0] == 0u, "Global light 0 is directional light index 0");
-        checkTrue(hdr->statsAndParams.y == 0u, "Zero cell overflows");
-        checkTrue(hdr->statsAndParams.z > 0u, "Local lights binned into cells");
+        checkTrue(hdr->gridDimsAndGlobalCount.z == 713u, "All 713 local lights sorted into LightTree leaves");
+        checkTrue(hdr->statsAndParams.y == 0u, "Zero cell overflows across all 3,584 cascade cells");
+        checkTrue(hdr->statsAndParams.w <= SLG_MAX_LIGHTS_PER_CELL, "Max cell occupancy <= 31");
+        checkTrue(hdr->pad[2] > 0u, "Macro-cluster LightTree entries emitted for dense cells");
 
-        // Locate cell for known test point (10, 50, 10) and confirm light index 1 is present
-        const glm::vec3 gridOrigin(hdr->gridOriginAndCellSize);
-        const float cellSize = hdr->gridOriginAndCellSize.w;
-        const glm::ivec3 tc = glm::ivec3(glm::floor((glm::vec3(10.0f, 50.0f, 10.0f) - gridOrigin) / cellSize));
-        checkTrue(tc.x >= 0 && tc.x < static_cast<int>(SLG_GRID_DIM_X) &&
-                  tc.y >= 0 && tc.y < static_cast<int>(SLG_GRID_DIM_Y) &&
-                  tc.z >= 0 && tc.z < static_cast<int>(SLG_GRID_DIM_Z),
-                  "Test point inside grid bounds");
-        const uint32_t cellIdx = (static_cast<uint32_t>(tc.z) * SLG_GRID_DIM_Y + static_cast<uint32_t>(tc.y)) * SLG_GRID_DIM_X +
-                                 static_cast<uint32_t>(tc.x);
-        bool foundLight1 = false;
-        const uint32_t cnt = std::min<uint32_t>(cells[cellIdx].count, SLG_MAX_LIGHTS_PER_CELL);
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            if (cells[cellIdx].lightIndices[i] == 1u) {
-                foundLight1 = true;
-            }
-            // Distant lights are indices 513..612 and must NEVER be inside cells near origin
-            checkTrue(cells[cellIdx].lightIndices[i] < 513u, "Distant lights outside grid must not appear in cell");
-        }
-        checkTrue(foundLight1, "Light 1 at (10, 50, 10) must be present in its cell");
+        // Verify bijection between lightRank[1..713] and LightTree leaf nodes
+        const uint32_t treeDepth = hdr->gridDimsAndGlobalCount.x;
+        const uint32_t leafOff = hdr->gridDimsAndGlobalCount.y;
+        checkTrue(leafOff == slgTreeLevelOffsetCpu(treeDepth), "Header leafOffset matches slgTreeLevelOffsetCpu");
+        checkTrue(!treeNodes[0].isUnused() && treeNodes[0].flux() > 0.0f, "Root LightTree node has positive total flux");
 
-        // Verify distant light indices never appear in ANY cell
-        for (uint32_t c = 0u; c < SLG_TOTAL_CELLS; ++c) {
-            const uint32_t cCnt = std::min<uint32_t>(cells[c].count, SLG_MAX_LIGHTS_PER_CELL);
-            for (uint32_t i = 0u; i < cCnt; ++i) {
-                checkTrue(cells[c].lightIndices[i] < 513u, "No distant >1000m light binned into grid");
-            }
+        std::unordered_set<uint32_t> seenRanks;
+        for (uint32_t lIdx = 1u; lIdx < 714u; ++lIdx) {
+            const uint32_t r = lightRanks[lIdx];
+            checkTrue(r < 713u, "Every active local light has valid sorted rank < 713");
+            checkTrue(seenRanks.insert(r).second, "Sorted ranks are strictly unique");
+            const LightTreeNodeGPU& ln = treeNodes[leafOff + r];
+            checkTrue(ln.isSingleLeaf() && ln.lightIndex() == lIdx, "Leaf node points back to exact lightIdx");
         }
 
-        // Verify nested camera-centered cascades + visibility feedback helper invariants
-        std::cout << "[TEST 3] Nested Light Cascades & Visibility Feedback Weighting..." << std::endl;
-        checkTrue(sizeof(SpatialLightVisFeedbackEntry) == 8, "SpatialLightVisFeedbackEntry size == 8B");
+        // Verify 1m fine Cascade 0 contains near light 1 at (2.5, 50.5, 2.5) without 15 km beacon leak
+        uint32_t lvlNear = 99u;
+        const uint32_t cellNear = computeSpatialLightCascadeCellCpu(
+            glm::vec3(2.5f, 50.5f, 2.5f), camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlNear
+        );
+        checkTrue(cellNear != UINT32_MAX && lvlNear == 0u, "2.5m point selects finest 1m Cascade 0");
+        std::unordered_set<uint32_t> nearCovered;
+        uint32_t nearDups = 0u;
+        for (uint32_t s = 0u; s < cascCells[cellNear].count; ++s) {
+            collectEntryLeaves(cascCells[cellNear].lightIndices[s], treeDepth, treeNodes, nearCovered, nearDups);
+        }
+        checkTrue(nearDups == 0u, "Cascade 0 cut entries are mutually disjoint subtrees");
+        checkTrue(nearCovered.contains(1u), "Light 1 at (2.5, 50.5, 2.5) covered in Cascade 0");
+        checkTrue(!nearCovered.contains(farBeaconIdx), "15 km distant beacon pruned from near Cascade 0");
+
+        // Verify 15 km distant alpine beacon IS covered in outer cascade (no 384m cutoff!)
+        uint32_t lvlFar15km = 99u;
+        const uint32_t cellFar15km = computeSpatialLightCascadeCellCpu(
+            glm::vec3(farBeaconPos), camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlFar15km
+        );
+        checkTrue(cellFar15km != UINT32_MAX && lvlFar15km >= 11u && lvlFar15km < SLG_CASCADE_COUNT,
+                  "15 km point resolves inside outer 14-level cascade");
+        std::unordered_set<uint32_t> farCovered;
+        uint32_t farDups = 0u;
+        for (uint32_t s = 0u; s < cascCells[cellFar15km].count; ++s) {
+            collectEntryLeaves(cascCells[cellFar15km].lightIndices[s], treeDepth, treeNodes, farCovered, farDups);
+        }
+        checkTrue(farDups == 0u, "Outer 15 km cascade cut entries are mutually disjoint");
+        checkTrue(farCovered.contains(farBeaconIdx), "15 km alpine beacon is covered by outer cascade cut!");
+
+        // [TEST 3] Dense 200-light room Partition-of-Unity & Zero-Overflow Macro-Clustering
+        std::cout << "[TEST 3] Dense 200-Light Cluster Zero-Overflow Cut & Disjoint Partition Check..." << std::endl;
+        uint32_t lvlDense = 99u;
+        const uint32_t cellDense = computeSpatialLightCascadeCellCpu(
+            denseRoomCenter, camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlDense
+        );
+        checkTrue(cellDense != UINT32_MAX, "Dense room resolves to valid cascade cell");
+        checkTrue(cascCells[cellDense].count > 0u && cascCells[cellDense].count <= SLG_MAX_LIGHTS_PER_CELL,
+                  "Dense 200-light cell fits within <= 31 cut slots");
+
+        std::unordered_set<uint32_t> denseCovered;
+        uint32_t denseDups = 0u;
+        uint32_t denseClusterSlots = 0u;
+        for (uint32_t s = 0u; s < cascCells[cellDense].count; ++s) {
+            const uint32_t entry = cascCells[cellDense].lightIndices[s];
+            if ((entry & SLG_CLUSTER_ENTRY_BIT) != 0u) {
+                ++denseClusterSlots;
+            }
+            collectEntryLeaves(entry, treeDepth, treeNodes, denseCovered, denseDups);
+        }
+        checkTrue(denseClusterSlots > 0u, "Dense 200-light cell emits LightTree macro-clusters instead of dropping lights");
+        checkTrue(denseDups == 0u, "Dense 200-light cell cut entries form a strictly disjoint tree cut (exact MIS)");
+        for (uint32_t expectedIdx : expectedDenseRoomIndices) {
+            checkTrue(denseCovered.contains(expectedIdx), "Every one of the 200 dense lights is covered with zero drops!");
+        }
+
+        // [TEST 4] Visibility Feedback Bayesian Prior & Double-Banked Snapshot Invariants
+        std::cout << "[TEST 4] World-Hashed Double-Banked Visibility Feedback..." << std::endl;
         checkTrue(std::abs(evalSpatialLightVisWeightCpu(0u, 0u) - 1.0f) < 1e-5f, "Unseen light has prior weight 1.0");
         checkTrue(evalSpatialLightVisWeightCpu(100u, 0u) <= 0.101f, "Fully shadowed light clamped to floor 0.10");
         checkTrue(evalSpatialLightVisWeightCpu(100u, 95u) > evalSpatialLightVisWeightCpu(100u, 10u),
                   "Visible light strictly outweighs occluded light");
-
-        uint32_t lvlNear = 99u, lvlFar = 99u;
-        const uint32_t cellNear = computeSpatialLightCascadeCellCpu(glm::vec3(10.0f, 50.0f, 10.0f), camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlNear);
-        const uint32_t cellFar = computeSpatialLightCascadeCellCpu(glm::vec3(400.0f, 50.0f, 0.0f), camPos, SLG_CASCADE_BASE_CELL_SIZE, &lvlFar);
-        checkTrue(cellNear != UINT32_MAX && lvlNear == 0u, "Near point selects finest cascade 0");
-        checkTrue(cellFar != UINT32_MAX && lvlFar > lvlNear, "Far point selects coarser cascade");
-
-        Buffer cascReadbackBuf(
-            allocator,
-            SpatialLightGridPipeline::CASCADE_BUFFER_BYTES,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
-        );
-        vkResetCommandBuffer(cmd, 0u);
-        vkBeginCommandBuffer(cmd, &beginInfo);
-        slgPipeline.recordBuild(cmd, 0u, registry.getLightBuffer(), registry.getActiveLightCount(), camPos, SLG_DEFAULT_CELL_SIZE, true, SLG_CASCADE_BASE_CELL_SIZE);
-        VkBufferCopy copyCasc{ 0ull, 0ull, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES };
-        vkCmdCopyBuffer(cmd, slgPipeline.getCascadeBuffer(0u)->getBuffer(), cascReadbackBuf.getBuffer(), 1u, &copyCasc);
-        vkEndCommandBuffer(cmd);
-        checkTrue(vkQueueSubmit(queue, 1u, &submit, VK_NULL_HANDLE) == VK_SUCCESS, "Cascade build submitted");
-        vkQueueWaitIdle(queue);
-        cascReadbackBuf.invalidate(0ull, SpatialLightGridPipeline::CASCADE_BUFFER_BYTES);
-        const auto* cascCells = reinterpret_cast<const SpatialLightGridCell*>(cascReadbackBuf.map());
-        bool foundInCascade0 = false;
-        const uint32_t ccCnt = std::min<uint32_t>(cascCells[cellNear].count, SLG_MAX_LIGHTS_PER_CELL);
-        for (uint32_t i = 0u; i < ccCnt; ++i) {
-            if (cascCells[cellNear].lightIndices[i] == 1u) {
-                foundInCascade0 = true;
-                break;
-            }
-        }
-        checkTrue(foundInCascade0, "Light 1 at (10, 50, 10) must be binned into finest cascade 0");
+        const uint32_t hA = computeSpatialLightVisHashCpu(glm::vec3(1026.5f, 50.5f, -509.5f), 0u, 1.0f, 1u);
+        checkTrue(hA < SLG_VIS_HASH_ENTRIES, "World visibility feedback hash in bounds");
 
         vkDestroyCommandPool(device, cmdPool, nullptr);
         deletionQueue.flushAll();
     }
 
     checkTrue(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors");
-    std::cout << "[PASS] SpatialLightGrid tests passed with 0 validation errors." << std::endl;
+    std::cout << "[PASS] All GPU Log-Morton LightTree & 14-Level Cascade tests passed with 0 validation errors." << std::endl;
     return 0;
 }

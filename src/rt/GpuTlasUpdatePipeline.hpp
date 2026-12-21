@@ -185,6 +185,7 @@ private:
     uint32_t m_tlasCapacity = 0;
     uint32_t m_gpuLodCutActiveCount = 0;
     uint32_t m_gpuAnimatedActiveCount = 0;
+    uint32_t m_gpuStochasticAlphaActiveCount = 0;
     bool m_needsGpuUpdate = false;
     bool m_shaderInstancesDirty = false;
     bool m_allInputInstancesDirty = true;

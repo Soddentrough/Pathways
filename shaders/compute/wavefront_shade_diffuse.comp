@@ -50,6 +50,7 @@ layout(binding = 1) uniform CameraUBO {
     mat4 unjitteredViewProj;
     vec4 jitterOffset;
     vec4 prevJitterOffset;
+    vec4 dualTlasParams;
 } ubo;
 
 layout(std430, binding = 2) readonly buffer TrianglesBuffer {
@@ -178,7 +179,7 @@ void main() {
     PackedShadowRay shadowCandidate;
 
     if (expectEXT(inRange, true)) {
-        uint rayIdx = materialIndices[0u * pc.maxQueueCapacity + idx];
+        uint rayIdx = materialIndices[wfMaterialQueueReadIndex(0u, idx, activeCount, pc.maxQueueCapacity)];
         RayGeometry geom = inGeoms[rayIdx];
         RayHit hit = inHits[rayIdx];
         RayState state = inStates[rayIdx];
@@ -1088,6 +1089,9 @@ void main() {
 #endif
 
                 if (hasCandidate && selectedTarget > 1e-6) {
+                    if (inlineShadowExecuted && (ubo.flags & UBO_FLAG_SPATIAL_LIGHT_GRID) != 0u && selectedLightIdx != RESTIR_LIGHT_IDX_ENV) {
+                        recordSpatialLightVisFeedback(hitPoint, selectedLightIdx, inlineShadowVisible);
+                    }
                     if (inlineShadowVisible) {
 #if !ENABLE_RESTIR_PT
                         vec3 selectedLightDir = unpackOct32(selDirOct);

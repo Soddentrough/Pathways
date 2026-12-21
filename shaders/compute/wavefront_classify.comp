@@ -51,6 +51,8 @@ layout(binding = 1) uniform CameraUBO {
     uint flags;
     mat4 unjitteredViewProj;
     vec4 jitterOffset;
+    vec4 prevJitterOffset;
+    vec4 dualTlasParams;
 } ubo;
 
 layout(std430, binding = 2) readonly buffer TrianglesBuffer {
@@ -846,7 +848,7 @@ void main() {
             if (isActive) {
                 uint slot = waveQueueBase + matLaneSlot;
                 if (slot < pc.maxQueueCapacity) {
-                    materialIndices[leaderArchetype * pc.maxQueueCapacity + slot] = rayIdx;
+                    materialIndices[wfMaterialQueueWriteIndex(leaderArchetype, slot, pc.maxQueueCapacity)] = rayIdx;
                 }
             }
         } else if (!isUniformWave) {
@@ -871,7 +873,7 @@ void main() {
                     if (isMatch) {
                         uint slot = waveQueueBase + matLaneSlot;
                         if (slot < pc.maxQueueCapacity) {
-                            materialIndices[k * pc.maxQueueCapacity + slot] = rayIdx;
+                            materialIndices[wfMaterialQueueWriteIndex(k, slot, pc.maxQueueCapacity)] = rayIdx;
                         }
                     }
                 }

@@ -163,3 +163,22 @@ Following the review of the Vulkan 1.4 specification updates (through 1.4.363), 
   - [ ] Strip unused per-frame `m_dgcStream` fills/writes and dead single-dispatch `DGCManager` methods.
   - [x] Retire `wavefront_tail_megakernel.comp` + dynamic `WF_RETIRE_SHADE_WORKGROUP` crossover (`--tail-megakernel` / `--no-tail-megakernel` / `--tail-bounce`), following Dec 2026 RDNA 4 parity/regression measurements showing Pure Indirect Wavefront matches or beats Hybrid Tail-MK across production and open-world scenes.
 
+---
+
+## Open-World Multi-Scale Continuity Roadmap
+
+### 10. Floating-Origin Rebase Temporal Continuity Across 30+ km Open Worlds
+- [ ] **Status:** Proposed / Architectural Design Phase
+- [ ] **Target Component:** `src/streaming/WorldStreamer.cpp`, `src/scene/DynamicSceneRegistry.cpp`, `src/scene/Camera.{hpp,cpp}`, `src/core/Engine.cpp`, `shaders/compute/restir_*.{comp,glsl}`, `shaders/compute/nrc_*.{comp,glsl}`, `shaders/compute/spatial_light_grid_*.glsl`, `tests/test_open_world_streaming.cpp`
+- [ ] **Objective:** Guarantee zero single-frame temporal reprojection spikes, reservoir invalidation, or denoiser/upscaler history resets when crossing `512 m` floating-origin rebase boundaries during continuous `30+ km` aerial-to-indoor traversal.
+- [ ] **Current State & Existing Foundations:**
+  - `WorldStreamer::update()` (`src/streaming/WorldStreamer.cpp:998-1012`) triggers double-precision horizontal `(X, Z)` origin rebases (`snappedOrigin.y == 0.0`) whenever camera distance from `m_registry.getWorldOrigin()` exceeds `originRebaseThresholdMeters` (`512.0 m` default).
+  - `DynamicSceneRegistry::setWorldOrigin()` (`src/scene/DynamicSceneRegistry.cpp:2076-2120`) already rebases `rec.transform`, shifts `rec.prevTransform[3] -= glm::vec4(originDelta, 0.0f)`, updates all three GPU TLAS instance pipelines (`m_tlasUpdate`, `m_proxyTlasUpdate`, `m_dynamicTlasUpdate`), and rebases `DynamicLightRecord::light.position`.
+  - **Gap:** Other stateful inter-frame GPU and camera histories store or derive origin-relative world-space coordinates from frame `N - 1` without applying `originDelta = newOrigin - oldOrigin` on the rebase frame.
+- [ ] **Tasks & Subsystem Audit:**
+  - [ ] **Camera Reprojection (`CameraUBO::prevViewProj` / `unjitteredViewProj`)**: On frames where `originDelta != 0`, fold `glm::translate(glm::mat4(1.0f), originDelta)` into `prevViewProj` so static world points reproject to identical screen UV coordinates (`0.0 px` motion-vector spike in `uMotionVectorImage`, `uMlSurfaceMvImage`, and `uMlSpecVmvImage`).
+  - [ ] **ReSTIR DI / GI Path-Space Temporal Reservoirs (`HistoryReservoirsBuffer`, `GiHistoryReservoirsBuffer`, `X1ContextsBuffer`)**: Pass `vec3 prevFrameOriginDelta` to `restir_di_reuse.comp`, `restir_gi_reuse.comp`, and inline temporal reuse (`restir_common.glsl`) to translate stored reconnection vertices (`x1`, `x2`) into the current frame's rebased frame of reference rather than discarding reservoir history.
+  - [ ] **Spatial Light Visibility Feedback (`SpatialLightVisFeedbackBuffer`)**: Key visibility feedback entries by world-snapped cell coordinates (`floor((rebasedPos + worldOriginXZ) / cellSize)`) so `512 m` origin snaps never alias or shift cell-light visibility statistics.
+  - [ ] **Neural Radiance / Direct-Light Cache (`NRCManager`)**: Shift NRC world-space normalization bounds (`sceneMin`, `sceneMax`) or offset query/training positions by cumulative `originDelta` so online-trained hash/frequency encodings remain spatially registered across rebases.
+  - [ ] **End-to-End Rebase Seam Regression Test**: Add an automated trajectory test in `tests/test_open_world_streaming.cpp` crossing a forced `512 m` rebase boundary under progressive accumulation, ReBLUR, Upways, and FSR 3.1/4.1 ML, asserting smooth frame-to-frame PSNR and zero motion-vector spikes.
+

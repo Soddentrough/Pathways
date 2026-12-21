@@ -522,7 +522,7 @@ void SceneManager::requestSceneChange(const std::string& filepath, const Config&
             }
             SceneGeometryPipeline::updateSceneTransparency(
                 payload.scene.materials, payload.hasNonOpaque, payload.hasAlphaMask, payload.hasAlphaShadow);
-            SceneGeometryPipeline::partitionSceneGeometry(payload.scene, payload.numOpaqueTriangles);
+            SceneGeometryPipeline::partitionSceneGeometry(payload.scene, payload.numOpaqueTriangles, cfgCopy.alpha_far_stochastic_lod);
 
             if (cfgCopy.emissive_geometry_lights) {
                 EmissiveGeometryLightStats egl = appendEmissiveGeometryLights(payload.scene);
@@ -646,7 +646,7 @@ bool SceneManager::ingestSceneData(SceneData newScene, const std::string& filepa
     } else {
         if (geomPipeline) {
             geomPipeline->updateSceneTransparency(m_sceneData.materials, m_sceneHasNonOpaque, m_sceneHasAlphaMask, m_sceneHasAlphaShadow);
-            geomPipeline->partitionSceneGeometry(m_sceneData, m_numOpaqueTriangles);
+            geomPipeline->partitionSceneGeometry(m_sceneData, m_numOpaqueTriangles, config.alpha_far_stochastic_lod);
         }
         if (config.emissive_geometry_lights) {
             EmissiveGeometryLightStats egl = appendEmissiveGeometryLights(m_sceneData);

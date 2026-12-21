@@ -165,6 +165,8 @@ void GpuTlasUpdatePipeline::destroyPipelineResources() {
     m_slotActiveCountPending = { false, false };
     m_lastWrittenSlot = 0u;
     m_gpuLodCutActiveCount = 0;
+    m_gpuAnimatedActiveCount = 0;
+    m_gpuStochasticAlphaActiveCount = 0;
     m_lastLodCutWasEnabled = false;
     m_lastUsedCompactedBuild = false;
     m_effectiveTlasPref = AsBuildPreference::FastTrace;
@@ -573,7 +575,7 @@ void GpuTlasUpdatePipeline::recordGpuTlasUpdate(
         std::abs(lodCut->projScale - m_lastLodProjScale) > 1e-2f ||
         glm::dot(lodCut->cameraForward, m_lastLodCamFwd) < rotCos ||
         std::abs(lodCut->frustumCullCos - m_lastLodFrustumCullCos) > 1e-4f ||
-        (m_gpuAnimatedActiveCount > 0u &&
+        ((m_gpuAnimatedActiveCount > 0u || m_gpuStochasticAlphaActiveCount > 0u) &&
          (std::abs(lodCut->simTimeSec - m_lastLodSimTimeSec) > 1e-5f ||
           std::abs(lodCut->prevSimTimeSec - m_lastLodPrevSimTimeSec) > 1e-5f)));
     const bool useCompactedPath = lodCutActive && lodCut->compactActiveInstances;
@@ -970,6 +972,9 @@ uint32_t GpuTlasUpdatePipeline::addInstance(
                 if (m_cpuLodMeta[slot].enabled == 3u && m_gpuAnimatedActiveCount > 0u) {
                     m_gpuAnimatedActiveCount--;
                 }
+                if (m_cpuLodMeta[slot].enabled == 4u && m_gpuStochasticAlphaActiveCount > 0u) {
+                    m_gpuStochasticAlphaActiveCount--;
+                }
                 m_cpuLodMeta[slot] = ClusterLodCutMetadata{};
             }
             if (slot >= m_dirtyInputSlots.size()) {
@@ -1028,6 +1033,9 @@ void GpuTlasUpdatePipeline::removeInstance(uint32_t index) {
         if (m_cpuLodMeta[index].enabled == 3u && m_gpuAnimatedActiveCount > 0u) {
             m_gpuAnimatedActiveCount--;
         }
+        if (m_cpuLodMeta[index].enabled == 4u && m_gpuStochasticAlphaActiveCount > 0u) {
+            m_gpuStochasticAlphaActiveCount--;
+        }
         m_cpuLodMeta[index] = ClusterLodCutMetadata{};
         if (index >= m_dirtyLodMetaSlots.size()) {
             m_dirtyLodMetaSlots.resize(m_tlasInstanceCount, 0);
@@ -1069,6 +1077,13 @@ void GpuTlasUpdatePipeline::setInstanceClusterLodMeta(uint32_t index, const Clus
         m_gpuAnimatedActiveCount++;
     } else if (wasAnim && !nowAnim && m_gpuAnimatedActiveCount > 0u) {
         m_gpuAnimatedActiveCount--;
+    }
+    const bool wasStochAlpha = (m_cpuLodMeta[index].enabled == 4u);
+    const bool nowStochAlpha = (meta.enabled == 4u);
+    if (!wasStochAlpha && nowStochAlpha) {
+        m_gpuStochasticAlphaActiveCount++;
+    } else if (wasStochAlpha && !nowStochAlpha && m_gpuStochasticAlphaActiveCount > 0u) {
+        m_gpuStochasticAlphaActiveCount--;
     }
     if (std::memcmp(&m_cpuLodMeta[index], &meta, sizeof(ClusterLodCutMetadata)) != 0) {
         m_cpuLodMeta[index] = meta;

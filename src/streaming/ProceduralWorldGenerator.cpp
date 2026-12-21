@@ -1067,7 +1067,7 @@ void appendGroundedSubcellForestAssets(
             ClusterLodCutMetadata cellCull{};
             cellCull.enabled = 2u;
             cellCull.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
-            cellCull.selfError = 320.0f;
+            cellCull.selfError = 0.0f; // Derived dynamically from streamer LOD 0 keep radius
 
             const uint32_t mIdx = static_cast<uint32_t>(outPayload.meshes.size());
             outPayload.meshes.push_back(std::move(cellAsset));
@@ -1210,7 +1210,7 @@ void appendBakedLod1ForestHlodForChildSector(
     ClusterLodCutMetadata cellCull{};
     cellCull.enabled = 2u;
     cellCull.selfBounds = glm::vec4(0.0f, 0.0f, 0.0f, boundsR);
-    cellCull.selfError = 380.0f;
+    cellCull.selfError = 0.0f; // Derived dynamically from streamer LOD 0 keep radius
 
     const uint32_t mIdx = static_cast<uint32_t>(outPayload.meshes.size());
     outPayload.meshes.push_back(std::move(hlodAsset));
@@ -2014,7 +2014,7 @@ SectorPayload ProceduralWorldGenerator::generateSector(SectorCoord coord) const 
                 .instanceSeed = seedHash,
                 .gpuAnimated = gpuAnim,
                 .animParams = animParams,
-                .cullProtectDist = 420.0f
+                .cullProtectDist = 0.0f
             });
         }
     }
@@ -2233,6 +2233,16 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                                     warmBeaconsHlod.mesh,
                                     glm::vec3(static_cast<float>(wx - originX), static_cast<float>(crownY), static_cast<float>(wz - originZ)),
                                     0.50f, 0.50f);
+                                if (m_config.emitHorizonAnalyticalLights) {
+                                    LightGPU lg{};
+                                    lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_SPOT));
+                                    lg.emission = glm::vec4(340.0f, 195.0f, 78.0f, 0.0f);
+                                    lg.u = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
+                                    lg.v = glm::vec4(0.0f, 0.0f, 1.0f, -1.0f);
+                                    lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+                                    lg.pad1 = glm::vec4(38.0f, 0.95f, 0.0f, 0.0f);
+                                    out.lights.push_back({ lg, glm::dvec3(wx, crownY + 0.65, wz) });
+                                }
                                 sectorBeacons++;
                             }
                             if (useDagRootHlod) {
@@ -2297,6 +2307,16 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                                     coolBeaconsHlod.mesh,
                                     glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wyGround + 9.2), static_cast<float>(wz - originZ)),
                                     0.50f, 0.50f);
+                                if (m_config.emitHorizonAnalyticalLights) {
+                                    LightGPU lg{};
+                                    lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_SPOT));
+                                    lg.emission = glm::vec4(185.0f, 270.0f, 390.0f, 0.0f);
+                                    lg.u = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
+                                    lg.v = glm::vec4(0.0f, 0.0f, 1.0f, -1.0f);
+                                    lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+                                    lg.pad1 = glm::vec4(34.0f, 0.95f, 0.0f, 0.0f);
+                                    out.lights.push_back({ lg, glm::dvec3(wx, wyGround + 9.85, wz) });
+                                }
                             }
                         }
                     } else if (m_config.enableMeshletClusterLods) {
@@ -2312,6 +2332,16 @@ SectorPayload ProceduralWorldGenerator::generateHorizonTile(HorizonTileCoord coo
                                     coolBeaconsHlod.mesh,
                                     glm::vec3(static_cast<float>(wx - originX), static_cast<float>(wyGround + 9.2), static_cast<float>(wz - originZ)),
                                     0.50f, 0.50f);
+                                if (m_config.emitHorizonAnalyticalLights) {
+                                    LightGPU lg{};
+                                    lg.position = glm::vec4(0.0f, 0.0f, 0.0f, static_cast<float>(LIGHT_SPOT));
+                                    lg.emission = glm::vec4(185.0f, 270.0f, 390.0f, 0.0f);
+                                    lg.u = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
+                                    lg.v = glm::vec4(0.0f, 0.0f, 1.0f, -1.0f);
+                                    lg.normal = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+                                    lg.pad1 = glm::vec4(34.0f, 0.95f, 0.0f, 0.0f);
+                                    out.lights.push_back({ lg, glm::dvec3(wx, wyGround + 9.85, wz) });
+                                }
                             }
                         }
                     }

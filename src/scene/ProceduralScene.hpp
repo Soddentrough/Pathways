@@ -161,6 +161,7 @@ struct TextureData {
     uint8_t maxRed = 255;
     uint8_t minBlue = 0;
     uint8_t maxBlue = 255;
+    float alphaCoverage = 1.0f; // Fraction of texels with alpha >= 0.5 (for optional far-field stochastic cutout LOD)
 };
 
 struct MeshRange {
@@ -226,6 +227,17 @@ struct SceneData {
     std::vector<MeshRange> meshRanges;
     uint32_t numOpaqueTriangles = 0;
     uint32_t numSolidNonOpaqueTriangles = 0;
+
+    struct AlphaClusterRange {
+        uint32_t firstTriangle = 0;
+        uint32_t triangleCount = 0;
+        glm::vec3 boundsCenter = glm::vec3(0.0f);
+        float boundsRadius = 0.0f;
+        float meanTriRadius = 0.0f;
+        float meanCoverage = 0.5f;
+        bool isAlphaMask = true;
+    };
+    std::vector<AlphaClusterRange> alphaClusterRanges;
 
     // Multi-BLAS & Hardware Ray Tracing Instancing
     std::vector<BlasGeometryRange> blasRanges; // If empty, monolithic single-BLAS is used

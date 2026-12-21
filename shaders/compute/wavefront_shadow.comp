@@ -31,6 +31,10 @@ layout(binding = 1) uniform CameraUBO {
     uint spp;
     uint maxBounces;
     uint flags;
+    mat4 unjitteredViewProj;
+    vec4 jitterOffset;
+    vec4 prevJitterOffset;
+    vec4 dualTlasParams;
 } ubo;
 
 #if !SIMPLE_OPAQUE_SHADOW
@@ -76,17 +80,20 @@ layout(push_constant) uniform PushConstants {
     WavefrontShadowPC pc;
 };
 
-bool traceOpaqueShadowDualTlas(vec3 origin, vec3 dir, float segMax, uint effShadowMask) {
+bool traceOpaqueShadowDualTlas(vec3 origin, vec3 dir, float segMax, uint effShadowMask, bool isPrimaryShadow) {
     const uint rqFlags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
     rayQueryEXT rq;
     if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
-        vec3 camDelta = origin - ubo.position.xyz;
-        if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
+        bool traceDetail = false;
+        float nearMax = EPSILON;
+        float handoffT = EPSILON;
+        computeDynamicDualTlasWindow(origin, ubo.position.xyz, ubo.dualTlasParams, isPrimaryShadow, EPSILON, segMax,
+                                     traceDetail, nearMax, handoffT);
+        if (!traceDetail) {
             rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, effShadowMask, origin, EPSILON, dir, segMax);
             rayQueryProceedEXT(rq);
             return (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
         }
-        float nearMax = min(segMax, 64.0);
         rayQueryInitializeEXT(rq, topLevelAS, rqFlags, effShadowMask, origin, EPSILON, dir, nearMax);
         rayQueryProceedEXT(rq);
         bool occ = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
@@ -95,8 +102,8 @@ bool traceOpaqueShadowDualTlas(vec3 origin, vec3 dir, float segMax, uint effShad
             rayQueryProceedEXT(rq);
             occ = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
         }
-        if (!occ && segMax > 64.0) {
-            rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, effShadowMask, origin, 62.0, dir, segMax);
+        if (!occ && segMax > nearMax) {
+            rayQueryInitializeEXT(rq, proxyTopLevelAS, rqFlags, effShadowMask, origin, handoffT, dir, segMax);
             rayQueryProceedEXT(rq);
             occ = (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT);
         }
@@ -159,7 +166,8 @@ bool traceAlphaShadowSingleAs(
                 float calpha = sm.albedo.a;
                 uint albTex = smGetAlbedoTex(sm);
                 if (albTex > 0u && albTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
-                    calpha *= SAMPLE_SCENE_TEXTURE(albTex, cuv).a;
+                    float alphaMip = clamp(rayQueryGetIntersectionTEXT(rq, false) * 0.125 - 0.5, 0.0, 2.0);
+                    calpha *= SAMPLE_SCENE_TEXTURE_ALPHA_MIP(albTex, cuv, alphaMip);
                 }
                 float cutoff = (alphaMode == 1u) ? smGetAlphaCutoff(sm) : 0.5;
                 if (calpha < cutoff) {
@@ -209,30 +217,34 @@ void main() {
     uint baseShadowMask = (transparentShadows && hasNonOpaque) ? RAY_MASK_OPAQUE : RAY_MASK_ALL;
     uint effShadowMask = computeStochasticLodRayMask(baseShadowMask, ubo.flags, shadowLodHash);
     if (segMax > EPSILON) {
+        const bool isPrimaryShadow = (pc.currentBounce == 0u);
 #if SIMPLE_OPAQUE_SHADOW
-        occluded = traceOpaqueShadowDualTlas(origin, dir, segMax, effShadowMask);
+        occluded = traceOpaqueShadowDualTlas(origin, dir, segMax, effShadowMask, isPrimaryShadow);
 #else
         if (!hasAlphaShadow && (!transparentShadows || !enableCaustics || isSpecularPath)) {
-            occluded = traceOpaqueShadowDualTlas(origin, dir, segMax, effShadowMask);
+            occluded = traceOpaqueShadowDualTlas(origin, dir, segMax, effShadowMask, isPrimaryShadow);
         } else {
             uint rqFlags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT
                          | (transparentShadows ? gl_RayFlagsNoOpaqueEXT : 0u);
             uint alphaShadowMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, shadowLodHash);
             if ((ubo.flags & UBO_FLAG_PROXY_BVH) != 0u) {
-                vec3 camDelta = origin - ubo.position.xyz;
-                if (dot(camDelta, camDelta) >= (96.0 * 96.0)) {
+                bool traceDetail = false;
+                float nearMax = EPSILON;
+                float handoffT = EPSILON;
+                computeDynamicDualTlasWindow(origin, ubo.position.xyz, ubo.dualTlasParams, isPrimaryShadow, EPSILON, segMax,
+                                             traceDetail, nearMax, handoffT);
+                if (!traceDetail) {
                     occluded = traceAlphaShadowSingleAs(proxyTopLevelAS, rqFlags, alphaShadowMask, origin, EPSILON, dir, segMax,
                                                         transparentShadows, enableCaustics, isSpecularPath);
                 } else {
-                    float nearMax = min(segMax, 64.0);
                     occluded = traceAlphaShadowSingleAs(topLevelAS, rqFlags, alphaShadowMask, origin, EPSILON, dir, nearMax,
                                                         transparentShadows, enableCaustics, isSpecularPath);
                     if (!occluded && ((ubo.flags & UBO_FLAG_DYNAMIC_TLAS) != 0u)) {
                         occluded = traceAlphaShadowSingleAs(activeDynamicTlas, rqFlags, alphaShadowMask, origin, EPSILON, dir, nearMax,
                                                             transparentShadows, enableCaustics, isSpecularPath);
                     }
-                    if (!occluded && segMax > 64.0) {
-                        occluded = traceAlphaShadowSingleAs(proxyTopLevelAS, rqFlags, alphaShadowMask, origin, 62.0, dir, segMax,
+                    if (!occluded && segMax > nearMax) {
+                        occluded = traceAlphaShadowSingleAs(proxyTopLevelAS, rqFlags, alphaShadowMask, origin, handoffT, dir, segMax,
                                                             transparentShadows, enableCaustics, isSpecularPath);
                     }
                 }

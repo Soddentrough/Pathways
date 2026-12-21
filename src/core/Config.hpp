@@ -298,6 +298,8 @@ struct Config {
     // Asset Ingestion & Point Instancing
     float instance_density = 1.0f; // Scale factor for point instancing (0.0 to 1.0, default: 1.0)
     float cull_distance = 0.0f;    // Max distance in meters from camera to cull instances (0 = disabled)
+    bool alpha_far_stochastic_lod = false; // Optional far-field stochastic ray-mask FORCE_OPAQUE promotion for legacy alpha cutouts
+    float alpha_far_stochastic_px = 1.5f;  // Screen-space cutout triangle radius threshold (px) for far-field FORCE_OPAQUE promotion
 
     // Streaming World Options (active when --scene selects open-world, bvh-stress-*, cooked dir, or USD payload stage)
     std::string cook_world_dir = "";     // Optional offline cook target directory (--cook-world <dir>)

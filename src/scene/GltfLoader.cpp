@@ -110,6 +110,7 @@ bool GltfLoader::load(const std::string& filepath, GltfScene& outScene) {
                 texData.height = static_cast<uint32_t>(h);
                 const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
                 uint8_t minA = 255, maxA = 0, maxR = 0, minB = 255, maxB = 0;
+                size_t passHalfCount = 0;
                 for (size_t p = 0; p < pixelCount; ++p) {
                     const uint8_t r = rawPixels[p * 4 + 0];
                     const uint8_t b = rawPixels[p * 4 + 2];
@@ -119,9 +120,13 @@ bool GltfLoader::load(const std::string& filepath, GltfScene& outScene) {
                     if (b > maxB) maxB = b;
                     if (a < minA) minA = a;
                     if (a > maxA) maxA = a;
+                    if (a >= 128u) ++passHalfCount;
                 }
                 texData.minAlpha = (comp >= 4) ? minA : 255;
                 texData.maxAlpha = (comp >= 4) ? maxA : 255;
+                texData.alphaCoverage = (comp >= 4 && pixelCount > 0)
+                    ? static_cast<float>(static_cast<double>(passHalfCount) / static_cast<double>(pixelCount))
+                    : 1.0f;
                 texData.maxRed = maxR;
                 texData.minBlue = minB;
                 texData.maxBlue = maxB;

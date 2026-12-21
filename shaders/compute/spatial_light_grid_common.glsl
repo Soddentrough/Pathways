@@ -2,6 +2,7 @@
 #define SPATIAL_LIGHT_GRID_COMMON_GLSL
 
 #include "spatial_light_grid_shared.glsl"
+#include "light_tree_common.glsl"
 
 #ifndef UBO_FLAG_SPATIAL_LIGHT_GRID
 #define UBO_FLAG_SPATIAL_LIGHT_GRID (1u << 22u)
@@ -11,8 +12,16 @@
 
 layout(std430, binding = 57) readonly buffer SpatialLightGridBuffer {
     SpatialLightGridHeader header;
-    SpatialLightGridCell cells[];
+    uint lightRank[];
 } spatialLightGrid;
+
+layout(std430, binding = 60) readonly buffer SpatialLightCascadesBuffer {
+    SpatialLightGridCell cascadeCells[];
+} spatialLightCascades;
+
+layout(std430, binding = 61) coherent buffer SpatialLightVisFeedbackBuffer {
+    SpatialLightVisFeedbackEntry visFeedback[];
+} spatialLightVisFeedback;
 
 float evalLightRangeWindow(float dist, float effRadius) {
     if (effRadius <= 0.0) return 1.0;
@@ -58,8 +67,11 @@ float evalSpatialGridLightWeightIdx(uint lightIdx, vec3 x) {
     if (win <= 0.0) return 0.0;
 
     float dirFactor = 1.0;
+    float fluxScale = 1.0;
     if (lType == 1u) {
         float outerCos = lights[lightIdx].v.w;
+        float solidOverPi = (outerCos <= -0.99) ? 4.0 : max(2.0 * (1.0 - clamp(outerCos, -1.0, 1.0)), 0.05);
+        fluxScale = 1.0 / solidOverPi;
         if (outerCos > -0.99) {
             float cosSpot = dot(-toL / max(dist, 1e-4), lights[lightIdx].normal.xyz);
             dirFactor = evalSpotLightFactor(cosSpot, lights[lightIdx].u.w, outerCos);
@@ -70,43 +82,223 @@ float evalSpatialGridLightWeightIdx(uint lightIdx, vec3 x) {
     }
 
     float minDistSq = max(radMin.y * radMin.y, 1.0);
-    return (flux * win * dirFactor) / max(distSq, minDistSq);
+    return (flux * fluxScale * win * dirFactor) / max(distSq, minDistSq);
 }
 
-uint spatialLightGridCellIndex(vec3 x) {
-    vec3 origin = spatialLightGrid.header.gridOriginAndCellSize.xyz;
-    float cellSize = spatialLightGrid.header.gridOriginAndCellSize.w;
-    if (cellSize <= 0.0) return 0xFFFFFFFFu;
-
-    ivec3 c = ivec3(floor((x - origin) / cellSize));
-    ivec3 dims = ivec3(spatialLightGrid.header.gridDimsAndGlobalCount.xyz);
-    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, dims))) {
-        return 0xFFFFFFFFu;
+// Lightweight 32B-only LightTree node importance (never fetches 128B Light records -> keeps shade kernels <= 96 VGPRs / 16 waves per SIMD).
+float evalSlgTreeNodeWeight(in LightTreeNode node, vec3 x) {
+    uint cw = node.extentConeChild.w;
+    if (cw == LIGHT_TREE_INVALID_CHILD || node.centerFlux.w <= 1e-7) {
+        return 0.0;
     }
-    return (uint(c.z) * uint(dims.y) + uint(c.y)) * uint(dims.x) + uint(c.x);
+    vec2 heXY = unpackHalf2x16(node.extentConeChild.x);
+    vec2 heZC = unpackHalf2x16(node.extentConeChild.y);
+    vec3 halfExt = vec3(heXY.x, heXY.y, heZC.x);
+    vec3 toNode = node.centerFlux.xyz - x;
+    vec3 delta = max(abs(toNode) - halfExt, vec3(0.0));
+    float distSq = max(dot(delta, delta), 1.0);
+
+    float win = 1.0;
+    if ((cw & LIGHT_TREE_LEAF_BIT) == 0u) {
+        uint radCode14 = (cw >> 17u) & 0x3FFFu;
+        if (radCode14 != 0u) {
+            float maxEffRad = unpackHalf2x16(radCode14 << 1u).x;
+            win = evalLightRangeWindow(sqrt(dot(delta, delta)), maxEffRad);
+            if (win <= 0.0) return 0.0;
+        }
+    }
+
+    float coneCos = heZC.y;
+    float cosCone = 1.0;
+    if (coneCos > -0.99) {
+        float centerDistSq = dot(toNode, toNode);
+        if (centerDistSq > 1e-8) {
+            vec3 dir = toNode * inversesqrt(centerDistSq);
+            vec3 coneAxis = unpackOct32(node.extentConeChild.z);
+            float cosLightDir = dot(coneAxis, -dir);
+            cosCone = clamp((cosLightDir - coneCos) / max(1.0 - coneCos, 1e-3), 0.05, 1.0);
+        }
+    }
+    return (node.centerFlux.w * win * cosCone) / distSq;
+}
+
+float lookupSpatialLightVisWeight(vec3 x, uint cascadeLvl, float baseCellSize, uint lightIdx) {
+    vec3 worldPos = x + vec3(
+        uintBitsToFloat(spatialLightGrid.header.pad[0]),
+        0.0,
+        uintBitsToFloat(spatialLightGrid.header.pad[1])
+    );
+    uint h = computeSpatialLightVisHash(worldPos, cascadeLvl, baseCellSize, lightIdx);
+    SpatialLightVisFeedbackEntry fb = spatialLightVisFeedback.visFeedback[h]; // immutable Bank 0
+    return evalSpatialLightVisWeight(fb.selectedCount, fb.visibleCount);
+}
+
+void recordSpatialLightVisFeedback(vec3 x, uint lightIdx, bool wasVisible) {
+    // 1-in-16 rotating Wave32 lane subsampling eliminates atomic L2 contention while collecting smooth world-space visibility
+    if ((gl_SubgroupInvocationID & 15u) != (ubo.frameIndex & 15u)) {
+        return;
+    }
+    if (uint(lights[lightIdx].position.w + 0.5) == 2u) {
+        return;
+    }
+    vec3 camPos = spatialLightGrid.header.gridOriginAndCellSize.xyz;
+    float baseCellSize = spatialLightGrid.header.gridOriginAndCellSize.w;
+    uint lvl = 0u;
+    uint cCell = spatialLightCascadeCellIndex(x, camPos, baseCellSize, lvl);
+    if (cCell == 0xFFFFFFFFu) {
+        return;
+    }
+    vec3 worldPos = x + vec3(
+        uintBitsToFloat(spatialLightGrid.header.pad[0]),
+        0.0,
+        uintBitsToFloat(spatialLightGrid.header.pad[1])
+    );
+    uint h = computeSpatialLightVisHash(worldPos, lvl, baseCellSize, lightIdx);
+    uint writeIdx = SLG_VIS_HASH_ENTRIES + h; // atomic Bank 1 (snapshotted next frame)
+    atomicAdd(spatialLightVisFeedback.visFeedback[writeIdx].selectedCount, 1u);
+    if (wasVisible) {
+        atomicAdd(spatialLightVisFeedback.visFeedback[writeIdx].visibleCount, 1u);
+    }
+}
+
+void descendSpatialLightCluster(
+    uint startNodeIdx,
+    uint treeDepth,
+    vec3 x,
+    inout uint seed,
+    out uint outLightIdx,
+    out float outCondPdf
+) {
+    uint d = uint(findMSB(3u * startNodeIdx + 1u)) >> 1u;
+    uint remDepth = (treeDepth > d) ? (treeDepth - d) : 0u;
+    uint curr = startNodeIdx;
+    float pathProb = 1.0;
+
+    for (uint step = 0u; step < remDepth; ++step) {
+        uint firstChild = 4u * curr + 1u;
+        uint validMask = 0u;
+        vec4 imp = vec4(0.0);
+        for (uint c = 0u; c < 4u; ++c) {
+            LightTreeNode cn = lightNodes[firstChild + c];
+            if (cn.extentConeChild.w != LIGHT_TREE_INVALID_CHILD) {
+                validMask |= (1u << c);
+                imp[c] = evalSlgTreeNodeWeight(cn, x);
+            }
+        }
+        if (validMask == 0u) {
+            break;
+        }
+        vec4 p = normalizeLightTreeChildProbs4(imp, validMask);
+        uint sel = 0u;
+        float pSel = p.x;
+        float r = randFloat(seed);
+        if (r < p.x && (validMask & 1u) != 0u) {
+            sel = 0u;
+            pSel = p.x;
+        } else if (r < (p.x + p.y) && (validMask & 2u) != 0u) {
+            sel = 1u;
+            pSel = p.y;
+        } else if (r < (p.x + p.y + p.z) && (validMask & 4u) != 0u) {
+            sel = 2u;
+            pSel = p.z;
+        } else if ((validMask & 8u) != 0u) {
+            sel = 3u;
+            pSel = p.w;
+        } else if ((validMask & 4u) != 0u) {
+            sel = 2u;
+            pSel = p.z;
+        } else if ((validMask & 2u) != 0u) {
+            sel = 1u;
+            pSel = p.y;
+        }
+        pathProb *= pSel;
+        curr = firstChild + sel;
+    }
+
+    uint leafWord = lightNodes[curr].extentConeChild.w;
+    outLightIdx = leafWord & 0x3FFFFFFFu;
+    outCondPdf = max(pathProb, 1e-20);
+}
+
+float spatialLightClusterDescentPdf(uint startNodeIdx, uint targetRank, uint treeDepth, vec3 x) {
+    uint d = uint(findMSB(3u * startNodeIdx + 1u)) >> 1u;
+    if (d >= treeDepth) {
+        return 0.0;
+    }
+    uint remDepth = treeDepth - d;
+    uint curr = startNodeIdx;
+    float p = 1.0;
+
+    for (uint step = 0u; step < remDepth; ++step) {
+        uint shift = 2u * (remDepth - 1u - step);
+        uint choice = (targetRank >> shift) & 3u;
+        uint firstChild = 4u * curr + 1u;
+        uint validMask = 0u;
+        vec4 imp = vec4(0.0);
+        for (uint c = 0u; c < 4u; ++c) {
+            LightTreeNode cn = lightNodes[firstChild + c];
+            if (cn.extentConeChild.w != LIGHT_TREE_INVALID_CHILD) {
+                validMask |= (1u << c);
+                imp[c] = evalSlgTreeNodeWeight(cn, x);
+            }
+        }
+        if (((validMask >> choice) & 1u) == 0u) {
+            return 0.0;
+        }
+        vec4 probs = normalizeLightTreeChildProbs4(imp, validMask);
+        float pChoice = (choice == 0u) ? probs.x :
+                        (choice == 1u) ? probs.y :
+                        (choice == 2u) ? probs.z : probs.w;
+        p *= pChoice;
+        curr = firstChild + choice;
+    }
+    return max(p, 1e-20);
 }
 
 bool sampleSpatialLightGrid(vec3 x, inout uint seed, out uint outIdx, out float outPdf) {
-    float wSum = 0.0;
-    uint selIdx = 0u;
-    float selW = 0.0;
-
+    vec3 camPos = spatialLightGrid.header.gridOriginAndCellSize.xyz;
+    float baseCellSize = spatialLightGrid.header.gridOriginAndCellSize.w;
+    uint treeDepth = spatialLightGrid.header.gridDimsAndGlobalCount.x;
+    uint localTotal = spatialLightGrid.header.gridDimsAndGlobalCount.z;
     uint gCount = min(spatialLightGrid.header.gridDimsAndGlobalCount.w, SLG_MAX_GLOBAL_LIGHTS);
-    uint cellIdx = spatialLightGridCellIndex(x);
-    uint lCount = (cellIdx != 0xFFFFFFFFu)
-        ? min(spatialLightGrid.cells[cellIdx].count, SLG_MAX_LIGHTS_PER_CELL)
-        : 0u;
+
+    uint lvl = 0u;
+    uint cCell = spatialLightCascadeCellIndex(x, camPos, baseCellSize, lvl);
+    bool useRootFallback = (cCell == 0xFFFFFFFFu);
+    uint lCount = useRootFallback
+        ? ((localTotal > 0u) ? 1u : 0u)
+        : min(spatialLightCascades.cascadeCells[cCell].count, SLG_MAX_LIGHTS_PER_CELL);
+
+    float wSum = 0.0;
+    uint selEntry = 0u;
+    float selW = 0.0;
 
     uint totalCount = gCount + lCount;
     for (uint k = 0u; k < totalCount; ++k) {
-        uint idx = (k < gCount)
-            ? spatialLightGrid.header.globalLightIndices[k]
-            : spatialLightGrid.cells[cellIdx].lightIndices[k - gCount];
-        float w = evalSpatialGridLightWeightIdx(idx, x);
+        uint entry;
+        if (k < gCount) {
+            entry = spatialLightGrid.header.globalLightIndices[k];
+        } else if (useRootFallback) {
+            uint rw = lightNodes[0u].extentConeChild.w;
+            entry = ((rw & LIGHT_TREE_LEAF_BIT) != 0u) ? (rw & 0x3FFFFFFFu) : (SLG_CLUSTER_ENTRY_BIT | 0u);
+        } else {
+            entry = spatialLightCascades.cascadeCells[cCell].lightIndices[k - gCount];
+        }
+
+        float w = 0.0;
+        if ((entry & SLG_CLUSTER_ENTRY_BIT) != 0u) {
+            w = evalSlgTreeNodeWeight(lightNodes[entry & 0x7FFFFFFFu], x);
+        } else {
+            w = evalSpatialGridLightWeightIdx(entry, x);
+            if (w > 0.0 && k >= gCount && !useRootFallback) {
+                w *= lookupSpatialLightVisWeight(x, lvl, baseCellSize, entry);
+            }
+        }
+
         if (w > 0.0) {
             wSum += w;
             if (randFloat(seed) * wSum <= w) {
-                selIdx = idx;
+                selEntry = entry;
                 selW = w;
             }
         }
@@ -118,113 +310,85 @@ bool sampleSpatialLightGrid(vec3 x, inout uint seed, out uint outIdx, out float 
         return false;
     }
 
-    outIdx = selIdx;
-    outPdf = max(selW / wSum, 1e-20);
+    float entryProb = selW / wSum;
+    if ((selEntry & SLG_CLUSTER_ENTRY_BIT) != 0u) {
+        float condPdf = 1.0;
+        descendSpatialLightCluster(selEntry & 0x7FFFFFFFu, treeDepth, x, seed, outIdx, condPdf);
+        outPdf = max(entryProb * condPdf, 1e-20);
+    } else {
+        outIdx = selEntry;
+        outPdf = max(entryProb, 1e-20);
+    }
     return true;
 }
 
 float spatialLightGridSelectPdf(uint lightIdx, vec3 x) {
-    float wTarget = evalSpatialGridLightWeightIdx(lightIdx, x);
-    if (wTarget <= 0.0) return 0.0;
+    bool isDir = (uint(lights[lightIdx].position.w + 0.5) == 2u);
+    uint targetRank = (!isDir && lightIdx < SLG_MAX_HIERARCHY_LIGHTS)
+        ? spatialLightGrid.lightRank[lightIdx]
+        : 0xFFFFFFFFu;
+    if (!isDir && targetRank == 0xFFFFFFFFu) {
+        return 0.0;
+    }
 
-    float wSum = 0.0;
+    vec3 camPos = spatialLightGrid.header.gridOriginAndCellSize.xyz;
+    float baseCellSize = spatialLightGrid.header.gridOriginAndCellSize.w;
+    uint treeDepth = spatialLightGrid.header.gridDimsAndGlobalCount.x;
+    uint localTotal = spatialLightGrid.header.gridDimsAndGlobalCount.z;
     uint gCount = min(spatialLightGrid.header.gridDimsAndGlobalCount.w, SLG_MAX_GLOBAL_LIGHTS);
-    uint cellIdx = spatialLightGridCellIndex(x);
-    uint lCount = (cellIdx != 0xFFFFFFFFu)
-        ? min(spatialLightGrid.cells[cellIdx].count, SLG_MAX_LIGHTS_PER_CELL)
-        : 0u;
 
-    uint totalCount = gCount + lCount;
-    for (uint k = 0u; k < totalCount; ++k) {
-        uint idx = (k < gCount)
-            ? spatialLightGrid.header.globalLightIndices[k]
-            : spatialLightGrid.cells[cellIdx].lightIndices[k - gCount];
-        wSum += evalSpatialGridLightWeightIdx(idx, x);
-    }
-
-    if (wSum <= 0.0) return 0.0;
-    return max(wTarget / wSum, 1e-20);
-}
-
-#ifdef WAVEFRONT_HAS_SLG_CASCADES
-layout(std430, binding = 60) readonly buffer SpatialLightCascadesBuffer {
-    SpatialLightGridCell cascadeCells[];
-} spatialLightCascades;
-
-layout(std430, binding = 61) buffer SpatialLightVisFeedbackBuffer {
-    SpatialLightVisFeedbackEntry visFeedback[];
-} spatialLightVisFeedback;
-
-void recordSpatialLightFeedback(uint cascadeCellIdx, uint lightSlot, bool wasVisible) {
-    if (cascadeCellIdx >= SLG_CASCADE_TOTAL_CELLS || lightSlot >= SLG_MAX_LIGHTS_PER_CELL) {
-        return;
-    }
-    uint entryIdx = cascadeCellIdx * SLG_MAX_LIGHTS_PER_CELL + lightSlot;
-    atomicAdd(spatialLightVisFeedback.visFeedback[entryIdx].selectedCount, 1u);
-    if (wasVisible) {
-        atomicAdd(spatialLightVisFeedback.visFeedback[entryIdx].visibleCount, 1u);
-    }
-}
-
-bool sampleSpatialLightCascade(
-    vec3 x,
-    vec3 camPos,
-    float baseCellSize,
-    inout uint seed,
-    out uint outIdx,
-    out float outPdf,
-    out uint outCascadeCell,
-    out uint outLightSlot
-) {
     uint lvl = 0u;
     uint cCell = spatialLightCascadeCellIndex(x, camPos, baseCellSize, lvl);
-    outCascadeCell = cCell;
-    outLightSlot = 0xFFFFFFFFu;
-    if (cCell == 0xFFFFFFFFu) {
-        outIdx = 0u;
-        outPdf = 0.0;
-        return false;
-    }
+    bool useRootFallback = (cCell == 0xFFFFFFFFu);
+    uint lCount = useRootFallback
+        ? ((localTotal > 0u) ? 1u : 0u)
+        : min(spatialLightCascades.cascadeCells[cCell].count, SLG_MAX_LIGHTS_PER_CELL);
 
     float wSum = 0.0;
-    uint selIdx = 0u;
-    uint selSlot = 0xFFFFFFFFu;
-    float selW = 0.0;
-
-    uint gCount = min(spatialLightGrid.header.gridDimsAndGlobalCount.w, SLG_MAX_GLOBAL_LIGHTS);
-    uint lCount = min(spatialLightCascades.cascadeCells[cCell].count, SLG_MAX_LIGHTS_PER_CELL);
+    float targetEntryW = 0.0;
     uint totalCount = gCount + lCount;
+
     for (uint k = 0u; k < totalCount; ++k) {
-        bool isLocal = (k >= gCount);
-        uint slot = isLocal ? (k - gCount) : 0xFFFFFFFFu;
-        uint idx = isLocal
-            ? spatialLightCascades.cascadeCells[cCell].lightIndices[slot]
-            : spatialLightGrid.header.globalLightIndices[k];
-        float w = evalSpatialGridLightWeightIdx(idx, x);
-        if (w > 0.0 && isLocal) {
-            SpatialLightVisFeedbackEntry fb = spatialLightVisFeedback.visFeedback[cCell * SLG_MAX_LIGHTS_PER_CELL + slot];
-            w *= evalSpatialLightVisWeight(fb.selectedCount, fb.visibleCount);
+        uint entry;
+        if (k < gCount) {
+            entry = spatialLightGrid.header.globalLightIndices[k];
+        } else if (useRootFallback) {
+            uint rw = lightNodes[0u].extentConeChild.w;
+            entry = ((rw & LIGHT_TREE_LEAF_BIT) != 0u) ? (rw & 0x3FFFFFFFu) : (SLG_CLUSTER_ENTRY_BIT | 0u);
+        } else {
+            entry = spatialLightCascades.cascadeCells[cCell].lightIndices[k - gCount];
         }
-        if (w > 0.0) {
+
+        if ((entry & SLG_CLUSTER_ENTRY_BIT) != 0u) {
+            uint nIdx = entry & 0x7FFFFFFFu;
+            float w = evalSlgTreeNodeWeight(lightNodes[nIdx], x);
             wSum += w;
-            if (randFloat(seed) * wSum <= w) {
-                selIdx = idx;
-                selSlot = slot;
-                selW = w;
+            if (!isDir && w > 0.0) {
+                uint d = uint(findMSB(3u * nIdx + 1u)) >> 1u;
+                if (d < treeDepth) {
+                    uint remD = treeDepth - d;
+                    uint idxInLvl = nIdx - slgTreeLevelOffset(d);
+                    if ((targetRank >> (2u * remD)) == idxInLvl) {
+                        targetEntryW += w * spatialLightClusterDescentPdf(nIdx, targetRank, treeDepth, x);
+                    }
+                }
+            }
+        } else {
+            float w = evalSpatialGridLightWeightIdx(entry, x);
+            if (w > 0.0 && k >= gCount && !useRootFallback) {
+                w *= lookupSpatialLightVisWeight(x, lvl, baseCellSize, entry);
+            }
+            wSum += w;
+            if (entry == lightIdx) {
+                targetEntryW += w;
             }
         }
     }
 
-    if (wSum <= 0.0 || selW <= 0.0) {
-        outIdx = 0u;
-        outPdf = 0.0;
-        return false;
+    if (wSum <= 0.0 || targetEntryW <= 0.0) {
+        return 0.0;
     }
-    outIdx = selIdx;
-    outLightSlot = selSlot;
-    outPdf = max(selW / wSum, 1e-20);
-    return true;
+    return max(targetEntryW / wSum, 1e-20);
 }
-#endif
 
 #endif // SPATIAL_LIGHT_GRID_COMMON_GLSL

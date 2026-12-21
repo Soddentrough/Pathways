@@ -54,10 +54,11 @@ void SceneGeometryPipeline::updateSceneTransparency(
     }
 }
 
-void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_t& outNumOpaqueTriangles) {
+void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_t& outNumOpaqueTriangles, bool splitAlphaClusters) {
     outNumOpaqueTriangles = 0;
     sceneData.numOpaqueTriangles = 0;
     sceneData.numSolidNonOpaqueTriangles = 0;
+    sceneData.alphaClusterRanges.clear();
 
     bool anyNonOpaqueMat = false;
     bool anyAlphaMat = false;
@@ -135,10 +136,195 @@ void SceneGeometryPipeline::partitionSceneGeometry(SceneData& sceneData, uint32_
                 auto itSolid = std::stable_partition(it, sceneData.triangles.end(), isSolidNonOpaqueTriangle);
                 sceneData.numSolidNonOpaqueTriangles = static_cast<uint32_t>(std::distance(it, itSolid));
                 numAlphaNonOpaque = static_cast<uint32_t>(std::distance(itSolid, sceneData.triangles.end()));
+
+                // Spatially partition legacy non-opaque (ALPHA_MODE_BLEND and ALPHA_MODE_MASK) triangles
+                // into localized 3D Morton BLAS clusters instead of one scene-spanning non-opaque BLAS.
+                if (numAlphaNonOpaque > 0u) {
+                    auto expandBits10 = [](uint32_t v) noexcept -> uint32_t {
+                        v = (v * 0x00010001u) & 0xFF0000FFu;
+                        v = (v * 0x00000101u) & 0x0F00F00Fu;
+                        v = (v * 0x00000011u) & 0xC30C30C3u;
+                        v = (v * 0x00000005u) & 0x49249249u;
+                        return v;
+                    };
+                    auto estimateMaterialCoverage = [&sceneData](uint32_t matId) noexcept -> float {
+                        if (matId >= sceneData.materials.size()) return 1.0f;
+                        const MaterialGPU& m = sceneData.materials[matId];
+                        float cov = std::clamp(m.albedo.a, 0.05f, 1.0f);
+                        if (m.albedoTex > 0u && m.albedoTex <= sceneData.textures.size()) {
+                            const TextureData& td = sceneData.textures[m.albedoTex - 1u];
+                            cov = td.alphaCoverage;
+                            if (m.alphaMode == ALPHA_MODE_MASK && m.alphaCutoff > 0.0f && std::abs(m.alphaCutoff - 0.5f) > 0.05f) {
+                                // Smoothly adjust coverage estimate when material alphaCutoff differs from 0.5
+                                cov = std::clamp(cov + 0.5f * (0.5f - m.alphaCutoff), 0.05f, 0.98f);
+                            }
+                        } else if (m.alphaMode == ALPHA_MODE_MASK) {
+                            cov = std::clamp(1.0f - m.alphaCutoff, 0.05f, 0.98f);
+                        }
+                        return std::clamp(cov, 0.05f, 0.98f);
+                    };
+
+                    auto isBlendTriangle = [&sceneData](const TriangleGPU& tri) noexcept -> bool {
+                        if (tri.materialId >= sceneData.materials.size()) return false;
+                        return sceneData.materials[tri.materialId].alphaMode != ALPHA_MODE_MASK;
+                    };
+                    auto itMask = std::stable_partition(itSolid, sceneData.triangles.end(), isBlendTriangle);
+
+                    const uint32_t alphaBaseIdx = outNumOpaqueTriangles + sceneData.numSolidNonOpaqueTriangles;
+                    const uint32_t blendCount = static_cast<uint32_t>(std::distance(itSolid, itMask));
+                    const uint32_t maskCount  = static_cast<uint32_t>(std::distance(itMask, sceneData.triangles.end()));
+
+                    auto buildSpatialGridClusters = [&](uint32_t subFirst, uint32_t subCount, bool isMaskMode) {
+                        if (subCount == 0u) return;
+
+                        struct AlphaTriItem {
+                            uint32_t relIdx;
+                            uint32_t cellId;
+                            uint32_t morton;
+                            uint32_t matId;
+                            glm::vec3 bMin;
+                            glm::vec3 bMax;
+                            glm::vec3 centroid;
+                            float triRadius;
+                            float coverage;
+                        };
+                        std::vector<AlphaTriItem> items(subCount);
+                        glm::vec3 cMin(1e30f), cMax(-1e30f);
+                        for (uint32_t k = 0u; k < subCount; ++k) {
+                            const TriangleGPU& t = sceneData.triangles[subFirst + k];
+                            const glm::vec3 p0(t.v0.position);
+                            const glm::vec3 p1(t.v1.position);
+                            const glm::vec3 p2(t.v2.position);
+                            const float area = 0.5f * glm::length(glm::cross(p1 - p0, p2 - p0));
+                            items[k].relIdx = k;
+                            items[k].matId = t.materialId;
+                            items[k].bMin = glm::min(p0, glm::min(p1, p2));
+                            items[k].bMax = glm::max(p0, glm::max(p1, p2));
+                            items[k].centroid = (p0 + p1 + p2) * (1.0f / 3.0f);
+                            items[k].triRadius = std::max(1e-4f, std::sqrt(std::max(area, 0.0f) * 0.318309886f));
+                            items[k].coverage = estimateMaterialCoverage(t.materialId);
+                            cMin = glm::min(cMin, items[k].centroid);
+                            cMax = glm::max(cMax, items[k].centroid);
+                        }
+
+                        // Always 3D-Morton + materialId sort triangles within ALPHA_MODE_BLEND and ALPHA_MODE_MASK
+                        // for intra-BLAS H-PLOC leaf coherence and bindless texture cache locality.
+                        // Only split into 4x2x4 spatial grid BLASes when splitAlphaClusters (--alpha-far-stochastic)
+                        // is active, preserving full single-BLAS H-PLOC spatial splits by default.
+                        const glm::vec3 span = glm::max(cMax - cMin, glm::vec3(1e-4f));
+                        const uint32_t gxDim = splitAlphaClusters ? ((subCount >= 1024u && span.x > 4.0f) ? 4u : ((subCount >= 256u && span.x > 2.0f) ? 2u : 1u)) : 1u;
+                        const uint32_t gyDim = splitAlphaClusters ? ((subCount >= 2048u && span.y > 4.0f) ? 2u : 1u) : 1u;
+                        const uint32_t gzDim = splitAlphaClusters ? ((subCount >= 1024u && span.z > 4.0f) ? 4u : ((subCount >= 256u && span.z > 2.0f) ? 2u : 1u)) : 1u;
+                        const uint32_t numCells = gxDim * gyDim * gzDim;
+                        const glm::vec3 invSpan = 1.0f / span;
+
+                        std::vector<uint32_t> cellCounts(numCells, 0u);
+                        std::vector<glm::vec3> cellCenters(numCells, glm::vec3(0.0f));
+                        for (uint32_t k = 0u; k < subCount; ++k) {
+                            const glm::vec3 u = glm::clamp((items[k].centroid - cMin) * invSpan, glm::vec3(0.0f), glm::vec3(0.99999f));
+                            const uint32_t cx = static_cast<uint32_t>(u.x * static_cast<float>(gxDim));
+                            const uint32_t cy = static_cast<uint32_t>(u.y * static_cast<float>(gyDim));
+                            const uint32_t cz = static_cast<uint32_t>(u.z * static_cast<float>(gzDim));
+                            const uint32_t cid = (cz * gyDim + cy) * gxDim + cx;
+                            items[k].cellId = cid;
+                            items[k].morton = expandBits10(static_cast<uint32_t>(u.x * 1023.0f)) |
+                                              (expandBits10(static_cast<uint32_t>(u.y * 1023.0f)) << 1u) |
+                                              (expandBits10(static_cast<uint32_t>(u.z * 1023.0f)) << 2u);
+                            cellCounts[cid]++;
+                            cellCenters[cid] += items[k].centroid;
+                        }
+                        for (uint32_t c = 0u; c < numCells; ++c) {
+                            if (cellCounts[c] > 0u) {
+                                cellCenters[c] /= static_cast<float>(cellCounts[c]);
+                            }
+                        }
+
+                        // Merge sparse cells (< 64 triangles) into nearest populated cell >= 64 triangles
+                        constexpr uint32_t kMinCellTris = 64u;
+                        std::vector<uint32_t> remapCell(numCells);
+                        for (uint32_t c = 0u; c < numCells; ++c) remapCell[c] = c;
+                        for (uint32_t c = 0u; c < numCells; ++c) {
+                            if (cellCounts[c] == 0u || cellCounts[c] >= kMinCellTris) continue;
+                            uint32_t bestDst = c;
+                            float bestDistSq = 1e30f;
+                            for (uint32_t d = 0u; d < numCells; ++d) {
+                                if (d == c || cellCounts[d] < kMinCellTris) continue;
+                                const glm::vec3 diff = cellCenters[c] - cellCenters[d];
+                                const float d2 = glm::dot(diff, diff);
+                                if (d2 < bestDistSq) {
+                                    bestDistSq = d2;
+                                    bestDst = d;
+                                }
+                            }
+                            if (bestDst == c) {
+                                // Fallback: merge into largest non-empty cell
+                                uint32_t bestCnt = cellCounts[c];
+                                for (uint32_t d = 0u; d < numCells; ++d) {
+                                    if (cellCounts[d] > bestCnt) {
+                                        bestCnt = cellCounts[d];
+                                        bestDst = d;
+                                    }
+                                }
+                            }
+                            remapCell[c] = bestDst;
+                        }
+                        for (uint32_t k = 0u; k < subCount; ++k) {
+                            items[k].cellId = remapCell[items[k].cellId];
+                        }
+
+                        std::sort(items.begin(), items.end(), [](const AlphaTriItem& a, const AlphaTriItem& b) noexcept {
+                            if (a.cellId != b.cellId) return a.cellId < b.cellId;
+                            if (a.morton != b.morton) return a.morton < b.morton;
+                            if (a.matId != b.matId) return a.matId < b.matId;
+                            return a.relIdx < b.relIdx;
+                        });
+
+                        uint32_t start = 0u;
+                        while (start < subCount) {
+                            const uint32_t cid = items[start].cellId;
+                            uint32_t end = start + 1u;
+                            while (end < subCount && items[end].cellId == cid) {
+                                ++end;
+                            }
+                            glm::vec3 lbMin(1e30f), lbMax(-1e30f);
+                            double sumTriR = 0.0;
+                            double sumCov = 0.0;
+                            for (uint32_t i = start; i < end; ++i) {
+                                lbMin = glm::min(lbMin, items[i].bMin);
+                                lbMax = glm::max(lbMax, items[i].bMax);
+                                sumTriR += static_cast<double>(items[i].triRadius);
+                                sumCov += static_cast<double>(items[i].coverage);
+                            }
+                            const uint32_t cnt = end - start;
+                            SceneData::AlphaClusterRange cr{};
+                            cr.firstTriangle = subFirst + start;
+                            cr.triangleCount = cnt;
+                            cr.boundsCenter = 0.5f * (lbMin + lbMax);
+                            cr.boundsRadius = std::max(1e-3f, 0.5f * glm::length(lbMax - lbMin));
+                            cr.meanTriRadius = static_cast<float>(sumTriR / static_cast<double>(cnt));
+                            cr.meanCoverage = std::clamp(static_cast<float>(sumCov / static_cast<double>(cnt)), 0.05f, 0.98f);
+                            cr.isAlphaMask = isMaskMode;
+                            sceneData.alphaClusterRanges.push_back(cr);
+                            start = end;
+                        }
+
+                        std::vector<TriangleGPU> sortedTris(subCount);
+                        for (uint32_t k = 0u; k < subCount; ++k) {
+                            sortedTris[k] = std::move(sceneData.triangles[subFirst + items[k].relIdx]);
+                        }
+                        for (uint32_t k = 0u; k < subCount; ++k) {
+                            sceneData.triangles[subFirst + k] = std::move(sortedTris[k]);
+                        }
+                    };
+
+                    buildSpatialGridClusters(alphaBaseIdx, blendCount, /*isMaskMode=*/false);
+                    buildSpatialGridClusters(alphaBaseIdx + blendCount, maskCount, /*isMaskMode=*/true);
+                }
             }
 
-            Logger::info("Geometry Partitioning: {} Opaque, {} Solid Non-Opaque, {} Alpha Non-Opaque triangles (Total: {})",
-                         outNumOpaqueTriangles, sceneData.numSolidNonOpaqueTriangles, numAlphaNonOpaque, sceneData.triangles.size());
+            Logger::info("Geometry Partitioning: {} Opaque, {} Solid Non-Opaque, {} Alpha Non-Opaque triangles across {} spatial clusters (Total: {})",
+                         outNumOpaqueTriangles, sceneData.numSolidNonOpaqueTriangles, numAlphaNonOpaque,
+                         sceneData.alphaClusterRanges.size(), sceneData.triangles.size());
         }
     }
     }
