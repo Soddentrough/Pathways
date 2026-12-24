@@ -401,11 +401,14 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     std::cout << "[TEST 2] FidelityFX SDK 2.4.0 Effect Version Enumeration..." << std::endl;
     FfxSdkRuntime::instance().initialize();
-    check_true(FfxSdkRuntime::isCompiledWithSdkHeaders(), "Must be compiled with FidelityFX SDK 2.4+ headers");
-
+    bool hasUpscalerProvider = false;
+    bool expectsFsr4 = false;
+    bool hasDenoiserProvider = false;
+    bool hasRcProvider = false;
 #if defined(PATHWAYS_HAS_FFX_SDK)
-    const bool hasUpscalerProvider = FfxSdkRuntime::instance().hasNativeProvider(FfxEffectModule::Upscaler);
-    const bool expectsFsr4 = hasUpscalerProvider && FfxSdkRuntime::instance().isUpscalerVersionSupported(targetPhys, VK_NULL_HANDLE, 4u);
+    check_true(FfxSdkRuntime::isCompiledWithSdkHeaders(), "Must be compiled with FidelityFX SDK 2.4+ headers");
+    hasUpscalerProvider = FfxSdkRuntime::instance().hasNativeProvider(FfxEffectModule::Upscaler);
+    expectsFsr4 = hasUpscalerProvider && FfxSdkRuntime::instance().isUpscalerVersionSupported(targetPhys, VK_NULL_HANDLE, 4u);
     auto upscaleVersions = FfxSdkRuntime::instance().queryEffectVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, targetPhys);
     if (hasUpscalerProvider) {
         check_true(!upscaleVersions.empty(), "Upscale effect versions must not be empty when Upscaler Vulkan provider is loaded");
@@ -432,7 +435,7 @@ int main(int argc, char** argv) {
         std::cout << "  -> Vulkan Upscaler Provider (amd_fidelityfx_upscaler_vk): NOT PRESENT on this platform (honestly reported as unsupported)" << std::endl;
     }
 
-    const bool hasDenoiserProvider = FfxSdkRuntime::instance().hasNativeProvider(FfxEffectModule::Denoiser);
+    hasDenoiserProvider = FfxSdkRuntime::instance().hasNativeProvider(FfxEffectModule::Denoiser);
     auto denoiserVersions = FfxSdkRuntime::instance().queryEffectVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_DENOISER, targetPhys);
     if (hasDenoiserProvider) {
         check_true(!denoiserVersions.empty(), "Denoiser versions must not be empty when Denoiser Vulkan provider is loaded");
@@ -443,7 +446,7 @@ int main(int argc, char** argv) {
         std::cout << "  -> Vulkan Denoiser Provider (amd_fidelityfx_denoiser_vk): NOT PRESENT in SDK 2.4.0 (honestly reported as unsupported)" << std::endl;
     }
 
-    const bool hasRcProvider = FfxSdkRuntime::instance().hasNativeProvider(FfxEffectModule::RadianceCache);
+    hasRcProvider = FfxSdkRuntime::instance().hasNativeProvider(FfxEffectModule::RadianceCache);
     auto rcVersions = FfxSdkRuntime::instance().queryEffectVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_RADIANCECACHE, targetPhys);
     if (hasRcProvider) {
         check_true(!rcVersions.empty(), "Radiance Cache versions must not be empty when Radiance Cache Vulkan provider is loaded");
@@ -453,6 +456,9 @@ int main(int argc, char** argv) {
         check_true(rcVersions.empty(), "Radiance Cache versions must be empty when no Vulkan Radiance Cache provider DLL is loaded (never fabricate versions)");
         std::cout << "  -> Vulkan Radiance Cache Provider (amd_fidelityfx_radiancecache_vk): NOT PRESENT in SDK 2.4.0 (honestly reported as unsupported)" << std::endl;
     }
+#else
+    check_true(!FfxSdkRuntime::isCompiledWithSdkHeaders(), "isCompiledWithSdkHeaders() must be false when FFX SDK is disabled");
+    std::cout << "  -> FidelityFX SDK integration disabled at build time; skipping SDK version enumeration." << std::endl;
 #endif
 
     // -------------------------------------------------------------------------

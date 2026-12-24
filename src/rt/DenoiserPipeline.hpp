@@ -130,7 +130,11 @@ private:
     uint32_t m_height = 0;
     AccumFormat m_accumFormat = AccumFormat::RGBA16_SFLOAT;
 
+#if defined(PATHWAYS_HAS_FFX_SDK)
     ffx::Context m_ffxDenoiserContext = nullptr;
+#else
+    void* m_ffxDenoiserContext = nullptr;
+#endif
     bool m_usingSdkProvider = false;
     bool m_historyValid = false;
     uint32_t m_ffxFrameIndex = 0;

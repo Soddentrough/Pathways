@@ -541,6 +541,110 @@ int main() {
         ic.setCameraMode(false);
         check_true(!cam.isOrbiting(), "setCameraMode(false) clears active orbit state");
 
+        // 8. Mineshaft Coaster rider tether & relative head-look controls
+        {
+            auto sendKey = [&](SDL_Keycode key) {
+                SDL_Event ke{};
+                ke.type = SDL_EVENT_KEY_DOWN;
+                ke.key.key = key;
+                ke.key.repeat = false;
+                return ic.handleEvent(ke);
+            };
+            auto sendMouseMotion = [&](float dx, float dy) {
+                SDL_Event me{};
+                me.type = SDL_EVENT_MOUSE_MOTION;
+                me.motion.xrel = dx;
+                me.motion.yrel = dy;
+                return ic.handleEvent(me);
+            };
+            auto sendRightClick = [&]() {
+                SDL_Event me{};
+                me.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                me.button.button = SDL_BUTTON_RIGHT;
+                return ic.handleEvent(me);
+            };
+
+            icCfg.enable_gui = false;
+            ic.setCameraMode(true);
+            ic.setCoasterScene(true, true);
+            ic.setRailCameraActive(true);
+            check_true(ic.isCoasterScene() && ic.isCoasterTethered(), "Coaster scene starts tethered");
+            check_true(ic.isRailCameraActive() && !ic.isCameraMode(), "Tethered coaster suspends FPS camera mode");
+
+            // Right stick look works even while !isCameraMode(), without translating camera position
+            glm::vec3 posPreLook = cam.getPosition();
+            check_true(sendAxis(SDL_GAMEPAD_AXIS_RIGHTX, 32767), "Right stick X consumed while tethered");
+            check_true(sendAxis(SDL_GAMEPAD_AXIS_RIGHTY, -32767), "Right stick Y consumed while tethered");
+            ic.update(0.1f, 0.0f, false);
+            check_true(ic.getCoasterLookYaw() > 1.0f && ic.getCoasterLookPitch() > 1.0f,
+                       "Right stick rotates coaster head-look yaw/pitch while tethered");
+            check_true(glm::length(cam.getPosition() - posPreLook) < 1e-4f,
+                       "Tethered coaster head-look does not translate camera position");
+            sendAxis(SDL_GAMEPAD_AXIS_RIGHTX, 0);
+            sendAxis(SDL_GAMEPAD_AXIS_RIGHTY, 0);
+
+            // R3 / North resets head-look
+            check_true(sendBtn(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true), "R3 consumed while tethered");
+            check_true(std::abs(ic.getCoasterLookYaw()) < 1e-4f && std::abs(ic.getCoasterLookPitch()) < 1e-4f,
+                       "R3 resets coaster head-look to center");
+
+            ic.setCameraMode(true);
+            sendMouseMotion(25.0f, -15.0f);
+            check_true(ic.getCoasterLookYaw() > 0.5f && ic.getCoasterLookPitch() > 0.5f,
+                       "Mouse motion rotates coaster head-look while tethered in camera mode");
+            check_true(sendBtn(SDL_GAMEPAD_BUTTON_NORTH, true), "North button consumed while tethered");
+            check_true(std::abs(ic.getCoasterLookYaw()) < 1e-4f && std::abs(ic.getCoasterLookPitch()) < 1e-4f,
+                       "North button resets coaster head-look to center");
+
+            sendMouseMotion(15.0f, -10.0f);
+            check_true(sendKey(SDLK_F), "F key consumed while tethered");
+            check_true(std::abs(ic.getCoasterLookYaw()) < 1e-4f && std::abs(ic.getCoasterLookPitch()) < 1e-4f,
+                       "F key resets coaster head-look to center");
+
+            // T key untethers into free-fly and re-tethers with reset head-look
+            check_true(sendKey(SDLK_T), "T key toggles coaster tether off");
+            check_true(!ic.isCoasterTethered() && !ic.isRailCameraActive() && ic.isCameraMode(),
+                       "Untethering via T enters free-fly camera mode");
+            check_true(sendKey(SDLK_T), "T key toggles coaster tether back on");
+            check_true(ic.isCoasterTethered() && ic.isRailCameraActive() && !ic.isCameraMode(),
+                       "Re-tethering via T restores rail suspension and tether");
+
+            // Right-click untethers and re-tethers
+            check_true(sendRightClick(), "Right-click toggles coaster tether off");
+            check_true(!ic.isCoasterTethered() && !ic.isRailCameraActive() && ic.isCameraMode(),
+                       "Untethering via right-click enters free-fly camera mode");
+            check_true(sendRightClick(), "Right-click toggles coaster tether back on");
+            check_true(ic.isCoasterTethered() && ic.isRailCameraActive(),
+                       "Re-tethering via right-click restores tether");
+
+            // Gamepad West button untethers and re-tethers (with non-zero look reset)
+            ic.setCameraMode(true);
+            sendMouseMotion(20.0f, -20.0f);
+            check_true(sendBtn(SDL_GAMEPAD_BUTTON_WEST, true), "Gamepad West toggles coaster tether off");
+            check_true(!ic.isCoasterTethered() && !ic.isRailCameraActive() && ic.isCameraMode(),
+                       "Untethering via West enters free-fly camera mode");
+            check_true(sendBtn(SDL_GAMEPAD_BUTTON_WEST, true), "Gamepad West toggles coaster tether back on");
+            check_true(ic.isCoasterTethered() && ic.isRailCameraActive(),
+                       "Re-tethering via West restores tether");
+            check_true(std::abs(ic.getCoasterLookYaw()) < 1e-4f && std::abs(ic.getCoasterLookPitch()) < 1e-4f,
+                       "Re-tethering resets coaster head-look angles");
+
+            // syncGuiVisibility(true) while tethered releases mouse if rider was in camera mode
+            ic.setCameraMode(true);
+            icCfg.enable_gui = true;
+            ic.syncGuiVisibility(true);
+            check_true(!ic.isCameraMode() && ic.isCoasterTethered(),
+                       "Showing GUI while tethered releases mouse head-look while staying tethered");
+
+            // Leaving coaster scene restores prior flight mode cleanly
+            icCfg.enable_gui = false;
+            ic.syncGuiVisibility(false);
+            ic.setCoasterScene(false, false);
+            ic.setRailCameraActive(false);
+            check_true(!ic.isCoasterScene() && !ic.isCoasterTethered() && !ic.isRailCameraActive() && ic.isCameraMode(),
+                       "Leaving coaster scene restores free-fly camera mode cleanly");
+        }
+
         // Gamepad D-pad left/right live model A/B cycling + keyboard A/B hotkeys
         {
             int nextModels = 0;

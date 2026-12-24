@@ -69,6 +69,16 @@ public:
     void setRailCameraActive(bool active);
     [[nodiscard]] bool isRailCameraActive() const noexcept { return m_railCameraActive; }
 
+    // Mineshaft Coaster rider tether & relative head-look controls
+    void setCoasterScene(bool isCoaster, bool tethered = true) noexcept;
+    void setCoasterTethered(bool tethered);
+    void toggleCoasterTether();
+    [[nodiscard]] bool isCoasterScene() const noexcept { return m_isCoasterScene; }
+    [[nodiscard]] bool isCoasterTethered() const noexcept { return m_isCoasterScene && m_coasterTethered; }
+    [[nodiscard]] float getCoasterLookYaw() const noexcept { return m_coasterLookYaw; }
+    [[nodiscard]] float getCoasterLookPitch() const noexcept { return m_coasterLookPitch; }
+    void resetCoasterLook() noexcept { m_coasterLookYaw = 0.0f; m_coasterLookPitch = 0.0f; }
+
     /**
      * @brief Synchronize FPS camera mode with UI overlay visibility changes.
      */
@@ -109,6 +119,10 @@ private:
     bool m_cameraMode = false;
     bool m_railCameraActive = false;
     bool m_resumeCameraModeAfterRail = false;
+    bool m_isCoasterScene = false;
+    bool m_coasterTethered = true;
+    float m_coasterLookYaw = 0.0f;
+    float m_coasterLookPitch = 0.0f;
 
     // Gamepad controller state (SDL3 Gamepad API)
     SDL_Gamepad* m_gamepad = nullptr;

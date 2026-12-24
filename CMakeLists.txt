@@ -431,7 +431,8 @@ add_executable(pathways
 
 target_link_libraries(pathways PRIVATE pathways_engine_core)
 
-# AMD FidelityFX SDK 2.4.0+ Support
+# AMD FidelityFX SDK 2.4.0+ Support (optional: gracefully disabled if unavailable or incompatible)
+option(PATHWAYS_ENABLE_FFX_SDK "Enable AMD FidelityFX SDK 2.4.0+ integration when available" ON)
 set(PATHWAYS_DEFAULT_FFX_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../FidelityFX-SDK")
 if(NOT EXISTS "${PATHWAYS_DEFAULT_FFX_SDK_DIR}" AND DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/Development/FidelityFX-SDK")
     set(PATHWAYS_DEFAULT_FFX_SDK_DIR "$ENV{HOME}/Development/FidelityFX-SDK")
@@ -440,27 +441,53 @@ elseif(NOT EXISTS "${PATHWAYS_DEFAULT_FFX_SDK_DIR}" AND DEFINED ENV{USERPROFILE}
 endif()
 set(PATHWAYS_FFX_SDK_DIR "${PATHWAYS_DEFAULT_FFX_SDK_DIR}" CACHE PATH "Path to AMD FidelityFX SDK 2.4.0+ root directory")
 
-if(NOT EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
-    set(PATHWAYS_FETCHED_FFX_SDK_DIR "${CMAKE_BINARY_DIR}/_deps/FidelityFX-SDK")
-    if(NOT EXISTS "${PATHWAYS_FETCHED_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
-        find_package(Git QUIET)
-        if(GIT_FOUND)
-            message(STATUS "Cloning mandatory AMD FidelityFX SDK v2.4.0 into ${PATHWAYS_FETCHED_FFX_SDK_DIR}...")
-            execute_process(
-                COMMAND "${GIT_EXECUTABLE}" clone --branch v2.4.0 --depth 1
-                        https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
-                        "${PATHWAYS_FETCHED_FFX_SDK_DIR}"
-                RESULT_VARIABLE FFX_GIT_RESULT
-            )
+function(pathways_validate_ffx_sdk SDK_DIR OUT_VALID)
+    set(_ffx_ok TRUE)
+    foreach(_hdr
+            "Kits/FidelityFX/api/include/ffx_api.h"
+            "Kits/FidelityFX/api/include/ffx_api.hpp"
+            "Kits/FidelityFX/api/include/vk/ffx_api_vk.h"
+            "Kits/FidelityFX/api/include/vk/ffx_api_vk.hpp"
+            "Kits/FidelityFX/upscalers/include/ffx_upscale.h"
+            "Kits/FidelityFX/denoisers/include/ffx_denoiser.h"
+            "Kits/FidelityFX/denoisers/include/ffx_denoiser.hpp"
+            "Kits/FidelityFX/radiancecache/include/ffx_radiancecache.h")
+        if(NOT EXISTS "${SDK_DIR}/${_hdr}")
+            set(_ffx_ok FALSE)
+            break()
         endif()
-    endif()
-    if(EXISTS "${PATHWAYS_FETCHED_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
-        set(PATHWAYS_FFX_SDK_DIR "${PATHWAYS_FETCHED_FFX_SDK_DIR}" CACHE PATH "Path to AMD FidelityFX SDK 2.4.0+ root directory" FORCE)
+    endforeach()
+    set(${OUT_VALID} ${_ffx_ok} PARENT_SCOPE)
+endfunction()
+
+set(PATHWAYS_FFX_SDK_AVAILABLE FALSE)
+if(PATHWAYS_ENABLE_FFX_SDK)
+    pathways_validate_ffx_sdk("${PATHWAYS_FFX_SDK_DIR}" PATHWAYS_FFX_SDK_AVAILABLE)
+    if(NOT PATHWAYS_FFX_SDK_AVAILABLE AND NOT EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
+        set(PATHWAYS_FETCHED_FFX_SDK_DIR "${CMAKE_BINARY_DIR}/_deps/FidelityFX-SDK")
+        pathways_validate_ffx_sdk("${PATHWAYS_FETCHED_FFX_SDK_DIR}" _fetched_ffx_valid)
+        if(NOT _fetched_ffx_valid)
+            find_package(Git QUIET)
+            if(GIT_FOUND)
+                message(STATUS "Attempting to clone AMD FidelityFX SDK v2.4.0 into ${PATHWAYS_FETCHED_FFX_SDK_DIR}...")
+                execute_process(
+                    COMMAND "${GIT_EXECUTABLE}" clone --branch v2.4.0 --depth 1
+                            https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
+                            "${PATHWAYS_FETCHED_FFX_SDK_DIR}"
+                    RESULT_VARIABLE FFX_GIT_RESULT
+                )
+                pathways_validate_ffx_sdk("${PATHWAYS_FETCHED_FFX_SDK_DIR}" _fetched_ffx_valid)
+            endif()
+        endif()
+        if(_fetched_ffx_valid)
+            set(PATHWAYS_FFX_SDK_DIR "${PATHWAYS_FETCHED_FFX_SDK_DIR}" CACHE PATH "Path to AMD FidelityFX SDK 2.4.0+ root directory" FORCE)
+            set(PATHWAYS_FFX_SDK_AVAILABLE TRUE)
+        endif()
     endif()
 endif()
 
-if(EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
-    message(STATUS "AMD FidelityFX SDK found at: ${PATHWAYS_FFX_SDK_DIR}")
+if(PATHWAYS_FFX_SDK_AVAILABLE)
+    message(STATUS "AMD FidelityFX SDK 2.4.0+ found at: ${PATHWAYS_FFX_SDK_DIR}")
     set(FFX_SDK_INCLUDE_DIRS
         "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include"
         "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include"
@@ -505,8 +532,10 @@ if(EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/api/include/ffx_api.h")
         add_custom_target(ffx_upscaler_vk_linux ALL DEPENDS "${FFX_UPSCALER_VK_SO}")
         add_dependencies(pathways_core ffx_upscaler_vk_linux)
     endif()
+elseif(NOT PATHWAYS_ENABLE_FFX_SDK)
+    message(STATUS "AMD FidelityFX SDK integration disabled (PATHWAYS_ENABLE_FFX_SDK=OFF). Building without FFX SDK features.")
 else()
-    message(FATAL_ERROR "AMD FidelityFX SDK 2.4.0+ is mandatory for FSR 3.1 / FSR 4.1 ML support, but was not found at ${PATHWAYS_FFX_SDK_DIR}.")
+    message(WARNING "AMD FidelityFX SDK 2.4.0+ with Vulkan headers (vk/ffx_api_vk.h) was not found at ${PATHWAYS_FFX_SDK_DIR}. Disabling FidelityFX SDK features.")
 endif()
 
 # OpenUSD (Pixar USD) Support
@@ -611,7 +640,7 @@ if(WIN32)
             endif()
         endforeach()
     endif()
-    if(EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/signedbin")
+    if(PATHWAYS_FFX_SDK_AVAILABLE AND EXISTS "${PATHWAYS_FFX_SDK_DIR}/Kits/FidelityFX/signedbin")
         foreach(FFX_DLL_NAME
                 amd_fidelityfx_loader_vk.dll
                 amd_fidelityfx_upscaler_vk.dll

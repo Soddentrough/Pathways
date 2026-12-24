@@ -249,6 +249,9 @@ Engine::Engine(const Config& config) : m_config(config) {
     m_inputController = std::make_unique<InputController>(m_window.get(), m_gui.get(), m_config);
     m_inputController->setCamera(m_camera.get());
     m_inputController->setSceneTarget(m_sceneData.centralTarget, m_sceneData.focalRadius);
+    const bool initialCoasterTether = m_sceneData.isMineshaftCoaster && !m_config.camera_pos.has_value();
+    m_inputController->setCoasterScene(m_sceneData.isMineshaftCoaster, initialCoasterTether);
+    m_coasterWasTethered = initialCoasterTether;
     m_inputController->setFullscreenToggleCallback([this]() {
         m_pendingToggleFullscreen = true;
     });
@@ -330,7 +333,7 @@ Engine::Engine(const Config& config) : m_config(config) {
     });
     if (!m_config.headless && m_swapchain) {
         m_inputController->init();
-        m_inputController->setRailCameraActive(m_sceneData.isMineshaftCoaster);
+        m_inputController->setRailCameraActive(initialCoasterTether);
         if (!m_config.enable_gui) {
             m_inputController->syncGuiVisibility(false);
         }
@@ -1081,8 +1084,10 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
         m_camera->setDynamicScaling(m_config.adaptive_speed);
     }
 
+    const bool coasterTether = m_sceneData.isMineshaftCoaster && !m_config.camera_pos.has_value();
     if (m_inputController) {
         m_inputController->setSceneTarget(m_sceneData.centralTarget, m_sceneData.focalRadius);
+        m_inputController->setCoasterScene(m_sceneData.isMineshaftCoaster, coasterTether);
     }
 
     // Reset frame accumulation. --seed offsets the RNG frame counter so repeated
@@ -1090,9 +1095,12 @@ bool Engine::applyLoadedScene(PreparedScenePayload prepared, const std::string& 
     m_frameIndex = m_config.rng_seed << 20;
     m_coasterSimTime = 0.0f;
     m_coasterLastEvalTime = -999.0f;
+    m_coasterLastLookYaw = 0.0f;
+    m_coasterLastLookPitch = 0.0f;
+    m_coasterWasTethered = coasterTether;
     m_demoPathTime = 0.0f;
     if (m_inputController) {
-        m_inputController->setRailCameraActive(m_sceneData.isMineshaftCoaster);
+        m_inputController->setRailCameraActive(coasterTether);
     }
     if (m_sceneData.isMineshaftCoaster) {
         // Automatically parent camera to the second minecart facing forward and ensure looping animation is active
@@ -2896,6 +2904,7 @@ void Engine::switchToStreamingWorldScene(const ResolvedSceneSpec& spec) {
         syncScenePointers();
     }
     if (m_inputController) {
+        m_inputController->setCoasterScene(false, false);
         m_inputController->setRailCameraActive(false);
     }
 
@@ -2923,6 +2932,9 @@ void Engine::switchToStreamingWorldScene(const ResolvedSceneSpec& spec) {
     m_frameIndex = m_config.rng_seed << 20;
     m_coasterSimTime = 0.0f;
     m_coasterLastEvalTime = -999.0f;
+    m_coasterLastLookYaw = 0.0f;
+    m_coasterLastLookPitch = 0.0f;
+    m_coasterWasTethered = false;
     m_dynamicWavefrontBounces = m_config.max_bounces;
     m_resetAccumulation = true;
     m_temporalResetRequested = true;
@@ -3964,17 +3976,29 @@ void Engine::renderFrame() {
         updateAnimatedInstances(animDt);
     }
 
-    if (!sceneLoadingActive && m_sceneData.isMineshaftCoaster && (isAnimating || coasterFrozen)) {
-        float evalTime = 0.0f;
+    if (!sceneLoadingActive && m_sceneData.isMineshaftCoaster) {
+        const bool coasterTethered = (!m_inputController || m_inputController->isCoasterTethered()) &&
+                                     !pathActive && !m_config.camera_pos.has_value();
+        const float coasterLookYaw   = m_inputController ? m_inputController->getCoasterLookYaw() : 0.0f;
+        const float coasterLookPitch = m_inputController ? m_inputController->getCoasterLookPitch() : 0.0f;
+        const bool coasterLookChanged = (std::abs(coasterLookYaw - m_coasterLastLookYaw) > 1e-4f) ||
+                                        (std::abs(coasterLookPitch - m_coasterLastLookPitch) > 1e-4f) ||
+                                        (coasterTethered != m_coasterWasTethered);
+
+        float evalTime = m_coasterSimTime;
         if (coasterFrozen) {
             evalTime = m_config.camera_path_freeze_time;
-        } else {
+        } else if (isAnimating) {
             m_coasterSimTime += animDt * m_config.animation_speed;
             evalTime = m_config.headless ? (static_cast<float>(m_totalFramesRendered) * animDt * m_config.animation_speed) : m_coasterSimTime;
         }
 
-        if (isAnimating || std::abs(evalTime - m_coasterLastEvalTime) > 1e-5f) {
-            m_coasterLastEvalTime = evalTime;
+        if (isAnimating || std::abs(evalTime - m_coasterLastEvalTime) > 1e-5f || coasterLookChanged) {
+            m_coasterLastEvalTime  = evalTime;
+            m_coasterLastLookYaw   = coasterLookYaw;
+            m_coasterLastLookPitch = coasterLookPitch;
+            m_coasterWasTethered    = coasterTethered;
+
             glm::vec3 cCamPos, cCamTarget, cCamUp;
             float cCamFov = 55.0f;
             glm::mat4 riderMat(1.0f), lead1Mat(1.0f), lead2Mat(1.0f);
@@ -3999,9 +4023,21 @@ void Engine::renderFrame() {
                 m_numLights = m_dynamicScene->getActiveLightCount();
             }
 
-            if (!pathActive && !m_config.camera_pos.has_value() && m_camera) {
-                m_camera->setAnimatedPose(cCamPos, cCamTarget, cCamUp, cCamFov);
-                if (coasterFrozen) {
+            if (coasterTethered && m_camera) {
+                // Compose rider's relative head-look (yaw/pitch) inside the second cart's banked local frame
+                glm::vec3 cartFwd   = glm::normalize(cCamTarget - cCamPos);
+                glm::vec3 cartRight = glm::normalize(glm::cross(cartFwd, cCamUp));
+                glm::vec3 cartUp    = glm::normalize(glm::cross(cartRight, cartFwd));
+
+                float yawRad   = glm::radians(coasterLookYaw);
+                float pitchRad = glm::radians(coasterLookPitch);
+                glm::vec3 horizDir   = std::cos(yawRad) * cartFwd + std::sin(yawRad) * cartRight;
+                glm::vec3 lookDir    = glm::normalize(std::cos(pitchRad) * horizDir + std::sin(pitchRad) * cartUp);
+                float lookDist       = std::max(glm::length(cCamTarget - cCamPos), 1.0f);
+                glm::vec3 lookTarget = cCamPos + lookDir * lookDist;
+
+                m_camera->setAnimatedPose(cCamPos, lookTarget, cCamUp, cCamFov);
+                if (coasterFrozen && !coasterLookChanged) {
                     m_camera->resetMoved();
                 } else {
                     pathMoving = true;
@@ -6199,6 +6235,8 @@ void Engine::run() {
         m_cameraPathTime = 0.0f;
         m_coasterSimTime = 0.0f;
         m_coasterLastEvalTime = -999.0f;
+        m_coasterLastLookYaw = 0.0f;
+        m_coasterLastLookPitch = 0.0f;
         m_cameraMovedLastFrame = false;
         m_instanceMovedLastFrame = false;
         m_totalFramesRendered = 0;

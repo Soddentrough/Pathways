@@ -3,7 +3,9 @@
 #include "rt/FfxSdkRuntime.hpp"
 #include "core/Logger.hpp"
 
+#if defined(PATHWAYS_HAS_FFX_SDK)
 #include <ffx_denoiser.hpp>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -197,6 +199,7 @@ void DenoiserPipeline::initPipelines() {
 }
 
 void DenoiserPipeline::initFfxDenoiserContext() {
+#if defined(PATHWAYS_HAS_FFX_SDK)
     if (m_width == 0 || m_height == 0 || m_ffxDenoiserContext != nullptr) {
         return;
     }
@@ -227,6 +230,9 @@ void DenoiserPipeline::initFfxDenoiserContext() {
         Logger::warn("DenoiserPipeline: ffx::CreateContext(Denoiser) returned code {}; using passthrough fallback.",
                      static_cast<int>(rc));
     }
+#else
+    m_usingSdkProvider = false;
+#endif
 }
 
 void DenoiserPipeline::destroyFfxDenoiserContext() {
@@ -234,7 +240,9 @@ void DenoiserPipeline::destroyFfxDenoiserContext() {
         if (m_queue != VK_NULL_HANDLE) {
             vkQueueWaitIdle(m_queue);
         }
+#if defined(PATHWAYS_HAS_FFX_SDK)
         ffx::DestroyContext(m_ffxDenoiserContext);
+#endif
         m_ffxDenoiserContext = nullptr;
     }
     m_usingSdkProvider = false;
@@ -620,6 +628,7 @@ void DenoiserPipeline::recordDenoise(
     // Pass 1: FFX Denoiser 1.2.1 4-signal dispatch (or vkCmdCopyImage passthrough)
     // =========================================================================
     writeTs(2);
+#if defined(PATHWAYS_HAS_FFX_SDK)
     if (m_ffxDenoiserContext != nullptr) {
         for (Image* inImg : {
             m_rrLinearDepth.get(), m_rrMotionVectors.get(), m_rrNormals.get(),
@@ -705,6 +714,10 @@ void DenoiserPipeline::recordDenoise(
         recordPassthroughCopy(cmd);
         insertComputeBarrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     }
+#else
+    recordPassthroughCopy(cmd);
+    insertComputeBarrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+#endif
     writeTs(3);
 
     // =========================================================================

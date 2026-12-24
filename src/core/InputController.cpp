@@ -129,6 +129,49 @@ void InputController::rumble(uint16_t lowFreq, uint16_t highFreq, uint32_t durat
     }
 }
 
+void InputController::setCoasterScene(bool isCoaster, bool tethered) noexcept {
+    m_isCoasterScene = isCoaster;
+    m_coasterTethered = isCoaster && tethered;
+    m_coasterLookYaw = 0.0f;
+    m_coasterLookPitch = 0.0f;
+    updateLed();
+}
+
+void InputController::setCoasterTethered(bool tethered) {
+    if (!m_isCoasterScene) {
+        m_coasterTethered = false;
+        return;
+    }
+    if (m_coasterTethered == tethered) {
+        return;
+    }
+    m_coasterTethered = tethered;
+    if (m_coasterTethered) {
+        m_coasterLookYaw = 0.0f;
+        m_coasterLookPitch = 0.0f;
+        setRailCameraActive(true);
+        rumble(0x2800, 0x4500, 80);
+        Logger::info("Mineshaft Coaster: Tethered to 2nd Minecart (Head-look active; Right-Click / Gamepad X-Square / T to untether)");
+    } else {
+        m_railCameraActive = false;
+        m_resumeCameraModeAfterRail = false;
+        if (m_camera) {
+            m_camera->lookAt(m_camera->getPosition(), m_camera->getPosition() + m_camera->getFront(), glm::vec3(0.0f, 1.0f, 0.0f));
+        }
+        if (!m_config.headless) {
+            setCameraMode(true);
+        }
+        rumble(0x4000, 0x7000, 100);
+        Logger::info("Mineshaft Coaster: Untethered from Minecart -> Free-Fly Navigation (Right-Click / Gamepad X-Square / T to re-tether)");
+    }
+    updateLed();
+}
+
+void InputController::toggleCoasterTether() {
+    if (!m_isCoasterScene) return;
+    setCoasterTethered(!m_coasterTethered);
+}
+
 void InputController::setCameraMode(bool active) {
     if (m_cameraMode == active) return;
     m_cameraMode = active;
@@ -184,6 +227,9 @@ void InputController::setRailCameraActive(bool active) {
 void InputController::syncGuiVisibility(bool guiEnabled) {
     if (m_railCameraActive) {
         m_resumeCameraModeAfterRail = !guiEnabled;
+        if (guiEnabled && m_cameraMode) {
+            setCameraMode(false);
+        }
     } else if (!m_config.headless) {
         setCameraMode(!guiEnabled);
     }
@@ -349,13 +395,44 @@ bool InputController::handleEvent(const SDL_Event& e) {
             }
             return true;
         }
+        // In Mineshaft Coaster: West (Square / X) toggles cart tether vs normal free-fly mode
+        if (m_isCoasterScene && e.gbutton.button == SDL_GAMEPAD_BUTTON_WEST) {
+            toggleCoasterTether();
+            return true;
+        }
+        // When tethered to the cart, Right Stick Click (R3) or North (Triangle / Y) resets head-look forward
+        if (isCoasterTethered() &&
+            (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK ||
+             e.gbutton.button == SDL_GAMEPAD_BUTTON_NORTH)) {
+            resetCoasterLook();
+            rumble(0x2000, 0x3000, 60);
+            return true;
+        }
     }
 
-    // 8. In Camera Mode (FPS navigation)
+    // Track Gamepad Right Stick axes universally when tethered to the coaster cart so the rider can look around anytime
+    if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && isCoasterTethered()) {
+        float deadzone = std::clamp(m_config.gamepad_deadzone, 0.01f, 0.50f);
+        if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX) {
+            m_gamepadRightX = applyDeadzone(e.gaxis.value, deadzone);
+            return true;
+        } else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
+            m_gamepadRightY = applyDeadzone(e.gaxis.value, deadzone);
+            return true;
+        }
+    }
+
+    // 8. In Camera Mode (FPS navigation or Coaster Mouse Head-Look)
     if (m_cameraMode) {
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+            if (e.key.key == SDLK_T && m_isCoasterScene) {
+                toggleCoasterTether();
+                return true;
+            }
             if (e.key.key == SDLK_F) {
-                if (m_camera) {
+                if (isCoasterTethered()) {
+                    resetCoasterLook();
+                } else if (m_camera) {
                     if (m_hasGpuCenterDepth && m_lastGpuCenterDepth > 0.05f) {
                         glm::vec3 hitTarget = m_camera->getPosition() + m_camera->getFront() * m_lastGpuCenterDepth;
                         float hitRadius = std::clamp(m_lastGpuCenterDepth * 0.45f, 0.25f, std::max(m_focalRadius, 0.25f));
@@ -407,11 +484,16 @@ bool InputController::handleEvent(const SDL_Event& e) {
         }
         if (e.type == SDL_EVENT_KEY_UP &&
             (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H ||
-             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
+             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_T ||
+             e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
             return true;
         }
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
-            if (m_camera) {
+            if (isCoasterTethered()) {
+                float sens = m_camera ? m_camera->getSensitivity() : 0.1f;
+                m_coasterLookYaw += e.motion.xrel * sens;
+                m_coasterLookPitch = std::clamp(m_coasterLookPitch - e.motion.yrel * sens, -85.0f, 85.0f);
+            } else if (m_camera) {
                 const bool* keyState = SDL_GetKeyboardState(nullptr);
                 bool ctrl = keyState && (keyState[SDL_SCANCODE_LCTRL] || keyState[SDL_SCANCODE_RCTRL]);
                 m_camera->processMouseMovement(e.motion.xrel, e.motion.yrel, ctrl);
@@ -425,6 +507,11 @@ bool InputController::handleEvent(const SDL_Event& e) {
                     m_camera->adjustSpeedByWheel(wheelY);
                 }
             }
+            return true;
+        }
+        // Right-click in Camera Mode toggles coaster cart tether vs free-fly mode
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT && m_isCoasterScene) {
+            toggleCoasterTether();
             return true;
         }
         // Consume mouse clicks in FPS mode so they don't hit underlying ImGui elements
@@ -548,7 +635,7 @@ bool InputController::handleEvent(const SDL_Event& e) {
             return true;
         }
 
-        // If left click happened outside ImGui windows, capture mouse for FPS navigation
+        // If left click happened outside ImGui windows, capture mouse for FPS navigation / Coaster Head-Look
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
             if (!m_gui->wantCaptureMouse()) {
                 setCameraMode(true);
@@ -557,7 +644,16 @@ bool InputController::handleEvent(const SDL_Event& e) {
             return true;
         }
 
-        // If South (Cross/A) pressed outside ImGui windows/controls, enter FPS navigation
+        // If right click happened outside ImGui windows in Mineshaft Coaster, toggle cart tether vs free-fly mode
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT && m_isCoasterScene) {
+            if (!m_gui->wantCaptureMouse()) {
+                toggleCoasterTether();
+                return true;
+            }
+            return true;
+        }
+
+        // If South (Cross/A) pressed outside ImGui windows/controls, enter FPS navigation / Coaster Head-Look
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) {
             if (!m_gui->wantCaptureMouse() && !m_gui->wantCaptureKeyboard()) {
                 setCameraMode(true);
@@ -590,8 +686,16 @@ bool InputController::handleEvent(const SDL_Event& e) {
             }
         }
 
-        // G / H keys toggle GUI overlay, N / P cycle scenes, [/]/M/B switch Upways A/B models when not typing
+        // G / H keys toggle GUI overlay, T toggles Coaster Tether, N / P cycle scenes, [/]/M/B switch Upways A/B models when not typing
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !m_gui->wantTextInput()) {
+            if (e.key.key == SDLK_T && m_isCoasterScene) {
+                toggleCoasterTether();
+                return true;
+            }
+            if (e.key.key == SDLK_F && isCoasterTethered()) {
+                resetCoasterLook();
+                return true;
+            }
             if (e.key.key == SDLK_G || e.key.key == SDLK_H) {
                 if (m_onToggleGui) {
                     m_onToggleGui();
@@ -633,7 +737,8 @@ bool InputController::handleEvent(const SDL_Event& e) {
         }
         if (e.type == SDL_EVENT_KEY_UP && !m_gui->wantTextInput() &&
             (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H ||
-             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
+             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_T ||
+             e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
             return true;
         }
 
@@ -654,6 +759,10 @@ bool InputController::handleEvent(const SDL_Event& e) {
         }
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
             setCameraMode(true);
+            return true;
+        }
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT && m_isCoasterScene) {
+            toggleCoasterTether();
             return true;
         }
         if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) {
@@ -751,6 +860,14 @@ bool InputController::handleEvent(const SDL_Event& e) {
             }
         }
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+            if (e.key.key == SDLK_T && m_isCoasterScene) {
+                toggleCoasterTether();
+                return true;
+            }
+            if (e.key.key == SDLK_F && isCoasterTethered()) {
+                resetCoasterLook();
+                return true;
+            }
             if (e.key.key == SDLK_G || e.key.key == SDLK_H) {
                 if (m_onToggleGui) {
                     m_onToggleGui();
@@ -792,7 +909,8 @@ bool InputController::handleEvent(const SDL_Event& e) {
         }
         if (e.type == SDL_EVENT_KEY_UP &&
             (e.key.key == SDLK_N || e.key.key == SDLK_P || e.key.key == SDLK_G || e.key.key == SDLK_H ||
-             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
+             e.key.key == SDLK_M || e.key.key == SDLK_B || e.key.key == SDLK_T ||
+             e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET)) {
             return true;
         }
     }
@@ -803,7 +921,37 @@ bool InputController::handleEvent(const SDL_Event& e) {
 void InputController::update(float dt, float gpuCenterDepth, bool hasGpuCenterDepth) {
     m_lastGpuCenterDepth = gpuCenterDepth;
     m_hasGpuCenterDepth = hasGpuCenterDepth;
-    if (!m_cameraMode || m_config.headless || !m_camera) {
+    if (m_config.headless || !m_camera) {
+        return;
+    }
+
+    // When tethered to the Mineshaft Coaster cart, decouple look from translation:
+    // the cart spline drives camera position while the rider can freely look around from the seat
+    // using the gamepad right stick (even in UI mode) or the mouse (in Camera Mode).
+    if (isCoasterTethered()) {
+        if (m_gamepad) {
+            float deadzone = std::clamp(m_config.gamepad_deadzone, 0.01f, 0.50f);
+            m_gamepadRightX = applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_RIGHTX), deadzone);
+            m_gamepadRightY = applyDeadzone(SDL_GetGamepadAxis(m_gamepad, SDL_GAMEPAD_AXIS_RIGHTY), deadzone);
+        }
+        if (std::abs(m_gamepadRightX) > 0.05f || std::abs(m_gamepadRightY) > 0.05f) {
+            constexpr float BASE_GAMEPAD_YAW_SPEED = 400.0f;
+            constexpr float BASE_GAMEPAD_PITCH_SPEED = 240.0f;
+            float sensitivity = std::clamp(m_config.gamepad_sensitivity, 0.10f, 5.00f);
+            float yawSpeed = BASE_GAMEPAD_YAW_SPEED * sensitivity;
+            float pitchSpeed = BASE_GAMEPAD_PITCH_SPEED * sensitivity;
+            float pitchDir = m_config.gamepad_invert_y ? -1.0f : 1.0f;
+
+            float rx = std::copysign(std::pow(std::abs(m_gamepadRightX), 1.25f), m_gamepadRightX);
+            float ry = std::copysign(std::pow(std::abs(m_gamepadRightY), 1.25f), m_gamepadRightY);
+
+            m_coasterLookYaw += rx * yawSpeed * dt;
+            m_coasterLookPitch = std::clamp(m_coasterLookPitch - pitchDir * ry * pitchSpeed * dt, -85.0f, 85.0f);
+        }
+        return;
+    }
+
+    if (!m_cameraMode) {
         return;
     }
 

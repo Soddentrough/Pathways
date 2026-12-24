@@ -271,6 +271,9 @@ private:
     void updateAnimatedInstances(float frameDelta);
     float m_coasterSimTime = 0.0f;
     float m_coasterLastEvalTime = -999.0f;
+    float m_coasterLastLookYaw = 0.0f;
+    float m_coasterLastLookPitch = 0.0f;
+    bool m_coasterWasTethered = true;
 
     // Commands & Synchronization
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
