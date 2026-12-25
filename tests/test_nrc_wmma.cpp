@@ -324,7 +324,7 @@ int main() {
                         tVec[i].tailPos_roughness = glm::vec4(0.0f);
                         tVec[i].tailPacked = glm::vec4(0.0f);
                     }
-                    Buffer readbackBuf(allocator, 64ull * 64ull * 8ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_TO_CPU);
+                    Buffer readbackBuf(allocator, 64ull * 64ull * 8ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
 
                     auto runProbe = [&](uint32_t trainIters, glm::vec3& outMeanRgb) {
                         VkCommandPool cpool = VK_NULL_HANDLE;

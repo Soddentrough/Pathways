@@ -14,10 +14,15 @@ DGCManager::DGCManager(VkDevice device, VmaAllocator allocator, VkPipelineLayout
 
     loadFunctionPointers();
     if (getenv("PATHWAYS_DISABLE_DGC")) {
-        throw std::runtime_error("DGC explicitly disabled via PATHWAYS_DISABLE_DGC, but slower fallback workarounds are not supported under Vulkan 1.4 baseline.");
+        Logger::info("DGCManager: DGC explicitly disabled via PATHWAYS_DISABLE_DGC; using Pure Indirect Wavefront.");
+        m_supported = false;
+        m_materialDGCSupported = false;
+        return;
     }
     if (!m_supported) {
-        throw std::runtime_error("DGCManager: VK_EXT_device_generated_commands not available or entry points failed to load.");
+        Logger::warn("DGCManager: VK_EXT_device_generated_commands not available or entry points failed to load; disabling DGC.");
+        m_materialDGCSupported = false;
+        return;
     }
 
     if (getenv("PATHWAYS_DISABLE_DGC_PREPROCESS")) {
@@ -365,14 +370,16 @@ void DGCManager::initMaterialExecutionSets(const std::vector<std::vector<VkPipel
         }
     }
 
-    static constexpr const char* kSetNames[11] = {
+    static constexpr const char* kSetNames[12] = {
         "primary material", "secondary material",
         "ReSTIR primary material", "ReSTIR bounce-1 material",
         "NRC primary material", "NRC secondary material",
         "primary fast material", "secondary fast material",
         "ReSTIR+NRC primary material", "ReSTIR+NRC bounce-1 material",
-        "primary fast proxy material"
+        "primary fast proxy material", "secondary fast proxy material"
     };
+    static_assert(std::size(kSetNames) == std::tuple_size_v<decltype(m_materialExecutionSets)>,
+                  "kSetNames must match m_materialExecutionSets size");
     uint32_t createdSets = 0;
     for (size_t s = 0; s < pipelineSets.size() && s < m_materialExecutionSets.size(); ++s) {
         if (!pipelineSets[s].empty()) {

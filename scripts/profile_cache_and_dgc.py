@@ -40,9 +40,11 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "output", "deep_profile")
 TRACES_DIR = os.path.join(OUTPUT_DIR, "traces")
 
-AMD_SMI_PATH = "/opt/rocm/core-10.0/bin/amd-smi"
+AMD_SMI_PATH = "/opt/rocm/bin/amd-smi"
 if not os.path.exists(AMD_SMI_PATH):
-    AMD_SMI_PATH = "/home/naoki/.local/bin/amd-smi"
+    AMD_SMI_PATH = shutil.which("amd-smi") or os.path.expanduser("~/.local/bin/amd-smi")
+if not os.path.exists(AMD_SMI_PATH) and AMD_SMI_PATH != "amd-smi":
+    AMD_SMI_PATH = "amd-smi"
 
 TARGET_SCENES = [
     {

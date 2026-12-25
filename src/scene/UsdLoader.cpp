@@ -116,7 +116,9 @@ static void ensurePluginsRegistered() {
 
         // 3. Known installation candidate paths
 #ifdef _WIN32
-        searchCandidates.push_back("C:/Users/naoki/Development/USD/lib/usd/plugInfo.json");
+        if (const char* userProfile = std::getenv("USERPROFILE"); userProfile && *userProfile) {
+            searchCandidates.push_back(fs::path(userProfile) / "Development" / "USD" / "lib" / "usd" / "plugInfo.json");
+        }
 #else
         searchCandidates.push_back("/usr/lib64/usd/plugInfo.json");
         searchCandidates.push_back("/usr/lib/usd/plugInfo.json");

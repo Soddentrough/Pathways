@@ -66,8 +66,8 @@ def run_pathways(args_list, timeout_sec=90):
 
 
 def query_amd_smi_telemetry():
-    """Queries /opt/rocm/core-10.0/bin/amd-smi for power, clocks, and temperatures."""
-    for smi_path in ["/opt/rocm/core-10.0/bin/amd-smi", "/home/naoki/.local/bin/amd-smi", "amd-smi"]:
+    """Queries /opt/rocm/bin/amd-smi for power, clocks, and temperatures."""
+    for smi_path in ["/opt/rocm/bin/amd-smi", "amd-smi", os.path.expanduser("~/.local/bin/amd-smi")]:
         if os.path.exists(smi_path) or smi_path == "amd-smi":
             try:
                 cmd = [smi_path, "metric", "--power", "--clock", "-t", "--json"]
@@ -692,7 +692,7 @@ class Test4KDeepProfileSuite:
     def test_tier4_amd_smi_power_draw_telemetry(self):
         """Tier 4: Query AMD-SMI for physical socket power draw, voltage, and multi-GPU health."""
         smi_data = query_amd_smi_telemetry()
-        assert smi_data is not None, "Failed to query /opt/rocm/core-10.0/bin/amd-smi metric JSON"
+        assert smi_data is not None, "Failed to query /opt/rocm/bin/amd-smi metric JSON"
 
         # Check GPUs list (may be wrapped under 'gpu_data')
         gpus = smi_data.get("gpu_data", smi_data) if isinstance(smi_data, dict) else smi_data

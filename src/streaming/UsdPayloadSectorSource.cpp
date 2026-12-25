@@ -68,7 +68,9 @@ void ensureUsdPluginsRegistered() {
             candidates.push_back(fs::path(usdRoot) / "lib" / "usd" / "plugInfo.json");
         }
 #ifdef _WIN32
-        candidates.push_back("C:/Users/naoki/Development/USD/lib/usd/plugInfo.json");
+        if (const char* userProfile = std::getenv("USERPROFILE"); userProfile && *userProfile) {
+            candidates.push_back(fs::path(userProfile) / "Development" / "USD" / "lib" / "usd" / "plugInfo.json");
+        }
 #endif
         for (const auto& c : candidates) {
             if (fs::exists(c)) {

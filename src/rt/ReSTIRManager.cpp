@@ -28,16 +28,16 @@ void ReSTIRManager::initBuffers() {
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         m_reservoirBuffers[i] = std::make_unique<Buffer>(
-            m_allocator, pixels * sizeof(DiReservoirGPU), usage, VMA_MEMORY_USAGE_GPU_ONLY);
+            m_allocator, pixels * sizeof(DiReservoirGPU), usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
         m_clearPending[i] = true;
 
         m_giReservoirBuffers[i] = std::make_unique<Buffer>(
-            m_allocator, pixels * sizeof(GiReservoirGPU), usage, VMA_MEMORY_USAGE_GPU_ONLY);
+            m_allocator, pixels * sizeof(GiReservoirGPU), usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
         m_giClearPending[i] = true;
     }
 
     m_x1Context = std::make_unique<Buffer>(
-        m_allocator, pixels * sizeof(X1ContextGPU), usage, VMA_MEMORY_USAGE_GPU_ONLY);
+        m_allocator, pixels * sizeof(X1ContextGPU), usage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
     m_ctxClearPending = true;
 }
 

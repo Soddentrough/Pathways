@@ -842,7 +842,7 @@ void Engine::initScene() {
         m_centerDepthBuffers[i] = std::make_unique<Buffer>(
             allocator, 16,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_GPU_TO_CPU,
+            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
             VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT
         );
     }

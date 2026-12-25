@@ -943,9 +943,6 @@ void VulkanContext::verifyPhysicalDeviceRequirements() {
     if (!m_hasRayTracing) {
         missingRequirements.push_back("Hardware Ray Tracing (VK_KHR_acceleration_structure, VK_KHR_ray_query, VK_KHR_deferred_host_operations)");
     }
-    if (!m_hasDGC) {
-        missingRequirements.push_back("Device Generated Commands (VK_EXT_device_generated_commands)");
-    }
 
     // 2. Hardware Features Pre-Validation via vkGetPhysicalDeviceFeatures2
     VkPhysicalDeviceVulkan14Features feat14{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES };
@@ -963,7 +960,9 @@ void VulkanContext::verifyPhysicalDeviceRequirements() {
     feat11.pNext = &featAS;
     featAS.pNext = &featRQ;
     featRQ.pNext = &featPosFetch;
-    featPosFetch.pNext = &featDGC;
+    if (m_hasDGC) {
+        featPosFetch.pNext = &featDGC;
+    }
 
     VkPhysicalDeviceFeatures2 feat2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     feat2.pNext = &feat14;
@@ -1021,17 +1020,23 @@ void VulkanContext::verifyPhysicalDeviceRequirements() {
     requireFeat(featAS.accelerationStructure, "Ray Tracing: accelerationStructure");
     requireFeat(featRQ.rayQuery, "Ray Tracing: rayQuery");
 
-    // DGC Features
-    requireFeat(featDGC.deviceGeneratedCommands, "DGC: deviceGeneratedCommands");
-    requireFeat(featDGC.dynamicGeneratedPipelineLayout, "DGC: dynamicGeneratedPipelineLayout");
-
-    if (!m_hasDGC || !featDGC.deviceGeneratedCommands || !featDGC.dynamicGeneratedPipelineLayout) {
-        Logger::error("================================================================================");
-        Logger::error("  [FATAL] Hardware Device Generated Commands (DGC) is unsupported on '{}'", m_deviceName);
-        Logger::error("  Pathways requires an autonomous GPU command processor with VK_EXT_device_generated_commands");
-        Logger::error("  and hardware dynamicGeneratedPipelineLayout support under the pure Vulkan 1.4 baseline.");
-        Logger::error("  Execution cannot proceed on this device without required hardware DGC capabilities.");
-        Logger::error("================================================================================");
+    // DGC Features (optional unless --dgc-execset is explicitly requested)
+    if (m_hasDGC && (!featDGC.deviceGeneratedCommands || !featDGC.dynamicGeneratedPipelineLayout)) {
+        m_hasDGC = false;
+        m_hasDgcExecutionSet = false;
+    }
+    if (!m_hasDGC) {
+        if (Config::dgcExecSetRequested()) {
+            missingRequirements.push_back("Device Generated Commands (VK_EXT_device_generated_commands) required by --dgc-execset");
+            Logger::error("================================================================================");
+            Logger::error("  [FATAL] Hardware Device Generated Commands (DGC) is unsupported on '{}'", m_deviceName);
+            Logger::error("  --dgc-execset requires VK_EXT_device_generated_commands and dynamicGeneratedPipelineLayout.");
+            Logger::error("  Re-run without --dgc-execset to use Pure Indirect Wavefront (vkCmdDispatchIndirect).");
+            Logger::error("================================================================================");
+        } else {
+            Logger::info("[{}] VK_EXT_device_generated_commands unavailable on '{}'; using Pure Indirect Wavefront (vkCmdDispatchIndirect).",
+                         m_contextRole, m_deviceName);
+        }
     }
 
     if (!missingRequirements.empty()) {

@@ -43,7 +43,7 @@ PostProcessPipeline::PostProcessPipeline(
     m_dummyTonemapStitchBuffer = std::make_unique<Buffer>(
         m_allocator, 256,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
     );
     createDescriptorLayouts();
     allocateDescriptorSets();
@@ -469,7 +469,7 @@ void PostProcessPipeline::createDebugViewPipeline(const std::vector<char>& spv) 
     m_debugDummyBuffer = std::make_unique<Buffer>(
         m_allocator, 128,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
     );
 
     VkPushConstantRange pushConstant{};

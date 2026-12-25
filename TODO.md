@@ -156,11 +156,11 @@ Following the review of the Vulkan 1.4 specification updates (through 1.4.363), 
 ## Wavefront Execution & Cross-Vendor Alignment Roadmap
 
 ### 9. Make `VK_EXT_device_generated_commands` Optional & Retire Hybrid Tail-Megakernel
-- [ ] **Status:** Partially Complete — Hybrid Tail-Megakernel retired (Pure Indirect Wavefront only); `VK_EXT_device_generated_commands` gating pending (See [`docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md`](docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md))
-- [ ] **Target Component:** `src/vulkan/VulkanContext.cpp`, `src/rt/DGCManager.*`, `src/rt/WavefrontPipeline.cpp`
-- [ ] **Tasks:**
-  - [ ] Gate `VK_EXT_device_generated_commands` behind `--dgc-execset` instead of fataling at startup when the default production path uses `vkCmdDispatchIndirect`.
-  - [ ] Strip unused per-frame `m_dgcStream` fills/writes and dead single-dispatch `DGCManager` methods.
+- [x] **Status:** Complete — Hybrid Tail-Megakernel retired (Pure Indirect Wavefront only) and `VK_EXT_device_generated_commands` gated behind `--dgc-execset` (See [`docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md`](docs/reports/wavefront_tail_vs_dgc_review_2026_12_10.md))
+- [x] **Target Component:** `src/vulkan/VulkanContext.cpp`, `src/rt/DGCManager.*`, `src/rt/WavefrontPipeline.cpp`, `src/core/PathwaysRenderer.cpp`
+- [x] **Tasks:**
+  - [x] Gate `VK_EXT_device_generated_commands` behind `--dgc-execset` instead of fataling at startup when the default production path uses `vkCmdDispatchIndirect`.
+  - [x] Avoid allocating/constructing `DGCManager` and the unused 512 KB per-GPU `m_preprocessBuffer` (`initExecutionSet`) unless `--dgc-execset` is active; skip `m_dgcStream` fills/clears unless `dgcExecSetActive` is true.
   - [x] Retire `wavefront_tail_megakernel.comp` + dynamic `WF_RETIRE_SHADE_WORKGROUP` crossover (`--tail-megakernel` / `--no-tail-megakernel` / `--tail-bounce`), following Dec 2026 RDNA 4 parity/regression measurements showing Pure Indirect Wavefront matches or beats Hybrid Tail-MK across production and open-world scenes.
 
 ---

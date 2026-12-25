@@ -129,7 +129,7 @@ PathwaysRenderer::PathwaysRenderer(const RendererCreateInfo& info)
         device, allocator, m_width, m_height,
         classifySpv, intersectSpv, shadowSpv,
         shadeDiffSpv, shadeDielSpv, shadeCompSpv, shadeEmisSpv,
-        m_context->supportsDgcExecutionSet(),
+        m_context->supportsDgcExecutionSet() && Config::dgcExecSetRequested(),
         shadeDiffSecSpv, shadeCompSecSpv,
         true,
         m_context->hasSubgroupSizeControl(),

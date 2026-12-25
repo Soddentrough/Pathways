@@ -148,7 +148,8 @@ int main(int argc, char** argv) {
             auto buf = std::make_unique<Buffer>(
                 allocator, size,
                 usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VMA_MEMORY_USAGE_CPU_TO_GPU
+                VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
             );
             void* mapped = buf->map();
             std::memcpy(mapped, data, size);

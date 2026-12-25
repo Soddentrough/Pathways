@@ -162,6 +162,13 @@ bool VideoDecoder::open(const std::string& filepath) {
         return false;
     }
 
+    if (m_codecCtx->width <= 0 || m_codecCtx->height <= 0 || m_codecCtx->pix_fmt == AV_PIX_FMT_NONE) {
+        Logger::error("VideoDecoder: Invalid video stream dimensions or pixel format in '{}' ({}x{}, pix_fmt={})",
+                      filepath, m_codecCtx->width, m_codecCtx->height, static_cast<int>(m_codecCtx->pix_fmt));
+        release();
+        return false;
+    }
+
     m_width = static_cast<uint32_t>(m_codecCtx->width);
     m_height = static_cast<uint32_t>(m_codecCtx->height);
 

@@ -17,7 +17,7 @@ AMD_SMI=""
 if command -v amd-smi &> /dev/null; then
     AMD_SMI="amd-smi"
 else
-    for candidate in /opt/rocm/*/bin/amd-smi /opt/rocm/bin/amd-smi; do
+    for candidate in /opt/rocm/bin/amd-smi /opt/rocm/*/bin/amd-smi; do
         if [ -x "$candidate" ]; then
             AMD_SMI="$candidate"
             break

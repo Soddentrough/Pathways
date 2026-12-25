@@ -367,7 +367,6 @@ set(APP_SHELL_SOURCES
 set(PATHWAYS_CORE_SOURCES ${SRC_FILES})
 list(REMOVE_ITEM PATHWAYS_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 list(REMOVE_ITEM PATHWAYS_CORE_SOURCES ${APP_SHELL_SOURCES})
-list(APPEND PATHWAYS_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/ReblurDenoiserPipeline.cpp")
 list(REMOVE_DUPLICATES PATHWAYS_CORE_SOURCES)
 
 add_library(pathways_core STATIC
@@ -563,7 +562,7 @@ endif()
 if(PATHWAYS_ENABLE_OPENUSD AND (WIN32 OR PATHWAYS_HAS_PYTHON_MATERIALX))
     find_package(OpenGL QUIET)
     find_package(X11 QUIET COMPONENTS Xt)
-    find_package(pxr QUIET HINTS "$ENV{USD_ROOT}" "$ENV{PXR_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/../USD" "C:/Users/naoki/Development/USD" "/usr/lib64/cmake/pxr")
+    find_package(pxr QUIET HINTS "$ENV{USD_ROOT}" "$ENV{PXR_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/../USD" "$ENV{USERPROFILE}/Development/USD" "/usr/lib64/cmake/pxr")
     if(pxr_FOUND)
         message(STATUS "OpenUSD (pxr) found: ${PXR_VERSION}")
         if(TARGET hioAvif)
@@ -596,7 +595,6 @@ if(PATHWAYS_ENABLE_OPENUSD AND (WIN32 OR PATHWAYS_HAS_PYTHON_MATERIALX))
         else()
             set(PATHWAYS_USD_LIBS arch tf gf plug vt ar sdf pcp usd usdGeom usdShade usdLux)
         endif()
-        find_package(Python3 COMPONENTS Development QUIET)
         target_compile_definitions(pathways_core PUBLIC
             PATHWAYS_ENABLE_USD=1
             TBB_SUPPRESS_DEPRECATED_MESSAGES=1

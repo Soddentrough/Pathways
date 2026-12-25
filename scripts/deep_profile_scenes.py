@@ -22,13 +22,12 @@ import json
 import time
 import math
 import argparse
+import shutil
 import threading
 
 AMD_SMI_PATHS = [
     "/opt/rocm/bin/amd-smi",
-    "/opt/rocm/core-10.1/bin/amd-smi",
-    "/opt/rocm/core-10.0/bin/amd-smi",
-    "/home/naoki/.local/bin/amd-smi"
+    os.path.expanduser("~/.local/bin/amd-smi")
 ]
 
 SCENES = [
@@ -130,7 +129,7 @@ def find_amd_smi():
     for p in AMD_SMI_PATHS:
         if os.path.exists(p):
             return p
-    return None
+    return shutil.which("amd-smi")
 
 
 def check_gpu():

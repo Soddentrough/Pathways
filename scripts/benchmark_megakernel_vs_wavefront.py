@@ -109,7 +109,7 @@ RESOLUTIONS = {
 }
 
 def query_amd_smi():
-    paths = ["/home/naoki/.local/bin/amd-smi", "/opt/rocm/core-10.0/bin/amd-smi", "amd-smi"]
+    paths = ["/opt/rocm/bin/amd-smi", "amd-smi", os.path.expanduser("~/.local/bin/amd-smi")]
     for p in paths:
         if os.path.exists(p) or p == "amd-smi":
             try:

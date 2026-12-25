@@ -1,4 +1,5 @@
 #include "rt/WavefrontPipeline.hpp"
+#include "core/Config.hpp"
 #include "core/Logger.hpp"
 #include "vulkan/GpuDebugLabel.hpp"
 #include "vulkan/Image.hpp"
@@ -101,7 +102,7 @@ WavefrontPipeline::WavefrontPipeline(VkDevice device, VmaAllocator allocator,
     m_dummyReservoir = std::make_unique<Buffer>(
         m_allocator, 128,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        VMA_MEMORY_USAGE_GPU_ONLY
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
     );
 
     createDescriptorLayout();
@@ -926,15 +927,10 @@ void WavefrontPipeline::createPipelines(const std::vector<char>& classifyCode,
         { &shadeDielectricSecCode,  "shade_dielectric_sec_fast_proxy",&m_shadeDielectricSecFastProxyPipeline, kSecDielFastProxySpec, true }
     });
 
-    // Initialize DGCManager with Execution Set support flag:
-    // [0] classify, [1] intersect, [2] shade_diffuse, [3] shadow
-    m_dgcManager = std::make_unique<DGCManager>(m_device, m_allocator, m_pipelineLayout, m_supportsExecutionSet, m_enableDgcPreprocess);
-    m_dgcManager->initExecutionSet({
-        m_classifyPipeline,
-        m_intersectPipeline,
-        m_shadeDiffusePipeline,
-        m_shadowPipeline
-    });
+    // Initialize DGCManager only when optional --dgc-execset is requested and supported
+    if (m_supportsExecutionSet && Config::dgcExecSetRequested()) {
+        m_dgcManager = std::make_unique<DGCManager>(m_device, m_allocator, m_pipelineLayout, m_supportsExecutionSet, m_enableDgcPreprocess);
+    }
 
     if (m_shadeDiffusePipeline && m_shadeComplexPipeline && m_shadeDielectricPipeline && m_shadeEmissivePipeline) {
         m_primaryMatPipelines = {
@@ -1611,7 +1607,7 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
                     VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
                 vkCmdFillBuffer(cmd, m_indirectArgs[frameSlot]->getBuffer(), 0, indirectClearBytes, 0);
-                if (m_dgcManager->isSupported() && m_dgcManager->isMaterialDGCSupported()) {
+                if (dgcExecSetActive) {
                     vkCmdFillBuffer(cmd, m_dgcStream[frameSlot]->getBuffer(), 0, dgcClearBytes, 0);
                 }
                 vkCmdFillBuffer(cmd, m_queueCounters[frameSlot]->getBuffer(), 0, 256, 0);
@@ -1819,14 +1815,17 @@ void WavefrontPipeline::recordFrame(VkCommandBuffer cmd, uint32_t frameSlot, uin
 
                 VkDeviceSize shadeOffset = static_cast<VkDeviceSize>(b * 16 + 0) * 16;
                 uint32_t numMatPipes = static_cast<uint32_t>(matPipelines.size());
-                uint32_t sliceIdx = DGCManager::getFrameSliceIndex(frameSlot, dgcMatDispatchOrdinal++);
-                VkDeviceAddress seqCountAddr = m_queueCounters[frameSlot]->getDeviceAddress(m_device) + offsetof(QueueCountersBuffer, activeMaterialSequenceCount);
-                if (m_dgcManager->isSupported() && m_dgcManager->isMaterialDGCSupported()) {
+                if (dgcExecSetActive) {
+                    uint32_t sliceIdx = DGCManager::getFrameSliceIndex(frameSlot, dgcMatDispatchOrdinal++);
+                    VkDeviceAddress seqCountAddr = m_queueCounters[frameSlot]->getDeviceAddress(m_device) + offsetof(QueueCountersBuffer, activeMaterialSequenceCount);
                     m_dgcManager->recordMaterialPreprocess(cmd, matPipelines, m_dgcStream[frameSlot].get(), shadeOffset, sliceIdx, numMatPipes, seqCountAddr, execSetIdx);
                     m_dgcManager->recordPreprocessBarrier(cmd, sliceIdx);
                     m_dgcManager->recordMaterialExecute(cmd, matPipelines, m_dgcStream[frameSlot].get(), shadeOffset, sliceIdx, numMatPipes, true /* isPreprocessed */, seqCountAddr, execSetIdx);
                 } else {
-                    m_dgcManager->recordMaterialExecute(cmd, matPipelines, m_indirectArgs[frameSlot].get(), shadeOffset, sliceIdx, numMatPipes, false /* isPreprocessed */, seqCountAddr, execSetIdx);
+                    for (uint32_t k = 0; k < numMatPipes; ++k) {
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, matPipelines[k]);
+                        vkCmdDispatchIndirect(cmd, m_indirectArgs[frameSlot]->getBuffer(), shadeOffset + static_cast<VkDeviceSize>(k) * 16);
+                    }
                 }
             }
             if (canProfileBounce) writeTimestamp(cmd, frameSlot, &bTs.shadeEnd);
