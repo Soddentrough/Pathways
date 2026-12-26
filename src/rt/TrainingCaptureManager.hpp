@@ -11,6 +11,7 @@ namespace pathways {
 
 class Engine;
 class Camera;
+class HrPrimaryGuidePass;
 
 /**
  * @brief Subsystem managing offline ML dataset capture and camera trajectory choreography
@@ -19,7 +20,7 @@ class Camera;
 class TrainingCaptureManager {
 public:
     explicit TrainingCaptureManager(Engine* engine);
-    ~TrainingCaptureManager() = default;
+    ~TrainingCaptureManager();
 
     TrainingCaptureManager(const TrainingCaptureManager&) = delete;
     TrainingCaptureManager& operator=(const TrainingCaptureManager&) = delete;
@@ -45,6 +46,7 @@ private:
     glm::mat4 m_prevCaptureView{1.0f};
     glm::vec2 m_prevCaptureJitterPx{0.0f};
     std::vector<uint8_t> m_prevFramePhysicalDemandR8;
+    std::unique_ptr<HrPrimaryGuidePass> m_hrPrimaryGuidePass;
 };
 
 } // namespace pathways

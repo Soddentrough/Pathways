@@ -147,6 +147,7 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/accum_running_avg.comp
     ${SHADER_DIR}/compute/accum_tonemap_fused.comp
     ${SHADER_DIR}/compute/wavefront_classify.comp
+    ${SHADER_DIR}/compute/hr_primary_guide.comp
     ${SHADER_DIR}/compute/wavefront_intersect.comp
     ${SHADER_DIR}/compute/wavefront_shade_diffuse.comp
     ${SHADER_DIR}/compute/wavefront_shade_dielectric.comp
@@ -239,6 +240,17 @@ add_custom_command(
 list(APPEND SPV_FILES ${SEC_COMPLEX_SPV})
 
 # Alpha-mask specialized primary/secondary/shadow traversal shaders (zero texture/UV overhead on opaque scenes)
+set(HR_GUIDE_ALPHA_SPV ${SPV_OUTPUT_DIR}/hr_primary_guide_alpha.comp.spv)
+set(BIN_HR_GUIDE_ALPHA_SPV ${BIN_SPV_DIR}/hr_primary_guide_alpha.comp.spv)
+add_custom_command(
+    OUTPUT ${HR_GUIDE_ALPHA_SPV}
+    COMMAND ${GLSLC} -I ${SHADER_DIR}/compute --target-env=vulkan1.4 -DENABLE_ALPHA_MASK=1 -O ${SHADER_DIR}/compute/hr_primary_guide.comp -o ${HR_GUIDE_ALPHA_SPV}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${HR_GUIDE_ALPHA_SPV} ${BIN_HR_GUIDE_ALPHA_SPV}
+    DEPENDS ${SHADER_DIR}/compute/hr_primary_guide.comp ${SHADER_INCLUDE_DEPS}
+    COMMENT "Compiling alpha-mask HR guide shader hr_primary_guide_alpha.comp to SPIR-V"
+)
+list(APPEND SPV_FILES ${HR_GUIDE_ALPHA_SPV})
+
 set(CLASSIFY_ALPHA_SPV ${SPV_OUTPUT_DIR}/wavefront_classify_alpha.comp.spv)
 set(BIN_CLASSIFY_ALPHA_SPV ${BIN_SPV_DIR}/wavefront_classify_alpha.comp.spv)
 add_custom_command(
@@ -358,6 +370,7 @@ set(APP_SHELL_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/InputController.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/TelemetryReporter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/Window.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/HrPrimaryGuidePass.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/TrainingCaptureManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/GuiManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/PresentationManager.cpp"

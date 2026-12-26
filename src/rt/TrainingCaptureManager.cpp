@@ -9,6 +9,7 @@
 #include "scene/ProceduralScene.hpp"
 #include "scene/SceneManager.hpp"
 #include "rt/WavefrontPipeline.hpp"
+#include "rt/HrPrimaryGuidePass.hpp"
 #include "rt/ReSTIRManager.hpp"
 #include "rt/NRCManager.hpp"
 #include "rt/UpwaysPipeline.hpp"
@@ -31,6 +32,8 @@ TrainingCaptureManager::TrainingCaptureManager(Engine* engine)
     : m_engine(engine)
 {
 }
+
+TrainingCaptureManager::~TrainingCaptureManager() = default;
 
 void TrainingCaptureManager::resetChoreography() {
     m_choreoInitialized = false;
@@ -1345,6 +1348,152 @@ void TrainingCaptureManager::captureTrainingFrame(uint32_t frameIdx, bool isRefe
             m_prevCaptureView = currView;
             m_prevCaptureJitterPx = currJitterPx;
             m_hasPrevCapturePose = true;
+        }
+
+        // --- NATIVE-HR PRIMARY + DETERMINISTIC PSR GUIDE SIDECAR (--capture-hr-guides) ---
+        if (m_engine->m_config.capture_hr_guides) {
+            if (!m_hrPrimaryGuidePass) {
+                auto hrSpv = m_engine->loadShaderSPIRV("hr_primary_guide.comp.spv");
+                auto hrAlphaSpv = m_engine->loadShaderSPIRV("hr_primary_guide_alpha.comp.spv");
+                m_hrPrimaryGuidePass = std::make_unique<HrPrimaryGuidePass>(
+                    device,
+                    allocator,
+                    m_engine->m_wavefrontPipeline->getSceneDescriptorSetLayout(),
+                    m_engine->m_wavefrontPipeline->getBindlessTexDescriptorSetLayout(),
+                    hrSpv,
+                    hrAlphaSpv
+                );
+            }
+
+            CameraUniform hrUbo = m_engine->m_camera->getUniformData(
+                frameIdx, 1u, effectiveMaxBounces, flags,
+                /*applyJitter=*/false, displayWidth, displayHeight, 0, /*updatePrev=*/false,
+                m_engine->m_config.capture_halton_length
+            );
+            hrUbo.prevViewProj = ubo.prevViewProj;
+            hrUbo.jitterOffset = glm::vec4(0.0f);
+            m_engine->m_cameraUBOs[captureSlot]->copyFrom(&hrUbo, sizeof(CameraUniform));
+
+            const VkDeviceSize hrPx = static_cast<VkDeviceSize>(displayWidth) * displayHeight;
+            const VkDeviceSize pgBytes = hrPx * 16u;
+            const VkDeviceSize mvBytes = hrPx * 4u;
+            const VkDeviceSize skBytes = hrPx * 4u;
+            Buffer stagingHrGuide(allocator, pgBytes + mvBytes + skBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VMA_MEMORY_USAGE_AUTO_PREFER_HOST, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+
+            VkCommandBuffer hrCmd = m_engine->m_commandBuffers[0];
+            vkResetCommandBuffer(hrCmd, 0);
+            VkCommandBufferBeginInfo hrBegin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            hrBegin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(hrCmd, &hrBegin);
+
+            const uint32_t hrDeltaUnroll = m_engine->m_config.capture_hr_guides_primary_only
+                ? 0u
+                : std::min(effectiveDeltaUnroll, 8u);
+            m_hrPrimaryGuidePass->record(
+                hrCmd,
+                m_engine->m_wavefrontPipeline->getSceneDescriptorSet(captureSlot),
+                m_engine->m_wavefrontPipeline->getBindlessTexDescriptorSet(captureSlot),
+                displayWidth,
+                displayHeight,
+                m_engine->m_numMaterials,
+                wfSceneData.hasEnvMap,
+                wfSceneData.envMapIntensity,
+                hrDeltaUnroll,
+                m_engine->m_sceneHasAlphaMask
+            );
+
+            auto copyHrImg = [&](Image* img, VkDeviceSize dstOff, VkDeviceSize sz) {
+                img->transitionLayout(hrCmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                VkBufferImageCopy region{};
+                region.bufferOffset = dstOff;
+                region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                region.imageExtent = { displayWidth, displayHeight, 1 };
+                vkCmdCopyImageToBuffer(hrCmd, img->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       stagingHrGuide.getBuffer(), 1, &region);
+                (void)sz;
+            };
+            copyHrImg(m_hrPrimaryGuidePass->getPrimaryGuideImage(), 0u, pgBytes);
+            copyHrImg(m_hrPrimaryGuidePass->getSurfaceMvImage(), pgBytes, mvBytes);
+            copyHrImg(m_hrPrimaryGuidePass->getSkipImage(), pgBytes + mvBytes, skBytes);
+            vkEndCommandBuffer(hrCmd);
+
+            VkCommandBufferSubmitInfo hrCmdInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+            hrCmdInfo.commandBuffer = hrCmd;
+            VkSubmitInfo2 hrSubmit{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+            hrSubmit.commandBufferInfoCount = 1u;
+            hrSubmit.pCommandBufferInfos = &hrCmdInfo;
+            vkQueueSubmit2(queue, 1u, &hrSubmit, VK_NULL_HANDLE);
+            vkQueueWaitIdle(queue);
+
+            VkPhysicalDeviceProperties devProps{};
+            vkGetPhysicalDeviceProperties(m_engine->m_context->getPhysicalDevice(), &devProps);
+            const double hrDispatchMs = m_hrPrimaryGuidePass->readLastDispatchMs(devProps.limits.timestampPeriod);
+
+            stagingHrGuide.invalidate();
+            const uint8_t* hrBase = static_cast<const uint8_t*>(stagingHrGuide.map());
+            const uint32_t* pgPtr = reinterpret_cast<const uint32_t*>(hrBase);
+            const uint32_t* mvPtr = reinterpret_cast<const uint32_t*>(hrBase + pgBytes);
+            const uint32_t* skPtr = reinterpret_cast<const uint32_t*>(hrBase + pgBytes + mvBytes);
+
+            std::vector<uint16_t> hrPayload(static_cast<size_t>(hrPx) * 18u, 0u);
+            uint64_t psrPxCount = 0u;
+            uint64_t skyPxCount = 0u;
+            for (size_t p = 0; p < static_cast<size_t>(hrPx); ++p) {
+                const uint32_t pg0 = pgPtr[p * 4u + 0u];
+                const uint32_t pg1 = pgPtr[p * 4u + 1u];
+                const uint32_t pg2 = pgPtr[p * 4u + 2u];
+                const uint32_t pg3 = pgPtr[p * 4u + 3u];
+                const glm::vec3 nrm = unpackOct32Cpu(pg0);
+                const float rawD = glm::unpackHalf2x16(pg1).x;
+                const float linD = std::isfinite(rawD) ? std::clamp(rawD, 0.0f, 65504.0f) : 65504.0f;
+                const bool isTrans = ((pg1 >> 16u) & 1u) != 0u;
+                const bool isCond  = ((pg1 >> 18u) & 1u) != 0u;
+                const bool isSky   = (linD >= 9999.0f);
+                const float react  = static_cast<float>((pg1 >> 24u) & 0xFFu) * (1.0f / 255.0f);
+                const glm::vec4 albR = glm::unpackUnorm4x8(pg2);
+                const glm::vec4 sAlb = glm::unpackUnorm4x8(pg3);
+                const glm::vec3 skipRgb = (skPtr[p] != 0u) ? unpackRGB9E5Cpu(skPtr[p]) : glm::vec3(0.0f);
+                const glm::vec2 mv = glm::unpackHalf2x16(mvPtr[p]);
+                const float matFlags = (isTrans ? 1.0f : 0.0f) + (isCond ? 2.0f : 0.0f) + (isSky ? 4.0f : 0.0f);
+                if (isTrans && !isSky) ++psrPxCount;
+                if (isSky) ++skyPxCount;
+
+                uint16_t* dst = &hrPayload[p * 18u];
+                dst[0]  = safeToFp16(albR.r);
+                dst[1]  = safeToFp16(albR.g);
+                dst[2]  = safeToFp16(albR.b);
+                dst[3]  = safeToFp16(albR.a);
+                dst[4]  = safeToFp16(sAlb.r);
+                dst[5]  = safeToFp16(sAlb.g);
+                dst[6]  = safeToFp16(sAlb.b);
+                dst[7]  = safeToFp16(matFlags);
+                dst[8]  = safeToFp16(nrm.x);
+                dst[9]  = safeToFp16(nrm.y);
+                dst[10] = safeToFp16(nrm.z);
+                dst[11] = safeToFp16(linD);
+                dst[12] = safeToFp16(skipRgb.r);
+                dst[13] = safeToFp16(skipRgb.g);
+                dst[14] = safeToFp16(skipRgb.b);
+                dst[15] = safeToFp16(react);
+                dst[16] = safeToFp16(mv.x);
+                dst[17] = safeToFp16(mv.y);
+            }
+            stagingHrGuide.unmap();
+
+            const std::string hrGuidePath = std::format("{}/frame_{:05d}_hr_guide.bin", m_engine->m_config.capture_training_data_dir, frameIdx);
+            const std::string hrGuideTmpPath = hrGuidePath + ".tmp";
+            const float zeroHrJitter[2] = { 0.0f, 0.0f };
+            ImageDumper::savePTTD(hrGuideTmpPath, displayWidth, displayHeight, 18u, 0 /* Float16 */,
+                                  frameIdx, 1u, hrPayload.data(), hrPayload.size() * sizeof(uint16_t),
+                                  fov, aspect, camPosArr, zeroHrJitter);
+            std::filesystem::rename(hrGuideTmpPath, hrGuidePath);
+            const double psrPct = (hrPx > 0u) ? (100.0 * static_cast<double>(psrPxCount) / static_cast<double>(hrPx)) : 0.0;
+            const double skyPct = (hrPx > 0u) ? (100.0 * static_cast<double>(skyPxCount) / static_cast<double>(hrPx)) : 0.0;
+            Logger::info("  -> Saved hr_guide : {} (18ch {}x{}, gpu={:.4f} ms, psr={:.2f}%, sky={:.2f}%)",
+                         hrGuidePath, displayWidth, displayHeight, hrDispatchMs, psrPct, skyPct);
         }
 
         if (outChannels >= 32u && !m_engine->m_config.capture_skip_reference) {

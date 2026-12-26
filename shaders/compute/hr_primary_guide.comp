@@ -1,0 +1,462 @@
+#version 460
+#extension GL_EXT_ray_query : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_expect_assume : enable
+
+// Standalone Native-HR Primary + Deterministic PSR Guide Pass for Upways V8 (Exp 11+).
+// Traces unjittered primary rays at output display resolution (W_hr x H_hr) with
+// optional deterministic dominant-branch PSR dielectric unroll (up to min(deltaUnroll, 8)).
+// Reuses WavefrontPipeline Set 0 (scene) & Set 1 (bindless textures); writes Set 2 only.
+
+#define WF_IN_QUEUE_IDX  0u
+#define WF_OUT_QUEUE_IDX 0u
+#define WAVEFRONT_HAS_TEX_MAX_MIPS 1
+#include "wavefront_common.glsl"
+#include "rgb9e5.glsl"
+#include "env_importance.glsl"
+
+layout(local_size_x = 8, local_size_y = 4) in;
+
+DECLARE_SCENE_TEXTURES_BINDING(8)
+
+layout(binding = 1) uniform CameraUBO {
+    mat4 viewInverse;
+    mat4 projInverse;
+    mat4 prevViewProj;
+    vec4 position;
+    vec4 viewParams;
+    uint frameIndex;
+    uint spp;
+    uint maxBounces;
+    uint flags;
+    mat4 unjitteredViewProj;
+    vec4 jitterOffset;
+    vec4 prevJitterOffset;
+    vec4 dualTlasParams;
+} ubo;
+
+layout(std430, binding = 2) readonly buffer TrianglesBuffer {
+    Triangle triangles[];
+};
+
+layout(std430, binding = 4) readonly buffer MaterialsBuffer {
+    Material materials[];
+};
+
+layout(binding = 6) uniform accelerationStructureEXT topLevelAS;
+#define WAVEFRONT_HAS_DYNAMIC_TLAS 1
+layout(binding = 59) uniform accelerationStructureEXT activeDynamicTlas;
+layout(binding = 7) uniform sampler2D environmentMap;
+
+#ifndef ENABLE_ALPHA_MASK
+#define ENABLE_ALPHA_MASK 0
+#endif
+#include "shading_core.glsl"
+
+// Set 2: Native-HR compact primary/PSR guide targets (exact Upways V8 Exp 11 contract)
+layout(set = 2, binding = 0, rgba32ui) writeonly uniform uimage2D uHrPrimaryGuide;
+layout(set = 2, binding = 1, r32ui)    writeonly uniform uimage2D uHrSurfaceMv;
+layout(set = 2, binding = 2, r32ui)    writeonly uniform uimage2D uHrSkip;
+
+layout(push_constant) uniform PushConstants {
+    WavefrontClassifyPC pc; // pc.pad0 = deltaUnroll, pc.displayHeight = hrH
+};
+
+const float HRG_MAX_HIT_DEPTH = 60000.0;
+const float HRG_SKY_DEPTH     = 65504.0;
+const uint  HRG_BIT_TRANS     = (1u << 16u);
+const uint  HRG_BIT_ZERO_DIFF = (1u << 17u);
+const uint  HRG_BIT_COND      = (1u << 18u);
+const uint  HRG_BIT_HAS_SKIP  = (1u << 19u);
+
+void storeSkyGuide(
+    ivec2 pixelCoord,
+    vec3 origin,
+    vec3 direction,
+    vec3 throughput,
+    bool fromPsr,
+    bool hasPrevEnvMiss
+) {
+    vec3 envSampleDir = direction;
+    bool hitGround = false;
+    vec3 hitPos = origin + direction * 1000.0;
+    float hitT = HRG_SKY_DEPTH;
+    if (pc.hasEnvMap == 1u && !fromPsr && envGroundDomeEnabled()) {
+        envSampleDir = envProjectDirection(origin, direction, hitGround, hitPos, hitT);
+    }
+    vec2 vSurface = vec2(0.0);
+    vec4 currClip = (pc.hasEnvMap == 1u && !fromPsr && envGroundDomeEnabled())
+        ? (ubo.unjitteredViewProj * vec4(hitPos, 1.0))
+        : (ubo.unjitteredViewProj * vec4(direction, 0.0));
+    vec4 prevClip = (pc.hasEnvMap == 1u && !fromPsr && envGroundDomeEnabled())
+        ? (ubo.prevViewProj * vec4(hitPos, 1.0))
+        : (ubo.prevViewProj * vec4(direction, 0.0));
+    if (currClip.w > 1e-4) {
+        vSurface = (prevClip.w > 1e-2)
+            ? clamp((currClip.xy / currClip.w - prevClip.xy / prevClip.w) * 0.5, vec2(-2.0), vec2(2.0))
+            : vec2(2.0);
+    }
+
+    vec3 skyColor;
+    if (pc.hasEnvMap == 1u) {
+        vec2 envUv = hasPrevEnvMiss ? envSampleMissUv(origin, direction, 0u) : envDirToUv(envSampleDir);
+        skyColor = max(texture(environmentMap, envUv).rgb * pc.envMapIntensity, vec3(0.0));
+    } else {
+        float t = 0.5 * (direction.y + 1.0);
+        skyColor = mix(vec3(0.02, 0.02, 0.04), vec3(0.05, 0.07, 0.10), t);
+    }
+    skyColor = min(throughput * skyColor, vec3(65000.0));
+
+    float primaryDepth = HRG_SKY_DEPTH;
+    vec3 primaryNormal = vec3(0.0, 0.0, 1.0);
+    bool groundShadow = (pc.hasEnvMap == 1u) && hitGround && envShadowCatcherEnabled() && (envShadowStrength > 0.0);
+    if (hitGround && !fromPsr) {
+        vec3 camForward = -ubo.viewInverse[2].xyz;
+        primaryDepth = clamp(dot(hitPos - ubo.position.xyz, camForward), 0.0, HRG_MAX_HIT_DEPTH);
+        primaryNormal = normalize(transpose(mat3(ubo.viewInverse)) * vec3(0.0, 1.0, 0.0));
+    }
+
+    if (groundShadow && !fromPsr) {
+        float gMax = max(skyColor.r, max(skyColor.g, skyColor.b));
+        vec3 gDiffAlb = (gMax > 1.0)
+            ? clamp(skyColor / gMax, vec3(0.04), vec3(1.0))
+            : clamp(skyColor, vec3(0.04), vec3(1.0));
+        uint depthHalf = packHalf2x16(vec2(min(primaryDepth, 65504.0), 0.0)) & 0xFFFFu;
+        imageStore(uHrPrimaryGuide, pixelCoord, uvec4(
+            packOct32(primaryNormal),
+            depthHalf,
+            packUnorm4x8(vec4(gDiffAlb, 1.0)),
+            0u
+        ));
+        imageStore(uHrSkip, pixelCoord, uvec4(0u));
+    } else {
+        uint skipWord = any(greaterThan(skyColor, vec3(0.0))) ? packRGB9E5(skyColor) : 0u;
+        uint flags = (packHalf2x16(vec2(HRG_SKY_DEPTH, 0.0)) & 0xFFFFu)
+                   | HRG_BIT_ZERO_DIFF
+                   | (fromPsr ? HRG_BIT_TRANS : 0u)
+                   | ((skipWord != 0u) ? HRG_BIT_HAS_SKIP : 0u);
+        imageStore(uHrPrimaryGuide, pixelCoord, uvec4(
+            packOct32(primaryNormal),
+            flags,
+            0u,
+            0u
+        ));
+        imageStore(uHrSkip, pixelCoord, uvec4(skipWord, 0u, 0u, 0u));
+    }
+    imageStore(uHrSurfaceMv, pixelCoord, uvec4(packHalf2x16(vSurface), 0u, 0u, 0u));
+}
+
+void main() {
+    uint hrW = pc.width;
+    uint hrH = pc.height;
+    uint linearIdx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 32u + gl_LocalInvocationIndex;
+    ivec2 pixelCoord = getPixelCoordsMorton8x4(linearIdx, hrW, hrH);
+    if (pixelCoord.x >= int(hrW) || pixelCoord.y >= int(hrH)) {
+        return;
+    }
+
+    // Strictly unjittered primary ray at HR pixel center.
+    vec2 uv = (vec2(pixelCoord) + vec2(0.5)) / vec2(float(hrW), float(hrH));
+    vec2 d = uv * 2.0 - 1.0;
+    vec4 target = ubo.projInverse * vec4(d.x, d.y, 1.0, 1.0);
+    vec4 rayDirWorld = ubo.viewInverse * vec4(normalize(target.xyz / target.w), 0.0);
+
+    vec3 origin = ubo.position.xyz;
+    vec3 direction = normalize(rayDirWorld.xyz);
+    vec3 rayDir0 = direction;
+    float maxDist = max(1e4, ubo.viewParams.w);
+
+    float closestT = maxDist;
+    int closestTri = -1;
+    vec2 closestBary = vec2(0.0);
+    mat4x3 hitW2o = mat4x3(1.0);
+    mat4x3 hitO2w = mat4x3(1.0);
+    uint hitInstMatOffset = 0u;
+    uint hitInstIdx = 0u;
+    traceClosestSceneHitMasked(
+        origin, direction, EPSILON, closestT, RAY_MASK_ALL,
+        closestT, closestTri, closestBary,
+        hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
+    );
+
+    if (closestTri < 0) {
+        storeSkyGuide(pixelCoord, origin, direction, vec3(1.0), false, false);
+        return;
+    }
+
+    InstanceGPU hitInst = instances[hitInstIdx];
+    Triangle tri = fetchInstanceTriangle(hitInst, uint(closestTri));
+    uint matId = tri.materialId + hitInstMatOffset;
+    uint archetype = (matId < pc.numMaterials) ? materialArchetypes[matId] : MATERIAL_ARCHETYPE_DIFFUSE;
+
+    vec3 hitPt = origin + direction * closestT;
+    vec3 hitNormal = normalize(transpose(mat3(hitW2o)) * getTriangleNormal(tri, closestBary));
+    bool frontFace = (dot(direction, hitNormal) < 0.0);
+    vec3 shadingNormal = frontFace ? hitNormal : -hitNormal;
+    vec2 hitUv = getTriangleUV(tri, closestBary);
+    float primSpread = computeBouncePixelSpreadAngle(
+        abs(ubo.projInverse[1][1]), hrH, max(pc.displayHeight, hrH), 0u, 0u
+    );
+    float rayConeBaseLod = computeRayConeBaseLod(
+        tri.tanSigns >> 16u, closestT, direction, hitNormal, primSpread, 0u, 0u
+    );
+
+    bool isTransPrimary = (archetype == MATERIAL_ARCHETYPE_DIELECTRIC);
+    vec3 psrThroughput = vec3(1.0);
+    float psrPathLength = closestT;
+    mat3 psrXform = mat3(1.0);
+    bool psrActive = false;
+
+    // Deterministic dominant-branch PSR dielectric unroll
+    uint maxDelta = min(pc.pad0, 8u);
+    if (isTransPrimary && maxDelta > 0u && matId < pc.numMaterials) {
+        ShadeMaterial sm0 = shadeMaterials[matId];
+        bool isWater0 = ((smGetTypeFlags(sm0) & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u);
+        bool smooth0 = (sm0.pbrParams.x <= 0.05) &&
+                       (smGetAlbedoTex(sm0) == 0u) &&
+                       (smGetNormalTex(sm0) == 0u) &&
+                       (smGetEmissiveTex(sm0) == 0u) &&
+                       (length(sm0.emissive_spec.rgb) <= 1e-3) &&
+                       !isWater0;
+        if (smooth0) {
+            psrActive = true;
+            vec3 currOrigin = origin;
+            vec3 currDir = direction;
+            uvec2 interiorStack = uvec2(0u);
+
+            for (uint step = 0u; step < maxDelta; ++step) {
+                Material matD = materials[matId];
+                float iorVal = (matD.ior > 0.0) ? matD.ior : 1.5;
+                bool isThinWalled = (matD.thickness <= 0.001);
+                float eta = frontFace ? (1.0 / iorVal) : iorVal;
+                float cosTheta = min(dot(-currDir, shadingNormal), 1.0);
+                float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+                bool cannotRefract = (eta * sinTheta > 1.0);
+                float reflectProb = fresnelDielectric(cosTheta, eta);
+                if (isThinWalled) {
+                    if (!frontFace) {
+                        reflectProb = 0.0;
+                        cannotRefract = false;
+                    } else {
+                        reflectProb = (2.0 * reflectProb) / (1.0 + reflectProb);
+                    }
+                }
+                bool domReflect = cannotRefract || (reflectProb >= 0.5);
+                vec3 nextDir;
+                vec3 nextOrig;
+                if (domReflect) {
+                    nextDir = reflect(currDir, shadingNormal);
+                    nextOrig = offsetRayOrigin(hitPt, shadingNormal);
+                    psrXform = buildReflectionMatrix(shadingNormal) * psrXform;
+                } else {
+                    if (isThinWalled) {
+                        nextDir = currDir;
+                        nextOrig = offsetRayOrigin(hitPt, currDir * 2.0);
+                        psrThroughput *= matD.albedo.rgb;
+                    } else {
+                        vec3 refrVec = refract(currDir, shadingNormal, eta);
+                        if (dot(refrVec, refrVec) > 1e-6) {
+                            nextDir = normalize(refrVec);
+                            nextOrig = offsetRayOrigin(hitPt, -shadingNormal);
+                            psrThroughput *= matD.albedo.rgb;
+                            psrXform = buildRotationMatrixFromTo(nextDir, currDir) * psrXform;
+                            if (frontFace) {
+                                interiorStack = uvec2(packInteriorSlot(matId, iorVal), interiorStack.x);
+                            } else if (interiorStack.x != 0u) {
+                                interiorStack = uvec2(interiorStack.y, 0u);
+                            }
+                        } else {
+                            nextDir = reflect(currDir, shadingNormal);
+                            nextOrig = offsetRayOrigin(hitPt, shadingNormal);
+                            psrXform = buildReflectionMatrix(shadingNormal) * psrXform;
+                        }
+                    }
+                }
+                if (!isThinWalled && !frontFace && matD.attenuationColor.w > 0.0) {
+                    vec3 sigmaA = -log(max(matD.attenuationColor.rgb, vec3(0.0001))) / matD.attenuationColor.w;
+                    psrThroughput *= exp(-sigmaA * closestT);
+                }
+
+                currOrigin = nextOrig;
+                currDir = nextDir;
+                closestT = maxDist;
+                closestTri = -1;
+                traceClosestSceneHitMasked(
+                    currOrigin, currDir, EPSILON, maxDist, RAY_MASK_ALL,
+                    closestT, closestTri, closestBary,
+                    hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
+                );
+                psrPathLength += closestT;
+                if (closestTri < 0) {
+                    storeSkyGuide(pixelCoord, currOrigin, currDir, psrThroughput, true, true);
+                    return;
+                }
+                hitInst = instances[hitInstIdx];
+                tri = fetchInstanceTriangle(hitInst, uint(closestTri));
+                matId = tri.materialId + hitInstMatOffset;
+                archetype = (matId < pc.numMaterials) ? materialArchetypes[matId] : MATERIAL_ARCHETYPE_DIFFUSE;
+                hitPt = currOrigin + currDir * closestT;
+                hitNormal = normalize(transpose(mat3(hitW2o)) * getTriangleNormal(tri, closestBary));
+                frontFace = (dot(currDir, hitNormal) < 0.0);
+                shadingNormal = frontFace ? hitNormal : -hitNormal;
+                hitUv = getTriangleUV(tri, closestBary);
+                rayConeBaseLod = computeRayConeBaseLod(
+                    tri.tanSigns >> 16u, psrPathLength, currDir, shadingNormal, primSpread, 0u, 0u
+                );
+                direction = currDir;
+
+                bool nonSmooth = (archetype != MATERIAL_ARCHETYPE_DIELECTRIC);
+                if (!nonSmooth && matId < pc.numMaterials) {
+                    ShadeMaterial smN = shadeMaterials[matId];
+                    bool isWaterN = ((smGetTypeFlags(smN) & MATERIAL_FLAG_PROCEDURAL_WATER) != 0u);
+                    nonSmooth = (smN.pbrParams.x > 0.05 ||
+                                 smGetAlbedoTex(smN) > 0u ||
+                                 smGetNormalTex(smN) > 0u ||
+                                 smGetEmissiveTex(smN) > 0u ||
+                                 length(smN.emissive_spec.rgb) > 1e-3 ||
+                                 isWaterN);
+                }
+                if (nonSmooth) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Virtual position, normal, depth & surface motion vector (exact match for primary & PSR hits)
+    vec3 worldMotion = vec3(0.0);
+    if (hitInstIdx != 0xFFFFFFFFu && hitInst.transform != hitInst.invTransform) {
+        vec3 localPos = hitW2o * vec4(hitPt, 1.0);
+        worldMotion = (hitInst.invTransform * vec4(localPos, 1.0)).xyz - hitPt;
+    }
+    vec3 virtWorldPos = psrActive ? (ubo.position.xyz + rayDir0 * psrPathLength) : hitPt;
+    vec3 prevVirtWorldPos = psrActive ? (virtWorldPos + psrXform * worldMotion) : (hitPt + worldMotion);
+    vec4 currClip = ubo.unjitteredViewProj * vec4(virtWorldPos, 1.0);
+    vec4 prevClip = ubo.prevViewProj * vec4(prevVirtWorldPos, 1.0);
+    vec2 vSurface = vec2(0.0);
+    if (currClip.w > 1e-4) {
+        vSurface = (prevClip.w > 1e-2)
+            ? clamp((currClip.xy / currClip.w - prevClip.xy / prevClip.w) * 0.5, vec2(-2.0), vec2(2.0))
+            : vec2(2.0);
+    }
+    vec3 camForward = -ubo.viewInverse[2].xyz;
+    float linearDepth = clamp(dot(virtWorldPos - ubo.position.xyz, camForward), 0.0, HRG_MAX_HIT_DEPTH);
+
+    vec3 albedoVal = vec3(0.0);
+    vec3 emissiveVal = vec3(0.0);
+    float roughnessVal = 1.0;
+    float metallicVal = 0.0;
+    float transmissionVal = 0.0;
+    float clearcoatVal = 0.0;
+    float clearcoatRoughnessVal = 0.0;
+    float reactiveInit = ((hitInst.flags & 1u) != 0u) ? 0.85 : 0.0;
+
+    if (matId < pc.numMaterials) {
+        Material mat = materials[matId];
+        reactiveInit = max(reactiveInit, computeDynamicReactiveMask(mat, ubo.flags));
+        uint nTex = mat.normalTex;
+        if (nTex > 0u && nTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            vec3 normalMap = SAMPLE_SCENE_TEXTURE_LOD(nTex, hitUv, rayConeBaseLod).rgb * 2.0 - 1.0;
+            normalMap.xy *= mat.normalScale;
+            normalMap = normalize(normalMap);
+            vec3 tanDir = normalize(mat3(hitO2w) * getTriangleTangent(tri, closestBary));
+            float tanSign = getTriangleTangentSign(tri);
+            vec3 orthoTan = tanDir - dot(tanDir, shadingNormal) * shadingNormal;
+            float tanLenSq = dot(orthoTan, orthoTan);
+            vec3 gTan = (tanLenSq > 1e-6) ? (orthoTan * inversesqrt(tanLenSq)) : vec3(1.0, 0.0, 0.0);
+            vec3 gBitan = cross(shadingNormal, gTan) * tanSign;
+            shadingNormal = adjustShadingNormal(normalize(mat3(gTan, gBitan, shadingNormal) * normalMap), -direction);
+        }
+
+        vec4 baseColor = mat.albedo;
+        if (mat.albedoTex > 0u && mat.albedoTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            baseColor *= SAMPLE_SCENE_TEXTURE_LOD(mat.albedoTex, hitUv, rayConeBaseLod);
+        }
+        if (mat.alphaMode == 1u) {
+            albedoVal = (baseColor.a < mat.alphaCutoff) ? vec3(1.0) : baseColor.rgb;
+        } else if (mat.alphaMode == 2u) {
+            albedoVal = (baseColor.a < 0.99) ? vec3(1.0) : baseColor.rgb;
+        } else {
+            albedoVal = baseColor.rgb;
+        }
+        if (archetype == MATERIAL_ARCHETYPE_EMISSIVE) {
+            emissiveVal = mat.emissive.rgb;
+            if (mat.emissiveTex > 0u && mat.emissiveTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                emissiveVal *= SAMPLE_SCENE_TEXTURE_LOD(mat.emissiveTex, hitUv, rayConeBaseLod).rgb;
+            }
+            emissiveVal = min(psrThroughput * max(emissiveVal, vec3(0.0)), vec3(65000.0));
+        }
+
+        roughnessVal = mat.roughness;
+        metallicVal = mat.metallic;
+        transmissionVal = mat.transmission;
+        if (mat.mrTex > 0u && mat.mrTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            vec4 mrSample = SAMPLE_SCENE_TEXTURE_LOD(mat.mrTex, hitUv, rayConeBaseLod);
+            roughnessVal *= mrSample.g;
+            metallicVal *= mrSample.b;
+        }
+        if ((mat.type & MATERIAL_TYPE_MASK) == 1u && mat.mrTex == 0u) {
+            metallicVal = max(metallicVal, 1.0);
+        }
+        if ((mat.type & MATERIAL_TYPE_MASK) == 2u) {
+            transmissionVal = max(transmissionVal, 1.0);
+        }
+        clearcoatVal = clamp(mat.clearcoat, 0.0, 1.0);
+        if (mat.clearcoatTex > 0u && mat.clearcoatTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            clearcoatVal *= SAMPLE_SCENE_TEXTURE_LOD(mat.clearcoatTex, hitUv, rayConeBaseLod).r;
+        }
+        clearcoatRoughnessVal = clamp(mat.clearcoatRoughness, 0.0, 1.0);
+        if (mat.clearcoatRoughnessTex > 0u && mat.clearcoatRoughnessTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+            clearcoatRoughnessVal *= SAMPLE_SCENE_TEXTURE_LOD(mat.clearcoatRoughnessTex, hitUv, rayConeBaseLod).g;
+        }
+    }
+
+    vec3 virtWorldN = psrActive ? normalize(psrXform * shadingNormal) : shadingNormal;
+    vec3 viewNormal = normalize(transpose(mat3(ubo.viewInverse)) * virtWorldN);
+
+    float clampedMet = clamp(metallicVal, 0.0, 1.0);
+    float clampedTrans = clamp(transmissionVal, 0.0, 1.0);
+    float physicalRough = clamp(mix(roughnessVal, clearcoatRoughnessVal, clearcoatVal), 0.0, 1.0);
+    bool isEmissive = (archetype == MATERIAL_ARCHETYPE_EMISSIVE);
+    bool isDielectricOut = isTransPrimary || psrActive || (clampedTrans >= 0.5) || (archetype == MATERIAL_ARCHETYPE_DIELECTRIC);
+    bool isConductorOut = (!isEmissive && !isDielectricOut && clampedMet >= 0.5) ||
+                          (psrActive && !isEmissive && clampedMet >= 0.5);
+
+    vec3 demodDiff = vec3(0.0);
+    vec3 demodSpec = vec3(0.0);
+    uint zeroDiffBit = 0u;
+    if (!isEmissive) {
+        vec3 clampedAlb = clamp(albedoVal, vec3(0.0), vec3(1.0));
+        float diffFactor = (1.0 - clampedMet) * (1.0 - clampedTrans);
+        demodDiff = clamp(psrThroughput * clampedAlb * diffFactor, vec3(0.0), vec3(1.0));
+        vec3 f0 = mix(vec3(0.04), clampedAlb, clampedMet);
+        vec3 approxSpec = ffxApproximateBRDF(f0, physicalRough, shadingNormal, -direction);
+        demodSpec = clamp(psrThroughput * approxSpec, vec3(0.0), vec3(1.0));
+        if (max(demodDiff.r, max(demodDiff.g, demodDiff.b)) < 1e-4) {
+            zeroDiffBit = HRG_BIT_ZERO_DIFF;
+        }
+    } else {
+        zeroDiffBit = HRG_BIT_ZERO_DIFF;
+    }
+
+    uint skipWord = any(greaterThan(emissiveVal, vec3(0.0))) ? packRGB9E5(emissiveVal) : 0u;
+    uint depthHalf = packHalf2x16(vec2(min(linearDepth, 65504.0), 0.0)) & 0xFFFFu;
+    uint react8 = uint(clamp(round(reactiveInit * 255.0), 0.0, 255.0));
+    uint flagsWord = depthHalf
+                   | (isDielectricOut ? HRG_BIT_TRANS : 0u)
+                   | zeroDiffBit
+                   | (isConductorOut ? HRG_BIT_COND : 0u)
+                   | ((skipWord != 0u) ? HRG_BIT_HAS_SKIP : 0u)
+                   | (react8 << 24u);
+
+    imageStore(uHrPrimaryGuide, pixelCoord, uvec4(
+        packOct32(viewNormal),
+        flagsWord,
+        packUnorm4x8(vec4(demodDiff, physicalRough)),
+        packUnorm4x8(vec4(demodSpec, clamp(float(archetype) / 3.0, 0.0, 1.0)))
+    ));
+    imageStore(uHrSurfaceMv, pixelCoord, uvec4(packHalf2x16(vSurface), 0u, 0u, 0u));
+    imageStore(uHrSkip, pixelCoord, uvec4(skipWord, 0u, 0u, 0u));
+}

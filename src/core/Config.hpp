@@ -293,6 +293,8 @@ struct Config {
     uint32_t capture_ref_height = 0;    // 0 = inherit config.height
     uint32_t capture_halton_length = 32; // Halton jitter phase cycle length
     bool capture_skip_reference = false; // Skip lr_ref.bin & reference.bin rendering (fast closed-loop rollout against existing GT)
+    bool capture_hr_guides = false;      // Trace & save unjittered native-HR primary/PSR guide sidecar (frame_XXXXX_hr_guide.bin)
+    bool capture_hr_guides_primary_only = false; // Skip PSR dielectric unroll (maxDelta=0) in hr_primary_guide.comp
     uint32_t capture_dynamic_occluders = 0; // Opt-in injected moving rigid occluders (0..32) for animated training capture
 
     // Asset Ingestion & Point Instancing

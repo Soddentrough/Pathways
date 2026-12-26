@@ -153,6 +153,10 @@ public:
 
     void resize(uint32_t width, uint32_t height, uint32_t maxBatchPixels = 0);
     uint32_t getMaxCapacity() const { return m_maxCapacity; }
+    VkDescriptorSetLayout getSceneDescriptorSetLayout() const noexcept { return m_descSetLayout; }
+    VkDescriptorSetLayout getBindlessTexDescriptorSetLayout() const noexcept { return m_bindlessTexSetLayout; }
+    VkDescriptorSet getSceneDescriptorSet(uint32_t frameSlot) const noexcept { return m_descSetsEven[frameSlot & 1u]; }
+    VkDescriptorSet getBindlessTexDescriptorSet(uint32_t frameSlot) const noexcept { return m_bindlessTexSets[frameSlot & 1u]; }
 
     void initSpecializedVariants(
         const std::vector<char>& intersectAlphaCode,

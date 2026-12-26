@@ -779,6 +779,14 @@ Config Config::parse(int argc, char* argv[]) {
             cfg.capture_skip_reference = true;
             continue;
         }
+        if (arg == "--capture-hr-guides") {
+            cfg.capture_hr_guides = true;
+            continue;
+        }
+        if (arg == "--hr-guide-primary-only") {
+            cfg.capture_hr_guides_primary_only = true;
+            continue;
+        }
         if (arg == "--capture-frames" && i + 1 < argc) {
             cfg.capture_frames = static_cast<uint32_t>(std::stoul(argv[++i]));
             continue;
