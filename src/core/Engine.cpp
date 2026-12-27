@@ -433,6 +433,7 @@ Engine::~Engine() {
     destroyGBufferResources();
     m_denoiser.reset();
     m_reblurDenoiser.reset();
+    m_liveHrGuidePass.reset();
     m_superResolution.reset();
     m_causticsPipeline.reset();
     m_renderTargets.reset();
@@ -4716,6 +4717,7 @@ void Engine::renderFrame() {
             bool upwaysRun = false;
             if (!skipRayTracing && !ffxRrRun && !reblurRun && useUpwaysPipeline) {
                 if (m_superResolution) {
+                    recordLiveHrGuidePassIfNeeded(cmd);
                     upwaysRun = m_superResolution->dispatchUpways(
                         cmd, resetTemporal, m_config, m_camera.get(),
                         m_frameIndex, m_cameraMovedLastFrame, m_accumulatedSamples,
@@ -4963,6 +4965,7 @@ void Engine::renderFrame() {
                     rtToUpwaysDep.pMemoryBarriers = &rtToUpwaysBarrier;
                     vkCmdPipelineBarrier2(c, &rtToUpwaysDep);
 
+                    recordLiveHrGuidePassIfNeeded(c);
                     bandPrimaryUpwaysOk = m_superResolution->dispatchUpways(
                         c, resetTemporal, m_config, m_camera.get(),
                         m_frameIndex, m_cameraMovedLastFrame, m_accumulatedSamples,
@@ -5189,6 +5192,7 @@ void Engine::renderFrame() {
             m_lastFrameWasReblurBandParallel = false;
             if (!skipRayTracing && !ffxRrRun && !reblurRun && (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways)) {
                 if (m_superResolution) {
+                    recordLiveHrGuidePassIfNeeded(activeCmd);
                     upwaysRun = m_superResolution->dispatchUpways(
                         activeCmd, resetTemporal, m_config, m_camera.get(),
                         m_frameIndex, m_cameraMovedLastFrame, m_accumulatedSamples,
@@ -6461,6 +6465,70 @@ void Engine::showAbModelToast() {
     );
     m_abToastTimer = 3.0f;
     Logger::info("Live A/B Model -> {} ({}x{} -> {}x{}, {}%)", title, rW, rH, m_config.width, m_config.height, scalePct);
+}
+
+void Engine::recordLiveHrGuidePassIfNeeded(VkCommandBuffer cmd) {
+    if (!m_superResolution || !m_wavefrontPipeline || !m_context) {
+        return;
+    }
+    const bool useUpways = (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways);
+    if (!useUpways) {
+        if (m_liveHrGuidePass) {
+            m_superResolution->setUpwaysHrGuideImages(nullptr, nullptr, nullptr);
+            m_liveHrGuidePass.reset();
+        }
+        return;
+    }
+    const UpwaysModel targetModel = UpwaysPipeline::selectModel(
+        m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance()
+    );
+    const bool isSuperRes = (m_config.upscaler_mode != UpscalerMode::FSR) &&
+                            ((m_config.getRenderWidth() < m_config.width) || (m_config.getRenderHeight() < m_config.height));
+    if (targetModel != UpwaysModel::V8 || !isSuperRes) {
+        m_superResolution->setUpwaysHrGuideImages(nullptr, nullptr, nullptr);
+        return;
+    }
+    if (!m_liveHrGuidePass) {
+        auto hrSpv = loadShaderSPIRV("hr_primary_guide.comp.spv");
+        auto hrAlphaSpv = loadShaderSPIRV("hr_primary_guide_alpha.comp.spv");
+        m_liveHrGuidePass = std::make_unique<HrPrimaryGuidePass>(
+            m_context->getDevice(),
+            m_context->getAllocator(),
+            m_wavefrontPipeline->getSceneDescriptorSetLayout(),
+            m_wavefrontPipeline->getBindlessTexDescriptorSetLayout(),
+            hrSpv,
+            hrAlphaSpv
+        );
+    }
+    const uint32_t hasEnvMap = m_environmentMap ? 1u : 0u;
+    const float envIntensity = m_sceneEnvironment ? m_sceneEnvironment->getEffectiveEnvIntensity() : 1.0f;
+    const uint32_t hrDeltaUnroll = std::min(m_config.delta_unroll, 8u);
+    m_liveHrGuidePass->record(
+        cmd,
+        m_wavefrontPipeline->getSceneDescriptorSet(m_currentFrame),
+        m_wavefrontPipeline->getBindlessTexDescriptorSet(m_currentFrame),
+        m_config.width,
+        m_config.height,
+        m_numMaterials,
+        hasEnvMap,
+        envIntensity,
+        hrDeltaUnroll,
+        m_sceneHasAlphaMask
+    );
+    VkMemoryBarrier2 bar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    bar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bar.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    VkDependencyInfo dep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &bar;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    m_superResolution->setUpwaysHrGuideImages(
+        m_liveHrGuidePass->getPrimaryGuideImage(),
+        m_liveHrGuidePass->getSurfaceMvImage(),
+        m_liveHrGuidePass->getSkipImage()
+    );
 }
 
 void Engine::cycleUpwaysModel(int delta) {

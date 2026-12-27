@@ -164,18 +164,20 @@ inline constexpr const char* upwaysPrecisionDisplayName(UpwaysComputePrecision p
 
 inline constexpr const char* upwaysModelName(UpwaysModel model) noexcept {
     switch (model) {
+        case UpwaysModel::V8:          return "v8";
         case UpwaysModel::Student:     return "student";
         case UpwaysModel::Passthrough: return "passthrough";
-        case UpwaysModel::Auto:        return "student";
+        case UpwaysModel::Auto:        return "v8";
     }
     return "passthrough";
 }
 
 inline constexpr const char* upwaysModelDisplayName(UpwaysModel model) noexcept {
     switch (model) {
+        case UpwaysModel::V8:          return "Upways V8 Exp12a (Wave32 FP16 WMMA)";
         case UpwaysModel::Student:     return "UpwaysStudent (Wave32 FP16 WMMA)";
         case UpwaysModel::Passthrough: return "Passthrough Stub (Wave32 WMMA)";
-        case UpwaysModel::Auto:        return "Auto (UpwaysStudent Wave32 WMMA)";
+        case UpwaysModel::Auto:        return "Auto (Upways V8 / Student Wave32 WMMA)";
     }
     return "Passthrough Stub (Wave32 WMMA)";
 }
@@ -212,6 +214,38 @@ struct UpwaysStudentShaders {
     std::vector<char> msOkMomentsSpv;
     std::vector<char> msHrResolveSpv;
 
+    // Upways V8 (Exp 12a, UWSW v3) Wave32 FP16 WMMA shaders
+    std::vector<char> v8PrepSpv;
+    std::vector<char> v8TssmDiffSpv;
+    std::vector<char> v8TssmSpecSpv;
+    std::vector<char> v8L0StemSpv;
+    std::vector<char> v8Pool1Spv;
+    std::vector<char> v8Pool2Spv;
+    std::vector<char> v8CwgL1Spv;
+    std::vector<char> v8CwgL2Spv;
+    std::vector<char> v8CwgSpecL1Spv;
+    std::vector<char> v8TileVitAttnSpv;
+    std::vector<char> v8PwRes48_48Spv;
+    std::vector<char> v8PwRes96_48Spv;
+    std::vector<char> v8TileMoeSpv;
+    std::vector<char> v8AffUp21Spv;
+    std::vector<char> v8AffUp10Spv;
+    std::vector<char> v8Filt3x3Spv;
+    std::vector<char> v8ResolveLrSpv;
+    std::vector<char> v8HrResolveSpv;
+    std::vector<char> v8Pw48_32_a1Spv;
+    std::vector<char> v8Pw48_16_a1Spv;
+    std::vector<char> v8Pw48_48_m1_a1Spv;
+    std::vector<char> v8Pw48_144_a0Spv;
+    std::vector<char> v8Pw48_96_a1Spv;
+    std::vector<char> v8Pw32_16_a0Spv;
+    std::vector<char> v8Pw48_16_a0Spv;
+    std::vector<char> v8Pw80_32_a1Spv;
+    std::vector<char> v8Pw32_16_a1Spv;
+    std::vector<char> v8Pw32_48_a0Spv;
+    std::vector<char> v8Pw16_16_a0Spv;
+    std::vector<char> v8Pw32_64_a0Spv;
+
     [[nodiscard]] bool valid() const noexcept {
         auto ok = [](const std::vector<char>& v) { return !v.empty() && (v.size() % 4u) == 0u; };
         return (ok(preSpv) && ok(dwL0Spv) && ok(dwL1Spv) && ok(pw1Spv) &&
@@ -227,6 +261,18 @@ struct UpwaysStudentShaders {
                ok(msFiltL2_2Spv) && ok(msUpL2L1DecSpv) && ok(msPwL1HeadSpv) &&
                ok(msFiltL1Spv) && ok(msL0DecSpv) && ok(msResolveLrSpv) && ok(msOkMomentsSpv) &&
                ok(msHrResolveSpv);
+    }
+
+    [[nodiscard]] bool validV8() const noexcept {
+        auto ok = [](const std::vector<char>& v) { return !v.empty() && (v.size() % 4u) == 0u; };
+        return ok(v8PrepSpv) && ok(v8TssmDiffSpv) && ok(v8TssmSpecSpv) && ok(v8L0StemSpv) &&
+               ok(v8Pool1Spv) && ok(v8Pool2Spv) && ok(v8CwgL1Spv) && ok(v8CwgL2Spv) && ok(v8CwgSpecL1Spv) &&
+               ok(v8TileVitAttnSpv) && ok(v8PwRes48_48Spv) && ok(v8PwRes96_48Spv) && ok(v8TileMoeSpv) &&
+               ok(v8AffUp21Spv) && ok(v8AffUp10Spv) && ok(v8Filt3x3Spv) && ok(v8ResolveLrSpv) && ok(v8HrResolveSpv) &&
+               ok(msPwL1DownSpv) && ok(msBlkL1D1Spv) &&
+               ok(v8Pw48_32_a1Spv) && ok(v8Pw48_16_a1Spv) && ok(v8Pw48_48_m1_a1Spv) && ok(v8Pw48_144_a0Spv) &&
+               ok(v8Pw48_96_a1Spv) && ok(v8Pw32_16_a0Spv) && ok(v8Pw48_16_a0Spv) && ok(v8Pw80_32_a1Spv) &&
+               ok(v8Pw32_16_a1Spv) && ok(v8Pw32_48_a0Spv) && ok(v8Pw16_16_a0Spv) && ok(v8Pw32_64_a0Spv);
     }
 };
 
@@ -262,6 +308,7 @@ public:
     static constexpr uint32_t QUERIES_PER_SLOT = 5u;
 
     static std::string resolveStudentWeightsPath(const std::string& requestedPath);
+    static std::string resolveV8WeightsPath(const std::string& requestedPath);
     static UpwaysStudentShaders loadStudentShaders(
         const std::function<std::vector<char>(const std::string&)>& loader
     );
@@ -320,6 +367,12 @@ public:
         VkImageView mlDiffHitDistView = VK_NULL_HANDLE,
         VkImageView mlSpecVmvView = VK_NULL_HANDLE,
         VkImageView mlSkipCompactView = VK_NULL_HANDLE
+    );
+
+    void updateHrGuideDescriptors(
+        VkImageView hrPrimaryGuideView,
+        VkImageView hrSurfaceMvView,
+        VkImageView hrSkipView
     );
 
     void setBandPackTargets(
@@ -389,9 +442,11 @@ public:
     [[nodiscard]] bool usesFp8CoopMatrix() const noexcept { return m_activeModel == UpwaysModel::Passthrough && m_precision == UpwaysComputePrecision::Fp8; }
     [[nodiscard]] bool isInitialized() const noexcept {
         return m_outputImage != nullptr &&
-               ((m_activeModel == UpwaysModel::Student)
-                    ? (m_stIsMs ? (m_msPrePipe != VK_NULL_HANDLE) : (m_stPrePipeline != VK_NULL_HANDLE))
-                    : (m_pipeline != VK_NULL_HANDLE));
+               ((m_activeModel == UpwaysModel::V8)
+                    ? (m_v8State != nullptr)
+                    : ((m_activeModel == UpwaysModel::Student)
+                           ? (m_stIsMs ? (m_msPrePipe != VK_NULL_HANDLE) : (m_stPrePipeline != VK_NULL_HANDLE))
+                           : (m_pipeline != VK_NULL_HANDLE)));
     }
 
     [[nodiscard]] const UpwaysPassTimings& getLastPassTimings() const noexcept { return m_lastTimings; }
@@ -447,6 +502,26 @@ private:
         uint32_t flags
     );
 
+    struct V8State;
+    struct V8StateDeleter { void operator()(V8State*) const noexcept; };
+    void initV8StaticResources(const UpwaysStudentShaders& shaders, const std::string& weightsPath);
+    void initV8LrBuffers();
+    void initV8HrBuffers();
+    void zeroV8PendingBuffers(VkCommandBuffer cmd);
+    void refreshV8Descriptors();
+    void destroyV8Resources();
+    void recordV8Frame(
+        VkCommandBuffer cmd,
+        uint32_t qSlot,
+        uint32_t frameIndex,
+        bool resetHistory,
+        glm::vec2 jitter,
+        float exposureScale,
+        const UpwaysBandParams& band,
+        const UpwaysCameraMotion& cameraMotion,
+        uint32_t flags
+    );
+
     VkDevice               m_device = VK_NULL_HANDLE;
     VkPhysicalDevice       m_physicalDevice = VK_NULL_HANDLE;
     VmaAllocator           m_allocator = VK_NULL_HANDLE;
@@ -485,6 +560,9 @@ private:
     VkImageView m_mlDiffHitDistView  = VK_NULL_HANDLE;
     VkImageView m_mlSpecVmvView      = VK_NULL_HANDLE;
     VkImageView m_mlSkipCompactView  = VK_NULL_HANDLE;
+    VkImageView m_hrPrimaryGuideView = VK_NULL_HANDLE;
+    VkImageView m_hrSurfaceMvView    = VK_NULL_HANDLE;
+    VkImageView m_hrSkipView         = VK_NULL_HANDLE;
 
     std::array<VkBuffer, 2>     m_bandPackBuffers{ VK_NULL_HANDLE, VK_NULL_HANDLE };
     std::array<VkDeviceSize, 2> m_bandPackSizes{ 0u, 0u };
@@ -603,6 +681,8 @@ private:
     VkPipeline m_msFiltL1Pipe = VK_NULL_HANDLE, m_msL0DecPipe = VK_NULL_HANDLE, m_msResLrPipe = VK_NULL_HANDLE;
     VkPipeline m_msOkMomPipe = VK_NULL_HANDLE, m_msHrPipe = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> m_msSets; // 2 phases * 20 sets (18 dispatches + 2 HR bandPack sets)
+
+    std::unique_ptr<V8State, V8StateDeleter> m_v8State;
 
     VkQueryPool                       m_queryPool = VK_NULL_HANDLE;
     uint32_t                          m_querySlotCursor = 0u;

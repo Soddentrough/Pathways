@@ -1,0 +1,226 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) Stage 3 L0 Resolve + Candidate B HR-Guide Packing + Pre-Decoded Rational KParams.
+// Exact 1:1 match to _decode_l0_strip() and ContinuousOrientedHRResolve (fast_rational=True, sharp_init=True).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform V8ResLrPc {
+    int lrW, lrH, lrStride, lrPadH;
+    uint flags; // bit 1 = write adaptive ray budget, bit 2 = write uOutputColor (1x mode), bit 3 = bandPackOut
+    float exposureScale;
+    uint keepHrYStart, keepHrYEnd;
+    uint bandHrY0, fullHrW;
+    uint pad0, pad1;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer AccRadL0    { uvec4 accRad[]; };     // [N]
+layout(set = 0, binding = 1, std430) readonly  buffer L0Out64     { uvec4 l0Out[]; };      // [N*8] 64-ch FP16 (uses 58)
+layout(set = 0, binding = 2, std430) readonly  buffer RadL1Up     { uvec4 radL1Up[]; };    // [N]
+layout(set = 0, binding = 3, std430) readonly  buffer RadL2Up     { uvec4 radL2Up[]; };    // [N]
+layout(set = 0, binding = 4, std430) readonly  buffer RadRemodBuf { uvec4 radRemod[]; };   // [N] fp16(ad,as)+rgb9e5(skip)
+layout(set = 0, binding = 5, std430) readonly  buffer GuidesL0Buf { uvec4 guidesL0[]; };   // [N]
+layout(set = 0, binding = 6, std430) readonly  buffer ConfColdBuf { uvec4 confCold[]; };   // [N]
+layout(set = 0, binding = 7, std430) readonly  buffer DiagUBuf    { uvec4 diagU[]; };      // [N*2] 16-ch FP16 (ch0)
+layout(set = 0, binding = 8, std430) readonly  buffer KParamsBuf  { uvec4 kpRaw[]; };      // [N*2] 16-ch FP16
+layout(set = 0, binding = 9,  rgba16f)  writeonly uniform image2D  uCleanRadLr;
+layout(set = 0, binding = 10, r8)       writeonly uniform image2D  uAdaptiveRayBudget;
+layout(set = 0, binding = 11, rg32ui)   writeonly uniform uimage2D uIrrLr;        // Candidate B [eDiffStore, eSpecStore]
+layout(set = 0, binding = 12, r32ui)    writeonly uniform uimage2D uCurrGeomL0;   // oct8x2 + z16
+layout(set = 0, binding = 13, rgba32ui) writeonly uniform uimage2D uRemodL0;      // sky/rough/isTrans flags for HR shader
+layout(set = 0, binding = 14, rgba16f)  writeonly uniform image2D  uKParams0;     // [cosT, sinT, invSpEff, invSqEff]
+layout(set = 0, binding = 15, rgba16f)  writeonly uniform image2D  uKParams1;     // [betaRing, deltaClamp, edgePoly, alphaHrGate*guardLr]
+layout(set = 0, binding = 16, r32ui)    writeonly uniform uimage2D uSurfMvLrImg;  // packHalf2x16(surfMv)
+layout(set = 0, binding = 17, rgba16f)  writeonly uniform image2D  uOutputColor;  // 1x mode only
+layout(set = 0, binding = 18, std430)   writeonly buffer BandPackOut { uint bandPack[]; };
+
+float readCh64(uint idx, uint c) {
+    uvec4 w = l0Out[idx * 8u + (c >> 3u)];
+    uint sub = c & 7u;
+    vec2 h = unpackHalf2x16(w[sub >> 1u]);
+    return ((sub & 1u) == 0u) ? h.x : h.y;
+}
+
+float readKp16(uint idx, uint c) {
+    uvec4 w = kpRaw[idx * 2u + (c >> 3u)];
+    uint sub = c & 7u;
+    vec2 h = unpackHalf2x16(w[sub >> 1u]);
+    return ((sub & 1u) == 0u) ? h.x : h.y;
+}
+
+void unpackRadRemodFp16(uvec4 r, out vec3 ad, out vec3 asp, out vec3 skip) {
+    vec2 p0 = unpackHalf2x16(r.x);
+    vec2 p1 = unpackHalf2x16(r.y);
+    vec2 p2 = unpackHalf2x16(r.z);
+    ad = clamp(vec3(p0.x, p0.y, p1.x), vec3(0.0), vec3(1.0));
+    asp = clamp(vec3(p1.y, p2.x, p2.y), vec3(0.0), vec3(1.0));
+    skip = (r.w != 0u) ? unpackRGB9E5(r.w) : vec3(0.0);
+}
+
+uint packGeomL0Compact(vec3 nrm, float linDepth) {
+    vec3 n = normSafe(nrm);
+    float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-8);
+    vec2 e = n.xy * invL1;
+    if (n.z < 0.0) {
+        vec2 sgn = mix(vec2(-1.0), vec2(1.0), greaterThanEqual(e, vec2(0.0)));
+        e = (1.0 - abs(e.yx)) * sgn;
+    }
+    e = clamp(e, vec2(-1.0), vec2(1.0));
+    int qx = clamp(int(roundEven(e.x * 127.0)), -127, 127);
+    int qy = clamp(int(roundEven(e.y * 127.0)), -127, 127);
+    uint pz16 = packHalf2x16(vec2(clamp(linDepth, 0.0, 10000.0), 0.0)) & 0xFFFFu;
+    return uint(qx & 0xFF) | (uint(qy & 0xFF) << 8u) | (pz16 << 16u);
+}
+
+float sigm(float x) {
+    return 1.0 / (1.0 + exp(-clamp(x, -20.0, 20.0)));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.lrW || p.y >= pc.lrH) return;
+    uint idx = uint(p.y) * uint(pc.lrStride) + uint(p.x);
+
+    vec4 ga, gb; float dhd, specHit; bool isCond; vec2 surfMv;
+    unpackGuideL0(guidesL0[idx], ga, gb, dhd, isCond, surfMv, specHit);
+    float linDepth = ga.x;
+    vec3 nrm = ga.yzw;
+    float rough = gb.x;
+    bool isSky = gb.z > 0.5;
+    bool isPsr = gb.w > 0.5;
+
+    vec3 aDiff, aSpec, skipEff;
+    unpackRadRemodFp16(radRemod[idx], aDiff, aSpec, skipEff);
+
+    vec3 eDiffClean = vec3(0.0);
+    vec3 eSpecClean = vec3(0.0);
+    vec3 cleanRad = skipEff;
+
+    if (!isSky) {
+        vec3 taps[4][9];
+        bool skyMis[9];
+        for (int k = 0; k < 9; ++k) {
+            int qx = clamp(p.x + (k % 3) - 1, 0, pc.lrW - 1);
+            int qy = clamp(p.y + (k / 3) - 1, 0, pc.lrH - 1);
+            uint qi = uint(qy) * uint(pc.lrStride) + uint(qx);
+            vec4 tga, tgb; float td, ts; bool tc; vec2 tm;
+            unpackGuideL0(guidesL0[qi], tga, tgb, td, tc, tm, ts);
+            skyMis[k] = (tgb.z > 0.5) != isSky;
+            unpackRad4Rgb9e5(accRad[qi], taps[0][k], taps[1][k], taps[2][k], taps[3][k]);
+        }
+
+        vec3 f0[4];
+        for (int s = 0; s < 4; ++s) {
+            float lg[9];
+            float maxL = -1e30;
+            for (int k = 0; k < 9; ++k) {
+                float l = readCh64(idx, uint(s * 9 + k));
+                if (skyMis[k]) l = -30.0;
+                lg[k] = l;
+                maxL = max(maxL, l);
+            }
+            float sumE = 0.0;
+            for (int k = 0; k < 9; ++k) { lg[k] = exp(lg[k] - maxL); sumE += lg[k]; }
+            float invE = 1.0 / max(sumE, 1e-12);
+            vec3 acc = vec3(0.0);
+            for (int k = 0; k < 9; ++k) acc += taps[s][k] * (lg[k] * invE);
+            f0[s] = clampFp16Rgb(sanRgb(acc));
+        }
+
+        vec3 l1u[4], l2u[4];
+        unpackRad4Rgb9e5(radL1Up[idx], l1u[0], l1u[1], l1u[2], l1u[3]);
+        unpackRad4Rgb9e5(radL2Up[idx], l2u[0], l2u[1], l2u[2], l2u[3]);
+
+        vec3 cSig[4];
+        for (int s = 0; s < 4; ++s) {
+            float b = float(36 + s * 4);
+            float p0 = readCh64(idx, uint(b) + 0u);
+            float p1 = readCh64(idx, uint(b) + 1u);
+            float p2 = readCh64(idx, uint(b) + 2u);
+            float p3 = readCh64(idx, uint(b) + 3u);
+            float mx = max(max(p0, p1), max(p2, p3));
+            float e0 = exp(p0 - mx), e1 = exp(p1 - mx), e2 = exp(p2 - mx), e3 = exp(p3 - mx);
+            float inv = 1.0 / max(e0 + e1 + e2 + e3, 1e-12);
+            cSig[s] = clampFp16Rgb((e0 * taps[s][4] + e1 * f0[s] + e2 * l1u[s] + e3 * l2u[s]) * inv);
+        }
+
+        vec3 edBase = clampFp16Rgb(cSig[0] + cSig[1]);
+        vec3 esBase = clampFp16Rgb(cSig[2] + cSig[3]);
+        // bounded_luma residual mode: 0.03 * tanh(L), 0.12 * tanh(a, b)
+        vec3 dEd = vec3(0.03 * tanh(readCh64(idx, 52u)), 0.12 * tanh(readCh64(idx, 53u)), 0.12 * tanh(readCh64(idx, 54u)));
+        vec3 dEs = vec3(0.03 * tanh(readCh64(idx, 55u)), 0.12 * tanh(readCh64(idx, 56u)), 0.12 * tanh(readCh64(idx, 57u)));
+        eDiffClean = clampFp16Rgb(sanRgb(hdrLogOklabInv(hdrLogOklab(edBase) + dEd)));
+        eSpecClean = clampFp16Rgb(sanRgb(hdrLogOklabInv(hdrLogOklab(esBase) + dEs)));
+        cleanRad = clampFp16Rgb(aDiff * eDiffClean + aSpec * eSpecClean + skipEff);
+    }
+
+    // Candidate B storage for native-HR primary/PSR guide remodulation:
+    // - Specular is ALWAYS stored as paired radiance (eSpecClean * aSpec)
+    // - Diffuse is paired radiance on trans_lr (isPsr) and demodulated irradiance on opaque_lr
+    vec3 edStore = isPsr ? clampFp16Rgb(eDiffClean * aDiff) : eDiffClean;
+    vec3 esStore = clampFp16Rgb(eSpecClean * aSpec);
+    if (isSky) { edStore = vec3(0.0); esStore = vec3(0.0); }
+
+    imageStore(uCleanRadLr, p, vec4(cleanRad, isSky ? -1.0 : 1.0));
+    imageStore(uIrrLr, p, uvec4(
+        any(greaterThan(edStore, vec3(0.0))) ? packRGB9E5(edStore) : 0u,
+        any(greaterThan(esStore, vec3(0.0))) ? packRGB9E5(esStore) : 0u,
+        0u, 0u
+    ));
+    imageStore(uCurrGeomL0, p, uvec4(packGeomL0Compact(nrm, linDepth), 0u, 0u, 0u));
+    uint rough7 = uint(clamp(roundEven(rough * 127.0), 0.0, 127.0));
+    imageStore(uRemodL0, p, uvec4(
+        ((isSky ? 1u : 0u) << 31u) | (rough7 << 24u),
+        ((isPsr ? 1u : 0u) << 31u),
+        0u, 0u
+    ));
+    imageStore(uSurfMvLrImg, p, uvec4(packHalf2x16(surfMv), 0u, 0u, 0u));
+
+    // Pre-decode fast rational oriented kernel params (sharp_init=true => beta_cap=0.50)
+    float c2 = readKp16(idx, 0u);
+    float s2 = readKp16(idx, 1u);
+    float normAng = sqrt(c2 * c2 + s2 * s2 + 1e-4);
+    float theta = 0.5 * atan(s2 / normAng, c2 / normAng + 1e-4);
+    float invSp = exp(clamp(readKp16(idx, 2u), -1.5, 1.5));
+    float invSq = exp(clamp(readKp16(idx, 3u), -1.5, 1.5));
+    float betaRing = 0.50 * sigm(clamp(readKp16(idx, 4u), -8.0, 8.0));
+    float deltaClamp = 0.015 * sigm(clamp(readKp16(idx, 5u), -8.0, 8.0));
+    float moireDamp = sigm(clamp(readKp16(idx, 6u), -8.0, 8.0));
+    float epRaw = clamp(readKp16(idx, 7u), -4.0, 6.0);
+    float edgePoly = 4.0 * log(1.0 + exp(epRaw));
+    float effScale = 1.0 + 0.65 * moireDamp;
+    float alphaHrGate = sigm(clamp(readKp16(idx, 8u), -8.0, 8.0));
+
+    vec4 cc0, cc1;
+    unpackUvec4(confCold[idx], cc0, cc1);
+    float reactive = clamp(cc0.z, 0.0, 1.0);
+    float disoccSurf = clamp(cc1.z, 0.0, 1.0);
+    float guardLr = isSky ? 0.0 : clamp(
+        (1.0 - disoccSurf) * (1.0 - reactive) * (isPsr ? 0.0 : 1.0) * (isCond ? 0.15 : 1.0),
+        0.0, 1.0
+    );
+
+    imageStore(uKParams0, p, vec4(cos(theta), sin(theta), invSp / effScale, invSq / effScale));
+    imageStore(uKParams1, p, vec4(betaRing, deltaClamp, edgePoly, alphaHrGate * guardLr));
+
+    if ((pc.flags & 2u) != 0u) {
+        float duRaw = unpackHalf2x16(diagU[idx * 2u].x).x;
+        float du = isSky ? 0.0 : sigm(duRaw);
+        imageStore(uAdaptiveRayBudget, p, vec4(du, 0.0, 0.0, 0.0));
+    }
+
+    if ((pc.flags & 4u) != 0u) {
+        vec3 outDisp = clampFp16Rgb(cleanRad * pc.exposureScale);
+        imageStore(uOutputColor, p, vec4(outDisp, 1.0));
+        if ((pc.flags & 8u) != 0u) {
+            uint fy = uint(p.y);
+            if (fy >= pc.keepHrYStart && fy < pc.keepHrYEnd) {
+                bandPack[(fy - pc.keepHrYStart) * pc.fullHrW + uint(p.x)] = packRGB9E5(outDisp);
+            }
+        }
+    }
+}

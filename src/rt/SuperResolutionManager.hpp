@@ -67,6 +67,10 @@ public:
                            Image* mlSpecVmvImage = nullptr,
                            Image* mlSkipCompactImage = nullptr);
 
+    void setUpwaysHrGuideImages(Image* hrPrimaryGuideImage,
+                                Image* hrSurfaceMvImage,
+                                Image* hrSkipImage);
+
     bool dispatchUpways(VkCommandBuffer cmd, bool resetHistory,
                         const Config& config, Camera* camera,
                         uint32_t frameIndex, bool cameraMovedLastFrame,
@@ -199,6 +203,9 @@ private:
     Image* m_cachedMlDiffHitDistImage = nullptr;
     Image* m_cachedMlSpecVmvImage = nullptr;
     Image* m_cachedMlSkipCompactImage = nullptr;
+    Image* m_cachedHrPrimaryGuideImage = nullptr;
+    Image* m_cachedHrSurfaceMvImage = nullptr;
+    Image* m_cachedHrSkipImage = nullptr;
 };
 
 } // namespace pathways

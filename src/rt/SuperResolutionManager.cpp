@@ -131,7 +131,7 @@ void SuperResolutionManager::createUpwaysPipelines(const Config& config) {
         bool isSuperRes = (inW < outW || inH < outH) ||
                           (config.upscaler_mode == UpscalerMode::Upways && config.upways_superres);
 
-        const UpwaysComputePrecision prec = (targetModel == UpwaysModel::Student)
+        const UpwaysComputePrecision prec = (targetModel == UpwaysModel::Student || targetModel == UpwaysModel::V8)
             ? UpwaysComputePrecision::Fp16
             : UpwaysPipeline::selectPrecision(m_physicalDevice, config.upways_precision, m_instance);
         auto passthroughCode = m_shaderLoader("upways_passthrough.comp.spv");
@@ -428,7 +428,7 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
         const UpwaysModel targetModel = UpwaysPipeline::selectModel(
             m_physicalDevice, cfgStub.upways_model, m_instance
         );
-        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student)
+        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student || targetModel == UpwaysModel::V8)
             ? UpwaysComputePrecision::Fp16
             : UpwaysPipeline::selectPrecision(m_physicalDevice, cfgStub.upways_precision, m_instance);
         const bool modelMismatch = m_upwaysPipeline &&
@@ -526,6 +526,11 @@ void SuperResolutionManager::refreshCachedDescriptors() {
             specVmvView,
             skipCompactView
         );
+        m_upwaysPipeline->updateHrGuideDescriptors(
+            m_cachedHrPrimaryGuideImage ? m_cachedHrPrimaryGuideImage->getImageView() : VK_NULL_HANDLE,
+            m_cachedHrSurfaceMvImage ? m_cachedHrSurfaceMvImage->getImageView() : VK_NULL_HANDLE,
+            m_cachedHrSkipImage ? m_cachedHrSkipImage->getImageView() : VK_NULL_HANDLE
+        );
 
         m_tonemapUpwaysBoundInView.fill(VK_NULL_HANDLE);
         m_tonemapUpwaysBoundOutView.fill(VK_NULL_HANDLE);
@@ -550,6 +555,21 @@ void SuperResolutionManager::refreshCachedDescriptors() {
     }
 }
 
+void SuperResolutionManager::setUpwaysHrGuideImages(Image* hrPrimaryGuideImage,
+                                                    Image* hrSurfaceMvImage,
+                                                    Image* hrSkipImage) {
+    m_cachedHrPrimaryGuideImage = hrPrimaryGuideImage;
+    m_cachedHrSurfaceMvImage = hrSurfaceMvImage;
+    m_cachedHrSkipImage = hrSkipImage;
+    if (m_upwaysPipeline) {
+        m_upwaysPipeline->updateHrGuideDescriptors(
+            hrPrimaryGuideImage ? hrPrimaryGuideImage->getImageView() : VK_NULL_HANDLE,
+            hrSurfaceMvImage ? hrSurfaceMvImage->getImageView() : VK_NULL_HANDLE,
+            hrSkipImage ? hrSkipImage->getImageView() : VK_NULL_HANDLE
+        );
+    }
+}
+
 bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHistory,
                                             const Config& config, Camera* camera,
                                             uint32_t frameIndex, bool cameraMovedLastFrame,
@@ -564,7 +584,7 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
     const UpwaysModel targetModel = UpwaysPipeline::selectModel(
         m_physicalDevice, config.upways_model, m_instance
     );
-    const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student)
+    const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student || targetModel == UpwaysModel::V8)
         ? UpwaysComputePrecision::Fp16
         : UpwaysPipeline::selectPrecision(m_physicalDevice, config.upways_precision, m_instance);
     const bool modelMismatch = m_upwaysPipeline &&

@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) Exact AffinityGuidedUpsample2x (4-tap bilinear gather + learned Q·K/sqrt(8) + geom bias).
+// Specializations:
+//   -DLVL=21 (L2->L1: fc=32, fp=48, out concat [fc(32), fp_up(48)] = 80 ch, + 4 RGB9E5 rad streams)
+//   -DLVL=10 (L1->L0: fc=16, fp=32, out concat [fc(16), fp_up(32)] = 48 ch, + 8 RGB9E5 rad streams)
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform AffUpPc {
+    int cW, cH, cStride, cPadH;
+    int pW, pH, pStride, pPadH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer QC       { uvec4 qC[]; };       // [cN*2] (uses first 8 ch)
+layout(set = 0, binding = 1, std430) readonly  buffer KP       { uvec4 kP[]; };       // [pN*2] (uses first 8 ch)
+layout(set = 0, binding = 2, std430) readonly  buffer FeatC    { uvec4 featC[]; };    // [cN*(FC/8)]
+layout(set = 0, binding = 3, std430) readonly  buffer FeatP    { uvec4 featP[]; };    // [pN*(FP/8)]
+layout(set = 0, binding = 4, std430) readonly  buffer RadP0    { uvec4 radP0[]; };    // L2->L1: radFiltL2; L1->L0: radFiltL1
+layout(set = 0, binding = 5, std430) readonly  buffer RadP1    { uvec4 radP1[]; };    // L1->L0: radL2AtL1
+layout(set = 0, binding = 6, std430) readonly  buffer GuidesC  { uvec4 guidesC[]; };
+layout(set = 0, binding = 7, std430) readonly  buffer GuidesP  { uvec4 guidesP[]; };
+layout(set = 0, binding = 8, std430) readonly  buffer WGeomBuf { vec4  wg; };
+layout(set = 0, binding = 9, std430) writeonly buffer CatOut   { uvec4 catOut[]; };   // [cN*((FC+FP)/8)]
+layout(set = 0, binding = 10, std430) writeonly buffer RadOut0 { uvec4 radOut0[]; };  // ddL2/ddL1..
+layout(set = 0, binding = 11, std430) writeonly buffer RadOut1 { uvec4 radOut1[]; };  // L1->L0: ddL2, idL2, dsL2, isL2
+
+#if LVL == 21
+const uint FC8 = 4u;  // 32/8
+const uint FP8 = 6u;  // 48/8
+#else
+const uint FC8 = 2u;  // 16/8
+const uint FP8 = 4u;  // 32/8
+#endif
+const uint TOT8 = FC8 + FP8;
+
+void main() {
+    ivec2 cp = ivec2(gl_GlobalInvocationID.xy);
+    if (cp.x >= pc.cStride || cp.y >= pc.cPadH) return;
+    uint cIdx = uint(cp.y) * uint(pc.cStride) + uint(cp.x);
+
+    if (cp.x >= pc.cW || cp.y >= pc.cH) {
+        for (uint k = 0u; k < TOT8; ++k) catOut[cIdx * TOT8 + k] = uvec4(0u);
+        radOut0[cIdx] = uvec4(0u);
+#if LVL == 10
+        radOut1[cIdx] = uvec4(0u);
+#endif
+        return;
+    }
+
+    vec4 gca, gcb; float cCond;
+#if LVL == 21
+    unpackGuideCoarse(guidesC[cIdx], gca, gcb, cCond);
+    bool cSky = gcb.z > 0.5;
+    float cMat = gcb.w + 2.0 * cCond;
+#else
+    float dhd, sh; bool cCondB; vec2 smv;
+    unpackGuideL0(guidesC[cIdx], gca, gcb, dhd, cCondB, smv, sh);
+    bool cSky = gcb.z > 0.5;
+    float cMat = gcb.w + 2.0 * (cCondB ? 1.0 : 0.0);
+#endif
+    float zc = gca.x;
+    vec3 nc = gca.yzw;
+    float rc = gcb.x;
+
+    vec4 q0, q1;
+    unpackUvec4(qC[cIdx * 2u], q0, q1);
+
+    float sx = float(pc.pW) / float(max(pc.cW, 1));
+    float sy = float(pc.pH) / float(max(pc.cH, 1));
+    vec2 coord = (vec2(cp) + 0.5) * vec2(sx, sy) - 0.5;
+    ivec2 i0 = ivec2(floor(coord));
+    vec2 f = clamp(coord - vec2(i0), vec2(0.0), vec2(1.0));
+    float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    float lg[4];
+    uint pi[4];
+    float maxL = -1e30;
+    const float embScale = inversesqrt(8.0);
+    for (int t = 0; t < 4; ++t) {
+        ivec2 pq = i0 + off[t];
+        bool inT = (pq.x >= 0 && pq.x < pc.pW && pq.y >= 0 && pq.y < pc.pH);
+        ivec2 pqc = clamp(pq, ivec2(0), ivec2(pc.pW - 1, pc.pH - 1));
+        uint idxP = uint(pqc.y) * uint(pc.pStride) + uint(pqc.x);
+        pi[t] = idxP;
+
+        vec4 gpa, gpb; float pCond;
+        unpackGuideCoarse(guidesP[idxP], gpa, gpb, pCond);
+        bool pSky = gpb.z > 0.5;
+        float pMat = gpb.w + 2.0 * pCond;
+
+        vec4 k0, k1;
+        unpackUvec4(kP[idxP * 2u], k0, k1);
+        float sim = (dot(q0, k0) + dot(q1, k1)) * embScale;
+        float relDz = clamp(abs(zc - gpa.x) / max(max(zc, gpa.x), 0.10), 0.0, 4.0);
+        float dn = clamp(1.0 - dot(nc, gpa.yzw), 0.0, 2.0);
+        float dr = abs(rc - gpb.x);
+        float dmat = (abs(cMat - pMat) > 0.26) ? 1.0 : 0.0;
+        float l = log(max(bw[t], 1e-4)) + sim - (wg.x * relDz + wg.y * dn + wg.z * dr + wg.w * dmat);
+        if (cSky != pSky) l -= 30.0;
+        if (!inT) l -= 30.0;
+        lg[t] = l;
+        maxL = max(maxL, l);
+    }
+    float es = 0.0;
+    for (int t = 0; t < 4; ++t) { lg[t] = exp(lg[t] - maxL); es += lg[t]; }
+    float invE = 1.0 / max(es, 1e-12);
+    for (int t = 0; t < 4; ++t) lg[t] *= invE;
+
+    for (uint k = 0u; k < FC8; ++k) {
+        catOut[cIdx * TOT8 + k] = featC[cIdx * FC8 + k];
+    }
+    for (uint k = 0u; k < FP8; ++k) {
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (int t = 0; t < 4; ++t) {
+            vec4 ta, tb;
+            unpackUvec4(featP[pi[t] * FP8 + k], ta, tb);
+            a0 += ta * lg[t];
+            a1 += tb * lg[t];
+        }
+        catOut[cIdx * TOT8 + FC8 + k] = packUvec4(a0, a1);
+    }
+
+    vec3 r0 = vec3(0.0), r1 = vec3(0.0), r2 = vec3(0.0), r3 = vec3(0.0);
+    for (int t = 0; t < 4; ++t) {
+        vec3 d0, d1, d2, d3;
+        unpackRad4Rgb9e5(radP0[pi[t]], d0, d1, d2, d3);
+        r0 += d0 * lg[t]; r1 += d1 * lg[t]; r2 += d2 * lg[t]; r3 += d3 * lg[t];
+    }
+    radOut0[cIdx] = packRad4Rgb9e5(clampFp16Rgb(r0), clampFp16Rgb(r1), clampFp16Rgb(r2), clampFp16Rgb(r3));
+
+#if LVL == 10
+    vec3 s0 = vec3(0.0), s1 = vec3(0.0), s2 = vec3(0.0), s3 = vec3(0.0);
+    for (int t = 0; t < 4; ++t) {
+        vec3 d0, d1, d2, d3;
+        unpackRad4Rgb9e5(radP1[pi[t]], d0, d1, d2, d3);
+        s0 += d0 * lg[t]; s1 += d1 * lg[t]; s2 += d2 * lg[t]; s3 += d3 * lg[t];
+    }
+    radOut1[cIdx] = packRad4Rgb9e5(clampFp16Rgb(s0), clampFp16Rgb(s1), clampFp16Rgb(s2), clampFp16Rgb(s3));
+#endif
+}

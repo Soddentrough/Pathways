@@ -157,10 +157,10 @@ void main() {
         return;
     }
 
-    // Strictly unjittered primary ray at HR pixel center.
+    // Strictly unjittered primary ray at HR pixel center (undo live CameraUBO jitter if shared).
     vec2 uv = (vec2(pixelCoord) + vec2(0.5)) / vec2(float(hrW), float(hrH));
     vec2 d = uv * 2.0 - 1.0;
-    vec4 target = ubo.projInverse * vec4(d.x, d.y, 1.0, 1.0);
+    vec4 target = ubo.projInverse * vec4(d.x - ubo.jitterOffset.z, d.y - ubo.jitterOffset.w, 1.0, 1.0);
     vec4 rayDirWorld = ubo.viewInverse * vec4(normalize(target.xyz / target.w), 0.0);
 
     vec3 origin = ubo.position.xyz;

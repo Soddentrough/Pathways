@@ -180,6 +180,13 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/upways_ms_resolve_lr.comp
     ${SHADER_DIR}/compute/upways_ms_okmoments.comp
     ${SHADER_DIR}/compute/upways_ms_hr_resolve.comp
+    ${SHADER_DIR}/compute/upways_v8_prep.comp
+    ${SHADER_DIR}/compute/upways_v8_l0_stem.comp
+    ${SHADER_DIR}/compute/upways_v8_tile_vit_attn.comp
+    ${SHADER_DIR}/compute/upways_v8_tile_moe.comp
+    ${SHADER_DIR}/compute/upways_v8_filt_3x3.comp
+    ${SHADER_DIR}/compute/upways_v8_resolve_lr.comp
+    ${SHADER_DIR}/compute/upways_v8_hr_resolve.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -330,6 +337,31 @@ add_specialized_wf_shader(upways_ms_block_48_64_d1.comp upways_ms_block.comp -DC
 add_specialized_wf_shader(upways_ms_block_48_64_d2.comp upways_ms_block.comp -DC=48 -DH=64 -DDIL=2)
 add_specialized_wf_shader(upways_ms_filt_l2_1.comp upways_ms_filt_l2.comp -DPASS=1)
 add_specialized_wf_shader(upways_ms_filt_l2_2.comp upways_ms_filt_l2.comp -DPASS=2)
+
+# Upways V8 (Exp 12a, UWSW v3) Wave32 FP16 WMMA specializations
+add_specialized_wf_shader(upways_v8_tssm_diff.comp upways_v8_tssm_core.comp -DSTREAM=0)
+add_specialized_wf_shader(upways_v8_tssm_spec.comp upways_v8_tssm_core.comp -DSTREAM=1)
+add_specialized_wf_shader(upways_v8_pool_1.comp upways_v8_pool.comp -DLVL=1)
+add_specialized_wf_shader(upways_v8_pool_2.comp upways_v8_pool.comp -DLVL=2)
+add_specialized_wf_shader(upways_v8_cwg_l1.comp upways_v8_coarse_warp_gate.comp -DC=32 -DH_C=32 -DSPEC_MASK=0)
+add_specialized_wf_shader(upways_v8_cwg_l2.comp upways_v8_coarse_warp_gate.comp -DC=48 -DH_C=48 -DSPEC_MASK=0)
+add_specialized_wf_shader(upways_v8_cwg_spec_l1.comp upways_v8_coarse_warp_gate.comp -DC=32 -DH_C=16 -DSPEC_MASK=1)
+add_specialized_wf_shader(upways_v8_pw_res_48_48.comp upways_v8_pw_res.comp -DIN_C=48 -DOUT_C=48)
+add_specialized_wf_shader(upways_v8_pw_res_96_48.comp upways_v8_pw_res.comp -DIN_C=96 -DOUT_C=48)
+add_specialized_wf_shader(upways_v8_aff_up_21.comp upways_v8_aff_up.comp -DLVL=21)
+add_specialized_wf_shader(upways_v8_aff_up_10.comp upways_v8_aff_up.comp -DLVL=10)
+add_specialized_wf_shader(upways_ms_pw_48_32_m0_a1.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=32 -DA_C=48 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_48_16_m0_a1.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=16 -DA_C=48 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_48_48_m1_a1.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=48 -DA_C=32 -DB_C=16 -DMODE=1 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_48_144_m0_a0.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=144 -DA_C=48 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_48_96_m0_a1.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=96 -DA_C=48 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_32_16_m0_a0.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=16 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_48_16_m0_a0.comp upways_ms_pw.comp -DIN_C=48 -DOUT_C=16 -DA_C=48 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_80_32_m0_a1.comp upways_ms_pw.comp -DIN_C=80 -DOUT_C=32 -DA_C=80 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_32_16_m0_a1.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=16 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=1)
+add_specialized_wf_shader(upways_ms_pw_32_48_m0_a0.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=48 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_16_16_m0_a0.comp upways_ms_pw.comp -DIN_C=16 -DOUT_C=16 -DA_C=16 -DB_C=0 -DMODE=0 -DACT=0)
+add_specialized_wf_shader(upways_ms_pw_32_64_m0_a0.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=64 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=0)
 
 add_specialized_wf_shader(wavefront_shade_diffuse_restir.comp wavefront_shade_diffuse.comp -DENABLE_RESTIR_PT=1 -DIS_PRIMARY_BOUNCE_ONLY=1)
 add_specialized_wf_shader(wavefront_shade_diffuse_sec_restir.comp wavefront_shade_diffuse.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1)
@@ -575,7 +607,22 @@ endif()
 if(PATHWAYS_ENABLE_OPENUSD AND (WIN32 OR PATHWAYS_HAS_PYTHON_MATERIALX))
     find_package(OpenGL QUIET)
     find_package(X11 QUIET COMPONENTS Xt)
-    find_package(pxr QUIET HINTS "$ENV{USD_ROOT}" "$ENV{PXR_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/../USD" "$ENV{USERPROFILE}/Development/USD" "/usr/lib64/cmake/pxr")
+    set(PATHWAYS_USD_HINTS "")
+    if(DEFINED ENV{USD_ROOT} AND NOT "$ENV{USD_ROOT}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{USD_ROOT}" _pathways_usd_root)
+        list(APPEND PATHWAYS_USD_HINTS "${_pathways_usd_root}")
+    endif()
+    if(DEFINED ENV{PXR_ROOT} AND NOT "$ENV{PXR_ROOT}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{PXR_ROOT}" _pathways_pxr_root)
+        list(APPEND PATHWAYS_USD_HINTS "${_pathways_pxr_root}")
+    endif()
+    list(APPEND PATHWAYS_USD_HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../USD")
+    if(DEFINED ENV{USERPROFILE} AND NOT "$ENV{USERPROFILE}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{USERPROFILE}/Development/USD" _pathways_user_usd)
+        list(APPEND PATHWAYS_USD_HINTS "${_pathways_user_usd}")
+    endif()
+    list(APPEND PATHWAYS_USD_HINTS "/usr/lib64/cmake/pxr")
+    find_package(pxr QUIET HINTS ${PATHWAYS_USD_HINTS})
     if(pxr_FOUND)
         message(STATUS "OpenUSD (pxr) found: ${PXR_VERSION}")
         if(TARGET hioAvif)

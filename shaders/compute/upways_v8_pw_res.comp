@@ -1,0 +1,49 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Wave32 FP16 WMMA 1x1 projection with layer_scale residual:
+//   yOut = xRes + layerScale * (pwW * xIn + pwB)
+// Specializations: (-DIN_C=48 -DOUT_C=48), (-DIN_C=96 -DOUT_C=48).
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform PwResPc {
+    int outW, outH, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XIn        { uvec4 xIn[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer XRes       { uvec4 xRes[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer PwW        { uvec4 pwW[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer PwB        { float pwB[]; };
+layout(set = 0, binding = 4, std430) readonly  buffer LayerScale { float ls[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer YOut       { uvec4 yOut[]; };
+
+const uint IN8 = uint(IN_C) / 8u;
+const uint OUT8 = uint(OUT_C) / 8u;
+
+void main() {
+    const uint basePx = gl_WorkGroupID.y * uint(pc.stride) + gl_WorkGroupID.x * 16u;
+    for (uint nt = 0u; nt < uint(OUT_C) / 16u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pwB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < uint(IN_C) / 16u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, xIn, basePx * IN8 + kt * 2u, IN8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pwW, (kt * 16u) * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> lsc;
+        coopMatLoad(lsc, ls, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> r16;
+        coopMatLoad(r16, xRes, basePx * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+        for (int i = 0; i < acc.length(); ++i) {
+            acc[i] = float(r16[i]) + lsc[i] * acc[i];
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(out16, yOut, basePx * OUT8 + nt * 2u, OUT8, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

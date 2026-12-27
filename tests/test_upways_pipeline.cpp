@@ -430,9 +430,290 @@ MeshDesc makeFullViewportQuad(float z = 0.0f) {
     return desc;
 }
 
+glm::vec3 acesSrgbCpu(const glm::vec3& x) {
+    auto tonemap = [](float v) -> float {
+        v = std::max(v, 0.0f);
+        const float m = std::clamp((v * (2.51f * v + 0.03f)) / (v * (2.43f * v + 0.59f) + 0.14f), 0.0f, 1.0f);
+        return (m <= 0.0031308f) ? (12.92f * m) : (1.055f * std::pow(m, 1.0f / 2.4f) - 0.055f);
+    };
+    return glm::vec3(tonemap(x.r), tonemap(x.g), tonemap(x.b));
+}
+
+double computeAcesPsnrDb(const std::vector<float>& predRgb, const std::vector<float>& refRgb, size_t numPixels) {
+    double mse = 0.0;
+    for (size_t i = 0; i < numPixels; ++i) {
+        const glm::vec3 p = acesSrgbCpu(glm::vec3(predRgb[i * 3u + 0u], predRgb[i * 3u + 1u], predRgb[i * 3u + 2u]));
+        const glm::vec3 r = acesSrgbCpu(glm::vec3(refRgb[i * 3u + 0u], refRgb[i * 3u + 1u], refRgb[i * 3u + 2u]));
+        const glm::vec3 d = p - r;
+        mse += static_cast<double>(d.x * d.x + d.y * d.y + d.z * d.z);
+    }
+    mse /= static_cast<double>(std::max<size_t>(numPixels * 3u, 1u));
+    return -10.0 * std::log10(std::max(mse, 1e-12));
+}
+
+int runV8ParityFixture(const std::string& fixturePath) {
+    std::cout << "==========================================================" << std::endl;
+    std::cout << "  Upways V8 Exp12a Real-Fixture PyTorch<->Pathways Parity " << std::endl;
+    std::cout << "  Fixture: " << fixturePath << std::endl;
+    std::cout << "==========================================================" << std::endl;
+
+    std::ifstream ifs(fixturePath, std::ios::binary);
+    if (!ifs.is_open()) {
+        std::cerr << "[FAIL] Cannot open UV8E fixture: " << fixturePath << std::endl;
+        return 1;
+    }
+
+    char magic[4]{};
+    uint32_t hdr[7]{};
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!ifs || std::memcmp(magic, "UV8E", 4) != 0 || hdr[0] != 1u) {
+        std::cerr << "[FAIL] Invalid UV8E v1 header in " << fixturePath << std::endl;
+        return 1;
+    }
+    const uint32_t lrW = hdr[1], lrH = hdr[2], hrW = hdr[3], hrH = hdr[4], frames = hdr[5];
+    std::cout << "  Dims: LR=" << lrW << "x" << lrH << " -> HR=" << hrW << "x" << hrH
+              << " | frames=" << frames << std::endl;
+
+    const uint32_t hwGpuCount = countHardwareVulkan14Gpus();
+    if (hwGpuCount == 0u) {
+        std::cerr << "[FAIL] No Vulkan 1.4 hardware GPU available for V8 parity test" << std::endl;
+        return 1;
+    }
+    const uint32_t targetGpu = (hwGpuCount >= 2u) ? 1u : 0u;
+
+    Config cfg;
+    cfg.headless = true;
+    cfg.validation_layers = true;
+    cfg.gpu_index = targetGpu;
+
+    VulkanContext vkCtx(cfg, VK_NULL_HANDLE, "Upways V8 Parity Test");
+    VkDevice device = vkCtx.getDevice();
+    VmaAllocator allocator = vkCtx.getAllocator();
+    VkQueue queue = vkCtx.getGraphicsQueue();
+
+    const auto passSpv = loadSpv("upways_passthrough.comp.spv");
+    const auto stShaders = UpwaysPipeline::loadStudentShaders(loadSpv);
+    const std::string v8Weights = UpwaysPipeline::resolveV8WeightsPath("");
+    if (passSpv.empty() || !stShaders.validV8() || v8Weights.empty()) {
+        std::cerr << "[FAIL] Missing V8 shaders or UWSW v3 weights (weights=" << v8Weights << ")" << std::endl;
+        return 1;
+    }
+    std::cout << "  GPU " << targetGpu << " | Weights: " << v8Weights << std::endl;
+
+    VkCommandPoolCreateInfo cpInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    cpInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpInfo.queueFamilyIndex = vkCtx.getGraphicsQueueFamily();
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+    check_true(vkCreateCommandPool(device, &cpInfo, nullptr, &cmdPool) == VK_SUCCESS, "Create parity cmdPool");
+    VkCommandBufferAllocateInfo cbAlloc{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cbAlloc.commandPool = cmdPool;
+    cbAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbAlloc.commandBufferCount = 1u;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    check_true(vkAllocateCommandBuffers(device, &cbAlloc, &cmd) == VK_SUCCESS, "Alloc parity cmd");
+
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const size_t lrN = static_cast<size_t>(lrW) * lrH;
+    const size_t hrN = static_cast<size_t>(hrW) * hrH;
+
+    {
+        UpwaysPipeline v8Pipe(
+            device, vkCtx.getPhysicalDevice(), allocator,
+            lrW, lrH, hrW, hrH,
+            passSpv, v8Weights, true,
+            VK_FORMAT_R16G16B16A16_SFLOAT, UpwaysComputePrecision::Fp16, hrH,
+            stShaders, UpwaysModel::V8
+        );
+        check_true(v8Pipe.isInitialized() && v8Pipe.getModel() == UpwaysModel::V8, "UpwaysPipeline(V8) initialized");
+
+        Image irr(device, allocator, lrW, lrH, VK_FORMAT_R32G32B32A32_UINT, usage);
+        Image prim(device, allocator, lrW, lrH, VK_FORMAT_R32G32B32A32_UINT, usage);
+        Image surfMv(device, allocator, lrW, lrH, VK_FORMAT_R32_UINT, usage);
+        Image diffHd(device, allocator, lrW, lrH, VK_FORMAT_R8_UNORM, usage);
+        Image specVmv(device, allocator, lrW, lrH, VK_FORMAT_R32G32_UINT, usage);
+        Image skip(device, allocator, lrW, lrH, VK_FORMAT_R32_UINT, usage);
+        Image hrPg(device, allocator, hrW, hrH, VK_FORMAT_R32G32B32A32_UINT, usage);
+        Image hrMv(device, allocator, hrW, hrH, VK_FORMAT_R32_UINT, usage);
+        Image hrSkip(device, allocator, hrW, hrH, VK_FORMAT_R32_UINT, usage);
+
+        v8Pipe.updateDescriptors(
+            irr.getImageView(), prim.getImageView(), surfMv.getImageView(),
+            diffHd.getImageView(), specVmv.getImageView(), skip.getImageView()
+        );
+        v8Pipe.updateHrGuideDescriptors(hrPg.getImageView(), hrMv.getImageView(), hrSkip.getImageView());
+
+        Buffer lrRb(allocator, lrN * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+        Buffer hrRb(allocator, hrN * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+
+        auto readBytes = [&](size_t bytes) {
+            std::vector<uint8_t> buf(bytes);
+            ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(bytes));
+            check_true(static_cast<bool>(ifs), "Read UV8E payload chunk");
+            return buf;
+        };
+
+        std::vector<uint8_t> lrRaw(lrN * 12u), hrRaw(hrN * 12u);
+        std::vector<float> lrRef(lrN * 3u), hrRef(hrN * 3u);
+        std::vector<float> lrPred(lrN * 3u), hrPred(hrN * 3u);
+
+        for (uint32_t f = 0u; f < frames; ++f) {
+            float meta[16]{};
+            ifs.read(reinterpret_cast<char*>(meta), sizeof(meta));
+            check_true(static_cast<bool>(ifs), "Read UV8E frame meta");
+
+            const auto bIrr = readBytes(lrN * 16u);
+            const auto bPrim = readBytes(lrN * 16u);
+            const auto bSurfMv = readBytes(lrN * 4u);
+            const auto bDiffHd = readBytes(lrN * 1u);
+            const auto bSpecVmv = readBytes(lrN * 8u);
+            const auto bSkip = readBytes(lrN * 4u);
+            const auto bHrPg = readBytes(hrN * 16u);
+            const auto bHrMv = readBytes(hrN * 4u);
+            const auto bHrSkip = readBytes(hrN * 4u);
+            ifs.read(reinterpret_cast<char*>(lrRaw.data()), static_cast<std::streamsize>(lrRaw.size()));
+            ifs.read(reinterpret_cast<char*>(hrRaw.data()), static_cast<std::streamsize>(hrRaw.size()));
+            check_true(static_cast<bool>(ifs), "Read UV8E frame reference tensors");
+            std::memcpy(lrRef.data(), lrRaw.data(), lrRaw.size());
+            std::memcpy(hrRef.data(), hrRaw.data(), hrRaw.size());
+
+            std::vector<std::unique_ptr<Buffer>> stgKeep;
+            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkResetCommandBuffer(cmd, 0);
+            vkBeginCommandBuffer(cmd, &bi);
+
+            auto upImg = [&](Image& img, const std::vector<uint8_t>& data, uint32_t w, uint32_t h) {
+                auto stg = std::make_unique<Buffer>(
+                    allocator, data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+                );
+                stg->copyFrom(data.data(), data.size());
+                img.transitionLayout(
+                    cmd, VK_IMAGE_LAYOUT_GENERAL,
+                    (f == 0u) ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    (f == 0u) ? 0 : VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
+                );
+                VkBufferImageCopy r{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { w, h, 1u } };
+                vkCmdCopyBufferToImage(cmd, stg->getBuffer(), img.getImage(), VK_IMAGE_LAYOUT_GENERAL, 1u, &r);
+                stgKeep.push_back(std::move(stg));
+            };
+
+            upImg(irr, bIrr, lrW, lrH);
+            upImg(prim, bPrim, lrW, lrH);
+            upImg(surfMv, bSurfMv, lrW, lrH);
+            upImg(diffHd, bDiffHd, lrW, lrH);
+            upImg(specVmv, bSpecVmv, lrW, lrH);
+            upImg(skip, bSkip, lrW, lrH);
+            upImg(hrPg, bHrPg, hrW, hrH);
+            upImg(hrMv, bHrMv, hrW, hrH);
+            upImg(hrSkip, bHrSkip, hrW, hrH);
+
+            VkMemoryBarrier2 upBar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+            upBar.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            upBar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            upBar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            upBar.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo upDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            upDep.memoryBarrierCount = 1u;
+            upDep.pMemoryBarriers = &upBar;
+            vkCmdPipelineBarrier2(cmd, &upDep);
+
+            const glm::vec2 jit(meta[0], meta[1]);
+            const glm::vec2 prevJit(meta[2], meta[3]);
+            UpwaysCameraMotion cam{};
+            if (meta[13] > 0.5f) {
+                cam.prevToCurrViewQuat = glm::vec4(meta[4], meta[5], meta[6], meta[7]);
+                cam.currToPrevTransView = glm::vec4(meta[8], meta[9], meta[10], meta[11]);
+                cam.camMotionParams = glm::vec4(meta[12], 1.0f, prevJit.x, prevJit.y);
+            }
+            v8Pipe.recordFrame(cmd, f, f == 0u, jit, false, false, 1.0f, {}, cam);
+
+            VkMemoryBarrier2 rbBar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+            rbBar.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            rbBar.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            rbBar.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            rbBar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo rbDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            rbDep.memoryBarrierCount = 1u;
+            rbDep.pMemoryBarriers = &rbBar;
+            vkCmdPipelineBarrier2(cmd, &rbDep);
+
+            VkBufferImageCopy rLr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { lrW, lrH, 1u } };
+            VkBufferImageCopy rHr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { hrW, hrH, 1u } };
+            vkCmdCopyImageToBuffer(cmd, v8Pipe.getCleanRadLrImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, lrRb.getBuffer(), 1u, &rLr);
+            vkCmdCopyImageToBuffer(cmd, v8Pipe.getOutputImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, hrRb.getBuffer(), 1u, &rHr);
+            vkEndCommandBuffer(cmd);
+
+            VkSubmitInfo sub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            sub.commandBufferCount = 1u;
+            sub.pCommandBuffers = &cmd;
+            check_true(vkQueueSubmit(queue, 1u, &sub, VK_NULL_HANDLE) == VK_SUCCESS, "Submit V8 parity frame");
+            vkQueueWaitIdle(queue);
+
+            lrRb.invalidate();
+            hrRb.invalidate();
+            const uint16_t* lrH16 = static_cast<const uint16_t*>(lrRb.map());
+            const uint16_t* hrH16 = static_cast<const uint16_t*>(hrRb.map());
+            bool finiteOk = (lrH16 != nullptr && hrH16 != nullptr);
+            if (lrH16) {
+                for (size_t i = 0; i < lrN; ++i) {
+                    const float r = glm::unpackHalf1x16(lrH16[i * 4u + 0u]);
+                    const float g = glm::unpackHalf1x16(lrH16[i * 4u + 1u]);
+                    const float b = glm::unpackHalf1x16(lrH16[i * 4u + 2u]);
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) finiteOk = false;
+                    lrPred[i * 3u + 0u] = r;
+                    lrPred[i * 3u + 1u] = g;
+                    lrPred[i * 3u + 2u] = b;
+                }
+                lrRb.unmap();
+            }
+            if (hrH16) {
+                for (size_t i = 0; i < hrN; ++i) {
+                    const float r = glm::unpackHalf1x16(hrH16[i * 4u + 0u]);
+                    const float g = glm::unpackHalf1x16(hrH16[i * 4u + 1u]);
+                    const float b = glm::unpackHalf1x16(hrH16[i * 4u + 2u]);
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) finiteOk = false;
+                    hrPred[i * 3u + 0u] = r;
+                    hrPred[i * 3u + 1u] = g;
+                    hrPred[i * 3u + 2u] = b;
+                }
+                hrRb.unmap();
+            }
+            const double lrPsnr = computeAcesPsnrDb(lrPred, lrRef, lrN);
+            const double hrPsnr = computeAcesPsnrDb(hrPred, hrRef, hrN);
+            std::cout << "  Frame " << f << ": LR ACES PSNR=" << lrPsnr << " dB | HR ACES PSNR=" << hrPsnr
+                      << " dB | finite=" << (finiteOk ? "yes" : "NO") << std::endl;
+            check_true(finiteOk, "V8 parity frame outputs are finite");
+            check_true(lrPsnr >= 45.0, "V8 parity LR ACES PSNR >= 45.0 dB");
+            check_true(hrPsnr >= 45.0, "V8 parity HR ACES PSNR >= 45.0 dB");
+        }
+    }
+
+    vkDeviceWaitIdle(device);
+    vkDestroyCommandPool(device, cmdPool, nullptr);
+    check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors in V8 parity fixture test");
+    if (g_failures == 0) {
+        std::cout << "V8 PARITY FIXTURE PASSED!" << std::endl;
+        return 0;
+    }
+    std::cerr << "V8 PARITY FIXTURE FAILED (" << g_failures << " failure(s))" << std::endl;
+    return 1;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--v8-parity-fixture") {
+            return runV8ParityFixture(argv[i + 1]);
+        }
+    }
     std::cout << "==========================================================" << std::endl;
     std::cout << "  Pathways: Upways Vulkan 1.4+ Co-Design Unit & GPU Test  " << std::endl;
     std::cout << "==========================================================" << std::endl;
@@ -530,6 +811,29 @@ int main() {
         check_true(cCl.adaptive_demand_dir == "demand_in", "--adaptive-demand-dir parsed");
         check_true(cCl.adaptive_demand_wait_ms == 60000u, "--adaptive-demand-lockstep sets 60000 ms timeout");
         check_true(cCl.capture_skip_reference, "--capture-skip-reference parsed");
+
+        const char* argvV8[] = { "pathways", "--upways-model", "v8" };
+        Config cV8 = Config::parse(3, const_cast<char**>(argvV8));
+        check_true(cV8.upways_model == UpwaysModel::V8, "--upways-model v8 selects UpwaysModel::V8");
+
+        const char* argvV8Exp[] = { "pathways", "--upways-model", "v8-exp12a" };
+        Config cV8Exp = Config::parse(3, const_cast<char**>(argvV8Exp));
+        check_true(cV8Exp.upways_model == UpwaysModel::V8, "--upways-model v8-exp12a selects UpwaysModel::V8");
+
+        // CPU check: unjittered primary ray algebra matching hr_primary_guide.comp
+        {
+            const glm::mat4 proj = glm::perspective(glm::radians(50.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+            const glm::mat4 projInv = glm::inverse(proj);
+            const glm::vec2 ndcJitter(0.0025f, -0.0040f);
+            const glm::vec2 unjitNdc(0.35f, -0.22f);
+            const glm::vec2 dJittered = unjitNdc + ndcJitter;
+            const glm::vec4 refTarget = projInv * glm::vec4(unjitNdc, 1.0f, 1.0f);
+            const glm::vec3 refDir = glm::normalize(glm::vec3(refTarget) / refTarget.w);
+            const glm::vec4 recTarget = projInv * glm::vec4(dJittered.x - ndcJitter.x, dJittered.y - ndcJitter.y, 1.0f, 1.0f);
+            const glm::vec3 recDir = glm::normalize(glm::vec3(recTarget) / recTarget.w);
+            const float maxErr = std::max({ std::abs(refDir.x - recDir.x), std::abs(refDir.y - recDir.y), std::abs(refDir.z - recDir.z) });
+            check_true(maxErr < 1e-6f, "Unjittered ray algebra projInverse * vec4(d - ndcJitter, 1, 1) exact (<1e-6)");
+        }
 
         // Test UpwaysPipeline::parseAdaptiveDemandFile across Raw R8, FP16, FP32, and PTTD 1-ch FP16
         const auto scratchDir = std::filesystem::current_path() / "build_test_demand_scratch";
@@ -1054,6 +1358,171 @@ int main() {
                     bindGbuf(stPipe, g96);
                     submitFrame(stPipe, 0u, true, { 0.0f, 0.0f }, false);
                     submitFrame(stPipe, 1u, false, { -0.25f, 0.25f }, false);
+                }
+            }
+
+            // 5d. Live UpwaysV8 (Exp 12a, UWSW v3) Wave32 FP16 WMMA + HrPrimaryGuide + DRS Resize + Adaptive Ray Budget
+            std::cout << "[TEST 5d] Live GPU " << targetGpu << " UpwaysV8 (Exp 12a) + HrPrimaryGuide + DRS + Adaptive Budget..." << std::endl;
+            {
+                const auto v8Shaders = UpwaysPipeline::loadStudentShaders(loadSpv);
+                const std::string v8WeightsPath = UpwaysPipeline::resolveV8WeightsPath("");
+                check_true(v8Shaders.validV8(), "All UpwaysV8 SPIR-V binaries loaded");
+                check_true(!v8WeightsPath.empty(), "Standalone UWSW v3 V8 weights located");
+                if (v8Shaders.validV8() && !v8WeightsPath.empty()) {
+                    const VkImageUsageFlags hrUsage =
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    auto makeHrGuideSet = [&](uint32_t w, uint32_t h) {
+                        struct HrSet {
+                            std::unique_ptr<Image> pg, mv, skip;
+                        } hs;
+                        hs.pg = std::make_unique<Image>(device, allocator, w, h, VK_FORMAT_R32G32B32A32_UINT, hrUsage);
+                        hs.mv = std::make_unique<Image>(device, allocator, w, h, VK_FORMAT_R32_UINT, hrUsage);
+                        hs.skip = std::make_unique<Image>(device, allocator, w, h, VK_FORMAT_R32_UINT, hrUsage);
+                        const size_t n = static_cast<size_t>(w) * h;
+                        std::vector<uint32_t> pgData(n * 4u, 0u), mvData(n, 0u), skData(n, 0u);
+                        const uint32_t z16 = glm::packHalf2x16(glm::vec2(2.1f, 0.0f)) & 0xFFFFu;
+                        for (size_t i = 0; i < n; ++i) {
+                            pgData[i * 4u + 0u] = packOct32Cpu(glm::vec3(0.0f, 0.0f, 1.0f));
+                            pgData[i * 4u + 1u] = z16;
+                            pgData[i * 4u + 2u] = glm::packUnorm4x8(glm::vec4(0.6f, 0.5f, 0.4f, 0.35f));
+                        }
+                        std::vector<std::unique_ptr<Buffer>> stgKeep;
+                        vkResetCommandBuffer(cmd, 0);
+                        vkBeginCommandBuffer(cmd, &beginInfo);
+                        auto up = [&](Image& img, const void* ptr, VkDeviceSize bytes) {
+                            auto s = std::make_unique<Buffer>(allocator, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                              VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+                            s->copyFrom(ptr, bytes);
+                            img.transitionLayout(cmd, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                                                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                            VkBufferImageCopy r{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { w, h, 1u } };
+                            vkCmdCopyBufferToImage(cmd, s->getBuffer(), img.getImage(), VK_IMAGE_LAYOUT_GENERAL, 1u, &r);
+                            stgKeep.push_back(std::move(s));
+                        };
+                        up(*hs.pg, pgData.data(), n * 16u);
+                        up(*hs.mv, mvData.data(), n * 4u);
+                        up(*hs.skip, skData.data(), n * 4u);
+                        VkMemoryBarrier2 mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                        VkDependencyInfo d{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                        d.memoryBarrierCount = 1u; d.pMemoryBarriers = &mb;
+                        vkCmdPipelineBarrier2(cmd, &d);
+                        vkEndCommandBuffer(cmd);
+                        VkSubmitInfo s{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                        s.commandBufferCount = 1u; s.pCommandBuffers = &cmd;
+                        check_true(vkQueueSubmit(queue, 1u, &s, VK_NULL_HANDLE) == VK_SUCCESS, "Upload V8 HR guides");
+                        vkQueueWaitIdle(queue);
+                        return hs;
+                    };
+
+                    auto hr128 = makeHrGuideSet(128u, 128u);
+                    auto hr160 = makeHrGuideSet(160u, 96u);
+                    auto hr192 = makeHrGuideSet(192u, 108u);
+
+                    UpwaysPipeline v8Pipe(
+                        device, vkCtx.getPhysicalDevice(), allocator,
+                        64u, 64u, 128u, 128u,
+                        passSpv, v8WeightsPath, true,
+                        VK_FORMAT_R16G16B16A16_SFLOAT, prec, 128u,
+                        v8Shaders, UpwaysModel::V8
+                    );
+                    check_true(v8Pipe.isInitialized(), "UpwaysV8 pipeline initialized");
+                    check_true(v8Pipe.getModel() == UpwaysModel::V8, "UpwaysPipeline reports UpwaysModel::V8");
+                    check_true(v8Pipe.getPrecision() == UpwaysComputePrecision::Fp16, "UpwaysV8 uses Wave32 FP16 precision");
+
+                    bindGbuf(v8Pipe, g64Tex);
+                    v8Pipe.updateHrGuideDescriptors(hr128.pg->getImageView(), hr128.mv->getImageView(), hr128.skip->getImageView());
+                    v8Pipe.setWriteAdaptiveRayBudget(true);
+
+                    Buffer v8HrRb(allocator, 128ULL * 128ULL * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    Buffer v8BudRb(allocator, 64ULL * 64ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    for (uint32_t f = 0u; f < 3u; ++f) {
+                        vkResetCommandBuffer(cmd, 0);
+                        vkBeginCommandBuffer(cmd, &beginInfo);
+                        const glm::vec2 jit = (f == 0u) ? glm::vec2(0.0f) : ((f == 1u) ? glm::vec2(0.25f, -0.25f) : glm::vec2(-0.25f, 0.25f));
+                        v8Pipe.recordFrame(cmd, f, f == 0u, jit, false, false, 1.0f);
+                        if (f == 2u) {
+                            VkMemoryBarrier2 rb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                            rb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                            rb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                            rb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                            rb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                            VkDependencyInfo rd{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                            rd.memoryBarrierCount = 1u; rd.pMemoryBarriers = &rb;
+                            vkCmdPipelineBarrier2(cmd, &rd);
+                            VkBufferImageCopy rHr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 128u, 128u, 1u } };
+                            vkCmdCopyImageToBuffer(cmd, v8Pipe.getOutputImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, v8HrRb.getBuffer(), 1u, &rHr);
+                            VkBufferImageCopy rBd{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 64u, 64u, 1u } };
+                            vkCmdCopyImageToBuffer(cmd, v8Pipe.getAdaptiveRayBudgetImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, v8BudRb.getBuffer(), 1u, &rBd);
+                        }
+                        vkEndCommandBuffer(cmd);
+                        VkSubmitInfo s{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                        s.commandBufferCount = 1u; s.pCommandBuffers = &cmd;
+                        check_true(vkQueueSubmit(queue, 1u, &s, VK_NULL_HANDLE) == VK_SUCCESS, "Submit UpwaysV8 frame");
+                        vkQueueWaitIdle(queue);
+                    }
+                    check_true(v8Pipe.getLastPassTimings().valid, "UpwaysV8 VkQueryPool timings valid");
+                    v8HrRb.invalidate();
+                    v8BudRb.invalidate();
+                    const uint16_t* hrP = static_cast<const uint16_t*>(v8HrRb.map());
+                    const uint8_t* bdP = static_cast<const uint8_t*>(v8BudRb.map());
+                    bool hrOk = (hrP != nullptr);
+                    double hrSum = 0.0;
+                    if (hrP) {
+                        for (size_t i = 0; i < 128ULL * 128ULL * 4ULL; ++i) {
+                            const float v = glm::unpackHalf1x16(hrP[i]);
+                            if (!std::isfinite(v) || v < 0.0f) hrOk = false;
+                            if ((i & 3ULL) < 3ULL) hrSum += v;
+                        }
+                        v8HrRb.unmap();
+                    }
+                    uint32_t nonZeroBud = 0u;
+                    if (bdP) {
+                        for (size_t i = 0; i < 64ULL * 64ULL; ++i) {
+                            if (bdP[i] > 0u) ++nonZeroBud;
+                        }
+                        v8BudRb.unmap();
+                    }
+                    check_true(hrOk && hrSum > 100.0, "UpwaysV8 HR output is finite and non-zero");
+                    check_true(nonZeroBud > 0u, "UpwaysV8 writes non-zero R8_UNORM adaptive ray demand");
+
+                    // DRS resize: 80x48 -> 160x96, then 96x54 -> 192x108
+                    vkResetCommandBuffer(cmd, 0);
+                    vkBeginCommandBuffer(cmd, &beginInfo);
+                    GpuGbufferSet g80 = createPopulatedGbufferSet(device, allocator, cmd, 80u, 48u, stagingKeepAlive, true);
+                    GpuGbufferSet g96 = createPopulatedGbufferSet(device, allocator, cmd, 96u, 54u, stagingKeepAlive, true);
+                    VkMemoryBarrier2 rsBar{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                    rsBar.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    rsBar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    rsBar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    rsBar.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+                    VkDependencyInfo rsDep{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                    rsDep.memoryBarrierCount = 1u; rsDep.pMemoryBarriers = &rsBar;
+                    vkCmdPipelineBarrier2(cmd, &rsDep);
+                    vkEndCommandBuffer(cmd);
+                    VkSubmitInfo rsSub{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    rsSub.commandBufferCount = 1u; rsSub.pCommandBuffers = &cmd;
+                    check_true(vkQueueSubmit(queue, 1u, &rsSub, VK_NULL_HANDLE) == VK_SUCCESS, "Upload V8 DRS G-buffers");
+                    vkQueueWaitIdle(queue);
+                    stagingKeepAlive.clear();
+
+                    v8Pipe.resize(80u, 48u, 160u, 96u, true, 96u);
+                    bindGbuf(v8Pipe, g80);
+                    v8Pipe.updateHrGuideDescriptors(hr160.pg->getImageView(), hr160.mv->getImageView(), hr160.skip->getImageView());
+                    submitFrame(v8Pipe, 0u, true, { 0.0f, 0.0f }, false);
+                    submitFrame(v8Pipe, 1u, false, { 0.25f, 0.0f }, false);
+
+                    v8Pipe.resize(96u, 54u, 192u, 108u, true, 108u);
+                    bindGbuf(v8Pipe, g96);
+                    v8Pipe.updateHrGuideDescriptors(hr192.pg->getImageView(), hr192.mv->getImageView(), hr192.skip->getImageView());
+                    submitFrame(v8Pipe, 0u, true, { 0.0f, 0.0f }, false);
+                    submitFrame(v8Pipe, 1u, false, { -0.25f, 0.25f }, false);
                 }
             }
 

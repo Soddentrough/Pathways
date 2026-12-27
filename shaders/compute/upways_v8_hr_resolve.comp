@@ -1,0 +1,392 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) Stage 4b: Algebraic Rational 9-Tap HR Resolve + Guarded Paired HR TAA.
+// Exact port of verified benchmarks/vulkan_v8/v8_s4_hr_fast.comp (Candidate B + PSR-geom skip + Euclidean fallback).
+// Uses separate ping-pong uCurrHr / tPrevHr so exposureScale never contaminates TAA history.
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint  SPEC_GUARDED_TAA      = 1u;
+layout(constant_id = 1) const uint  SPEC_TAA_INNOV_REJECT = 1u;
+layout(constant_id = 2) const float SPEC_TAA_MAX_W_PREV   = 0.85;
+layout(constant_id = 3) const uint  SPEC_HR_GUIDE_MODE    = 1u;
+
+layout(push_constant) uniform V8HrPc {
+    int lrW, lrH, hrW, hrH;
+    int fullLrH, fullHrW, fullHrH;
+    uint bandLrY0, bandHrY0, keepHrYStart, keepHrYEnd;
+    float jitterX, jitterY, exposureScale;
+    uint flags; // bit0=resetHistory, bit3=fusedBandPack, bit4=skipDisplayImg
+    uint pad0;
+} pc;
+
+layout(set = 0, binding = 0)                     uniform sampler2D tCleanRadLr;
+layout(set = 0, binding = 1, r32ui)    readonly  uniform uimage2D  uCurrGeomL0;
+layout(set = 0, binding = 2)                     uniform sampler2D tKParams0;     // [cosT, sinT, invSpEff, invSqEff]
+layout(set = 0, binding = 3)                     uniform sampler2D tKParams1;     // [betaRing, deltaClamp, edgePoly, alpha*guard]
+layout(set = 0, binding = 4)                     uniform sampler2D tPrevHr;       // unscaled [rgb, w_prev]
+layout(set = 0, binding = 5)                     uniform sampler2D tSurfaceMvLr;  // unused if r32ui bound below
+layout(set = 0, binding = 6, rgba16f)  writeonly uniform image2D   uOutputColor;  // [rgb * exposure, 1.0]
+layout(set = 0, binding = 7, rgba16f)  writeonly uniform image2D   uCurrHr;       // unscaled [rgb, w_next]
+layout(set = 0, binding = 8, rg32ui)   readonly  uniform uimage2D  uIrrLr;        // Candidate B [eDiffStore, eSpecStore]
+layout(set = 0, binding = 9, rgba32ui) readonly  uniform uimage2D  uRemodL0;      // sky/rough/isTrans
+layout(set = 0, binding = 10, rgba32ui) readonly uniform uimage2D  uHrPrimaryGuide;
+layout(set = 0, binding = 11, r32ui)   readonly  uniform uimage2D  uHrSkip;
+layout(set = 0, binding = 12, r32ui)   readonly  uniform uimage2D  uHrSurfaceMv;
+layout(set = 0, binding = 13, r32ui)   readonly  uniform uimage2D  uSurfMvLrImg;
+layout(set = 0, binding = 14, std430)  writeonly buffer BandPackOut { uint bandPack[]; };
+
+shared f16vec4 s_lrRad[209];
+shared f16vec4 s_lrGeo[209];
+shared f16vec4 s_lrSpec[209];
+
+void unpackGeomL0Compact(uint packed, out vec3 nrm, out float z) {
+    int qx = bitfieldExtract(int(packed), 0, 8);
+    int qy = bitfieldExtract(int(packed), 8, 8);
+    vec2 e = clamp(vec2(float(qx), float(qy)) * (1.0 / 127.0), vec2(-1.0), vec2(1.0));
+    float vz = 1.0 - abs(e.x) - abs(e.y);
+    if (vz < 0.0) {
+        vec2 sgn = mix(vec2(-1.0), vec2(1.0), greaterThanEqual(e, vec2(0.0)));
+        e = (1.0 - abs(e.yx)) * sgn;
+    }
+    nrm = normSafe(vec3(e.x, e.y, vz));
+    z = sanScalar(unpackHalf2x16(packed >> 16u).x, 10000.0);
+}
+
+vec2 sampleSurfMvLr(vec2 coord, int lrW, int lrH) {
+    ivec2 i0 = ivec2(floor(coord));
+    vec2 f = clamp(coord - vec2(i0), vec2(0.0), vec2(1.0));
+    ivec2 q00 = clamp(i0, ivec2(0), ivec2(lrW - 1, lrH - 1));
+    ivec2 q10 = clamp(i0 + ivec2(1, 0), ivec2(0), ivec2(lrW - 1, lrH - 1));
+    ivec2 q01 = clamp(i0 + ivec2(0, 1), ivec2(0), ivec2(lrW - 1, lrH - 1));
+    ivec2 q11 = clamp(i0 + ivec2(1, 1), ivec2(0), ivec2(lrW - 1, lrH - 1));
+    vec2 m00 = unpackHalf2x16(imageLoad(uSurfMvLrImg, q00).r);
+    vec2 m10 = unpackHalf2x16(imageLoad(uSurfMvLrImg, q10).r);
+    vec2 m01 = unpackHalf2x16(imageLoad(uSurfMvLrImg, q01).r);
+    vec2 m11 = unpackHalf2x16(imageLoad(uSurfMvLrImg, q11).r);
+    return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    uint lx = t & 15u, ly = t >> 4u;
+    int lrW = pc.lrW, lrH = pc.lrH;
+    int hrW = pc.hrW, hrH = pc.hrH;
+    int fullLrH = max(pc.fullLrH, lrH);
+    int fullHrH = max(pc.fullHrH, hrH);
+    float sx = float(lrW) / float(max(hrW, 1));
+    float sy = float(fullLrH) / float(max(fullHrH, 1));
+    vec2 lrOverFullHr = vec2(sx, sy);
+
+    int wgX = int(gl_WorkGroupID.x * 16u), wgY = int(gl_WorkGroupID.y * 8u);
+    float jx = clamp(sanScalar(pc.jitterX, 0.0), -1.0, 1.0);
+    float jy = clamp(sanScalar(pc.jitterY, 0.0), -1.0, 1.0);
+
+    vec2 cMin = (vec2(wgX,      wgY     + int(pc.bandHrY0)) + 0.5) * lrOverFullHr - 0.5 - vec2(0.0, float(pc.bandLrY0)) - vec2(jx, jy);
+    vec2 cMax = (vec2(wgX + 15, wgY + 7 + int(pc.bandHrY0)) + 0.5) * lrOverFullHr - 0.5 - vec2(0.0, float(pc.bandLrY0)) - vec2(jx, jy);
+    ivec2 lrC0 = clamp(ivec2(roundEven(cMin)) - 1, ivec2(0), ivec2(lrW - 1, lrH - 1));
+    ivec2 lrC1 = clamp(ivec2(roundEven(cMax)) + 1, ivec2(0), ivec2(lrW - 1, lrH - 1));
+    uint tileW = clamp(uint(lrC1.x - lrC0.x + 1), 1u, 19u);
+    uint tileH = clamp(uint(lrC1.y - lrC0.y + 1), 1u, 11u);
+    uint numLr = tileW * tileH;
+
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint ap = pass * 128u + t;
+        if (ap < numLr) {
+            uint ay = ap / tileW;
+            uint ax = ap - ay * tileW;
+            ivec2 q = clamp(ivec2(lrC0.x + int(ax), lrC0.y + int(ay)), ivec2(0), ivec2(lrW - 1, lrH - 1));
+            vec3 nrm; float pkZ;
+            unpackGeomL0Compact(imageLoad(uCurrGeomL0, q).r, nrm, pkZ);
+            float dep = clamp(abs(pkZ), 0.0, 10000.0);
+            if (SPEC_HR_GUIDE_MODE != 0u) {
+                uvec2 irr = imageLoad(uIrrLr, q).xy;
+                uvec4 rm  = imageLoad(uRemodL0, q);
+                bool pxSky = ((rm.x >> 31u) != 0u) || (dep >= 9999.0);
+                float roughLr = float((rm.x >> 24u) & 0x7Fu) * (1.0 / 127.0);
+                float isTransLr = ((rm.y >> 31u) != 0u) ? 1.0 : 0.0;
+                vec3 eD = (irr.x != 0u) ? clampFp16Rgb(sanRgb(unpackRGB9E5(irr.x))) : vec3(0.0);
+                vec3 eS = (irr.y != 0u) ? clampFp16Rgb(sanRgb(unpackRGB9E5(irr.y))) : vec3(0.0);
+                s_lrRad[ap]  = f16vec4(float16_t(eD.r), float16_t(eD.g), float16_t(eD.b), float16_t(pxSky ? -1.0 : roughLr));
+                s_lrSpec[ap] = f16vec4(float16_t(eS.r), float16_t(eS.g), float16_t(eS.b), float16_t(isTransLr));
+                s_lrGeo[ap]  = f16vec4(float16_t(dep), float16_t(nrm.x), float16_t(nrm.y), float16_t(nrm.z));
+            } else {
+                vec4 rad = texelFetch(tCleanRadLr, q, 0);
+                bool pxSky = (rad.a < 0.0) || (dep >= 9999.0);
+                s_lrRad[ap] = f16vec4(float16_t(rad.r), float16_t(rad.g), float16_t(rad.b), float16_t(pxSky ? -1.0 : 1.0));
+                s_lrGeo[ap] = f16vec4(float16_t(dep), float16_t(nrm.x), float16_t(nrm.y), float16_t(nrm.z));
+            }
+        }
+    }
+    barrier();
+
+    ivec2 hrPos = ivec2(wgX + int(lx), wgY + int(ly));
+    if (hrPos.x >= hrW || hrPos.y >= hrH) return;
+
+    float cx = (float(hrPos.x) + 0.5) * sx - 0.5 - jx;
+    float cy = (float(hrPos.y + int(pc.bandHrY0)) + 0.5) * sy - 0.5 - float(pc.bandLrY0) - jy;
+    int ix0 = clamp(int(roundEven(cx)), 0, lrW - 1);
+    int iy0 = clamp(int(roundEven(cy)), 0, lrH - 1);
+    int lcX = clamp(ix0 - lrC0.x, 0, int(tileW) - 1);
+    int lcY = clamp(iy0 - lrC0.y, 0, int(tileH) - 1);
+
+    vec3 hrOut = vec3(0.0);
+    float wNext = 1.0;
+
+    if (SPEC_HR_GUIDE_MODE != 0u) {
+        uvec4 pg = imageLoad(uHrPrimaryGuide, hrPos);
+        vec3 nHrF = unpackOct32(pg.x);
+        float zHrF = clamp(sanScalar(unpackHalf2x16(pg.y & 0xFFFFu).x, 10000.0), 0.0, 10000.0);
+        bool transHr   = (pg.y & (1u << 16u)) != 0u;
+        bool hasSkipHr = (pg.y & (1u << 19u)) != 0u;
+        bool skyHr     = (zHrF >= 9999.0);
+        vec4 albR = unpackUnorm4x8(pg.z);
+        vec3 albDiffHrF = clamp(albR.rgb, vec3(0.0), vec3(1.0));
+        float roughHrF  = clamp(albR.a, 0.0, 1.0);
+        vec3 skipHrF = vec3(0.0);
+        if (hasSkipHr) {
+            uint skW = imageLoad(uHrSkip, hrPos).r;
+            if (skW != 0u) skipHrF = clampFp16Rgb(sanRgb(unpackRGB9E5(skW)));
+        }
+
+        if (skyHr) {
+            hrOut = skipHrF;
+            wNext = 1.0;
+        } else {
+            vec2 kpUv = (vec2(cx, cy) + 0.5) / vec2(float(lrW), float(lrH));
+            vec4 kp0 = texture(tKParams0, kpUv);
+            vec4 kp1 = texture(tKParams1, kpUv);
+            float cosT = kp0.x, sinT = kp0.y, invSp = kp0.z, invSq = kp0.w;
+            float betaRing = kp1.x, deltaClamp = kp1.y, edgePoly = kp1.z, hrKeepGate = kp1.w;
+
+            vec3 albEff = transHr ? vec3(1.0) : albDiffHrF;
+            vec3 accD = vec3(0.0), accS = vec3(0.0);
+            vec3 accDP = vec3(0.0), accSP = vec3(0.0);
+            vec3 dMin = vec3(65504.0), dMax = vec3(0.0);
+            vec3 sMin = vec3(65504.0), sMax = vec3(0.0);
+            float wSum = 0.0, posSum = 0.0;
+            bool anyValid = false;
+
+            float bestSameD2 = 1e9, bestAnyD2 = 1e9;
+            vec3 bestSameD = vec3(0.0), bestSameS = vec3(0.0);
+            vec3 bestAnyD = vec3(0.0), bestAnyS = vec3(0.0);
+            bool bestAnyTrans = transHr;
+            bool hasSame = false, hasAny = false;
+
+            [[unroll]] for (int oy = -1; oy <= 1; ++oy) {
+                [[unroll]] for (int ox = -1; ox <= 1; ++ox) {
+                    int qx = clamp(ix0 + ox, 0, lrW - 1);
+                    int qy = clamp(iy0 + oy, 0, lrH - 1);
+                    uint ap = uint(clamp(qy - lrC0.y, 0, int(tileH) - 1)) * tileW
+                            + uint(clamp(qx - lrC0.x, 0, int(tileW) - 1));
+                    f16vec4 rLr = s_lrRad[ap];
+                    f16vec4 sLr = s_lrSpec[ap];
+                    f16vec4 gLr = s_lrGeo[ap];
+                    vec3 ed9 = vec3(rLr.rgb);
+                    vec3 es9 = vec3(sLr.rgb);
+                    float r9 = float(rLr.a);
+                    bool trans9 = float(sLr.a) > 0.5;
+                    float z9 = float(gLr.x);
+                    vec3 n9 = vec3(gLr.yzw);
+                    bool sky9 = (r9 < 0.0) || (z9 >= 9999.0);
+
+                    float dx = float(qx) - cx;
+                    float dy = float(qy) - cy;
+                    float d2Euc = dx * dx + dy * dy;
+                    if (!sky9) {
+                        if (d2Euc < bestAnyD2) {
+                            bestAnyD2 = d2Euc; bestAnyD = ed9; bestAnyS = es9; bestAnyTrans = trans9; hasAny = true;
+                        }
+                        if ((trans9 == transHr) && (d2Euc < bestSameD2)) {
+                            bestSameD2 = d2Euc; bestSameD = ed9; bestSameS = es9; hasSame = true;
+                        }
+                    }
+
+                    float matMatch = (!sky9 && (trans9 == transHr)) ? 1.0 : 0.0;
+                    float wGeom = matMatch;
+                    if (!transHr && matMatch > 0.0) {
+                        float dz = clamp(abs(zHrF - z9) / max(zHrF, 0.10), 0.0, 2.0);
+                        float dn = clamp(1.0 - dot(nHrF, n9), 0.0, 2.0);
+                        float dr = abs(roughHrF - r9);
+                        float ge = max(0.0, 1.0 - (edgePoly * dz + 1.5 * dn + 2.0 * dr));
+                        wGeom = ge * ge;
+                    }
+
+                    float rx = dx * cosT + dy * sinT;
+                    float ry = -dx * sinT + dy * cosT;
+                    float r2 = (rx * invSp) * (rx * invSp) + (ry * invSq) * (ry * invSq);
+                    float u = clamp(0.18 * r2, 0.0, 1.0);
+                    float om = 1.0 - u;
+                    float om2 = om * om;
+                    float gPos = om2 * om;
+                    float gNeg = betaRing * max(u - 0.12, 0.0) * om2;
+
+                    float wR = (gPos - gNeg) * wGeom;
+                    float wP = gPos * wGeom;
+                    accD += ed9 * wR; accS += es9 * wR;
+                    accDP += ed9 * wP; accSP += es9 * wP;
+                    wSum += wR; posSum += wP;
+                    if (wGeom > 1e-4) {
+                        dMin = min(dMin, ed9); dMax = max(dMax, ed9);
+                        sMin = min(sMin, es9); sMax = max(sMax, es9);
+                        anyValid = true;
+                    }
+                }
+            }
+
+            bool hasPos = (posSum > 1e-4) && anyValid;
+            vec3 baseHr;
+            vec3 boxLo, boxHi;
+            if (hasPos) {
+                bool useSigned = wSum > 1e-3;
+                float invW = 1.0 / max(useSigned ? wSum : posSum, 1e-4);
+                vec3 edF = (useSigned ? accD : accDP) * invW;
+                vec3 esF = (useSigned ? accS : accSP) * invW;
+                vec3 dMar = deltaClamp * (dMax - dMin + 1e-3);
+                vec3 sMar = deltaClamp * (sMax - sMin + 1e-3);
+                vec3 dLo = max(dMin - dMar, vec3(0.0)), dHi = dMax + dMar;
+                vec3 sLo = max(sMin - sMar, vec3(0.0)), sHi = sMax + sMar;
+                vec3 edHr = clamp(edF, dLo, dHi);
+                vec3 esHr = clamp(esF, sLo, sHi);
+                baseHr = clampFp16Rgb(sanRgb(edHr * albEff + esHr + skipHrF));
+                boxLo = dLo * albEff + sLo + skipHrF;
+                boxHi = dHi * albEff + sHi + skipHrF;
+            } else {
+                vec3 fb = vec3(0.0);
+                if (hasSame) {
+                    fb = bestSameD * albEff + bestSameS;
+                } else if (hasAny) {
+                    if (bestAnyTrans != transHr) {
+                        fb = transHr ? (min(bestAnyD, vec3(4.0)) * albDiffHrF + min(bestAnyS, vec3(4.0)))
+                                     : (min(bestAnyD, vec3(4.0)) + min(bestAnyS, vec3(4.0)));
+                    } else {
+                        fb = bestAnyD * albEff + bestAnyS;
+                    }
+                }
+                baseHr = clampFp16Rgb(sanRgb(fb + skipHrF));
+                boxLo = baseHr;
+                boxHi = baseHr;
+            }
+
+            hrOut = baseHr;
+            wNext = 1.0;
+            if (SPEC_GUARDED_TAA != 0u) {
+                float d2Sub = (float(ix0) - cx) * (float(ix0) - cx) + (float(iy0) - cy) * (float(iy0) - cy);
+                float wCur = clamp(1.0 / (1.0 + 4.0 * d2Sub), 0.15, 1.0);
+                if ((pc.flags & 1u) != 0u) {
+                    hrOut = baseHr;
+                    wNext = wCur;
+                } else {
+                    vec2 mvHr = unpackHalf2x16(imageLoad(uHrSurfaceMv, hrPos).r);
+                    vec2 currUv = (vec2(float(hrPos.x), float(hrPos.y + int(pc.bandHrY0))) + 0.5) / vec2(float(hrW), float(fullHrH));
+                    vec2 prevUv = currUv - mvHr;
+                    bool inb = (prevUv.x >= 0.0) && (prevUv.x <= 1.0) && (prevUv.y >= 0.0) && (prevUv.y <= 1.0);
+                    vec4 prevRw = texture(tPrevHr, prevUv);
+                    vec3 prevClip = clamp(prevRw.rgb, boxLo, boxHi);
+                    float gInnov = 1.0;
+                    if (SPEC_TAA_INNOV_REJECT != 0u) {
+                        float denom = max(max(baseHr.r, max(baseHr.g, baseHr.b)), 0.05);
+                        vec3 dAbs = abs(prevRw.rgb - baseHr);
+                        float relShift = (dAbs.r + dAbs.g + dAbs.b) * (1.0 / 3.0) / denom;
+                        gInnov = clamp(1.0 - 1.5 * relShift, 0.0, 1.0);
+                    }
+                    float gKeep = (inb ? 1.0 : 0.0) * hrKeepGate * gInnov;
+                    float wPrevEff = clamp(prevRw.a, 0.0, SPEC_TAA_MAX_W_PREV) * gKeep;
+                    float wTot = max(wPrevEff + wCur, 1e-4);
+                    hrOut = clampFp16Rgb(sanRgb((prevClip * wPrevEff + baseHr * wCur) / wTot));
+                    wNext = clamp(wPrevEff + wCur, 0.0, SPEC_TAA_MAX_W_PREV + 1.0);
+                }
+            }
+        }
+    } else {
+        // Fallback paired-radiance mode (when HR guide images are unbound)
+        uint cAp = uint(lcY) * tileW + uint(lcX);
+        vec3 nC = vec3(s_lrGeo[cAp].yzw);
+        float zC = float(s_lrGeo[cAp].x);
+        bool skyC = (float(s_lrRad[cAp].a) < 0.0);
+
+        vec2 kpUv = (vec2(cx, cy) + 0.5) / vec2(float(lrW), float(lrH));
+        vec4 kp0 = texture(tKParams0, kpUv);
+        vec4 kp1 = texture(tKParams1, kpUv);
+        float cosT = kp0.x, sinT = kp0.y, invSp = kp0.z, invSq = kp0.w;
+        float betaRing = kp1.x, deltaClamp = kp1.y, edgePoly = kp1.z, hrKeepGate = kp1.w;
+
+        vec3 acc = vec3(0.0), accP = vec3(0.0);
+        vec3 rMin = vec3(65504.0), rMax = vec3(0.0);
+        float wSum = 0.0, posSum = 0.0;
+        [[unroll]] for (int oy = -1; oy <= 1; ++oy) {
+            [[unroll]] for (int ox = -1; ox <= 1; ++ox) {
+                int qx = clamp(ix0 + ox, 0, lrW - 1);
+                int qy = clamp(iy0 + oy, 0, lrH - 1);
+                uint ap = uint(clamp(qy - lrC0.y, 0, int(tileH) - 1)) * tileW
+                        + uint(clamp(qx - lrC0.x, 0, int(tileW) - 1));
+                vec3 rad9 = vec3(s_lrRad[ap].rgb);
+                bool sky9 = float(s_lrRad[ap].a) < 0.0;
+                float z9 = float(s_lrGeo[ap].x);
+                vec3 n9 = vec3(s_lrGeo[ap].yzw);
+                float dx = float(qx) - cx;
+                float dy = float(qy) - cy;
+                float rx = dx * cosT + dy * sinT;
+                float ry = -dx * sinT + dy * cosT;
+                float r2 = (rx * invSp) * (rx * invSp) + (ry * invSq) * (ry * invSq);
+                float u = clamp(0.18 * r2, 0.0, 1.0);
+                float om = 1.0 - u;
+                float om2 = om * om;
+                float gPos = om2 * om;
+                float gNeg = betaRing * max(u - 0.12, 0.0) * om2;
+                float dz = clamp(abs(zC - z9) / max(zC, 0.10), 0.0, 2.0);
+                float dn = clamp(1.0 - dot(nC, n9), 0.0, 2.0);
+                float ge = max(0.0, 1.0 - (edgePoly * dz + 1.5 * dn));
+                float wGeom = (sky9 == skyC) ? (ge * ge) : 0.0;
+                float wR = (gPos - gNeg) * wGeom;
+                float wP = gPos * wGeom;
+                acc += rad9 * wR; accP += rad9 * wP;
+                wSum += wR; posSum += wP;
+                rMin = min(rMin, rad9); rMax = max(rMax, rad9);
+            }
+        }
+        bool useS = wSum > 1e-3;
+        float invW = 1.0 / max(useS ? wSum : posSum, 1e-4);
+        vec3 rMar = deltaClamp * (rMax - rMin + 1e-3);
+        vec3 boxLo = rMin - rMar, boxHi = rMax + rMar;
+        vec3 baseHr = clampFp16Rgb(sanRgb(clamp((useS ? acc : accP) * invW, boxLo, boxHi)));
+        hrOut = baseHr;
+        wNext = 1.0;
+        if (SPEC_GUARDED_TAA != 0u && !skyC && (pc.flags & 1u) == 0u) {
+            float d2Sub = (float(ix0) - cx) * (float(ix0) - cx) + (float(iy0) - cy) * (float(iy0) - cy);
+            float wCur = clamp(1.0 / (1.0 + 4.0 * d2Sub), 0.15, 1.0);
+            vec2 mvLr = sampleSurfMvLr(vec2(cx, cy), lrW, lrH);
+            vec2 currUv = (vec2(float(hrPos.x), float(hrPos.y + int(pc.bandHrY0))) + 0.5) / vec2(float(hrW), float(fullHrH));
+            vec2 prevUv = currUv - mvLr;
+            bool inb = (prevUv.x >= 0.0) && (prevUv.x <= 1.0) && (prevUv.y >= 0.0) && (prevUv.y <= 1.0);
+            vec4 prevRw = texture(tPrevHr, prevUv);
+            vec3 prevClip = clamp(prevRw.rgb, boxLo, boxHi);
+            float gInnov = 1.0;
+            if (SPEC_TAA_INNOV_REJECT != 0u) {
+                float denom = max(max(baseHr.r, max(baseHr.g, baseHr.b)), 0.05);
+                vec3 dAbs = abs(prevRw.rgb - baseHr);
+                gInnov = clamp(1.0 - 1.5 * ((dAbs.r + dAbs.g + dAbs.b) * (1.0 / 3.0) / denom), 0.0, 1.0);
+            }
+            float wPrevEff = clamp(prevRw.a, 0.0, SPEC_TAA_MAX_W_PREV) * (inb ? 1.0 : 0.0) * hrKeepGate * gInnov;
+            float wTot = max(wPrevEff + wCur, 1e-4);
+            hrOut = clampFp16Rgb(sanRgb((prevClip * wPrevEff + baseHr * wCur) / wTot));
+            wNext = clamp(wPrevEff + wCur, 0.0, SPEC_TAA_MAX_W_PREV + 1.0);
+        }
+    }
+
+    imageStore(uCurrHr, hrPos, vec4(hrOut, wNext));
+    vec3 dispOut = clampFp16Rgb(hrOut * pc.exposureScale);
+    if ((pc.flags & 16u) == 0u) {
+        imageStore(uOutputColor, hrPos, vec4(dispOut, 1.0));
+    }
+    if ((pc.flags & 8u) != 0u) {
+        uint fy = uint(hrPos.y);
+        if (fy >= pc.keepHrYStart && fy < pc.keepHrYEnd) {
+            bandPack[(fy - pc.keepHrYStart) * uint(pc.fullHrW) + uint(hrPos.x)] = packRGB9E5(dispOut);
+        }
+    }
+}

@@ -1,0 +1,173 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) L2 8x8 Windowed Geometry-Biased Tile-ViT Attention + Multi-Head Affinity Filtering.
+// C=48, H=3, Dh=16, window=8x8 (64 tokens), shift=0.
+// Single-head online softmax eliminates per-thread attention arrays (low VGPRs, 0 spills).
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform TileVitPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer QkvIn      { uvec4 qkv[]; };        // [N*18] 144-ch FP16
+layout(set = 0, binding = 1, std430) readonly  buffer GuidesL2   { uvec4 guidesL2[]; };   // [N]
+layout(set = 0, binding = 2, std430) readonly  buffer RadL2      { uvec4 radL2[]; };      // [N] RGB9E5x4
+layout(set = 0, binding = 3, std430) readonly  buffer RelPosBias { float relPos[]; };     // [3*225]
+layout(set = 0, binding = 4, std430) readonly  buffer WGeomBuf   { vec4  wGeom[]; };      // [3] (z, n, r, mat)
+layout(set = 0, binding = 5, std430) readonly  buffer HeadMixBuf { vec4  headMix[]; };    // [4] (h0, h1, h2, 0)
+layout(set = 0, binding = 6, std430) writeonly buffer AttnOut    { uvec4 attnOut[]; };    // [N*6] 48-ch FP16
+layout(set = 0, binding = 7, std430) writeonly buffer RadFiltOut { uvec4 radFiltOut[]; }; // [N] RGB9E5x4
+
+shared float shK[64u * 16u];
+shared float shV[64u * 16u];
+shared float shZ[64];
+shared vec3  shN[64];
+shared float shR[64];
+shared float shM[64];
+shared uint  shSky[64];
+shared uint  shValid[64];
+shared vec3  shRad[4u * 64u];
+
+void main() {
+    uint t = gl_LocalInvocationIndex; // 0..63
+    uint ty = t >> 3u;
+    uint tx = t & 7u;
+    int px = int(gl_WorkGroupID.x * 8u + tx);
+    int py = int(gl_WorkGroupID.y * 8u + ty);
+    bool valid = (px < pc.w) && (py < pc.h);
+    int cx = clamp(px, 0, pc.w - 1);
+    int cy = clamp(py, 0, pc.h - 1);
+    uint idx = uint(cy) * uint(pc.stride) + uint(cx);
+
+    vec4 ga, gb; float condAvg;
+    unpackGuideCoarse(guidesL2[idx], ga, gb, condAvg);
+    float z = ga.x;
+    vec3 n = ga.yzw;
+    float r = gb.x;
+    bool sky = gb.z > 0.5;
+    float mat = gb.w + 2.0 * condAvg + 4.0 * (sky ? 1.0 : 0.0);
+
+    shZ[t] = z;
+    shN[t] = n;
+    shR[t] = r;
+    shM[t] = mat;
+    shSky[t] = sky ? 1u : 0u;
+    shValid[t] = valid ? 1u : 0u;
+
+    vec3 dd, id_, ds, is_;
+    unpackRad4Rgb9e5(radL2[idx], dd, id_, ds, is_);
+    shRad[0u * 64u + t] = dd;
+    shRad[1u * 64u + t] = id_;
+    shRad[2u * 64u + t] = ds;
+    shRad[3u * 64u + t] = is_;
+
+    uint qBase = idx * 18u;
+    uint skyI = sky ? 1u : 0u;
+    bool writeOut = (px < pc.stride) && (py < pc.padH);
+    uint outIdx = uint(py) * uint(pc.stride) + uint(px);
+    vec4 hm0 = headMix[0], hm1 = headMix[1], hm2 = headMix[2], hm3 = headMix[3];
+    vec3 fRad0 = vec3(0.0), fRad1 = vec3(0.0), fRad2 = vec3(0.0), fRad3 = vec3(0.0);
+
+    for (uint h = 0u; h < 3u; ++h) {
+        barrier();
+        vec4 k0, k1, k2, k3, v0, v1, v2, v3, q0, q1, q2, q3;
+        unpackUvec4(qkv[qBase + h * 2u + 0u], q0, q1);
+        unpackUvec4(qkv[qBase + h * 2u + 1u], q2, q3);
+        unpackUvec4(qkv[qBase + 6u + h * 2u + 0u], k0, k1);
+        unpackUvec4(qkv[qBase + 6u + h * 2u + 1u], k2, k3);
+        unpackUvec4(qkv[qBase + 12u + h * 2u + 0u], v0, v1);
+        unpackUvec4(qkv[qBase + 12u + h * 2u + 1u], v2, v3);
+
+        uint kvOff = t * 16u;
+        shK[kvOff + 0] = k0.x; shK[kvOff + 1] = k0.y; shK[kvOff + 2] = k0.z; shK[kvOff + 3] = k0.w;
+        shK[kvOff + 4] = k1.x; shK[kvOff + 5] = k1.y; shK[kvOff + 6] = k1.z; shK[kvOff + 7] = k1.w;
+        shK[kvOff + 8] = k2.x; shK[kvOff + 9] = k2.y; shK[kvOff + 10] = k2.z; shK[kvOff + 11] = k2.w;
+        shK[kvOff + 12] = k3.x; shK[kvOff + 13] = k3.y; shK[kvOff + 14] = k3.z; shK[kvOff + 15] = k3.w;
+
+        shV[kvOff + 0] = v0.x; shV[kvOff + 1] = v0.y; shV[kvOff + 2] = v0.z; shV[kvOff + 3] = v0.w;
+        shV[kvOff + 4] = v1.x; shV[kvOff + 5] = v1.y; shV[kvOff + 6] = v1.z; shV[kvOff + 7] = v1.w;
+        shV[kvOff + 8] = v2.x; shV[kvOff + 9] = v2.y; shV[kvOff + 10] = v2.z; shV[kvOff + 11] = v2.w;
+        shV[kvOff + 12] = v3.x; shV[kvOff + 13] = v3.y; shV[kvOff + 14] = v3.z; shV[kvOff + 15] = v3.w;
+        barrier();
+
+        vec4 wg = wGeom[h];
+        uint rpBase = h * 225u;
+        float maxL = -1e30;
+        float sumE = 0.0;
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+        vec3 hr0 = vec3(0.0), hr1 = vec3(0.0), hr2 = vec3(0.0), hr3 = vec3(0.0);
+
+        for (uint j = 0u; j < 64u; ++j) {
+            uint jy = j >> 3u;
+            uint jx = j & 7u;
+            uint rIdx = (uint(int(ty) - int(jy) + 7) * 15u) + uint(int(tx) - int(jx) + 7);
+            uint oJ = j * 16u;
+            float dotQK =
+                q0.x * shK[oJ + 0]  + q0.y * shK[oJ + 1]  + q0.z * shK[oJ + 2]  + q0.w * shK[oJ + 3] +
+                q1.x * shK[oJ + 4]  + q1.y * shK[oJ + 5]  + q1.z * shK[oJ + 6]  + q1.w * shK[oJ + 7] +
+                q2.x * shK[oJ + 8]  + q2.y * shK[oJ + 9]  + q2.z * shK[oJ + 10] + q2.w * shK[oJ + 11] +
+                q3.x * shK[oJ + 12] + q3.y * shK[oJ + 13] + q3.z * shK[oJ + 14] + q3.w * shK[oJ + 15];
+            float l = dotQK * 0.25 + relPos[rpBase + rIdx];
+            float zj = shZ[j];
+            float relDz = clamp(abs(z - zj) / max(max(z, zj), 0.10), 0.0, 4.0);
+            float dn = clamp(1.0 - dot(n, shN[j]), 0.0, 2.0);
+            float dr = abs(r - shR[j]);
+            float dmat = (abs(mat - shM[j]) > 0.26) ? 1.0 : 0.0;
+            l -= (wg.x * relDz + wg.y * dn + wg.z * dr + wg.w * dmat);
+            if (j != t) {
+                if (shSky[j] != skyI) l -= 30.0;
+                if (shValid[j] == 0u) l -= 1e4;
+            }
+            if (l > maxL) {
+                float sc = exp(maxL - l);
+                sumE *= sc;
+                o0 *= sc; o1 *= sc; o2 *= sc; o3 *= sc;
+                hr0 *= sc; hr1 *= sc; hr2 *= sc; hr3 *= sc;
+                maxL = l;
+            }
+            float e = exp(l - maxL);
+            sumE += e;
+            o0 += e * vec4(shV[oJ + 0],  shV[oJ + 1],  shV[oJ + 2],  shV[oJ + 3]);
+            o1 += e * vec4(shV[oJ + 4],  shV[oJ + 5],  shV[oJ + 6],  shV[oJ + 7]);
+            o2 += e * vec4(shV[oJ + 8],  shV[oJ + 9],  shV[oJ + 10], shV[oJ + 11]);
+            o3 += e * vec4(shV[oJ + 12], shV[oJ + 13], shV[oJ + 14], shV[oJ + 15]);
+            hr0 += e * shRad[0u * 64u + j];
+            hr1 += e * shRad[1u * 64u + j];
+            hr2 += e * shRad[2u * 64u + j];
+            hr3 += e * shRad[3u * 64u + j];
+        }
+        float invE = 1.0 / max(sumE, 1e-12);
+        if (writeOut) {
+            if (valid) {
+                attnOut[outIdx * 6u + h * 2u + 0u] = packUvec4(o0 * invE, o1 * invE);
+                attnOut[outIdx * 6u + h * 2u + 1u] = packUvec4(o2 * invE, o3 * invE);
+            } else {
+                attnOut[outIdx * 6u + h * 2u + 0u] = uvec4(0u);
+                attnOut[outIdx * 6u + h * 2u + 1u] = uvec4(0u);
+            }
+        }
+        int hi = int(h);
+        fRad0 += (invE * hm0[hi]) * hr0;
+        fRad1 += (invE * hm1[hi]) * hr1;
+        fRad2 += (invE * hm2[hi]) * hr2;
+        fRad3 += (invE * hm3[hi]) * hr3;
+    }
+
+    if (!writeOut) return;
+    if (!valid) {
+        radFiltOut[outIdx] = uvec4(0u);
+    } else if (sky) {
+        radFiltOut[outIdx] = radL2[idx];
+    } else {
+        radFiltOut[outIdx] = packRad4Rgb9e5(
+            clampFp16Rgb(sanRgb(fRad0)),
+            clampFp16Rgb(sanRgb(fRad1)),
+            clampFp16Rgb(sanRgb(fRad2)),
+            clampFp16Rgb(sanRgb(fRad3))
+        );
+    }
+}

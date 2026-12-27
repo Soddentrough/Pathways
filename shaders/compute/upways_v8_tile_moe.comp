@@ -1,0 +1,158 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) 4x4 Tile-Uniform 4-Expert Material MoE (Wave32 FP16 WMMA, 16 px = 1 WMMA tile!).
+// Exact 1:1 match to TileUniformMaterialMoE (channels=48, num_experts=4, tile_size=4) in v8_hybrid.py.
+// Also writes next-frame l2StateGeom (n_l2, z_l2).
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform MoePc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer FIn        { uvec4 fIn[]; };        // [N*6] 48-ch FP16
+layout(set = 0, binding = 1, std430) readonly  buffer GuidesL2   { uvec4 guidesL2[]; };   // [N]
+layout(set = 0, binding = 2, std430) readonly  buffer UncertL2   { uint  uncertL2[]; };   // [N]
+layout(set = 0, binding = 3, std430) readonly  buffer RouterW    { vec4  routerW[]; };    // [8] (4x8)
+layout(set = 0, binding = 4, std430) readonly  buffer RouterB    { vec4  routerB; };
+layout(set = 0, binding = 5, std430) readonly  buffer LayerScale { float ls[]; };         // [48]
+layout(set = 0, binding = 6, std430) readonly  buffer Exp0W      { uvec4 e0W[]; };
+layout(set = 0, binding = 7, std430) readonly  buffer Exp0B      { float e0B[]; };
+layout(set = 0, binding = 8, std430) readonly  buffer Exp1W      { uvec4 e1W[]; };
+layout(set = 0, binding = 9, std430) readonly  buffer Exp1B      { float e1B[]; };
+layout(set = 0, binding = 10, std430) readonly buffer Exp2W      { uvec4 e2W[]; };
+layout(set = 0, binding = 11, std430) readonly buffer Exp2B      { float e2B[]; };
+layout(set = 0, binding = 12, std430) readonly buffer Exp3W      { uvec4 e3W[]; };
+layout(set = 0, binding = 13, std430) readonly buffer Exp3B      { float e3B[]; };
+layout(set = 0, binding = 14, std430) writeonly buffer FOut      { uvec4 fOut[]; };       // [N*6]
+layout(set = 0, binding = 15, std430) writeonly buffer L2GeomOut { uvec4 l2GeomOut[]; };  // [N]
+
+shared uvec4 shTile[16u * 6u]; // 4x4 pixels x 48 FP16 (input, read-only during WMMA loop)
+shared uvec4 shOut[16u * 6u];  // 4x4 pixels x 48 FP16 (output)
+shared float shMix[4];
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    uint tx0 = gl_WorkGroupID.x * 4u;
+    uint ty0 = gl_WorkGroupID.y * 4u;
+
+    // Load 4x4 tile & compute 8-stat router vector on lane 0
+    if (li < 16u) {
+        uint ly = li >> 2u;
+        uint lx = li & 3u;
+        int px = int(tx0 + lx);
+        int py = int(ty0 + ly);
+        int cx = clamp(px, 0, pc.w - 1);
+        int cy = clamp(py, 0, pc.h - 1);
+        uint sIdx = uint(cy) * uint(pc.stride) + uint(cx);
+        for (uint c8 = 0u; c8 < 6u; ++c8) {
+            shTile[li * 6u + c8] = fIn[sIdx * 6u + c8];
+        }
+        if (px < pc.stride && py < pc.padH) {
+            uint oIdx = uint(py) * uint(pc.stride) + uint(px);
+            vec4 ga, gb; float condAvg;
+            unpackGuideCoarse(guidesL2[sIdx], ga, gb, condAvg);
+            l2GeomOut[oIdx] = uvec4(packOct32(ga.yzw), packHalf2x16(vec2(ga.x, 0.0)), 0u, 0u);
+        }
+    }
+    barrier();
+
+    if (li == 0u) {
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+        for (uint k = 0u; k < 16u; ++k) {
+            int cx = clamp(int(tx0 + (k & 3u)), 0, pc.w - 1);
+            int cy = clamp(int(ty0 + (k >> 2u)), 0, pc.h - 1);
+            uint sIdx = uint(cy) * uint(pc.stride) + uint(cx);
+            vec4 ga, gb; float condAvg;
+            unpackGuideCoarse(guidesL2[sIdx], ga, gb, condAvg);
+            vec2 u = unpackHalf2x16(uncertL2[sIdx]);
+            float lz = clamp(log(1.0 + ga.x) * 0.10, 0.0, 1.0);
+            s0 += gb.w;
+            s1 += condAvg;
+            s2 += gb.z;
+            s3 += gb.x;
+            s4 += u.x;
+            s5 += u.y;
+            s6 += lz;
+            s7 += lz * lz;
+        }
+        float inv16 = 1.0 / 16.0;
+        s0 *= inv16; s1 *= inv16; s2 *= inv16; s3 *= inv16;
+        s4 *= inv16; s5 *= inv16; s6 *= inv16; s7 *= inv16;
+        float zv = sqrt(max(s7 - s6 * s6, 0.0));
+        vec4 f0 = vec4(s0, s1, s2, s3);
+        vec4 f1 = vec4(s4, s5, s6, zv);
+        float lg[4];
+        float m = -1e30;
+        for (int e = 0; e < 4; ++e) {
+            lg[e] = dot(routerW[e * 2 + 0], f0) + dot(routerW[e * 2 + 1], f1) + routerB[e];
+            m = max(m, lg[e]);
+        }
+        float es = 0.0;
+        for (int e = 0; e < 4; ++e) {
+            lg[e] = exp(lg[e] - m);
+            es += lg[e];
+        }
+        for (int e = 0; e < 4; ++e) shMix[e] = lg[e] / max(es, 1e-12);
+    }
+    barrier();
+
+    float w0 = shMix[0], w1 = shMix[1], w2 = shMix[2], w3 = shMix[3];
+    for (uint nt = 0u; nt < 3u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sumAcc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        #define RUN_EXPERT(EW, EB, EWGT) do { \
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc; \
+            coopMatLoad(acc, EB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor); \
+            for (uint kt = 0u; kt < 3u; ++kt) { \
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a; \
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b; \
+                coopMatLoad(a, shTile, kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(b, EW, (kt * 16u) * 6u + nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor); \
+                acc = coopMatMulAdd(a, b, acc); \
+            } \
+            for (int i = 0; i < acc.length(); ++i) { \
+                float v = acc[i]; \
+                sumAcc[i] += (EWGT) * (v >= 0.0 ? v : 0.125 * v); \
+            } \
+        } while(false)
+
+        if (w0 > 1e-4) RUN_EXPERT(e0W, e0B, w0);
+        if (w1 > 1e-4) RUN_EXPERT(e1W, e1B, w1);
+        if (w2 > 1e-4) RUN_EXPERT(e2W, e2B, w2);
+        if (w3 > 1e-4) RUN_EXPERT(e3W, e3B, w3);
+        #undef RUN_EXPERT
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> lsc;
+        coopMatLoad(lsc, ls, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> x16;
+        coopMatLoad(x16, shTile, nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+        for (int i = 0; i < sumAcc.length(); ++i) {
+            sumAcc[i] = float(x16[i]) + lsc[i] * sumAcc[i];
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(sumAcc);
+        coopMatStore(o16, shOut, nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+
+    if (li < 16u) {
+        uint ly = li >> 2u;
+        uint lx = li & 3u;
+        uint px = tx0 + lx;
+        uint py = ty0 + ly;
+        if (px < uint(pc.stride) && py < uint(pc.padH)) {
+            uint oIdx = py * uint(pc.stride) + px;
+            for (uint c8 = 0u; c8 < 6u; ++c8) {
+                fOut[oIdx * 6u + c8] = (px < uint(pc.w) && py < uint(pc.h)) ? shOut[li * 6u + c8] : uvec4(0u);
+            }
+        }
+    }
+}

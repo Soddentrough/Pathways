@@ -63,7 +63,8 @@ enum class UpwaysPrecision : uint8_t {
 enum class UpwaysModel : uint8_t {
     Auto        = 0, // Active Vulkan 1.4+ Wave32 WMMA model / passthrough hook
     Passthrough = 1, // Clean Vulkan 1.4+ RDNA 3/4 passthrough & adaptive ray budget hook
-    Student     = 2  // Compact Wave32 FP16 WMMA UpwaysStudent v2/v3 denoiser + SR
+    Student     = 2, // Compact Wave32 FP16 WMMA UpwaysStudent v2/v3 denoiser + SR
+    V8          = 3  // Upways V8 Hybrid (Exp 12a, UWSW v3: Dual-MV T-SSM + Tile-ViT + MoE + Native-HR Guide)
 };
 
 // Post-mortem visualization overlays written directly over the output image

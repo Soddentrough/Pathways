@@ -1,0 +1,142 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) Geometry-Masked Coarse Hidden Warp + 1x1 Wave32 FP16 WMMA State Gate + tanh Residual.
+// f_out = f_in + spec_mask * tanh(gateW * h_warped + gateB)
+// Specializations:
+//   -DC=32 -DH_C=32 -DSPEC_MASK=0  (L1 state gate)
+//   -DC=48 -DH_C=48 -DSPEC_MASK=0  (L2 state gate)
+//   -DC=32 -DH_C=16 -DSPEC_MASK=1  (L1 specular recovery state gate)
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform CoarseGatePc {
+    int w, h, stride, padH;
+    uint resetHistory;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer FIn       { uvec4 fIn[]; };       // [N*(C/8)]
+layout(set = 0, binding = 1, std430) readonly  buffer HPrev     { uvec4 hPrev[]; };     // [N*(H_C/8)]
+layout(set = 0, binding = 2, std430) readonly  buffer PrevGeom  { uvec4 prevGeom[]; };  // [N] oct, (z,0), 0, 0
+layout(set = 0, binding = 3, std430) readonly  buffer CurrGuide { uvec4 currGuide[]; }; // [N] coarse guide
+layout(set = 0, binding = 4, std430) readonly  buffer MvIn      { uint  mvIn[]; };      // [N] packHalf2x16(mv_uv)
+layout(set = 0, binding = 5, std430) readonly  buffer GateW     { uvec4 gateW[]; };     // [H_C*(C/8)]
+layout(set = 0, binding = 6, std430) readonly  buffer GateB     { float gateB[]; };     // [C]
+layout(set = 0, binding = 7, std430) writeonly buffer FOut      { uvec4 fOut[]; };      // [N*(C/8)]
+
+const uint C8 = uint(C) / 8u;
+const uint H8 = uint(H_C) / 8u;
+
+shared uvec4 shHW[16u * H8];
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint py = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint basePx = py * uint(pc.stride) + tileX * 16u;
+
+    if (pc.resetHistory != 0u) {
+        for (uint i = li; i < 16u * C8; i += 32u) {
+            uint s = i / C8;
+            uint c8 = i % C8;
+            fOut[(basePx + s) * C8 + c8] = fIn[(basePx + s) * C8 + c8];
+        }
+        return;
+    }
+
+    if (li < 16u) {
+        uint px = tileX * 16u + li;
+        uint shOff = li * H8;
+        if (px >= uint(pc.w) || py >= uint(pc.h)) {
+            for (uint c8 = 0u; c8 < H8; ++c8) shHW[shOff + c8] = uvec4(0u);
+        } else {
+            uint idx = py * uint(pc.stride) + px;
+            vec4 ga, gb; float condAvg;
+            unpackGuideCoarse(currGuide[idx], ga, gb, condAvg);
+            float zCur = ga.x;
+            vec3 nCur = ga.yzw;
+            vec2 mv = unpackHalf2x16(mvIn[idx]);
+            vec2 fullSz = vec2(float(max(pc.w, 1)), float(max(pc.h, 1)));
+            vec2 coord = (vec2(float(px), float(py)) + 0.5) - mv * fullSz - 0.5;
+            bool inb = (coord.x >= -0.5) && (coord.x < float(pc.w) - 0.5) &&
+                       (coord.y >= -0.5) && (coord.y < float(pc.h) - 0.5);
+            ivec2 i0 = ivec2(floor(coord));
+            vec2 f = clamp(coord - vec2(i0), vec2(0.0), vec2(1.0));
+            float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+            ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+            uint qi[4];
+            for (int t = 0; t < 4; ++t) {
+                ivec2 q = clamp(i0 + off[t], ivec2(0), ivec2(pc.w - 1, pc.h - 1));
+                qi[t] = uint(q.y) * uint(pc.stride) + uint(q.x);
+            }
+            float zw = 0.0;
+            vec3 nw = vec3(0.0);
+            for (int t = 0; t < 4; ++t) {
+                uvec4 pg = prevGeom[qi[t]];
+                zw += unpackHalf2x16(pg.y).x * bw[t];
+                nw += unpackOct32(pg.x) * bw[t];
+            }
+            nw = normSafe(nw);
+            float relDz = abs(zCur - zw) / max(max(abs(zCur), abs(zw)), 1e-3);
+            float wZ = exp(-((relDz / 0.08) * (relDz / 0.08)));
+            float dn = clamp(dot(nCur, nw), 0.0, 1.0);
+            float wN = (dn * dn) * (dn * dn);
+            float gm = inb ? (wZ * wN) : 0.0;
+            for (uint c8 = 0u; c8 < H8; ++c8) {
+                vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+                for (int t = 0; t < 4; ++t) {
+                    vec4 ta, tb;
+                    unpackUvec4(hPrev[qi[t] * H8 + c8], ta, tb);
+                    a0 += ta * bw[t];
+                    a1 += tb * bw[t];
+                }
+                shHW[shOff + c8] = packUvec4(a0 * gm, a1 * gm);
+            }
+        }
+    }
+    barrier();
+
+    for (uint nt = 0u; nt < uint(C) / 16u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, gateB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < uint(H_C) / 16u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shHW, kt * 2u, H8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, gateW, (kt * 16u) * C8 + nt * 2u, C8, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16;
+        for (int i = 0; i < acc.length(); ++i) {
+            o16[i] = float16_t(tanh(acc[i]));
+        }
+        // Store temporarily into shHW? Wait, C may > H_C, so just use fOut directly then add in-place below.
+        coopMatStore(o16, fOut, basePx * C8 + nt * 2u, C8, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierBuffer();
+
+    for (uint i = li; i < 16u * C8; i += 32u) {
+        uint s = i / C8;
+        uint c8 = i % C8;
+        uint px = tileX * 16u + s;
+        if (px >= uint(pc.w) || py >= uint(pc.h)) {
+            fOut[(basePx + s) * C8 + c8] = fIn[(basePx + s) * C8 + c8];
+            continue;
+        }
+        float gate = 1.0;
+#if SPEC_MASK == 1
+        vec4 ga, gb; float condAvg;
+        unpackGuideCoarse(currGuide[basePx + s], ga, gb, condAvg);
+        gate = clamp(gb.w + condAvg + (gb.x < 0.35 ? 1.0 : 0.0), 0.0, 1.0);
+#endif
+        vec4 xa, xb, ga0, ga1;
+        unpackUvec4(fIn[(basePx + s) * C8 + c8], xa, xb);
+        unpackUvec4(fOut[(basePx + s) * C8 + c8], ga0, ga1);
+        fOut[(basePx + s) * C8 + c8] = packUvec4(xa + gate * ga0, xb + gate * ga1);
+    }
+}

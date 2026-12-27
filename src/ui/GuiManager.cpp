@@ -2792,8 +2792,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const char* tooltip;
                 };
                 const ModelOption modelOptions[] = {
-                    { UpwaysModel::Auto, "Auto (UpwaysStudent Wave32 WMMA)", stats.supports_upways,
-                      "Automatically selects UpwaysStudent Wave32 FP16 WMMA when weights are available, falling back to Passthrough." },
+                    { UpwaysModel::Auto, "Auto (Upways V8 / Student Wave32 WMMA)", stats.supports_upways,
+                      "Automatically selects Upways V8 Exp12a (or Student) Wave32 FP16 WMMA when weights are available." },
+                    { UpwaysModel::V8, "Upways V8 Exp12a (Wave32 FP16 WMMA + HR Guide)", stats.supports_upways && stats.has_fp16_coop_matrix,
+                      "Dual-MV T-SSM + Tile-ViT + 4-expert MoE + Native-HR primary/PSR guide resolve." },
                     { UpwaysModel::Student, "UpwaysStudent (Wave32 FP16 WMMA)", stats.supports_upways && stats.has_fp16_coop_matrix,
                       "Compact 16-ch Wave32 FP16 WMMA denoiser + super-resolution + adaptive ray demand." },
                     { UpwaysModel::Passthrough, "Passthrough Stub (Wave32 WMMA + Adaptive Budget)", stats.supports_upways_wmma,

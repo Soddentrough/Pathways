@@ -22,6 +22,7 @@
 #include "rt/NRCManager.hpp"
 #include "rt/ReSTIRManager.hpp"
 #include "rt/UpwaysPipeline.hpp"
+#include "rt/HrPrimaryGuidePass.hpp"
 #include "rt/FsrUpscaler.hpp"
 #include "rt/Fsr3Upscaler.hpp"
 #include "rt/SuperResolutionManager.hpp"
@@ -554,6 +555,9 @@ private:
     void showAbModelToast();
     void cycleUpwaysModel(int delta);
     void flipUpwaysModelAB();
+    void recordLiveHrGuidePassIfNeeded(VkCommandBuffer cmd);
+
+    std::unique_ptr<HrPrimaryGuidePass> m_liveHrGuidePass;
 
     AbModelState m_currentAbState{};
     bool m_hasCurrentAbState = false;

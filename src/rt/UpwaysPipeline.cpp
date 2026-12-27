@@ -346,6 +346,34 @@ std::string UpwaysPipeline::resolveStudentWeightsPath(const std::string& request
     return {};
 }
 
+std::string UpwaysPipeline::resolveV8WeightsPath(const std::string& requestedPath) {
+    namespace fs = std::filesystem;
+    if (!requestedPath.empty()) {
+        std::error_code ec;
+        if (!fs::exists(requestedPath, ec)) return {};
+        std::ifstream f(requestedPath, std::ios::binary);
+        char hdr[8]{};
+        if (f.read(hdr, 8)) {
+            uint32_t ver = 0u;
+            std::memcpy(&ver, hdr + 4, 4u);
+            if (std::memcmp(hdr, "UWSW", 4u) == 0 && ver == 3u) return requestedPath;
+        }
+        return {};
+    }
+    const std::array<const char*, 3> candidates{
+        "data/models/upways_v8_exp12a.bin",
+        "../data/models/upways_v8_exp12a.bin",
+        "../../data/models/upways_v8_exp12a.bin"
+    };
+    for (const char* p : candidates) {
+        std::error_code ec;
+        if (fs::exists(p, ec)) {
+            return std::string(p);
+        }
+    }
+    return {};
+}
+
 UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
     const std::function<std::vector<char>(const std::string&)>& loader
 ) {
@@ -386,6 +414,36 @@ UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
     tryLoad("upways_ms_resolve_lr.comp.spv", out.msResolveLrSpv);
     tryLoad("upways_ms_okmoments.comp.spv", out.msOkMomentsSpv);
     tryLoad("upways_ms_hr_resolve.comp.spv", out.msHrResolveSpv);
+    tryLoad("upways_v8_prep.comp.spv", out.v8PrepSpv);
+    tryLoad("upways_v8_tssm_diff.comp.spv", out.v8TssmDiffSpv);
+    tryLoad("upways_v8_tssm_spec.comp.spv", out.v8TssmSpecSpv);
+    tryLoad("upways_v8_l0_stem.comp.spv", out.v8L0StemSpv);
+    tryLoad("upways_v8_pool_1.comp.spv", out.v8Pool1Spv);
+    tryLoad("upways_v8_pool_2.comp.spv", out.v8Pool2Spv);
+    tryLoad("upways_v8_cwg_l1.comp.spv", out.v8CwgL1Spv);
+    tryLoad("upways_v8_cwg_l2.comp.spv", out.v8CwgL2Spv);
+    tryLoad("upways_v8_cwg_spec_l1.comp.spv", out.v8CwgSpecL1Spv);
+    tryLoad("upways_v8_tile_vit_attn.comp.spv", out.v8TileVitAttnSpv);
+    tryLoad("upways_v8_pw_res_48_48.comp.spv", out.v8PwRes48_48Spv);
+    tryLoad("upways_v8_pw_res_96_48.comp.spv", out.v8PwRes96_48Spv);
+    tryLoad("upways_v8_tile_moe.comp.spv", out.v8TileMoeSpv);
+    tryLoad("upways_v8_aff_up_21.comp.spv", out.v8AffUp21Spv);
+    tryLoad("upways_v8_aff_up_10.comp.spv", out.v8AffUp10Spv);
+    tryLoad("upways_v8_filt_3x3.comp.spv", out.v8Filt3x3Spv);
+    tryLoad("upways_v8_resolve_lr.comp.spv", out.v8ResolveLrSpv);
+    tryLoad("upways_v8_hr_resolve.comp.spv", out.v8HrResolveSpv);
+    tryLoad("upways_ms_pw_48_32_m0_a1.comp.spv", out.v8Pw48_32_a1Spv);
+    tryLoad("upways_ms_pw_48_16_m0_a1.comp.spv", out.v8Pw48_16_a1Spv);
+    tryLoad("upways_ms_pw_48_48_m1_a1.comp.spv", out.v8Pw48_48_m1_a1Spv);
+    tryLoad("upways_ms_pw_48_144_m0_a0.comp.spv", out.v8Pw48_144_a0Spv);
+    tryLoad("upways_ms_pw_48_96_m0_a1.comp.spv", out.v8Pw48_96_a1Spv);
+    tryLoad("upways_ms_pw_32_16_m0_a0.comp.spv", out.v8Pw32_16_a0Spv);
+    tryLoad("upways_ms_pw_48_16_m0_a0.comp.spv", out.v8Pw48_16_a0Spv);
+    tryLoad("upways_ms_pw_80_32_m0_a1.comp.spv", out.v8Pw80_32_a1Spv);
+    tryLoad("upways_ms_pw_32_16_m0_a1.comp.spv", out.v8Pw32_16_a1Spv);
+    tryLoad("upways_ms_pw_32_48_m0_a0.comp.spv", out.v8Pw32_48_a0Spv);
+    tryLoad("upways_ms_pw_16_16_m0_a0.comp.spv", out.v8Pw16_16_a0Spv);
+    tryLoad("upways_ms_pw_32_64_m0_a0.comp.spv", out.v8Pw32_64_a0Spv);
     return out;
 }
 
@@ -403,6 +461,14 @@ UpwaysModel UpwaysPipeline::selectModel(
     if (requested == UpwaysModel::Passthrough) {
         return UpwaysModel::Passthrough;
     }
+    if (requested == UpwaysModel::V8) {
+        if (!wmma.fp16) {
+            throw std::runtime_error(
+                "UpwaysPipeline: Upways V8 requires Wave32 16x16x16 FP16 VK_KHR_cooperative_matrix support."
+            );
+        }
+        return UpwaysModel::V8;
+    }
     if (requested == UpwaysModel::Student) {
         if (!wmma.fp16) {
             throw std::runtime_error(
@@ -410,6 +476,9 @@ UpwaysModel UpwaysPipeline::selectModel(
             );
         }
         return UpwaysModel::Student;
+    }
+    if (wmma.fp16 && !resolveV8WeightsPath("").empty()) {
+        return UpwaysModel::V8;
     }
     if (wmma.fp16 && !resolveStudentWeightsPath("").empty()) {
         return UpwaysModel::Student;
@@ -492,8 +561,20 @@ UpwaysPipeline::UpwaysPipeline(
         : 1.0;
     m_minStorageOffsetAlign = std::max<VkDeviceSize>(64u, props.limits.minStorageBufferOffsetAlignment);
 
+    const std::string resolvedV8Weights = resolveV8WeightsPath(weightsPath);
     const std::string resolvedWeights = resolveStudentWeightsPath(weightsPath);
-    if (requestedModel == UpwaysModel::Student) {
+    if (requestedModel == UpwaysModel::V8) {
+        if (!sup.fp16) {
+            throw std::runtime_error("UpwaysPipeline: Upways V8 requires Wave32 FP16 VK_KHR_cooperative_matrix.");
+        }
+        if (!studentShaders.validV8()) {
+            throw std::runtime_error("UpwaysPipeline: Upways V8 requested but V8 SPIR-V shaders are incomplete.");
+        }
+        if (resolvedV8Weights.empty()) {
+            throw std::runtime_error("UpwaysPipeline: Upways V8 requested but UWSW v3 weights file was not found.");
+        }
+        m_activeModel = UpwaysModel::V8;
+    } else if (requestedModel == UpwaysModel::Student) {
         if (!sup.fp16) {
             throw std::runtime_error("UpwaysPipeline: UpwaysStudent requires Wave32 FP16 VK_KHR_cooperative_matrix.");
         }
@@ -504,13 +585,15 @@ UpwaysPipeline::UpwaysPipeline(
             throw std::runtime_error("UpwaysPipeline: UpwaysStudent requested but weights file was not found.");
         }
         m_activeModel = UpwaysModel::Student;
+    } else if (requestedModel == UpwaysModel::Auto && sup.fp16 && studentShaders.validV8() && !resolvedV8Weights.empty()) {
+        m_activeModel = UpwaysModel::V8;
     } else if (requestedModel == UpwaysModel::Auto && sup.fp16 && studentShaders.valid() && !resolvedWeights.empty()) {
         m_activeModel = UpwaysModel::Student;
     } else {
         m_activeModel = UpwaysModel::Passthrough;
     }
 
-    if (m_activeModel == UpwaysModel::Student) {
+    if (m_activeModel == UpwaysModel::Student || m_activeModel == UpwaysModel::V8) {
         m_precision = UpwaysComputePrecision::Fp16;
     }
 
@@ -528,7 +611,12 @@ UpwaysPipeline::UpwaysPipeline(
 
     initRenderResources();
     initDisplayResources();
-    if (m_activeModel == UpwaysModel::Student) {
+    if (m_activeModel == UpwaysModel::V8) {
+        initV8StaticResources(studentShaders, resolvedV8Weights);
+        initV8LrBuffers();
+        initV8HrBuffers();
+        refreshV8Descriptors();
+    } else if (m_activeModel == UpwaysModel::Student) {
         initStudentStaticResources(studentShaders, resolvedWeights);
         if (m_stIsMs) {
             initStudentMsLrBuffers();
@@ -556,15 +644,18 @@ UpwaysPipeline::UpwaysPipeline(
 
     Logger::info(
         "UpwaysPipeline initialized: Vulkan 1.4+ Wave32 WMMA {} ({}x{} -> {}x{}, precision={}, adaptiveRayBudget=R8_UNORM).",
-        (m_activeModel == UpwaysModel::Student)
-            ? (m_stIsMs ? "UpwaysStudentMS (slim)" : "UpwaysStudent")
-            : "passthrough hook",
+        (m_activeModel == UpwaysModel::V8)
+            ? "Upways V8 Exp12a (UWSW v3)"
+            : ((m_activeModel == UpwaysModel::Student)
+                   ? (m_stIsMs ? "UpwaysStudentMS (slim)" : "UpwaysStudent")
+                   : "passthrough hook"),
         m_inputWidth, m_inputHeight, m_outputWidth, m_outputFullHeight,
         upwaysPrecisionName(m_precision)
     );
 }
 
 UpwaysPipeline::~UpwaysPipeline() {
+    destroyV8Resources();
     destroyStudentResources();
     if (m_device != VK_NULL_HANDLE) {
         if (m_queryPool != VK_NULL_HANDLE) {
@@ -677,7 +768,9 @@ void UpwaysPipeline::transitionInitialLayouts(VkCommandBuffer cmd) {
         m_displayLayoutInitialized = true;
     }
 
-    if (m_activeModel == UpwaysModel::Student) {
+    if (m_activeModel == UpwaysModel::V8) {
+        zeroV8PendingBuffers(cmd);
+    } else if (m_activeModel == UpwaysModel::Student) {
         bool filled = false;
         if (!m_stLrBuffersZeroed && m_stLrState[0] && m_stLrState[1]) {
             vkCmdFillBuffer(cmd, m_stLrState[0]->getBuffer(), 0u, VK_WHOLE_SIZE, 0u);
@@ -741,6 +834,10 @@ void UpwaysPipeline::createDescriptorResources() {
 }
 
 void UpwaysPipeline::refreshDescriptors() {
+    if (m_activeModel == UpwaysModel::V8) {
+        refreshV8Descriptors();
+        return;
+    }
     if (m_activeModel == UpwaysModel::Student) {
         if (m_stIsMs) refreshStudentMsDescriptors();
         else refreshStudentDescriptors();
@@ -864,7 +961,9 @@ void UpwaysPipeline::resize(
 
     if (lrChanged) {
         initRenderResources();
-        if (m_activeModel == UpwaysModel::Student) {
+        if (m_activeModel == UpwaysModel::V8) {
+            initV8LrBuffers();
+        } else if (m_activeModel == UpwaysModel::Student) {
             if (m_stIsMs) initStudentMsLrBuffers();
             else initStudentLrBuffers();
         }
@@ -872,7 +971,9 @@ void UpwaysPipeline::resize(
     }
     if (hrChanged) {
         initDisplayResources();
-        if (m_activeModel == UpwaysModel::Student) {
+        if (m_activeModel == UpwaysModel::V8) {
+            initV8HrBuffers();
+        } else if (m_activeModel == UpwaysModel::Student) {
             initStudentHrBuffers();
         }
         m_historyValid = false;
@@ -899,6 +1000,24 @@ void UpwaysPipeline::updateDescriptors(
     refreshDescriptors();
 }
 
+void UpwaysPipeline::updateHrGuideDescriptors(
+    VkImageView hrPrimaryGuideView,
+    VkImageView hrSurfaceMvView,
+    VkImageView hrSkipView
+) {
+    if (m_hrPrimaryGuideView == hrPrimaryGuideView &&
+        m_hrSurfaceMvView == hrSurfaceMvView &&
+        m_hrSkipView == hrSkipView) {
+        return;
+    }
+    m_hrPrimaryGuideView = hrPrimaryGuideView;
+    m_hrSurfaceMvView    = hrSurfaceMvView;
+    m_hrSkipView         = hrSkipView;
+    if (m_activeModel == UpwaysModel::V8) {
+        refreshV8Descriptors();
+    }
+}
+
 void UpwaysPipeline::setBandPackTargets(
     VkBuffer slot0Buffer,
     VkDeviceSize slot0Size,
@@ -917,7 +1036,8 @@ void UpwaysPipeline::collectQueryResults(uint32_t slot) {
         return;
     }
     uint64_t ts[QUERIES_PER_SLOT]{};
-    const uint32_t qCount = (m_activeModel == UpwaysModel::Student) ? 5u : 2u;
+    const bool fiveTimestamps = (m_activeModel == UpwaysModel::Student || m_activeModel == UpwaysModel::V8);
+    const uint32_t qCount = fiveTimestamps ? 5u : 2u;
     const VkResult qr = vkGetQueryPoolResults(
         m_device, m_queryPool,
         slot * QUERIES_PER_SLOT, qCount,
@@ -926,7 +1046,7 @@ void UpwaysPipeline::collectQueryResults(uint32_t slot) {
     );
     if (qr == VK_SUCCESS) {
         const double toMs = m_timestampPeriodNs * 1e-6;
-        if (m_activeModel == UpwaysModel::Student && ts[4] >= ts[0]) {
+        if (fiveTimestamps && ts[4] >= ts[0]) {
             m_lastTimings.prepMs     = (ts[1] >= ts[0]) ? static_cast<double>(ts[1] - ts[0]) * toMs : 0.0;
             m_lastTimings.denoiserMs = (ts[2] >= ts[1]) ? static_cast<double>(ts[2] - ts[1]) * toMs : 0.0;
             m_lastTimings.upscalerMs = (ts[3] >= ts[2]) ? static_cast<double>(ts[3] - ts[2]) * toMs : 0.0;
@@ -964,7 +1084,7 @@ void UpwaysPipeline::recordFrame(
     m_querySlotCursor = (m_querySlotCursor + 1u) % MAX_QUERY_SLOTS;
     collectQueryResults(qSlot);
 
-    const uint32_t qCount = (m_activeModel == UpwaysModel::Student) ? 5u : 2u;
+    const uint32_t qCount = (m_activeModel == UpwaysModel::Student || m_activeModel == UpwaysModel::V8) ? 5u : 2u;
     if (m_queryPool != VK_NULL_HANDLE) {
         vkCmdResetQueryPool(cmd, m_queryPool, qSlot * QUERIES_PER_SLOT, qCount);
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, m_queryPool, qSlot * QUERIES_PER_SLOT + 0u);
@@ -1000,6 +1120,11 @@ void UpwaysPipeline::recordFrame(
         flags |= UPWAYS_FLAG_WRITE_ADAPTIVE_BUDGET;
     }
 
+    if (m_activeModel == UpwaysModel::V8) {
+        recordV8Frame(cmd, qSlot, frameIndex, (flags & UPWAYS_FLAG_RESET_HISTORY) != 0u, jitter, exposureScale, band, cameraMotion, flags);
+        m_historyValid = true;
+        return;
+    }
     if (m_activeModel == UpwaysModel::Student) {
         recordStudentFrame(cmd, qSlot, frameIndex, (flags & UPWAYS_FLAG_RESET_HISTORY) != 0u, jitter, exposureScale, band, cameraMotion, flags);
         m_historyValid = true;

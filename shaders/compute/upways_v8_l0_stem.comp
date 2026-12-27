@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) L0 Stem Input Builder + State Meta Packer.
+// Builds exact 48-ch x_l0 = [ok_dd(3), ok_id(3), ok_ds+is(3), ok_ds.L-ok_is.L, nrm.xy, log_z, rough, u_d, u_s, h_diff(16), h_spec(16)]
+// and packs next-frame lrStateMeta.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform StemInPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer AccRadBuf    { uvec4 accRad[]; };     // [N]
+layout(set = 0, binding = 1, std430) readonly  buffer UncertBuf    { uint  uncert[]; };     // [N]
+layout(set = 0, binding = 2, std430) readonly  buffer GuidesL0Buf  { uvec4 guidesL0[]; };   // [N]
+layout(set = 0, binding = 3, std430) readonly  buffer HDiffNextBuf { uvec4 hDiffNext[]; };  // [N*2]
+layout(set = 0, binding = 4, std430) readonly  buffer HSpecNextBuf { uvec4 hSpecNext[]; };  // [N*2]
+layout(set = 0, binding = 5, std430) writeonly buffer XL0Out       { uvec4 xL0Out[]; };     // [N*6]
+layout(set = 0, binding = 6, std430) writeonly buffer LrMetaOut    { uvec4 lrMetaOut[]; };  // [N]
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.stride || p.y >= pc.padH) return;
+    const uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+
+    if (p.x >= pc.w || p.y >= pc.h) {
+        for (uint k = 0u; k < 6u; ++k) xL0Out[idx * 6u + k] = uvec4(0u);
+        lrMetaOut[idx] = uvec4(packOct32(vec3(0.0, 0.0, 1.0)), packHalf2x16(vec2(10000.0, -1.0)), packHalf2x16(vec2(1.0, 0.0)), 0u);
+        return;
+    }
+
+    vec3 accDd, accId, accDs, accIs;
+    unpackRad4Rgb9e5(accRad[idx], accDd, accId, accDs, accIs);
+    vec2 ud_us = unpackHalf2x16(uncert[idx]);
+    vec4 ga, gb;
+    float dhd, specHit;
+    bool isCond;
+    vec2 smv;
+    unpackGuideL0(guidesL0[idx], ga, gb, dhd, isCond, smv, specHit);
+    float linDepth = ga.x;
+    vec3 nrm = ga.yzw;
+    float rough = gb.x;
+    bool isSky = gb.z > 0.5;
+
+    vec3 okDd = hdrLogOklab(accDd);
+    vec3 okId = hdrLogOklab(accId);
+    vec3 okDs = hdrLogOklab(accDs);
+    vec3 okIs = hdrLogOklab(accIs);
+    vec3 okSpec = hdrLogOklab(clampFp16Rgb(accDs + accIs));
+    float logZ = clamp(log(1.0 + linDepth) * 0.1, 0.0, 1.0);
+
+    uint base = idx * 6u;
+    xL0Out[base + 0u] = packUvec4(vec4(okDd, okId.x), vec4(okId.yz, okSpec.xy));
+    xL0Out[base + 1u] = packUvec4(vec4(okSpec.z, okDs.x - okIs.x, nrm.xy), vec4(logZ, rough, ud_us.x, ud_us.y));
+    xL0Out[base + 2u] = hDiffNext[idx * 2u + 0u];
+    xL0Out[base + 3u] = hDiffNext[idx * 2u + 1u];
+    xL0Out[base + 4u] = hSpecNext[idx * 2u + 0u];
+    xL0Out[base + 5u] = hSpecNext[idx * 2u + 1u];
+
+    lrMetaOut[idx] = uvec4(
+        packOct32(nrm),
+        packHalf2x16(vec2(linDepth, isSky ? -1.0 : max(specHit, 0.0))),
+        packHalf2x16(vec2(rough, 0.0)),
+        0u
+    );
+}

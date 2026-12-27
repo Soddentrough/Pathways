@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_ms_common.glsl"
+
+// Upways V8 (Exp 12a) Exact L1 Learned 3x3 Softmax Filter (sky-mismatch masked -30).
+// logits[0:9]=id, [9:18]=ds, [18:27]=is, [27:36]=dd (padded to 48 ch = 6 uvec4 per pixel).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform FiltPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer RadIn     { uvec4 radIn[]; };     // [N] RGB9E5x4 (dd, id, ds, is)
+layout(set = 0, binding = 1, std430) readonly  buffer Logits48  { uvec4 logits48[]; };  // [N*6]
+layout(set = 0, binding = 2, std430) readonly  buffer GuidesL1  { uvec4 guidesL1[]; };  // [N]
+layout(set = 0, binding = 3, std430) writeonly buffer RadOut    { uvec4 radOut[]; };    // [N] RGB9E5x4
+
+float readLogit(uint idx, uint c) {
+    uint v = c >> 3u;
+    uint sub = c & 7u;
+    uvec4 w = logits48[idx * 6u + v];
+    vec2 h = unpackHalf2x16(w[sub >> 1u]);
+    return ((sub & 1u) == 0u) ? h.x : h.y;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.stride || p.y >= pc.padH) return;
+    uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+    if (p.x >= pc.w || p.y >= pc.h) {
+        radOut[idx] = uvec4(0u);
+        return;
+    }
+
+    vec4 ga, gb; float condAvg;
+    unpackGuideCoarse(guidesL1[idx], ga, gb, condAvg);
+    bool skyC = gb.z > 0.5;
+    if (skyC) {
+        radOut[idx] = radIn[idx];
+        return;
+    }
+
+    vec3 taps[4][9];
+    bool skyMis[9];
+    for (int k = 0; k < 9; ++k) {
+        int qx = clamp(p.x + (k % 3) - 1, 0, pc.w - 1);
+        int qy = clamp(p.y + (k / 3) - 1, 0, pc.h - 1);
+        uint qi = uint(qy) * uint(pc.stride) + uint(qx);
+        vec4 tga, tgb; float tc;
+        unpackGuideCoarse(guidesL1[qi], tga, tgb, tc);
+        skyMis[k] = (tgb.z > 0.5) != skyC;
+        unpackRad4Rgb9e5(radIn[qi], taps[0][k], taps[1][k], taps[2][k], taps[3][k]);
+    }
+
+    // Channel mapping: id->chOff 0 (sig 1), ds->9 (sig 2), is->18 (sig 3), dd->27 (sig 0)
+    const uint offMap[4] = uint[4](27u, 0u, 9u, 18u);
+    vec3 outSig[4];
+    for (int s = 0; s < 4; ++s) {
+        float lg[9];
+        float maxL = -1e30;
+        for (int k = 0; k < 9; ++k) {
+            float l = readLogit(idx, offMap[s] + uint(k));
+            if (skyMis[k]) l = -30.0;
+            lg[k] = l;
+            maxL = max(maxL, l);
+        }
+        float sumE = 0.0;
+        for (int k = 0; k < 9; ++k) { lg[k] = exp(lg[k] - maxL); sumE += lg[k]; }
+        float invE = 1.0 / max(sumE, 1e-12);
+        vec3 acc = vec3(0.0);
+        for (int k = 0; k < 9; ++k) acc += taps[s][k] * (lg[k] * invE);
+        outSig[s] = clampFp16Rgb(sanRgb(acc));
+    }
+    radOut[idx] = packRad4Rgb9e5(outSig[0], outSig[1], outSig[2], outSig[3]);
+}
