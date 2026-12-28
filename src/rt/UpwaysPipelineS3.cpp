@@ -215,6 +215,7 @@ struct UpwaysPipeline::S3State {
     bool usePureMlTssm = false;
     bool usePureMlSpecFilter = false;
     bool useNeuralHr = false;
+    bool useNeuralHr1Pass = false;
     uint32_t slot = 0u;
     glm::vec2 prevJitter{ 0.0f, 0.0f };
     bool lrZeroed = false;
@@ -273,7 +274,7 @@ struct UpwaysPipeline::S3State {
     VkPipeline pL2PostMoe = VK_NULL_HANDLE, pL2RadRef = VK_NULL_HANDLE;
     VkPipeline pL1DecAff = VK_NULL_HANDLE, pL1SpecFilt = VK_NULL_HANDLE, pL0DecRes = VK_NULL_HANDLE;
     VkPipeline pLrMoments = VK_NULL_HANDLE, pHrPhase = VK_NULL_HANDLE;
-    VkPipeline pHrNeuralP1 = VK_NULL_HANDLE, pHrNeuralP2 = VK_NULL_HANDLE;
+    VkPipeline pHrNeuralP1 = VK_NULL_HANDLE, pHrNeuralP2 = VK_NULL_HANDLE, pHrNeural1Pass = VK_NULL_HANDLE;
 
     static constexpr uint32_t SETS_PER_PHASE = 31u;
     std::vector<VkDescriptorSet> sets;
@@ -308,8 +309,9 @@ void UpwaysPipeline::initS3StaticResources(const UpwaysStudentShaders& s, const 
     st.usePureMlTssm = (hdr.flags & (1u << 3)) != 0u;
     st.usePureMlSpecFilter = (hdr.flags & (1u << 4)) != 0u;
     st.useNeuralHr = ((hdr.flags & (1u << 5)) != 0u) && (hdr.numBlobs == B_NEURAL_HR_COUNT);
-    Logger::info("UpwaysS3: Loaded UWSW v4 ({} blobs, flags=0x{:x} [mlTssm={} mlSpec={} neuralHr={}])",
-                 hdr.numBlobs, hdr.flags, int(st.usePureMlTssm), int(st.usePureMlSpecFilter), int(st.useNeuralHr));
+    st.useNeuralHr1Pass = st.useNeuralHr && ((hdr.flags & (1u << 6)) != 0u);
+    Logger::info("UpwaysS3: Loaded UWSW v4 ({} blobs, flags=0x{:x} [mlTssm={} mlSpec={} neuralHr={} hr1Pass={}])",
+                 hdr.numBlobs, hdr.flags, int(st.usePureMlTssm), int(st.usePureMlSpecFilter), int(st.useNeuralHr), int(st.useNeuralHr1Pass));
 
     std::vector<S3TocEntry> toc(hdr.numBlobs);
     std::memcpy(toc.data(), raw.data() + sizeof(S3UwswHeader), hdr.numBlobs * sizeof(S3TocEntry));
@@ -398,7 +400,9 @@ void UpwaysPipeline::initS3StaticResources(const UpwaysStudentShaders& s, const 
     st.pL0DecRes   = mkS3Pipe(m_device, st.plL0Dec,    s.s3L0DecResSpv,   true);
     st.pLrMoments  = mkS3Pipe(m_device, st.plMom,      s.s3LrMomentsSpv,  false);
     st.pHrPhase    = mkS3Pipe(m_device, st.plHr,       s.s3HrPhaseSpv,    false);
-    if (st.useNeuralHr) {
+    if (st.useNeuralHr1Pass) {
+        st.pHrNeural1Pass = mkS3Pipe(m_device, st.plHrNeuralP2, s.s3HrNeural1PassSpv, true);
+    } else if (st.useNeuralHr) {
         st.pHrNeuralP1 = mkS3Pipe(m_device, st.plHrNeuralP1, s.s3HrNeuralP1Spv, true);
         st.pHrNeuralP2 = mkS3Pipe(m_device, st.plHrNeuralP2, s.s3HrNeuralP2Spv, true);
     }
@@ -545,7 +549,7 @@ void UpwaysPipeline::initS3HrBuffers() {
             );
         }
     }
-    if (st.useNeuralHr) {
+    if (st.useNeuralHr && !st.useNeuralHr1Pass) {
         st.hrHid16 = std::make_unique<Buffer>(
             m_allocator, std::max<VkDeviceSize>(nHr * 16u, 256u), ssbo, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE
         );
@@ -751,8 +755,8 @@ void UpwaysPipeline::refreshS3Descriptors() {
         // 25: lr_moments
         writeSet(st.sets[base + 25], { sBuf(*st.cleanRadLr), sBuf(*st.lrMoments) });
 
-        // 23..24 (L0 dec) & 26..27 (HR phase) & 28..30 (HR neural v2) for bandPack slots 0 & 1
-        if (st.useNeuralHr && st.hrState[0] && st.hrHid16) {
+        // 23..24 (L0 dec) & 26..27 (HR phase) & 28..30 (HR neural v2/v4) for bandPack slots 0 & 1
+        if (st.useNeuralHr && !st.useNeuralHr1Pass && st.hrState[0] && st.hrHid16) {
             writeSet(st.sets[base + 28u], {
                 sBuf(*st.cleanRadLr), sBuf(*st.guidesL0), sBuf(*st.lrFeat16),
                 sBuf(*st.hrHist[ph]), sBuf(*st.hrState[ph]),
@@ -785,7 +789,18 @@ void UpwaysPipeline::refreshS3Descriptors() {
                 sImg(m_outputImage->getImageView()),
                 sRaw(bp, 0u, bs)
             });
-            if (st.useNeuralHr && st.hrState[0] && st.hrHid16) {
+            if (st.useNeuralHr1Pass && st.hrState[0]) {
+                writeSet(st.sets[base + 29u + p], {
+                    sBuf(*st.cleanRadLr), sBuf(*st.guidesL0), sBuf(*st.lrFeat16),
+                    sBuf(*st.hrHist[ph]), sBuf(*st.hrState[ph]),
+                    wS(B_HR_MLP1_W), wS(B_HR_MLP1_B),
+                    wS(B_HR_MLP2_W), wS(B_HR_MLP2_B),
+                    wS(B_HR_GEOM_W), wS(B_HR_EXPA),
+                    sBuf(*st.hrHist[nx]), sBuf(*st.hrState[nx]),
+                    sImg(m_outputImage->getImageView()),
+                    sRaw(bp, 0u, bs)
+                });
+            } else if (st.useNeuralHr && st.hrState[0] && st.hrHid16) {
                 writeSet(st.sets[base + 29u + p], {
                     sBuf(*st.hrHid16), sBuf(*st.cleanRadLr), sBuf(*st.guidesL0),
                     sBuf(*st.hrHist[ph]), sBuf(*st.hrState[ph]),
@@ -814,7 +829,7 @@ void UpwaysPipeline::destroyS3Resources() {
                 &st.pPool1, &st.pPool2, &st.pBlock48, &st.pBlock64,
                 &st.pL2Prep, &st.pL2Scan0, &st.pL2Scan1, &st.pL2PostMoe, &st.pL2RadRef,
                 &st.pL1DecAff, &st.pL1SpecFilt, &st.pL0DecRes, &st.pLrMoments, &st.pHrPhase,
-                &st.pHrNeuralP1, &st.pHrNeuralP2 }) dp(*p);
+                &st.pHrNeuralP1, &st.pHrNeuralP2, &st.pHrNeural1Pass }) dp(*p);
         for (VkPipelineLayout* l : {
                 &st.plPrep, &st.plTssm, &st.plStem, &st.plPool, &st.plBlk, &st.plL2Prep,
                 &st.plScan, &st.plPostMoe, &st.plRadRef, &st.plL1DecAff, &st.plL1Spec,
@@ -975,8 +990,12 @@ void UpwaysPipeline::recordS3Frame(
                 (band.keepHrYEnd > 0u) ? band.keepHrYEnd : m_outputHeight,
                 jitter.x, jitter.y, exposureScale, hrFlags, 0u, 0u
             };
-            disp(28u, st.pHrNeuralP1, st.plHrNeuralP1, ghrX, ghrY, npc);
-            disp(29u + packSlot, st.pHrNeuralP2, st.plHrNeuralP2, ghrX, ghrY, npc);
+            if (st.useNeuralHr1Pass) {
+                disp(29u + packSlot, st.pHrNeural1Pass, st.plHrNeuralP2, ghrX, ghrY, npc);
+            } else {
+                disp(28u, st.pHrNeuralP1, st.plHrNeuralP1, ghrX, ghrY, npc);
+                disp(29u + packSlot, st.pHrNeuralP2, st.plHrNeuralP2, ghrX, ghrY, npc);
+            }
         } else {
             disp(25u, st.pLrMoments, st.plMom, (st.lrS + 15u) / 16u, (st.lrPH + 7u) / 8u, d0);
             S3HrPhasePc hpc{

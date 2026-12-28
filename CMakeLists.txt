@@ -199,6 +199,7 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/upways_s3_hr_phase_oklab.comp
     ${SHADER_DIR}/compute/upways_s3_hr_neural_p1.comp
     ${SHADER_DIR}/compute/upways_s3_hr_neural_p2.comp
+    ${SHADER_DIR}/compute/upways_s3_hr_neural_1pass.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp

@@ -269,6 +269,7 @@ struct UpwaysStudentShaders {
     std::vector<char> s3HrPhaseSpv;
     std::vector<char> s3HrNeuralP1Spv;
     std::vector<char> s3HrNeuralP2Spv;
+    std::vector<char> s3HrNeural1PassSpv;
 
     [[nodiscard]] bool valid() const noexcept {
         auto ok = [](const std::vector<char>& v) { return !v.empty() && (v.size() % 4u) == 0u; };
@@ -305,7 +306,8 @@ struct UpwaysStudentShaders {
                ok(s3Pool1Spv) && ok(s3Pool2Spv) && ok(s3Block48Spv) && ok(s3Block64Spv) &&
                ok(s3L2SsmPrepSpv) && ok(s3L2ScanFeatSpv) && ok(s3L2ScanRadSpv) && ok(s3L2PostMoeSpv) &&
                ok(s3L2RadRefSpv) && ok(s3L1DecAffSpv) && ok(s3L1SpecFiltSpv) && ok(s3L0DecResSpv) &&
-               ok(s3LrMomentsSpv) && ok(s3HrPhaseSpv) && ok(s3HrNeuralP1Spv) && ok(s3HrNeuralP2Spv);
+               ok(s3LrMomentsSpv) && ok(s3HrPhaseSpv) && ok(s3HrNeuralP1Spv) && ok(s3HrNeuralP2Spv) &&
+               ok(s3HrNeural1PassSpv);
     }
 };
 

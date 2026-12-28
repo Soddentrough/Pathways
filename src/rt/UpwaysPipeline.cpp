@@ -492,6 +492,7 @@ UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
     tryLoad("upways_s3_hr_phase_oklab.comp.spv", out.s3HrPhaseSpv);
     tryLoad("upways_s3_hr_neural_p1.comp.spv", out.s3HrNeuralP1Spv);
     tryLoad("upways_s3_hr_neural_p2.comp.spv", out.s3HrNeuralP2Spv);
+    tryLoad("upways_s3_hr_neural_1pass.comp.spv", out.s3HrNeural1PassSpv);
     return out;
 }
 
