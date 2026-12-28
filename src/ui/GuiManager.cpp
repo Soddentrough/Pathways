@@ -1542,12 +1542,12 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 });
             ImGui::SameLine();
             drawQuickUpscalerBtn("Upways SR", config.upscaler_mode == UpscalerMode::Upways, stats.supports_upways, false,
-                "Upways Neural SR: Stage 3 Dual-MV T-SSM + 2D Spatial SSM + SoftMaterialMoE + Phase-Aware HR (Vulkan 1.4 Wave32 FP16 WMMA).", [&]() {
+                "Upways Neural SR: Stage 3 Dual-MV T-SSM + 2D Spatial SSM + SoftMaterialMoE + Single-Pass Neural HR (Vulkan 1.4 Wave32 FP16 WMMA).", [&]() {
                     m_fsr4StubSelected = false;
                     config.upscaler_mode = UpscalerMode::Upways;
                     config.denoiser_mode = DenoiserMode::Upways;
                     config.upways_superres = true;
-                    if (config.render_scale >= 0.999f) config.render_scale = 0.6666667f;
+                    if (config.render_scale >= 0.999f) config.render_scale = 0.5f;
                     if (actions) actions->triggerAbToast = true;
                 });
 
@@ -1710,7 +1710,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     if (config.upscaler_mode != UpscalerMode::FSR && config.upscaler_mode != UpscalerMode::Upways) {
                         config.upscaler_mode = UpscalerMode::Upways;
                         config.upways_superres = true;
-                        if (config.render_scale >= 0.999f) config.render_scale = 0.6666667f;
+                        if (config.render_scale >= 0.999f) config.render_scale = 0.5f;
                     }
                 };
 
