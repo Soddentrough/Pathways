@@ -1,0 +1,158 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 L2 Spatial SSM Prep (270p, 2-wave 16x2 Wave32 FP16 WMMA, 0 scratch spill!):
+//   Wave 0 handles row 0 (16 px), Wave 1 handles row 1 (16 px) -> ZERO `r` unroll, 2x occupancy!
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform DimPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer F2In      { uvec4 f2In[]; };      // [N*8]
+layout(set = 0, binding = 1, std430) readonly  buffer FeatInW   { uvec4 featInW[]; };   // [64*8]
+layout(set = 0, binding = 2, std430) readonly  buffer FeatInB   { float featInB[]; };   // [64]
+layout(set = 0, binding = 3, std430) readonly  buffer FeatGateW { uvec4 featGateW[]; }; // [64*8]
+layout(set = 0, binding = 4, std430) readonly  buffer FeatGateB { float featGateB[]; }; // [64]
+layout(set = 0, binding = 5, std430) writeonly buffer UFeatOut  { uvec4 uFeatOut[]; };  // [N*8]
+layout(set = 0, binding = 6, std430) writeonly buffer AFeatOut  { uvec4 aFeatOut[]; };  // [N*8]
+layout(set = 0, binding = 7, std430) readonly  buffer GuidesL2  { uvec4 guidesL2[]; };  // [N]
+layout(set = 0, binding = 8, std430) readonly  buffer StopFeatW { vec4  stopFeatW; };
+layout(set = 0, binding = 9, std430) readonly  buffer StopRadW  { vec4  stopRadW; };
+layout(set = 0, binding = 10, std430) writeonly buffer EdgeOut  { uvec2 edgeOut[]; };   // [N] (txF,tyF | txR,tyR) FP16!
+
+shared uvec4 shF2[32u * 8u];
+shared uvec4 shOut[32u * 8u];
+
+vec2 pairEdge(uint idxA, uint idxB) {
+    vec4 ga, gb, ha, hb; float ca, cb;
+    unpackGuideCoarse(guidesL2[idxA], ga, gb, ca);
+    unpackGuideCoarse(guidesL2[idxB], ha, hb, cb);
+    float dz = abs(log(1.0 + max(ga.x, 0.0)) - log(1.0 + max(ha.x, 0.0)));
+    float dn = 1.0 - clamp(dot(ga.yzw, ha.yzw), -1.0, 1.0);
+    float dr = abs(gb.x - hb.x);
+    float ns = 1.0 - clamp(gb.z + hb.z, 0.0, 1.0);
+    return vec2(
+        exp(-(stopFeatW.x * dz + stopFeatW.y * dn + stopFeatW.z * dr)) * ns,
+        exp(-(stopRadW.x  * dz + stopRadW.y  * dn + stopRadW.z  * dr)) * ns
+    );
+}
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint wave = li >> 5u;
+    const uint lane = li & 31u;
+
+    // All 64 threads load 32 px x 4 uvec4 SNORM8 (scale=16.0) -> unpack to 8 uvec4 FP16!
+    for (uint i = li; i < 32u * 4u; i += 64u) {
+        uint pix = i >> 2u;
+        uint k2 = i & 3u;
+        int px = int(tileX * 16u + (pix & 15u));
+        int py = int(tileY * 2u + (pix >> 4u));
+        uvec4 fp0 = uvec4(0u), fp1 = uvec4(0u);
+        if (px < pc.w && py < pc.h) {
+            unpackSnorm8x16(f2In[(uint(py) * uint(pc.stride) + uint(px)) * 4u + k2], 16.0, fp0, fp1);
+        }
+        shF2[pix * 8u + k2 * 2u + 0u] = fp0;
+        shF2[pix * 8u + k2 * 2u + 1u] = fp1;
+    }
+    barrier();
+
+    // 0. Precompute edgeTrans(x-1, x) & edgeTrans(y-1, y) ONCE for BOTH feat & rad scans (eliminates 16x redundant exp!)
+    if (lane < 16u) {
+        int px = int(tileX * 16u + lane);
+        int py = int(tileY * 2u + wave);
+        if (px < pc.stride && py < pc.padH) {
+            uint idx = uint(py) * uint(pc.stride) + uint(px);
+            if (px < pc.w && py < pc.h) {
+                vec2 ex = (px > 0) ? pairEdge(idx, idx - 1u) : vec2(0.0);
+                vec2 ey = (py > 0) ? pairEdge(idx, idx - uint(pc.stride)) : vec2(0.0);
+                edgeOut[idx] = uvec2(packHalf2x16(vec2(ex.x, ey.x)), packHalf2x16(vec2(ex.y, ey.y)));
+            } else {
+                edgeOut[idx] = uvec2(0u);
+            }
+        }
+    }
+
+    const uint rOff = wave * 16u * 8u;
+
+    // 1. u_feat = lrelu(feat_in_pw(f2))
+    [[dont_unroll]] for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, featInB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shF2, rOff + kt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, featInW, (kt * 16u) * 8u + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) {
+            float v = acc[i];
+            acc[i] = (v >= 0.0) ? v : (0.125 * v);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shOut, rOff + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    for (uint j = lane; j < 16u * 4u; j += 32u) {
+        uint s = j >> 2u;
+        uint k2 = j & 3u;
+        int px = int(tileX * 16u + s);
+        int py = int(tileY * 2u + wave);
+        if (px < pc.stride && py < pc.padH) {
+            uint base = rOff + s * 8u + k2 * 2u;
+            uFeatOut[(uint(py) * uint(pc.stride) + uint(px)) * 4u + k2] =
+                (px < pc.w && py < pc.h) ? packSnorm8x16(shOut[base], shOut[base + 1u], 0.0625) : uvec4(0u);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    // 2. a_feat = 0.96 * sigmoid(feat_gate_pw(f2))
+    [[dont_unroll]] for (uint nt = 0u; nt < 4u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, featGateB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shF2, rOff + kt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, featGateW, (kt * 16u) * 8u + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) {
+            acc[i] = 0.96 * sigm(acc[i]);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shOut, rOff + nt * 2u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    for (uint j = lane; j < 16u * 4u; j += 32u) {
+        uint s = j >> 2u;
+        uint k2 = j & 3u;
+        int px = int(tileX * 16u + s);
+        int py = int(tileY * 2u + wave);
+        if (px < pc.stride && py < pc.padH) {
+            uint base = rOff + s * 8u + k2 * 2u;
+            uvec4 outU = uvec4(0u);
+            if (px < pc.w && py < pc.h) {
+                vec4 a0, a1, b0, b1;
+                unpackUvec4(shOut[base], a0, a1);
+                unpackUvec4(shOut[base + 1u], b0, b1);
+                outU = uvec4(packUnorm4x8(a0), packUnorm4x8(a1), packUnorm4x8(b0), packUnorm4x8(b1));
+            }
+            aFeatOut[(uint(py) * uint(pc.stride) + uint(px)) * 4u + k2] = outU;
+        }
+    }
+}

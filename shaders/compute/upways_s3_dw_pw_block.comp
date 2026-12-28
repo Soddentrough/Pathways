@@ -1,0 +1,165 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 Fused WMMADwPwBlock (dw3x3 in LDS + lrelu -> pw1 WMMA + lrelu -> pw2 WMMA * layer_scale + res).
+// Compiled twice: -DCH=48 (L1 enc/dec) and -DCH=64 (L2 local_blocks[0..1]).
+// 2-wave (16x2) Wave32 FP16 WMMA.
+layout(local_size_x = 64) in;
+
+#ifndef CH
+#define CH 48
+#endif
+const uint U_CH = uint(CH) / 8u;
+const uint T_CH = uint(CH) / 16u;
+
+layout(push_constant) uniform DimPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XIn   { uvec4 xIn[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer DwW   { uvec4 dwW[]; };   // [9 * U_CH]
+layout(set = 0, binding = 2, std430) readonly  buffer DwB   { float dwB[]; };   // [CH]
+layout(set = 0, binding = 3, std430) readonly  buffer Pw1W  { uvec4 pw1W[]; };  // [CH * U_CH]
+layout(set = 0, binding = 4, std430) readonly  buffer Pw1B  { float pw1B[]; };  // [CH]
+layout(set = 0, binding = 5, std430) readonly  buffer Pw2W  { uvec4 pw2W[]; };  // [CH * U_CH]
+layout(set = 0, binding = 6, std430) readonly  buffer Pw2B  { float pw2B[]; };  // [CH]
+layout(set = 0, binding = 7, std430) readonly  buffer LsBuf { float ls[]; };    // [CH]
+layout(set = 0, binding = 8, std430) writeonly buffer XOut  { uvec4 xOut[]; };
+
+shared uvec4 shHalo[4u * 18u * U_CH];
+shared uvec4 shA[2u * 16u * U_CH];
+shared uvec4 shB[2u * 16u * U_CH];
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint wave = li >> 5u;
+
+    const int baseX = int(tileX * 16u) - 1;
+    const int baseY = int(tileY * 2u) - 1;
+
+    // 1. Load 18x4 halo clamped to logical [0, pc.w-1] x [0, pc.h-1]
+    // Both L1 (48-ch -> 3) & L2 (64-ch -> 4) tensors are stored in SNORM8 [N*(CH/16)] (scale=16.0)!
+    const uint U_SN = U_CH >> 1u;
+    const uint haloTot = 4u * 18u * U_SN;
+    for (uint i = li; i < haloTot; i += 64u) {
+        uint k2 = i % U_SN;
+        uint pix = i / U_SN;
+        uint hy = pix / 18u;
+        uint hx = pix - hy * 18u;
+        int sx = clamp(baseX + int(hx), 0, pc.w - 1);
+        int sy = clamp(baseY + int(hy), 0, pc.h - 1);
+        uvec4 fp0, fp1;
+        unpackSnorm8x16(xIn[(uint(sy) * uint(pc.stride) + uint(sx)) * U_SN + k2], 16.0, fp0, fp1);
+        shHalo[pix * U_CH + k2 * 2u + 0u] = fp0;
+        shHalo[pix * U_CH + k2 * 2u + 1u] = fp1;
+    }
+    barrier();
+
+    // 2. 3x3 depthwise conv + LeakyReLU(0.125)
+    const uint tileTot = 2u * 16u * U_CH;
+    for (uint i = li; i < tileTot; i += 64u) {
+        uint k = i % U_CH;
+        uint pix = i / U_CH;
+        uint row = pix >> 4u;
+        uint s = pix & 15u;
+        uint bc = k * 8u;
+        vec2 a0 = vec2(dwB[bc + 0u], dwB[bc + 1u]);
+        vec2 a1 = vec2(dwB[bc + 2u], dwB[bc + 3u]);
+        vec2 a2 = vec2(dwB[bc + 4u], dwB[bc + 5u]);
+        vec2 a3 = vec2(dwB[bc + 6u], dwB[bc + 7u]);
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                uvec4 xv = shHalo[((row + ky) * 18u + (s + kx)) * U_CH + k];
+                uvec4 wv = dwW[(ky * 3u + kx) * U_CH + k];
+                a0 = fma(unpackHalf2x16(xv.x), unpackHalf2x16(wv.x), a0);
+                a1 = fma(unpackHalf2x16(xv.y), unpackHalf2x16(wv.y), a1);
+                a2 = fma(unpackHalf2x16(xv.z), unpackHalf2x16(wv.z), a2);
+                a3 = fma(unpackHalf2x16(xv.w), unpackHalf2x16(wv.w), a3);
+            }
+        }
+        a0 = mix(a0 * 0.125, a0, greaterThanEqual(a0, vec2(0.0)));
+        a1 = mix(a1 * 0.125, a1, greaterThanEqual(a1, vec2(0.0)));
+        a2 = mix(a2 * 0.125, a2, greaterThanEqual(a2, vec2(0.0)));
+        a3 = mix(a3 * 0.125, a3, greaterThanEqual(a3, vec2(0.0)));
+        shA[i] = uvec4(packHalf2x16(a0), packHalf2x16(a1), packHalf2x16(a2), packHalf2x16(a3));
+    }
+    barrier();
+
+    // 3. WMMA pw1(CH->CH) + lrelu -> shB, then WMMA pw2(CH->CH) -> shA
+    const uint wOff = wave * 16u * U_CH;
+    for (uint nt = 0u; nt < T_CH; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pw1B, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < T_CH; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shA, wOff + kt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pw1W, (kt * 16u) * U_CH + nt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) {
+            float v = acc[i];
+            acc[i] = (v >= 0.0) ? v : (0.125 * v);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shB, wOff + nt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+
+    for (uint nt = 0u; nt < T_CH; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pw2B, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < T_CH; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shB, wOff + kt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pw2W, (kt * 16u) * U_CH + nt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shA, wOff + nt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // 4. Apply layer_scale + residual add from shHalo center pixel -> write SNORM8 (scale=16.0)!
+    for (uint i = li; i < 2u * 16u * U_SN; i += 64u) {
+        uint k2 = i % U_SN;
+        uint pix = i / U_SN;
+        uint row = pix >> 4u;
+        uint s = pix & 15u;
+        int px = int(tileX * 16u + s);
+        int py = int(tileY * 2u + row);
+        if (px >= pc.stride || py >= pc.padH) continue;
+        uint idx = uint(py) * uint(pc.stride) + uint(px);
+        if (px >= pc.w || py >= pc.h) {
+            xOut[idx * U_SN + k2] = uvec4(0u);
+            continue;
+        }
+        uint kA = k2 * 2u;
+        uint kB = k2 * 2u + 1u;
+        uint bcA = kA * 8u, bcB = kB * 8u;
+        uint hBase = ((row + 1u) * 18u + (s + 1u)) * U_CH;
+        uvec4 rvA = shHalo[hBase + kA], dvA = shA[pix * U_CH + kA];
+        uvec4 rvB = shHalo[hBase + kB], dvB = shA[pix * U_CH + kB];
+        vec4 o0 = vec4(fma(unpackHalf2x16(dvA.x), vec2(ls[bcA + 0u], ls[bcA + 1u]), unpackHalf2x16(rvA.x)),
+                       fma(unpackHalf2x16(dvA.y), vec2(ls[bcA + 2u], ls[bcA + 3u]), unpackHalf2x16(rvA.y)));
+        vec4 o1 = vec4(fma(unpackHalf2x16(dvA.z), vec2(ls[bcA + 4u], ls[bcA + 5u]), unpackHalf2x16(rvA.z)),
+                       fma(unpackHalf2x16(dvA.w), vec2(ls[bcA + 6u], ls[bcA + 7u]), unpackHalf2x16(rvA.w)));
+        vec4 o2 = vec4(fma(unpackHalf2x16(dvB.x), vec2(ls[bcB + 0u], ls[bcB + 1u]), unpackHalf2x16(rvB.x)),
+                       fma(unpackHalf2x16(dvB.y), vec2(ls[bcB + 2u], ls[bcB + 3u]), unpackHalf2x16(rvB.y)));
+        vec4 o3 = vec4(fma(unpackHalf2x16(dvB.z), vec2(ls[bcB + 4u], ls[bcB + 5u]), unpackHalf2x16(rvB.z)),
+                       fma(unpackHalf2x16(dvB.w), vec2(ls[bcB + 6u], ls[bcB + 7u]), unpackHalf2x16(rvB.w)));
+        xOut[idx * U_SN + k2] = packSnorm8x16Vec(o0 * 0.0625, o1 * 0.0625, o2 * 0.0625, o3 * 0.0625);
+    }
+}

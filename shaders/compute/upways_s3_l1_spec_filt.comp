@@ -1,0 +1,278 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 5-in-1 Fused L1 Specular Recurrent Branch + L1 Filter + L1->L0 k_proj (540p, 1-wave 16x2 WMMA)!
+// Fuses:
+//   1. Warp h_spec_l1_prev(16) along specMvL1 -> WMMA l1_spec_state_gate(16->48) -> specGate*tanh -> dec1
+//   2. Write h_l1_next(48)
+//   3. WMMA l1_spec_proj(48->16)+lrelu -> write h_spec_l1_next(16)
+//   4. WMMA l1_filt_head(48->36) + immediate 3x3 softmax filter of radL1 -> write radFiltL1 (NEVER stores 36ch logits!)
+//   5. WMMA up10.k_proj(48->8) -> write kL1!
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform L1SpecPc {
+    int w, h, stride, padH;
+    uint resetHistory, pad0, pad1, pad2;
+} pc;
+
+layout(set = 0, binding = 0,  std430) readonly  buffer Dec1In       { uvec4 dec1In[]; };       // [N*6] 48-ch
+layout(set = 0, binding = 1,  std430) readonly  buffer HSpecPrev    { uvec4 hSpecPrev[]; };    // [N*2] 16-ch
+layout(set = 0, binding = 2,  std430) readonly  buffer GuidesPrev   { uvec4 guidesPrev[]; };   // [N]
+layout(set = 0, binding = 3,  std430) readonly  buffer GuidesCur    { uvec4 guidesCur[]; };    // [N]
+layout(set = 0, binding = 4,  std430) readonly  buffer SpecMvL1     { uint  specMvL1[]; };     // [N]
+layout(set = 0, binding = 5,  std430) readonly  buffer RadL1        { uvec4 radL1[]; };        // [N] RGB9E5x4
+layout(set = 0, binding = 6,  std430) readonly  buffer SpecGateW    { uvec4 specGateW[]; };    // [16*6]
+layout(set = 0, binding = 7,  std430) readonly  buffer SpecGateB    { float specGateB[]; };    // [48]
+layout(set = 0, binding = 8,  std430) readonly  buffer SpecProjW    { uvec4 specProjW[]; };    // [48*2]
+layout(set = 0, binding = 9,  std430) readonly  buffer SpecProjB    { float specProjB[]; };    // [16]
+layout(set = 0, binding = 10, std430) readonly  buffer FiltHeadW    { uvec4 filtHeadW[]; };    // [48*6]
+layout(set = 0, binding = 11, std430) readonly  buffer FiltHeadB    { float filtHeadB[]; };    // [48]
+layout(set = 0, binding = 12, std430) readonly  buffer KProjW       { uvec4 kProjW[]; };       // [48*2]
+layout(set = 0, binding = 13, std430) readonly  buffer KProjB       { float kProjB[]; };       // [16]
+
+layout(set = 0, binding = 14, std430) writeonly buffer HL1Next      { uvec4 hL1Next[]; };      // [N*6] 48-ch
+layout(set = 0, binding = 15, std430) writeonly buffer HSpecNext    { uvec4 hSpecNext[]; };    // [N*2] 16-ch
+layout(set = 0, binding = 16, std430) writeonly buffer RadFiltL1    { uvec4 radFiltL1[]; };    // [N] RGB9E5x4
+layout(set = 0, binding = 17, std430) writeonly buffer KL1Out       { uvec4 kL1Out[]; };       // [N*2] 16-ch (uses 8)
+
+shared uvec4 shDec[32u * 6u];   // 48-ch dec1
+shared uvec4 shSpW[32u * 2u];   // 16-ch warped h_spec_l1
+shared uvec4 shTmp[32u * 6u];   // 48-ch scratch (gate / filt logits / kL1)
+
+float readShTmp48(uint slot, uint c) {
+    uvec4 w = shTmp[slot * 6u + (c >> 3u)];
+    uint sub = c & 7u;
+    vec2 h = unpackHalf2x16(w[sub >> 1u]);
+    return ((sub & 1u) == 0u) ? h.x : h.y;
+}
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int px = int(tileX * 16u + s);
+    const int py = int(tileY * 2u + row);
+    const uint idx = uint(py) * uint(pc.stride) + uint(px);
+    const bool valid = (px < pc.w && py < pc.h);
+
+    float specGate = 0.0;
+    bool isSky = true;
+    if (valid) {
+        for (uint k2 = 0u; k2 < 3u; ++k2) {
+            uvec4 fp0, fp1;
+            unpackSnorm8x16(dec1In[idx * 3u + k2], 16.0, fp0, fp1);
+            shDec[li * 6u + k2 * 2u + 0u] = fp0;
+            shDec[li * 6u + k2 * 2u + 1u] = fp1;
+        }
+
+        vec4 ga, gb; float condAvg;
+        unpackGuideCoarse(guidesCur[idx], ga, gb, condAvg);
+        isSky = gb.z > 0.5;
+        specGate = clamp(gb.w + condAvg + ((gb.x < 0.35) ? 1.0 : 0.0), 0.0, 1.0);
+
+        if (pc.resetHistory == 0u) {
+            vec2 smv = unpackHalf2x16(specMvL1[idx]);
+            vec2 coord = vec2(float(px), float(py)) - smv * vec2(float(pc.w), float(pc.h));
+            bool inb = (coord.x >= -0.5) && (coord.x < float(pc.w) - 0.5) &&
+                       (coord.y >= -0.5) && (coord.y < float(pc.h) - 0.5);
+            ivec2 i0 = ivec2(floor(coord));
+            vec2 f = clamp(coord - vec2(i0), vec2(0.0), vec2(1.0));
+            float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+            ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+            float zw = 0.0; vec3 nw = vec3(0.0);
+            vec4 hwA0 = vec4(0.0), hwB0 = vec4(0.0), hwA1 = vec4(0.0), hwB1 = vec4(0.0);
+            for (int t = 0; t < 4; ++t) {
+                ivec2 q = clamp(i0 + off[t], ivec2(0), ivec2(pc.w - 1, pc.h - 1));
+                uint qi = uint(q.y) * uint(pc.stride) + uint(q.x);
+                vec4 pga, pgb; float pCond;
+                unpackGuideCoarse(guidesPrev[qi], pga, pgb, pCond);
+                zw += pga.x * bw[t];
+                nw += pga.yzw * bw[t];
+                vec4 a0, b0, a1, b1;
+                unpackUvec4(hSpecPrev[qi * 2u + 0u], a0, b0);
+                unpackUvec4(hSpecPrev[qi * 2u + 1u], a1, b1);
+                hwA0 += a0 * bw[t]; hwB0 += b0 * bw[t];
+                hwA1 += a1 * bw[t]; hwB1 += b1 * bw[t];
+            }
+            float relDz = abs(ga.x - zw) / max(ga.x, 0.10);
+            float wD = exp(-(relDz / 0.08) * (relDz / 0.08));
+            float nd = clamp(dot(ga.yzw, normSafe(nw)), 0.0, 1.0);
+            float nd2 = nd * nd;
+            float gw = inb ? (wD * nd2 * nd2) : 0.0;
+            shSpW[li * 2u + 0u] = packUvec4(hwA0 * gw, hwB0 * gw);
+            shSpW[li * 2u + 1u] = packUvec4(hwA1 * gw, hwB1 * gw);
+        } else {
+            shSpW[li * 2u + 0u] = uvec4(0u);
+            shSpW[li * 2u + 1u] = uvec4(0u);
+        }
+    } else {
+        for (uint k = 0u; k < 6u; ++k) shDec[li * 6u + k] = uvec4(0u);
+        shSpW[li * 2u + 0u] = uvec4(0u);
+        shSpW[li * 2u + 1u] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    // 1. Apply l1_spec_state_gate(16 -> 48) when resetHistory == 0
+    if (pc.resetHistory == 0u) {
+        for (uint r = 0u; r < 2u; ++r) {
+            uint sOff = r * 16u * 2u;
+            uint dOff = r * 16u * 6u;
+            for (uint nt = 0u; nt < 3u; ++nt) {
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+                coopMatLoad(acc, specGateB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shSpW, sOff, 2u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, specGateW, nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+                coopMatStore(o16, shTmp, dOff + nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        subgroupMemoryBarrierShared();
+        if (valid) {
+            for (uint k = 0u; k < 6u; ++k) {
+                vec4 dA, dB, gA, gB;
+                unpackUvec4(shDec[li * 6u + k], dA, dB);
+                unpackUvec4(shTmp[li * 6u + k], gA, gB);
+                shDec[li * 6u + k] = packUvec4(
+                    dA + specGate * tanh(clamp(gA, vec4(-12.0), vec4(12.0))),
+                    dB + specGate * tanh(clamp(gB, vec4(-12.0), vec4(12.0)))
+                );
+            }
+        }
+        subgroupMemoryBarrierShared();
+    }
+
+    // Write h_l1_next(48) in SNORM8 [N*3] (scale=16.0)!
+    if (px < pc.stride && py < pc.padH) {
+        for (uint k2 = 0u; k2 < 3u; ++k2) {
+            hL1Next[idx * 3u + k2] = valid
+                ? packSnorm8x16(shDec[li * 6u + k2 * 2u + 0u], shDec[li * 6u + k2 * 2u + 1u], 0.0625)
+                : uvec4(0u);
+        }
+    }
+
+    // 2. WMMA l1_spec_proj(48 -> 16) + lrelu -> hSpecNext
+    for (uint r = 0u; r < 2u; ++r) {
+        uint dOff = r * 16u * 6u;
+        uint sOff = r * 16u * 2u;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, specProjB, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 3u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shDec, dOff + kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, specProjW, (kt * 16u) * 2u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) {
+            float v = acc[i];
+            acc[i] = (v >= 0.0) ? v : (0.125 * v);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shSpW, sOff, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    hSpecNext[idx * 2u + 0u] = valid ? shSpW[li * 2u + 0u] : uvec4(0u);
+    hSpecNext[idx * 2u + 1u] = valid ? shSpW[li * 2u + 1u] : uvec4(0u);
+
+    // 3. WMMA up10.k_proj(48 -> 16, uses 8) -> kL1Out
+    for (uint r = 0u; r < 2u; ++r) {
+        uint dOff = r * 16u * 6u;
+        uint sOff = r * 16u * 2u;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, kProjB, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 3u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shDec, dOff + kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, kProjW, (kt * 16u) * 2u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shSpW, sOff, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    kL1Out[idx * 2u + 0u] = valid ? shSpW[li * 2u + 0u] : uvec4(0u);
+    kL1Out[idx * 2u + 1u] = valid ? shSpW[li * 2u + 1u] : uvec4(0u);
+
+    // 4. WMMA l1_filt_head(48 -> 48, uses 36: order [id(0..8), ds(9..17), is(18..26), dd(27..35)])
+    [[dont_unroll]] for (uint r = 0u; r < 2u; ++r) {
+        uint dOff = r * 16u * 6u;
+        [[dont_unroll]] for (uint nt = 0u; nt < 3u; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, filtHeadB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < 3u; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shDec, dOff + kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, filtHeadW, (kt * 16u) * 6u + nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shTmp, dOff + nt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    if (!valid) {
+        radFiltL1[idx] = uvec4(0u);
+        return;
+    }
+
+    if (isSky) {
+        radFiltL1[idx] = radL1[idx];
+        return;
+    }
+
+    // Compact uvec4 rawTaps[9] (36 VGPRs instead of vec3 taps[4][9] = 108 VGPRs!)
+    uvec4 rawTaps[9];
+    uint skyMask = 0u;
+    for (int k = 0; k < 9; ++k) {
+        int qx = clamp(px + (k % 3) - 1, 0, pc.w - 1);
+        int qy = clamp(py + (k / 3) - 1, 0, pc.h - 1);
+        uint qi = uint(qy) * uint(pc.stride) + uint(qx);
+        bool nbSky = (unpackUnorm4x8(guidesCur[qi].z).y > 0.5);
+        if (nbSky != isSky) skyMask |= (1u << uint(k));
+        rawTaps[k] = radL1[qi];
+    }
+
+    const uint sigOff[4] = uint[4](27u, 0u, 9u, 18u);
+    vec3 fOut[4];
+    for (int sIdx = 0; sIdx < 4; ++sIdx) {
+        float lg[9];
+        float maxL = -1e30;
+        for (int k = 0; k < 9; ++k) {
+            float l = clamp(readShTmp48(li, sigOff[sIdx] + uint(k)), -12.0, 12.0);
+            if ((skyMask & (1u << uint(k))) != 0u) l = -30.0;
+            lg[k] = l;
+            maxL = max(maxL, l);
+        }
+        float wSum = 0.0;
+        vec3 acc = vec3(0.0);
+        for (int k = 0; k < 9; ++k) {
+            float w = exp(lg[k] - maxL);
+            wSum += w;
+            uint rv = rawTaps[k][sIdx];
+            if (rv != 0u) acc += unpackRGB9E5(rv) * w;
+        }
+        fOut[sIdx] = clampFp16Rgb(acc / max(wSum, 1e-8));
+    }
+    radFiltL1[idx] = packRad4Rgb9e5(fOut[0], fOut[1], fOut[2], fOut[3]);
+}

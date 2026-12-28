@@ -1,0 +1,109 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 L2 Radiance Scan Combine + 3x3 Softmax Refinement (270p, 16x8, 1-pass LDS halo!).
+// Fuses: 0.5*(SySx + SxSy) -> mix_rad*scanned + (1-mix_rad)*raw -> 3x3 softmax filter -> radFiltL2 (RGB9E5x4).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform DimPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer RadL2Raw  { uvec4 radRaw[]; };    // [N] RGB9E5x4
+layout(set = 0, binding = 1, std430) readonly  buffer SySxRad   { vec4  sySxRad[]; };   // [N*4] FP32
+layout(set = 0, binding = 2, std430) readonly  buffer SxSyRad   { vec4  sxSyRad[]; };   // [N*4] FP32
+layout(set = 0, binding = 3, std430) readonly  buffer RadCtrl   { uvec4 radCtrl[]; };   // [N*2]
+layout(set = 0, binding = 4, std430) readonly  buffer RefineIn  { uvec4 refineIn[]; };  // [N*6] 48-ch FP16 (uses 36)
+layout(set = 0, binding = 5, std430) readonly  buffer GuidesL2  { uvec4 guidesL2[]; };  // [N]
+layout(set = 0, binding = 6, std430) writeonly buffer RadFiltL2 { uvec4 radFiltL2[]; }; // [N] RGB9E5x4
+
+shared uvec4 shBlend[10u * 18u]; // 180 px RGB9E5x4 = 2,880 B
+shared uint  shSky[10u * 18u];
+
+float readRef36(uint idx, uint c) {
+    uvec4 w = refineIn[idx * 6u + (c >> 3u)];
+    uint sub = c & 7u;
+    vec2 h = unpackHalf2x16(w[sub >> 1u]);
+    return ((sub & 1u) == 0u) ? h.x : h.y;
+}
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    const int baseX = int(gl_WorkGroupID.x * 16u) - 1;
+    const int baseY = int(gl_WorkGroupID.y * 8u) - 1;
+
+    // 1. Load & blend 18x10 halo into LDS
+    for (uint i = li; i < 180u; i += 128u) {
+        uint hy = i / 18u;
+        uint hx = i - hy * 18u;
+        int sx = clamp(baseX + int(hx), 0, pc.w - 1);
+        int sy = clamp(baseY + int(hy), 0, pc.h - 1);
+        uint si = uint(sy) * uint(pc.stride) + uint(sx);
+
+        vec4 ga, gb; float cCond;
+        unpackGuideCoarse(guidesL2[si], ga, gb, cCond);
+        bool isSky = gb.z > 0.5;
+        shSky[i] = isSky ? 1u : 0u;
+
+        vec3 raw4[4];
+        unpackRad4Rgb9e5(radRaw[si], raw4[0], raw4[1], raw4[2], raw4[3]);
+        vec4 aR, mR;
+        unpackUvec4(radCtrl[si * 2u], aR, mR);
+
+        vec3 b4[4];
+        for (int s = 0; s < 4; ++s) {
+            vec3 sc = 0.5 * (sySxRad[si * 4u + uint(s)].xyz + sxSyRad[si * 4u + uint(s)].xyz);
+            vec3 bl = mix(raw4[s], sc, mR[s]);
+            b4[s] = isSky ? raw4[s] : clampFp16Rgb(sanRgb(bl));
+        }
+        shBlend[i] = packRad4Rgb9e5(b4[0], b4[1], b4[2], b4[3]);
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.stride || p.y >= pc.padH) return;
+    uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+    if (p.x >= pc.w || p.y >= pc.h) {
+        radFiltL2[idx] = uvec4(0u);
+        return;
+    }
+
+    uint lx = gl_LocalInvocationID.x + 1u;
+    uint ly = gl_LocalInvocationID.y + 1u;
+    uint cSky = shSky[ly * 18u + lx];
+
+    vec3 taps[4][9];
+    bool skyMis[9];
+    for (int k = 0; k < 9; ++k) {
+        uint hy = ly + uint(k / 3) - 1u;
+        uint hx = lx + uint(k % 3) - 1u;
+        uint hi = hy * 18u + hx;
+        skyMis[k] = (shSky[hi] != cSky);
+        unpackRad4Rgb9e5(shBlend[hi], taps[0][k], taps[1][k], taps[2][k], taps[3][k]);
+    }
+
+    vec3 out4[4];
+    for (int s = 0; s < 4; ++s) {
+        float lg[9];
+        float maxL = -1e30;
+        for (int k = 0; k < 9; ++k) {
+            float l = clamp(readRef36(idx, uint(s * 9 + k)), -12.0, 12.0);
+            if (skyMis[k]) l = -30.0;
+            lg[k] = l;
+            maxL = max(maxL, l);
+        }
+        float wSum = 0.0;
+        vec3 acc = vec3(0.0);
+        for (int k = 0; k < 9; ++k) {
+            float w = exp(lg[k] - maxL);
+            wSum += w;
+            acc += taps[s][k] * w;
+        }
+        out4[s] = (cSky != 0u) ? taps[s][4] : clampFp16Rgb(acc / max(wSum, 1e-8));
+    }
+    radFiltL2[idx] = packRad4Rgb9e5(out4[0], out4[1], out4[2], out4[3]);
+}

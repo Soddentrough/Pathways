@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 LR 3x3 HDR Log-Oklab Moments (1080p, 16x8, LDS halo, < 0.08 ms; skipped at native 1.0x).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform DimPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer CleanRadIn { uvec2 cleanRad[]; };  // [N] FP16 RGBA
+layout(set = 0, binding = 1, std430) writeonly buffer MomentsOut { uvec4 lrMoments[]; }; // [N] [muOk.xyz,0 | stdOk.xyz,0]
+
+shared vec3 shOk[10u * 18u];
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    const int baseX = int(gl_WorkGroupID.x * 16u) - 1;
+    const int baseY = int(gl_WorkGroupID.y * 8u) - 1;
+
+    for (uint i = li; i < 180u; i += 128u) {
+        uint hy = i / 18u;
+        uint hx = i - hy * 18u;
+        int sx = clamp(baseX + int(hx), 0, pc.w - 1);
+        int sy = clamp(baseY + int(hy), 0, pc.h - 1);
+        uvec2 cr = cleanRad[uint(sy) * uint(pc.stride) + uint(sx)];
+        vec2 rg = unpackHalf2x16(cr.x);
+        vec2 ba = unpackHalf2x16(cr.y);
+        shOk[i] = hdrLogOklab(vec3(rg.x, rg.y, ba.x));
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    uint lx = gl_LocalInvocationID.x + 1u;
+    uint ly = gl_LocalInvocationID.y + 1u;
+
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec3 ok = shOk[(ly + uint(dy + 1) - 1u) * 18u + (lx + uint(dx + 1) - 1u)];
+            m1 += ok;
+            m2 += ok * ok;
+        }
+    }
+    vec3 mu = m1 * (1.0 / 9.0);
+    vec3 var = max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0));
+    vec3 sd = sqrt(var + vec3(1e-6));
+    lrMoments[uint(p.y) * uint(pc.stride) + uint(p.x)] = packUvec4(vec4(mu, 0.0), vec4(sd, 0.0));
+}

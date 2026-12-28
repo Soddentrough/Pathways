@@ -1,0 +1,496 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3/4 Pathways-Native Super-Fused Frontend Pass 1:
+//   Reads Pathways' 49 B/px hardware-tiled G-buffer images + Dual-MV Reprojection (w/ Jimenez bicubic spec)
+//   + Fused TSSM in_pw WMMA (diff & spec) -> SNORM8 outputs!
+//   Supports full-frame (1gpu) and Band-Parallel mGPU via pc.bandLrY0 / pc.fullH.
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform S3PrepPc {
+    int w, h, stride, padH;
+    int fullW, fullH;
+    uint bandLrY0, resetHistory;
+    float jitterX, jitterY, prevJitterX, prevJitterY;
+    float aspect, tanHalfFovY;
+    uint camValid, drsChanged;
+    vec4 quat;
+    vec4 transFov;
+} pc;
+
+layout(set = 0, binding = 0,  rgba32ui) readonly  uniform uimage2D uMlIrradiance;
+layout(set = 0, binding = 1,  rgba32ui) readonly  uniform uimage2D uMlPrimaryGuide;
+layout(set = 0, binding = 2,  r32ui)    readonly  uniform uimage2D uMlSurfaceMv;
+layout(set = 0, binding = 3,  r8)       readonly  uniform image2D  uMlDiffHitDist;
+layout(set = 0, binding = 4,  rg32ui)   readonly  uniform uimage2D uMlSpecVmv;
+layout(set = 0, binding = 5,  r32ui)    readonly  uniform uimage2D uMlSkipCompact;
+
+layout(set = 0, binding = 6,  std430) readonly  buffer PrevRadBuf   { uvec4 prevRad[]; };
+layout(set = 0, binding = 7,  std430) readonly  buffer PrevMetaBuf  { uvec4 prevMeta[]; };
+layout(set = 0, binding = 8,  std430) readonly  buffer PrevHDiffBuf { uvec4 prevHDiff[]; };
+layout(set = 0, binding = 9,  std430) readonly  buffer PrevHSpecBuf { uvec4 prevHSpec[]; };
+layout(set = 0, binding = 10, std430) readonly  buffer WDiff        { uvec4 wDiff[]; };      // [48*4]
+layout(set = 0, binding = 11, std430) readonly  buffer BDiff        { float bDiff[]; };      // [32]
+layout(set = 0, binding = 12, std430) readonly  buffer WSpec        { uvec4 wSpec[]; };      // [48*4]
+layout(set = 0, binding = 13, std430) readonly  buffer BSpec        { float bSpec[]; };      // [32]
+
+layout(set = 0, binding = 14, std430) writeonly buffer GuidesL0Out  { uvec4 guidesL0[]; };
+layout(set = 0, binding = 15, std430) writeonly buffer SpecMvL0Out  { uint  specMvL0[]; };
+layout(set = 0, binding = 16, std430) writeonly buffer RadRemodOut  { uvec4 radRemod[]; };
+layout(set = 0, binding = 17, std430) writeonly buffer RawCurDOut   { uvec2 rawCurD[]; };
+layout(set = 0, binding = 18, std430) writeonly buffer RawCurSOut   { uvec2 rawCurS[]; };
+layout(set = 0, binding = 19, std430) writeonly buffer RawWarpDOut  { uvec2 rawWarpD[]; };
+layout(set = 0, binding = 20, std430) writeonly buffer RawWarpSOut  { uvec2 rawWarpS[]; };
+layout(set = 0, binding = 21, std430) writeonly buffer ConfColdOut  { uvec2 confCold[]; };
+layout(set = 0, binding = 22, std430) writeonly buffer CurvOut      { float16_t curvOut[]; };
+layout(set = 0, binding = 23, std430) writeonly buffer HDiffWOut    { uvec4 hDiffWOut[]; };  // [N] 16-ch SNORM8
+layout(set = 0, binding = 24, std430) writeonly buffer HSpecWOut    { uvec4 hSpecWOut[]; };  // [N] 16-ch SNORM8
+layout(set = 0, binding = 25, std430) writeonly buffer DiffMidOut   { uvec4 diffMidOut[]; }; // [N*2] 32-ch SNORM8 (scale=8)
+layout(set = 0, binding = 26, std430) writeonly buffer SpecMidOut   { uvec4 specMidOut[]; }; // [N*2] 32-ch SNORM8 (scale=8)
+
+shared uvec4 shIn[32u * 6u];  // 3,072 B: reused for diff(48) then spec(48)
+shared uvec4 shOut[32u * 4u]; // 2,048 B: reused for diffMid(32) then specMid(32)
+
+void fetchPrevSpec6(ivec2 q, out vec3 ds, out vec3 is_) {
+    ivec2 qc = clamp(q, ivec2(0), ivec2(pc.w - 1, pc.h - 1));
+    uvec4 r = prevRad[uint(qc.y) * uint(pc.stride) + uint(qc.x)];
+    ds = (r.z != 0u) ? unpackRGB9E5(r.z) : vec3(0.0);
+    is_ = (r.w != 0u) ? unpackRGB9E5(r.w) : vec3(0.0);
+}
+
+void samplePrevSpecBilinear(vec2 c, out vec3 ds, out vec3 is_) {
+    vec2 f = floor(c);
+    vec2 frac = clamp(c - f, vec2(0.0), vec2(1.0));
+    ivec2 i0 = ivec2(f);
+    vec3 ds00, is00, ds10, is10, ds01, is01, ds11, is11;
+    fetchPrevSpec6(i0, ds00, is00);
+    fetchPrevSpec6(i0 + ivec2(1, 0), ds10, is10);
+    fetchPrevSpec6(i0 + ivec2(0, 1), ds01, is01);
+    fetchPrevSpec6(i0 + ivec2(1, 1), ds11, is11);
+    float w00 = (1.0 - frac.x) * (1.0 - frac.y);
+    float w10 = frac.x * (1.0 - frac.y);
+    float w01 = (1.0 - frac.x) * frac.y;
+    float w11 = frac.x * frac.y;
+    ds = w00 * ds00 + w10 * ds10 + w01 * ds01 + w11 * ds11;
+    is_ = w00 * is00 + w10 * is10 + w01 * is01 + w11 * is11;
+}
+
+void samplePrevSpecBicubic(vec2 c, out vec3 outDs, out vec3 outIs) {
+    vec2 tc = floor(c);
+    vec2 frac = clamp(c - tc, vec2(0.0), vec2(1.0));
+    vec2 f2 = frac * frac;
+    vec2 f3 = f2 * frac;
+    const float a = -0.55;
+    vec2 w0 = a * f3 - 2.0 * a * f2 + a * frac;
+    vec2 w1 = (a + 2.0) * f3 - (a + 3.0) * f2 + 1.0;
+    vec2 w2 = -(a + 2.0) * f3 + (2.0 * a + 3.0) * f2 - a * frac;
+    vec2 w3 = -a * f3 + a * f2;
+    vec2 s12 = max(w1 + w2, vec2(1e-6));
+    vec2 off12 = w2 / s12;
+
+    float wc = s12.x * s12.y;
+    float wl = w0.x * s12.y;
+    float wr = w3.x * s12.y;
+    float wt = s12.x * w0.y;
+    float wb = s12.x * w3.y;
+    float ws = max(wc + wl + wr + wt + wb, 1e-6);
+
+    vec3 accD = vec3(0.0), accS = vec3(0.0), td, ts;
+    samplePrevSpecBilinear(tc + off12, td, ts);                    accD += wc * td; accS += wc * ts;
+    samplePrevSpecBilinear(vec2(tc.x - 1.0, tc.y + off12.y), td, ts); accD += wl * td; accS += wl * ts;
+    samplePrevSpecBilinear(vec2(tc.x + 2.0, tc.y + off12.y), td, ts); accD += wr * td; accS += wr * ts;
+    samplePrevSpecBilinear(vec2(tc.x + off12.x, tc.y - 1.0), td, ts); accD += wt * td; accS += wt * ts;
+    samplePrevSpecBilinear(vec2(tc.x + off12.x, tc.y + 2.0), td, ts); accD += wb * td; accS += wb * ts;
+    accD /= ws;
+    accS /= ws;
+
+    ivec2 i0 = ivec2(tc);
+    vec3 mnD = vec3(1e20), mxD = vec3(0.0), mnS = vec3(1e20), mxS = vec3(0.0);
+    fetchPrevSpec6(i0, td, ts);                mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
+    fetchPrevSpec6(i0 + ivec2(1, 0), td, ts);  mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
+    fetchPrevSpec6(i0 + ivec2(0, 1), td, ts);  mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
+    fetchPrevSpec6(i0 + ivec2(1, 1), td, ts);  mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
+    outDs = clamp(accD, mnD, mxD);
+    outIs = clamp(accS, mnS, mxS);
+    if (max(abs(c.x - roundEven(c.x)), abs(c.y - roundEven(c.y))) < 1e-4) {
+        samplePrevSpecBilinear(c, outDs, outIs);
+    }
+}
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex; // 0..31 -> 16x2
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const ivec2 p = ivec2(int(tileX * 16u + s), int(tileY * 2u + row));
+    const uint idx = uint(p.y) * uint(pc.stride) + uint(p.x);
+    const bool inPad = (p.x < pc.stride && p.y < pc.padH);
+    const bool valid = (p.x < pc.w && p.y < pc.h);
+
+    vec3 eDd = vec3(0.0), eId = vec3(0.0), eDs = vec3(0.0), eIs = vec3(0.0);
+    vec3 wDd = vec3(0.0), wId = vec3(0.0), wDs = vec3(0.0), wIs = vec3(0.0);
+    uvec4 hwD = uvec4(0u), hwS = uvec4(0u);
+    float confSurf = 0.0, confSpec = 0.0, reactive = 0.0;
+    float linDepth = 10000.0, rough = 1.0, logDH = 0.5, logSH = 0.0;
+    vec2 surfMv = vec2(0.0), specMv = vec2(0.0);
+    bool isSky = true, isPsr = false, isCond = false;
+    const float coldF = (pc.resetHistory != 0u) ? 1.0 : 0.0;
+    const float drsF  = (pc.resetHistory == 0u && pc.drsChanged != 0u) ? 1.0 : 0.0;
+
+    if (valid) {
+        const uvec4 irr = imageLoad(uMlIrradiance, p);
+        const uvec4 pg  = imageLoad(uMlPrimaryGuide, p);
+        const uint  skp = imageLoad(uMlSkipCompact, p).x;
+        const vec2 surfMvRaw = unpackHalf2x16(imageLoad(uMlSurfaceMv, p).x);
+        const uvec2 specVmvRaw = imageLoad(uMlSpecVmv, p).xy;
+        const float diffHitNorm = clamp(sanScalar(imageLoad(uMlDiffHitDist, p).r, 0.5), 0.0, 1.0);
+
+        const vec3 lDd     = clampFp16Rgb(sanRgb((irr.x != 0u) ? unpackRGB9E5(irr.x) : vec3(0.0)));
+        const vec3 lId     = clampFp16Rgb(sanRgb((irr.y != 0u) ? unpackRGB9E5(irr.y) : vec3(0.0)));
+        const vec3 lDs     = clampFp16Rgb(sanRgb((irr.z != 0u) ? unpackRGB9E5(irr.z) : vec3(0.0)));
+        const vec3 lIs     = clampFp16Rgb(sanRgb((irr.w != 0u) ? unpackRGB9E5(irr.w) : vec3(0.0)));
+        const vec3 skipRaw = clampFp16Rgb(sanRgb((skp   != 0u) ? unpackRGB9E5(skp)   : vec3(0.0)));
+
+        const vec3 nrm = unpackOct32(pg.x);
+        linDepth = clamp(sanScalar(unpackHalf2x16(pg.y & 0xFFFFu).x, 10000.0), 0.0, 10000.0);
+        const bool rawPsr  = (pg.y & (1u << 16u)) != 0u;
+        const bool rawCond = (pg.y & (1u << 18u)) != 0u;
+        reactive = float((pg.y >> 24u) & 0xFFu) * (1.0 / 255.0);
+
+        const vec4 albR = unpackUnorm4x8(pg.z);
+        const vec4 sAlb = unpackUnorm4x8(pg.w);
+        const vec3 aDiff = clamp(albR.rgb, 0.0, 1.0);
+        rough = clamp(sanScalar(albR.a, 1.0), 0.0, 1.0);
+        const vec3 aSpec = clamp(sAlb.rgb, 0.0, 1.0);
+        const float matClass = clamp(sanScalar(sAlb.a, 0.0), 0.0, 1.0);
+
+        surfMv = vec2(sanScalar(surfMvRaw.x, 0.0), sanScalar(surfMvRaw.y, 0.0));
+        specMv = surfMv;
+        float specHit = 0.0;
+        float curvTerm = 0.0;
+        if (specVmvRaw.y != 0u) {
+            const vec2 sMv = unpackHalf2x16(specVmvRaw.x);
+            const vec2 sYz = unpackHalf2x16(specVmvRaw.y);
+            specMv = vec2(sanScalar(sMv.x, surfMv.x), sanScalar(sMv.y, surfMv.y));
+            specHit = clamp(sanScalar(sYz.y, 0.0), 0.0, 10000.0);
+        } else if (specVmvRaw.x != 0u) {
+            curvTerm = clamp(sanScalar(unpackHalf2x16(specVmvRaw.x).x, 0.0), -100.0, 100.0);
+        }
+
+        const float maxA = max(max(aDiff.x, max(aDiff.y, aDiff.z)), max(aSpec.x, max(aSpec.y, aSpec.z)));
+        const bool baseSky = (linDepth >= 9999.0) || ((maxA < 1e-5) && ((matClass < 0.05) || (matClass > 0.85)));
+        isSky  = (!rawPsr) && baseSky;
+        isPsr  = (!isSky) && rawPsr;
+        isCond = (!isSky) && rawCond;
+
+        const vec3 sumD = lDd + lId;
+        const vec3 sumS = lDs + lIs;
+        const bool diffActive = (!isSky) && ((max(aDiff.x, max(aDiff.y, aDiff.z)) > 1e-5) || (max(sumD.x, max(sumD.y, sumD.z)) > 1e-6));
+        const bool specActive = (!isSky) && ((max(aSpec.x, max(aSpec.y, aSpec.z)) > 1e-5) || (max(sumS.x, max(sumS.y, sumS.z)) > 1e-6));
+        const vec3 adDiv = max(max(aDiff, vec3(0.02)), min(sumD / 65504.0, vec3(1.0)));
+        const vec3 asDiv = max(max(aSpec, vec3(0.02)), min(sumS / 65504.0, vec3(1.0)));
+        const vec3 aDiffRemod = diffActive ? adDiv : vec3(0.0);
+        const vec3 aSpecRemod = specActive ? asDiv : vec3(0.0);
+
+        eDd = diffActive ? clampFp16Rgb(lDd / adDiv) : vec3(0.0);
+        eId = diffActive ? clampFp16Rgb(lId / adDiv) : vec3(0.0);
+        eDs = specActive ? clampFp16Rgb(lDs / asDiv) : vec3(0.0);
+        eIs = specActive ? clampFp16Rgb(lIs / asDiv) : vec3(0.0);
+        const vec3 skipEff = isSky ? clampFp16Rgb(sumD + sumS + skipRaw) : skipRaw;
+
+        logDH = diffHitNorm;
+        logSH = clamp(log(1.0 + specHit) * 0.15, 0.0, 1.0);
+        const float hitFeat = 0.5 * (logDH + logSH);
+
+        guidesL0[idx] = packGuideL0(nrm, linDepth, specHit, rough, diffHitNorm, hitFeat, isSky, isPsr, isCond, surfMv);
+        specMvL0[idx] = packHalf2x16(specMv);
+        radRemod[idx] = packRadRemodFp16(aDiffRemod, aSpecRemod, skipEff);
+        rawCurD[idx]  = packRad2Rgb9e5(eDd, eId);
+        rawCurS[idx]  = packRad2Rgb9e5(eDs, eIs);
+        curvOut[idx]  = float16_t(curvTerm);
+
+        float nDiffW = 0.0, nSpecW = 0.0;
+        if (pc.resetHistory == 0u) {
+            vec2 fullSz = vec2(float(max(pc.fullW, 1)), float(max(pc.fullH, 1)));
+            vec2 curUv = (vec2(float(p.x), float(p.y) + float(pc.bandLrY0)) + 0.5 + vec2(pc.jitterX, pc.jitterY)) / fullSz;
+            vec2 ndc = curUv * 2.0 - 1.0;
+            float tanY = max(pc.tanHalfFovY, 1e-4);
+            float aspR = max(pc.aspect, 1e-4);
+            vec4 invQ = vec4(-pc.quat.xyz, pc.quat.w);
+
+            float zSurfExp = linDepth;
+            float cDvirt = specHit;
+            float cZvirt = clamp(linDepth + cDvirt, 1e-2, 20000.0);
+            float zVirtExp = cZvirt;
+
+            if (!isSky && pc.camValid != 0u) {
+                vec3 cvp = vec3(ndc.x * aspR * tanY * linDepth, -ndc.y * tanY * linDepth, -linDepth);
+                vec3 pvp = rotQuat(invQ, cvp) + pc.transFov.xyz;
+                zSurfExp = clamp(-pvp.z, 0.01, 10000.0);
+                vec3 cvpV = vec3(ndc.x * aspR * tanY * cZvirt, -ndc.y * tanY * cZvirt, -cZvirt);
+                vec3 pvpV = rotQuat(invQ, cvpV) + pc.transFov.xyz;
+                zVirtExp = clamp(-pvpV.z, 0.01, 10000.0);
+            }
+
+            const vec2 dJit = vec2(pc.jitterX - pc.prevJitterX, pc.jitterY - pc.prevJitterY);
+            const ivec2 soff[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+            // Surface reprojection (diffuse)
+            {
+                const vec2 cSurf = vec2(p) - surfMv * fullSz + dJit;
+                const bool inSurf = (cSurf.x >= -0.5) && (cSurf.x < float(pc.w) - 0.5) &&
+                                    (cSurf.y >= -0.5) && (cSurf.y < float(pc.h) - 0.5);
+                const ivec2 s0 = ivec2(floor(cSurf));
+                const vec2 sf = cSurf - vec2(s0);
+                const float sw[4] = float[4]((1.0 - sf.x) * (1.0 - sf.y), sf.x * (1.0 - sf.y),
+                                             (1.0 - sf.x) * sf.y, sf.x * sf.y);
+                float wSumS = 0.0;
+                const float effSigS = 0.05 / clamp(abs(nrm.z), 0.25, 1.0);
+                vec4 h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0), h3 = vec4(0.0);
+                [[dont_unroll]] for (int t = 0; t < 4; ++t) {
+                    ivec2 q = s0 + soff[t];
+                    if (q.x < 0 || q.x >= pc.w || q.y < 0 || q.y >= pc.h) continue;
+                    uint qi = uint(q.y) * uint(pc.stride) + uint(q.x);
+                    uvec4 pm = prevMeta[qi];
+                    vec2 pds = unpackHalf2x16(pm.y);
+                    bool pSky = (pds.y < -0.5);
+                    float pz = clamp(sanScalar(pds.x, 10000.0), 0.0, 10000.0);
+                    vec3 pnRaw = unpackOct32(pm.x);
+                    vec3 pn = (pc.camValid != 0u) ? normSafe(rotQuat(pc.quat, pnRaw)) : pnRaw;
+                    float tapC = 0.0;
+                    if (isSky && pSky) tapC = 1.0;
+                    else if (!isSky && !pSky) {
+                        float relDz = abs(pz - zSurfExp) / max(zSurfExp, 0.10);
+                        float wD = (relDz < 3.0 * effSigS) ? exp(-(relDz / effSigS) * (relDz / effSigS)) : 0.0;
+                        float wN = clamp((dot(pn, nrm) - 0.65) / 0.35, 0.0, 1.0);
+                        tapC = wD * wN;
+                    }
+                    float ew = sw[t] * tapC;
+                    if (ew <= 0.0) continue;
+                    wSumS += ew;
+                    uvec4 pr = prevRad[qi];
+                    wDd += ((pr.x != 0u) ? unpackRGB9E5(pr.x) : vec3(0.0)) * ew;
+                    wId += ((pr.y != 0u) ? unpackRGB9E5(pr.y) : vec3(0.0)) * ew;
+                    vec4 a, b, c, d;
+                    unpackSnorm8x16Vec(prevHDiff[qi], a, b, c, d);
+                    h0 += a * ew; h1 += b * ew; h2 += c * ew; h3 += d * ew;
+                    nDiffW += clamp(unpackHalf2x16(pm.w).x, 0.0, 64.0) * ew;
+                }
+                confSurf = inSurf ? clamp(wSumS, 0.0, 1.0) : 0.0;
+                if (confSurf > 1e-4 && wSumS > 1e-6) {
+                    float inv = 1.0 / wSumS;
+                    wDd = clampFp16Rgb(sanRgb(wDd * inv));
+                    wId = clampFp16Rgb(sanRgb(wId * inv));
+                    hwD = packSnorm8x16Vec(h0 * inv, h1 * inv, h2 * inv, h3 * inv);
+                    nDiffW = clamp(nDiffW * inv, 0.0, 64.0);
+                } else {
+                    wDd = vec3(0.0); wId = vec3(0.0); nDiffW = 0.0;
+                }
+            }
+
+            // Specular reprojection
+            {
+                const vec2 effMv = mix(specMv, surfMv, clamp((rough - 0.70) / 0.30, 0.0, 1.0));
+                const vec2 cSpec = vec2(p) - effMv * fullSz + dJit;
+                const bool inSpec = (cSpec.x >= -0.5) && (cSpec.x < float(pc.w) - 0.5) &&
+                                    (cSpec.y >= -0.5) && (cSpec.y < float(pc.h) - 0.5);
+                const ivec2 sp0 = ivec2(floor(cSpec));
+                const vec2 spf = cSpec - vec2(sp0);
+                const float spw[4] = float[4]((1.0 - spf.x) * (1.0 - spf.y), spf.x * (1.0 - spf.y),
+                                              (1.0 - spf.x) * spf.y, spf.x * spf.y);
+                float wSumSp = 0.0;
+                const float zvSig = 0.08 * (1.0 + 5.0 * rough * rough);
+                const float hdSig = 0.25 * (1.0 + 6.0 * rough);
+                const float cosVsp = clamp(abs(nrm.z), 0.20, 1.0);
+                const float minNd = 0.85 - 0.35 * rough;
+                const float ggxCone = clamp((rough - 0.04) / 0.11, 0.0, 1.0);
+                vec4 h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0), h3 = vec4(0.0);
+                [[dont_unroll]] for (int t = 0; t < 4; ++t) {
+                    ivec2 q = sp0 + soff[t];
+                    if (q.x < 0 || q.x >= pc.w || q.y < 0 || q.y >= pc.h) continue;
+                    uint qi = uint(q.y) * uint(pc.stride) + uint(q.x);
+                    uvec4 pm = prevMeta[qi];
+                    vec2 pds = unpackHalf2x16(pm.y);
+                    bool pSky = (pds.y < -0.5);
+                    float pz = clamp(sanScalar(pds.x, 10000.0), 0.0, 10000.0);
+                    float ph = pSky ? 0.0 : max(sanScalar(pds.y, 0.0), 0.0);
+                    float pr = clamp(sanScalar(unpackHalf2x16(pm.z).x, 0.5), 0.0, 1.0);
+                    vec3 pnRaw = unpackOct32(pm.x);
+                    vec3 pn = (pc.camValid != 0u) ? normSafe(rotQuat(pc.quat, pnRaw)) : pnRaw;
+                    float pzv = clamp(pz + ph, 1e-2, 20000.0);
+                    float tapC = 0.0;
+                    if (!isSky && !pSky) {
+                        float relDzv = abs(pzv - zVirtExp) / max(zVirtExp, 0.15);
+                        float wZv = exp(-(relDzv / zvSig) * (relDzv / zvSig));
+                        float relDhit = abs(ph - cDvirt) / max(max(ph, cDvirt), 0.25);
+                        float wHit = exp(-(relDhit / hdSig) * (relDhit / hdSig));
+                        float relDzs = (abs(pz - zSurfExp) / max(zSurfExp, 0.10)) * cosVsp;
+                        float wZs = exp(-(relDzs / 0.12) * (relDzs / 0.12));
+                        float wVhRaw = (cDvirt > 1e-4 && ph > 1e-4) ? (wZv * wHit) : wZs;
+                        float wVh = mix(wVhRaw, max(wVhRaw, wZs), 0.85 * ggxCone);
+                        float wN = clamp((dot(pn, nrm) - minNd) / max(1.0 - minNd, 1e-3), 0.0, 1.0);
+                        float wR = exp(-((pr - rough) / 0.25) * ((pr - rough) / 0.25));
+                        tapC = wVh * wN * wR;
+                    }
+                    float ew = spw[t] * tapC;
+                    if (ew <= 0.0) continue;
+                    wSumSp += ew;
+                    uvec4 pr4 = prevRad[qi];
+                    wDs += ((pr4.z != 0u) ? unpackRGB9E5(pr4.z) : vec3(0.0)) * ew;
+                    wIs += ((pr4.w != 0u) ? unpackRGB9E5(pr4.w) : vec3(0.0)) * ew;
+                    vec4 a, b, c, d;
+                    unpackSnorm8x16Vec(prevHSpec[qi], a, b, c, d);
+                    h0 += a * ew; h1 += b * ew; h2 += c * ew; h3 += d * ew;
+                    nSpecW += clamp(unpackHalf2x16(pm.w).y, 0.0, 64.0) * ew;
+                }
+                confSpec = inSpec ? clamp(wSumSp, 0.0, 1.0) : 0.0;
+                if (confSpec > 1e-4 && wSumSp > 1e-6) {
+                    float inv = 1.0 / wSumSp;
+                    wDs = clampFp16Rgb(sanRgb(wDs * inv));
+                    wIs = clampFp16Rgb(sanRgb(wIs * inv));
+                    hwS = packSnorm8x16Vec(h0 * inv, h1 * inv, h2 * inv, h3 * inv);
+                    nSpecW = clamp(nSpecW * inv, 0.0, 64.0);
+                    float wBic = clamp((confSpec - 0.82) / 0.14, 0.0, 1.0) * clamp((0.09 - rough) / 0.05, 0.0, 1.0);
+                    if (wBic > 1e-4) {
+                        vec3 bDs, bIs;
+                        samplePrevSpecBicubic(cSpec, bDs, bIs);
+                        wDs = clampFp16Rgb(mix(wDs, bDs, wBic));
+                        wIs = clampFp16Rgb(mix(wIs, bIs, wBic));
+                    }
+                } else {
+                    wDs = vec3(0.0); wIs = vec3(0.0); nSpecW = 0.0;
+                }
+            }
+        }
+
+        rawWarpD[idx] = packRad2Rgb9e5(wDd, wId);
+        rawWarpS[idx] = packRad2Rgb9e5(wDs, wIs);
+        uint ccFlags = ((coldF > 0.5 ? 1u : 0u) | (isSky ? 2u : 0u)) << 24u;
+        confCold[idx] = uvec2(
+            (packUnorm4x8(vec4(clamp(confSurf, 0.0, 1.0), clamp(confSpec, 0.0, 1.0), clamp(reactive, 0.0, 1.0), 0.0)) & 0x00FFFFFFu) | ccFlags,
+            packHalf2x16(vec2(nDiffW, nSpecW))
+        );
+        hDiffWOut[idx] = hwD;
+        hSpecWOut[idx] = hwS;
+    } else if (inPad) {
+        guidesL0[idx] = packGuideL0(vec3(0.0, 0.0, 1.0), 10000.0, 0.0, 1.0, 0.5, 0.0, true, false, false, vec2(0.0));
+        specMvL0[idx] = 0u;
+        radRemod[idx] = uvec4(0u);
+        rawCurD[idx]  = uvec2(0u);
+        rawCurS[idx]  = uvec2(0u);
+        rawWarpD[idx] = uvec2(0u);
+        rawWarpS[idx] = uvec2(0u);
+        confCold[idx] = uvec2(2u << 24u, 0u);
+        curvOut[idx]  = float16_t(0.0);
+        hDiffWOut[idx] = uvec4(0u);
+        hSpecWOut[idx] = uvec4(0u);
+    }
+
+    const float logZ = clamp(log(1.0 + linDepth) * 0.1, 0.0, 1.0);
+    const vec2 dJitPx = (pc.resetHistory != 0u) ? vec2(0.0) : vec2(pc.jitterX - pc.prevJitterX, pc.jitterY - pc.prevJitterY);
+    const vec2 dj = clamp(dJitPx * 0.5, vec2(-2.0), vec2(2.0));
+    const vec2 j = vec2(pc.jitterX, pc.jitterY) * 0.5;
+    const uint inBase = li * 6u;
+
+    // 1. Assemble Diffuse 48-ch in LDS -> WMMA tssm.diff.in_pw (48->32+lrelu) -> diffMidOut (SNORM8 scale=8)!
+    if (valid) {
+        vec3 okE0 = hdrLogOklab(eDd), okE1 = hdrLogOklab(eId);
+        vec3 okW0 = hdrLogOklab(wDd), okW1 = hdrLogOklab(wId);
+        vec3 d0 = clamp(okE0 - okW0, vec3(-6.0), vec3(6.0));
+        vec3 d1 = clamp(okE1 - okW1, vec3(-6.0), vec3(6.0));
+        vec2 mvN = clamp(surfMv, vec2(-64.0), vec2(64.0)) * (1.0 / 16.0);
+        uvec4 hfp0, hfp1;
+        unpackSnorm8x16(hwD, 1.0, hfp0, hfp1);
+        shIn[inBase + 0u] = packUvec4(vec4(okE0, okE1.x), vec4(okE1.yz, okW0.xy));
+        shIn[inBase + 1u] = packUvec4(vec4(okW0.z, okW1), vec4(d0, d1.x));
+        shIn[inBase + 2u] = packUvec4(vec4(d1.yz, mvN), vec4(j, dj));
+        shIn[inBase + 3u] = packUvec4(vec4(confSurf, reactive, coldF, drsF), vec4(logZ, rough, logDH, isSky ? 1.0 : 0.0));
+        shIn[inBase + 4u] = hfp0;
+        shIn[inBase + 5u] = hfp1;
+    } else {
+        for (uint k = 0u; k < 6u; ++k) shIn[inBase + k] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    [[dont_unroll]] for (uint r = 0u; r < 2u; ++r) {
+        uint aOff = r * 16u * 6u;
+        uint oOff = r * 16u * 4u;
+        [[dont_unroll]] for (uint nt = 0u; nt < 2u; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, bDiff, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < 3u; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shIn, aOff + kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, wDiff, (kt * 16u) * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            for (int i = 0; i < acc.length(); ++i) { float v = acc[i]; acc[i] = (v >= 0.0) ? v : (0.125 * v); }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shOut, oOff + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+    if (inPad) {
+        diffMidOut[idx * 2u + 0u] = valid ? packSnorm8x16(shOut[li * 4u + 0u], shOut[li * 4u + 1u], 0.125) : uvec4(0u);
+        diffMidOut[idx * 2u + 1u] = valid ? packSnorm8x16(shOut[li * 4u + 2u], shOut[li * 4u + 3u], 0.125) : uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    // 2. Reuse EXACT same LDS for Specular 48-ch -> WMMA tssm.spec.in_pw (48->32+lrelu) -> specMidOut (SNORM8 scale=8)!
+    if (valid) {
+        vec3 okE0 = hdrLogOklab(eDs), okE1 = hdrLogOklab(eIs);
+        vec3 okW0 = hdrLogOklab(wDs), okW1 = hdrLogOklab(wIs);
+        vec3 d0 = clamp(okE0 - okW0, vec3(-6.0), vec3(6.0));
+        vec3 d1 = clamp(okE1 - okW1, vec3(-6.0), vec3(6.0));
+        vec2 mvN = clamp(specMv, vec2(-64.0), vec2(64.0)) * (1.0 / 16.0);
+        float matCode = clamp((isPsr ? 1.0 : 0.0) + (isCond ? 2.0 : 0.0), 0.0, 2.0) * 0.5;
+        uvec4 hfp0, hfp1;
+        unpackSnorm8x16(hwS, 1.0, hfp0, hfp1);
+        shIn[inBase + 0u] = packUvec4(vec4(okE0, okE1.x), vec4(okE1.yz, okW0.xy));
+        shIn[inBase + 1u] = packUvec4(vec4(okW0.z, okW1), vec4(d0, d1.x));
+        shIn[inBase + 2u] = packUvec4(vec4(d1.yz, mvN), vec4(j, dj));
+        shIn[inBase + 3u] = packUvec4(vec4(confSpec, reactive, coldF, drsF), vec4(logZ, rough, logSH, matCode));
+        shIn[inBase + 4u] = hfp0;
+        shIn[inBase + 5u] = hfp1;
+    } else {
+        for (uint k = 0u; k < 6u; ++k) shIn[inBase + k] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    [[dont_unroll]] for (uint r = 0u; r < 2u; ++r) {
+        uint aOff = r * 16u * 6u;
+        uint oOff = r * 16u * 4u;
+        [[dont_unroll]] for (uint nt = 0u; nt < 2u; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, bSpec, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < 3u; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shIn, aOff + kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, wSpec, (kt * 16u) * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            for (int i = 0; i < acc.length(); ++i) { float v = acc[i]; acc[i] = (v >= 0.0) ? v : (0.125 * v); }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shOut, oOff + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+    if (inPad) {
+        specMidOut[idx * 2u + 0u] = valid ? packSnorm8x16(shOut[li * 4u + 0u], shOut[li * 4u + 1u], 0.125) : uvec4(0u);
+        specMidOut[idx * 2u + 1u] = valid ? packSnorm8x16(shOut[li * 4u + 2u], shOut[li * 4u + 3u], 0.125) : uvec4(0u);
+    }
+}

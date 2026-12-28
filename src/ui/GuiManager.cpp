@@ -2796,6 +2796,8 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                       "Automatically selects Upways V8 Exp12a (or Student) Wave32 FP16 WMMA when weights are available." },
                     { UpwaysModel::V8, "Upways V8 Exp12a (Wave32 FP16 WMMA + HR Guide)", stats.supports_upways && stats.has_fp16_coop_matrix,
                       "Dual-MV T-SSM + Tile-ViT + 4-expert MoE + Native-HR primary/PSR guide resolve." },
+                    { UpwaysModel::Stage3Ssm, "Upways Stage 3 Spatial SSM + SoftMoE (Experimental)", stats.supports_upways && stats.has_fp16_coop_matrix,
+                      "Fused Wave32 FP16 WMMA + SNORM8: Dual-MV T-SSM + 2D Spatial SSM + SoftMaterialMoE + Phase Oklab HR." },
                     { UpwaysModel::Student, "UpwaysStudent (Wave32 FP16 WMMA)", stats.supports_upways && stats.has_fp16_coop_matrix,
                       "Compact 16-ch Wave32 FP16 WMMA denoiser + super-resolution + adaptive ray demand." },
                     { UpwaysModel::Passthrough, "Passthrough Stub (Wave32 WMMA + Adaptive Budget)", stats.supports_upways_wmma,

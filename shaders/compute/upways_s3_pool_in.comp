@@ -1,0 +1,299 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 Fused 2x2 Pool + Down-Encoder WMMA + Geometry-Masked Coarse Hidden Warp & State Gate!
+// Compiled twice:
+//   -DLVL=1: L0 -> L1 (f0=32 -> in=48 -> out=48; pools guidesL0, accRad4, uncertL0, surfMv, specMv)
+//   -DLVL=2: L1 -> L2 (f1=48 -> in=64 -> out=64; pools guidesL1, radL1, uncertL1, mvL1)
+// 1-wave (16x2), ZERO workgroup barriers! Replaces 3 separate dispatches (pool + pw + coarse_warp_gate).
+layout(local_size_x = 32) in;
+
+#if LVL == 1
+const uint C_PREV = 32u;
+const uint C_OUT  = 48u;
+#else
+const uint C_PREV = 48u;
+const uint C_OUT  = 64u;
+#endif
+const uint U_PREV = C_PREV / 8u;
+const uint U_OUT  = C_OUT / 8u;
+const uint T_OUT  = C_OUT / 16u;
+
+layout(push_constant) uniform PoolInPc {
+    int outW, outH, outStride, outPadH;
+    int inW, inH, inStride, inPadH;
+    uint resetHistory, pad0, pad1, pad2;
+} pc;
+
+layout(set = 0, binding = 0,  std430) readonly  buffer FeatIn      { uvec4 featIn[]; };
+layout(set = 0, binding = 1,  std430) readonly  buffer RadIn       { uvec4 radIn[]; };
+layout(set = 0, binding = 2,  std430) readonly  buffer GuidesIn    { uvec4 guidesIn[]; };
+layout(set = 0, binding = 3,  std430) readonly  buffer UncertIn    { uint  uncertIn[]; };
+layout(set = 0, binding = 4,  std430) readonly  buffer MvIn        { uint  mvIn[]; };       // LVL=1: specMvL0; LVL=2: mvL1
+layout(set = 0, binding = 5,  std430) readonly  buffer HPrev       { uvec4 hPrev[]; };      // previous frame coarse hidden
+layout(set = 0, binding = 6,  std430) readonly  buffer GuidesPrev  { uvec4 guidesPrev[]; }; // previous frame coarse guides
+layout(set = 0, binding = 7,  std430) readonly  buffer DownW       { uvec4 downW[]; };
+layout(set = 0, binding = 8,  std430) readonly  buffer DownB       { float downB[]; };
+layout(set = 0, binding = 9,  std430) readonly  buffer GateW       { uvec4 gateW[]; };
+layout(set = 0, binding = 10, std430) readonly  buffer GateB       { float gateB[]; };
+
+layout(set = 0, binding = 11, std430) writeonly buffer FeatOut     { uvec4 featOut[]; };
+layout(set = 0, binding = 12, std430) writeonly buffer RadOut      { uvec4 radOut[]; };
+layout(set = 0, binding = 13, std430) writeonly buffer GuidesOut   { uvec4 guidesOut[]; };
+layout(set = 0, binding = 14, std430) writeonly buffer UncertOut   { uint  uncertOut[]; };
+layout(set = 0, binding = 15, std430) writeonly buffer MvOut       { uint  mvOut[]; };      // surfMv coarse
+layout(set = 0, binding = 16, std430) writeonly buffer SpecMvOut   { uint  specMvOut[]; };  // LVL=1: specMvL1
+
+shared uvec4 shIn[32u * U_OUT];
+shared uvec4 shHw[32u * U_OUT];
+shared uvec4 shF1[32u * U_OUT];
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int ox = int(tileX * 16u + s);
+    const int oy = int(tileY * 2u + row);
+    const uint oIdx = uint(oy) * uint(pc.outStride) + uint(ox);
+    const uint baseSh = li * U_OUT;
+
+    bool valid = (ox < pc.outW && oy < pc.outH);
+    float zOut = 10000.0;
+    vec3 nOut = vec3(0.0, 0.0, 1.0);
+    vec2 mvBest = vec2(0.0);
+
+    if (valid) {
+#if LVL == 1
+        // Pre-pooled directly from LDS inside s3_l0_stem.comp (SNORM8 scale=8.0 -> [n1*2])!
+        for (uint k2 = 0u; k2 < 2u; ++k2) {
+            uvec4 fp0, fp1;
+            unpackSnorm8x16(featIn[oIdx * 2u + k2], 8.0, fp0, fp1);
+            shIn[baseSh + k2 * 2u + 0u] = fp0;
+            shIn[baseSh + k2 * 2u + 1u] = fp1;
+        }
+        vec4 ga, gb; float cCondF;
+        unpackGuideCoarse(guidesIn[oIdx], ga, gb, cCondF);
+        zOut = ga.x; nOut = ga.yzw;
+        float rOut = gb.x;
+        vec2 uAvg = unpackHalf2x16(uncertIn[oIdx]);
+        mvBest = unpackHalf2x16(mvIn[oIdx]);
+        vec3 ddO, idO, dsO, isO;
+        unpackRad4Rgb9e5(radIn[oIdx], ddO, idO, dsO, isO);
+        vec3 okDd = hdrLogOklab(ddO);
+        vec3 okId = hdrLogOklab(idO);
+        vec3 okDs = hdrLogOklab(dsO);
+        vec3 okIs = hdrLogOklab(isO);
+        float logZ = clamp(log(1.0 + zOut) * 0.10, 0.0, 1.0);
+        shIn[baseSh + U_PREV + 0u] = packUvec4(vec4(okDd, okId.x), vec4(okId.yz, okDs.xy));
+        shIn[baseSh + U_PREV + 1u] = packUvec4(vec4(okDs.z, okIs), vec4(logZ, rOut, uAvg.x, uAvg.y));
+#else
+        vec4 fSumA[U_PREV], fSumB[U_PREV];
+        for (uint k = 0u; k < U_PREV; ++k) { fSumA[k] = vec4(0.0); fSumB[k] = vec4(0.0); }
+
+        vec3 ddSum = vec3(0.0), idSum = vec3(0.0), dsSum = vec3(0.0), isSum = vec3(0.0);
+        float radCnt = 0.0;
+        vec2 uSum = vec2(0.0);
+        float uCnt = 0.0;
+
+        float zSum = 0.0, rSum = 0.0, hSum = 0.0, psrSum = 0.0, condSum = 0.0, gCnt = 0.0;
+        vec3 nSum = vec3(0.0);
+        float minZ = 1e20;
+        bool anyNonSky = false;
+
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = oy * 2 + dy;
+            if (iy >= pc.inH) continue;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = ox * 2 + dx;
+                if (ix >= pc.inW) continue;
+                uint iIdx = uint(iy) * uint(pc.inStride) + uint(ix);
+                uCnt += 1.0;
+
+                // L1 featIn is 48-ch SNORM8 [n1*3] (scale=16.0)!
+                for (uint k2 = 0u; k2 < 3u; ++k2) {
+                    vec4 a0, a1, b0, b1;
+                    unpackSnorm8x16Vec(featIn[iIdx * 3u + k2], a0, a1, b0, b1);
+                    fSumA[k2 * 2u + 0u] += a0 * 16.0; fSumB[k2 * 2u + 0u] += a1 * 16.0;
+                    fSumA[k2 * 2u + 1u] += b0 * 16.0; fSumB[k2 * 2u + 1u] += b1 * 16.0;
+                }
+                uSum += unpackHalf2x16(uncertIn[iIdx]);
+
+                vec4 ga, gb;
+                float cCondF;
+                unpackGuideCoarse(guidesIn[iIdx], ga, gb, cCondF);
+                vec2 curMv = unpackHalf2x16(mvIn[iIdx]);
+                bool sky = gb.z > 0.5;
+                if (!sky) {
+                    anyNonSky = true;
+                    gCnt += 1.0;
+                    zSum += ga.x;
+                    nSum += ga.yzw;
+                    rSum += gb.x;
+                    hSum += gb.y;
+                    psrSum += gb.w;
+                    condSum += cCondF;
+
+                    vec3 r0, r1, r2, r3;
+                    unpackRad4Rgb9e5(radIn[iIdx], r0, r1, r2, r3);
+                    ddSum += r0; idSum += r1; dsSum += r2; isSum += r3;
+                    radCnt += 1.0;
+
+                    if (ga.x < minZ) {
+                        minZ = ga.x;
+                        mvBest = curMv;
+                    }
+                }
+            }
+        }
+
+        float invU = 1.0 / max(uCnt, 1.0);
+        vec2 uAvg = uSum * invU;
+        uncertOut[oIdx] = packHalf2x16(uAvg);
+
+        bool allSky = !anyNonSky;
+        float invG = 1.0 / max(gCnt, 1.0);
+        zOut = allSky ? 10000.0 : (zSum * invG);
+        nOut = allSky ? vec3(0.0, 0.0, 1.0) : normSafe(nSum);
+        float rOut = allSky ? 1.0 : (rSum * invG);
+        float hOut = allSky ? 0.0 : (hSum * invG);
+        float psrOut = allSky ? 0.0 : (psrSum * invG);
+        float condOut = allSky ? 0.0 : (condSum * invG);
+
+        guidesOut[oIdx] = packGuideCoarse(nOut, zOut, rOut, hOut, allSky, psrOut, condOut);
+        mvOut[oIdx] = packHalf2x16(mvBest);
+
+        float invR = 1.0 / max(radCnt, 1.0);
+        vec3 ddO = allSky ? vec3(0.0) : clampFp16Rgb(ddSum * invR);
+        vec3 idO = allSky ? vec3(0.0) : clampFp16Rgb(idSum * invR);
+        vec3 dsO = allSky ? vec3(0.0) : clampFp16Rgb(dsSum * invR);
+        vec3 isO = allSky ? vec3(0.0) : clampFp16Rgb(isSum * invR);
+        radOut[oIdx] = packRad4Rgb9e5(ddO, idO, dsO, isO);
+
+        for (uint k = 0u; k < U_PREV; ++k) {
+            shIn[baseSh + k] = packUvec4(fSumA[k] * invU, fSumB[k] * invU);
+        }
+        vec3 okDd = hdrLogOklab(ddO);
+        vec3 okId = hdrLogOklab(idO);
+        vec3 okDs = hdrLogOklab(dsO);
+        vec3 okIs = hdrLogOklab(isO);
+        float logZ = clamp(log(1.0 + zOut) * 0.10, 0.0, 1.0);
+        shIn[baseSh + U_PREV + 0u] = packUvec4(vec4(okDd, okId.x), vec4(okId.yz, okDs.xy));
+        shIn[baseSh + U_PREV + 1u] = packUvec4(vec4(okDs.z, okIs), vec4(logZ, rOut, uAvg.x, uAvg.y));
+#endif
+
+        // Geometry-masked coarse hidden backward warp (exact match to _warp_coarse_hidden in v8_hybrid.py)
+        if (pc.resetHistory == 0u) {
+            vec2 coord = vec2(float(ox), float(oy)) - mvBest * vec2(float(pc.outW), float(pc.outH));
+            bool inb = (coord.x >= -0.5) && (coord.x < float(pc.outW) - 0.5) &&
+                       (coord.y >= -0.5) && (coord.y < float(pc.outH) - 0.5);
+            ivec2 i0 = ivec2(floor(coord));
+            vec2 f = clamp(coord - vec2(i0), vec2(0.0), vec2(1.0));
+            float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+            ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+            float zw = 0.0;
+            vec3 nw = vec3(0.0);
+            uint qis[4];
+            for (int t = 0; t < 4; ++t) {
+                ivec2 q = clamp(i0 + off[t], ivec2(0), ivec2(pc.outW - 1, pc.outH - 1));
+                uint qi = uint(q.y) * uint(pc.outStride) + uint(q.x);
+                qis[t] = qi;
+                vec4 pga, pgb; float pCond;
+                unpackGuideCoarse(guidesPrev[qi], pga, pgb, pCond);
+                zw += pga.x * bw[t];
+                nw += pga.yzw * bw[t];
+            }
+            float relDz = abs(zOut - zw) / max(zOut, 0.10);
+            float wD = exp(-(relDz / 0.08) * (relDz / 0.08));
+            float nd = clamp(dot(nOut, normSafe(nw)), 0.0, 1.0);
+            float nd2 = nd * nd;
+            float gw = inb ? (wD * nd2 * nd2) : 0.0;
+            // Stream 1 uvec4 at a time -> eliminates 64-VGPR hwA/hwB arrays!
+            // hPrev is SNORM8 [n*(U_OUT/2)] (scale=16.0) for BOTH L1 (48ch -> 3) & L2 (64ch -> 4)!
+            const uint U_SN = U_OUT >> 1u;
+            for (uint k2 = 0u; k2 < U_SN; ++k2) {
+                vec4 s0A = vec4(0.0), s0B = vec4(0.0), s1A = vec4(0.0), s1B = vec4(0.0);
+                for (int t = 0; t < 4; ++t) {
+                    vec4 a0, a1, b0, b1;
+                    unpackSnorm8x16Vec(hPrev[qis[t] * U_SN + k2], a0, a1, b0, b1);
+                    float w = bw[t] * 16.0;
+                    s0A += a0 * w; s0B += a1 * w; s1A += b0 * w; s1B += b1 * w;
+                }
+                shHw[baseSh + k2 * 2u + 0u] = packUvec4(s0A * gw, s0B * gw);
+                shHw[baseSh + k2 * 2u + 1u] = packUvec4(s1A * gw, s1B * gw);
+            }
+        } else {
+            for (uint k = 0u; k < U_OUT; ++k) shHw[baseSh + k] = uvec4(0u);
+        }
+    } else {
+#if LVL == 2
+        guidesOut[oIdx] = packGuideCoarse(vec3(0.0, 0.0, 1.0), 10000.0, 1.0, 0.0, true, 0.0, 0.0);
+        radOut[oIdx] = uvec4(0u);
+        uncertOut[oIdx] = 0u;
+        mvOut[oIdx] = 0u;
+#endif
+        for (uint k = 0u; k < U_OUT; ++k) {
+            shIn[baseSh + k] = uvec4(0u);
+            shHw[baseSh + k] = uvec4(0u);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    // WMMA: f_enc = lrelu(down_pw(shIn)) + (resetHistory==0 ? tanh(state_gate(shHw)) : 0)
+    [[dont_unroll]] for (uint r = 0u; r < 2u; ++r) {
+        uint rowOff = r * 16u * U_OUT;
+        [[dont_unroll]] for (uint nt = 0u; nt < T_OUT; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, downB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < T_OUT; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shIn, rowOff + kt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, downW, (kt * 16u) * U_OUT + nt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            for (int i = 0; i < acc.length(); ++i) {
+                float v = acc[i];
+                acc[i] = (v >= 0.0) ? v : (0.125 * v);
+            }
+            if (pc.resetHistory == 0u) {
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> gAcc;
+                coopMatLoad(gAcc, gateB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint kt = 0u; kt < T_OUT; ++kt) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                    coopMatLoad(a, shHw, rowOff + kt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, gateW, (kt * 16u) * U_OUT + nt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+                    gAcc = coopMatMulAdd(a, b, gAcc);
+                }
+                for (int i = 0; i < acc.length(); ++i) {
+                    acc[i] += tanh(clamp(gAcc[i], -12.0, 12.0));
+                }
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shF1, rowOff + nt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    // Write featOut in SNORM8 [n*(U_OUT/2)] (scale=16.0 -> invScale=0.0625) for BOTH L1 & L2!
+    if (ox < pc.outStride && oy < pc.outPadH) {
+        const uint U_SN = U_OUT >> 1u;
+        for (uint k2 = 0u; k2 < U_SN; ++k2) {
+            featOut[oIdx * U_SN + k2] = valid
+                ? packSnorm8x16(shF1[baseSh + k2 * 2u + 0u], shF1[baseSh + k2 * 2u + 1u], 0.0625)
+                : uvec4(0u);
+        }
+    }
+}

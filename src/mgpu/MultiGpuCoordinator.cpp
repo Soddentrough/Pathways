@@ -394,13 +394,13 @@ bool MultiGpuCoordinator::updateUpwaysBandBalance(
     }
     ++m_upwaysBandBalance.samplesInWindow;
 
-    if (m_upwaysBandBalance.samplesInWindow < 2u) {
+    if (m_upwaysBandBalance.samplesInWindow < 4u) {
         return false;
     }
 
     const double diffMs = std::abs(m_upwaysBandBalance.emaSecMs - m_upwaysBandBalance.emaPrimMs);
     const double relImb = diffMs / std::max(m_upwaysBandBalance.emaPrimMs + m_upwaysBandBalance.emaSecMs, 0.1);
-    if (relImb <= 0.05 || diffMs <= 0.20) {
+    if (relImb <= 0.12 || diffMs <= 0.60) {
         m_upwaysBandBalance.consecutiveImbalanceFrames = 0u;
         return false;
     }
@@ -408,20 +408,20 @@ bool MultiGpuCoordinator::updateUpwaysBandBalance(
     const double emaDiffMs = m_upwaysBandBalance.emaSecMs - m_upwaysBandBalance.emaPrimMs;
     const double instDiffMs = secTotalMs - primTotalMs;
     const double instRelImb = std::abs(instDiffMs) / std::max(primTotalMs + secTotalMs, 0.1);
-    if ((instDiffMs * emaDiffMs) <= 0.0 || instRelImb <= 0.05 || std::abs(instDiffMs) <= 0.20) {
+    if ((instDiffMs * emaDiffMs) <= 0.0 || instRelImb <= 0.12 || std::abs(instDiffMs) <= 0.60) {
         m_upwaysBandBalance.consecutiveImbalanceFrames = 0u;
         return false;
     }
 
     ++m_upwaysBandBalance.consecutiveImbalanceFrames;
-    if (m_upwaysBandBalance.consecutiveImbalanceFrames < 2u) {
+    if (m_upwaysBandBalance.consecutiveImbalanceFrames < 6u) {
         return false;
     }
 
     const double f = std::clamp(static_cast<double>(m_upwaysBandBalance.topFraction), 0.30, 0.70);
     const double denom = (1.0 - f) * m_upwaysBandBalance.emaPrimMs + f * m_upwaysBandBalance.emaSecMs;
     const double fStar = (denom > 1e-6) ? ((f * m_upwaysBandBalance.emaSecMs) / denom) : f;
-    const double delta = std::clamp(0.65 * (fStar - f), -0.15, 0.15);
+    const double delta = std::clamp(0.50 * (fStar - f), -0.12, 0.12);
     const float fCand = static_cast<float>(std::clamp(f + delta, 0.30, 0.70));
 
     const uint32_t effHrH = std::max(1u, fullHrH);
@@ -443,7 +443,7 @@ bool MultiGpuCoordinator::updateUpwaysBandBalance(
     m_upwaysBandBalance.emaSecMs = 0.0;
     m_upwaysBandBalance.samplesInWindow = 0u;
     m_upwaysBandBalance.consecutiveImbalanceFrames = 0u;
-    m_upwaysBandBalance.cooldownFrames = 6u;
+    m_upwaysBandBalance.cooldownFrames = 40u;
     ++m_upwaysBandBalance.adjustmentCount;
 
     Logger::info(

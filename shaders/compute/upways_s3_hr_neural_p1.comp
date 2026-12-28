@@ -1,0 +1,161 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3/4 Pathways-Native Pure-ML NeuralSubpixHRResolve v2 Pass 1:
+//   Continuous subpixel LR feature/radiance gather + HR state warp + Wave32 FP16 WMMA mlp1(32->16)+lrelu -> SNORM8(scale=8).
+//   Supports both 1gpu full-frame and mGPU Band-Parallel execution (bandLrY0, bandHrY0, fullLrH, fullHrH).
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform S3HrNeuralPc {
+    int lrW, lrH, lrStride, hrW;
+    int hrH, hrStride, hrPadH, fullLrH;
+    int fullHrW, fullHrH;
+    uint bandLrY0, bandHrY0;
+    uint keepHrYStart, keepHrYEnd;
+    float jitterX, jitterY;
+    float exposureScale;
+    uint flags; // bit0=resetHistory, bit3=fusedBandPack, bit4=skipDisplayImg
+    uint pad0, pad1;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer CleanRadIn  { uvec2 cleanRad[]; };  // [lrN] FP16 (r,g,b,instabLr)
+layout(set = 0, binding = 1, std430) readonly  buffer GuidesIn    { uvec4 guidesL0[]; };  // [lrN] oct(n), (z,sh), flags, surfMv
+layout(set = 0, binding = 2, std430) readonly  buffer LrFeatIn    { uvec4 lrFeat[]; };    // [lrN] 16-ch SNORM8 (scale=8)
+layout(set = 0, binding = 3, std430) readonly  buffer HrPrevRadIn { uvec2 hrPrevRad[]; }; // [hrN] FP16 RGBA (unscaled)
+layout(set = 0, binding = 4, std430) readonly  buffer HrPrevHIn   { uvec2 hrPrevH[]; };   // [hrN] 8-ch SNORM8 (scale=1)
+layout(set = 0, binding = 5, std430) readonly  buffer Mlp1W       { uvec4 mlp1W[]; };     // [32*2] FP16
+layout(set = 0, binding = 6, std430) readonly  buffer Mlp1B       { float mlp1B[]; };     // [16] FP32
+layout(set = 0, binding = 7, std430) writeonly buffer HrHidOut    { uvec4 hrHidOut[]; };  // [hrN] 16-ch SNORM8 (scale=8)
+
+shared uvec4 shIn[32u * 4u];  // 2,048 B: 32 pixels x 32 FP16
+shared uvec4 shOut[32u * 2u]; // 1,024 B: 32 pixels x 16 FP16
+
+vec4 unpackHr(uvec2 p) {
+    vec2 rg = unpackHalf2x16(p.x);
+    vec2 bw = unpackHalf2x16(p.y);
+    return vec4(rg.x, rg.y, bw.x, bw.y);
+}
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex; // 0..31 -> 16x2
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int px = int(tileX * 16u + s);
+    const int py = int(tileY * 2u + row);
+    const uint hrIdx = uint(py) * uint(pc.hrStride) + uint(px);
+    const bool valid = (px < pc.hrW && py < pc.hrH);
+
+    if (valid) {
+        const int fullLrH = max(pc.fullLrH, pc.lrH);
+        const int fullHrH = max(pc.fullHrH, pc.hrH);
+        const float sx = float(pc.lrW) / float(max(pc.hrW, 1));
+        const float sy = float(fullLrH) / float(max(fullHrH, 1));
+        const vec2 c = vec2(
+            (float(px) + 0.5) * sx - 0.5 - pc.jitterX,
+            (float(py + int(pc.bandHrY0)) + 0.5) * sy - 0.5 - float(pc.bandLrY0) - pc.jitterY
+        );
+        const vec2 dxy = c - roundEven(c);
+        const vec2 fl = floor(c);
+        const vec2 f = clamp(c - fl, vec2(0.0), vec2(1.0));
+        const vec2 subF = f - vec2(0.5);
+        const ivec2 i0 = ivec2(fl);
+        const float w4[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                                     (1.0 - f.x) * f.y, f.x * f.y);
+        const ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+        vec3 bilinRad = vec3(0.0);
+        vec2 mvHr = vec2(0.0);
+        float instabHr = 0.0;
+        vec4 lf0 = vec4(0.0), lf1 = vec4(0.0), lf2 = vec4(0.0), lf3 = vec4(0.0);
+        for (int t = 0; t < 4; ++t) {
+            ivec2 q = clamp(i0 + off[t], ivec2(0), ivec2(pc.lrW - 1, pc.lrH - 1));
+            uint qi = uint(q.y) * uint(pc.lrStride) + uint(q.x);
+            vec4 cr = unpackHr(cleanRad[qi]);
+            float wt = w4[t];
+            bilinRad += cr.rgb * wt;
+            instabHr += cr.a * wt;
+            mvHr += unpackHalf2x16(guidesL0[qi].w) * wt;
+            vec4 a0, a1, b0, b1;
+            unpackSnorm8x16Vec(lrFeat[qi], a0, a1, b0, b1);
+            float w8 = wt * 8.0;
+            lf0 += a0 * w8; lf1 += a1 * w8; lf2 += b0 * w8; lf3 += b1 * w8;
+        }
+        bilinRad = clampFp16Rgb(bilinRad);
+        instabHr = clamp(instabHr, 0.0, 1.0);
+
+        vec3 warpedHr = bilinRad;
+        vec4 wh0 = vec4(0.0), wh1 = vec4(0.0);
+        float validHr = 0.0;
+        if ((pc.flags & 1u) == 0u) {
+            vec2 prevC = vec2(float(px), float(py)) - mvHr * vec2(float(pc.hrW), float(fullHrH));
+            bool inb = (prevC.x >= -0.5) && (prevC.x < float(pc.hrW) - 0.5) &&
+                       (prevC.y >= -0.5) && (prevC.y < float(pc.hrH) - 0.5);
+            ivec2 pi0 = ivec2(floor(prevC));
+            vec2 pf = clamp(prevC - vec2(pi0), vec2(0.0), vec2(1.0));
+            float pw[4] = float[4]((1.0 - pf.x) * (1.0 - pf.y), pf.x * (1.0 - pf.y),
+                                   (1.0 - pf.x) * pf.y, pf.x * pf.y);
+            vec3 accR = vec3(0.0);
+            vec4 accH0 = vec4(0.0), accH1 = vec4(0.0);
+            for (int t = 0; t < 4; ++t) {
+                ivec2 q = clamp(pi0 + off[t], ivec2(0), ivec2(pc.hrW - 1, pc.hrH - 1));
+                uint qi = uint(q.y) * uint(pc.hrStride) + uint(q.x);
+                accR += unpackHr(hrPrevRad[qi]).rgb * pw[t];
+                uvec2 ph = hrPrevH[qi];
+                accH0 += unpackSnorm4x8(ph.x) * pw[t];
+                accH1 += unpackSnorm4x8(ph.y) * pw[t];
+            }
+            warpedHr = clampFp16Rgb(sanRgb(accR));
+            validHr = inb ? 1.0 : 0.0;
+            wh0 = clamp(accH0, vec4(-1.0), vec4(1.0)) * validHr;
+            wh1 = clamp(accH1, vec4(-1.0), vec4(1.0)) * validHr;
+        }
+
+        vec3 okInnov = clamp((hdrLogOklab(bilinRad) - hdrLogOklab(warpedHr)) * validHr, vec3(-6.0), vec3(6.0));
+        float confEffHr = (1.0 - instabHr) * validHr;
+
+        uint base = li * 4u;
+        shIn[base + 0u] = packUvec4(lf0, lf1);
+        shIn[base + 1u] = packUvec4(lf2, lf3);
+        shIn[base + 2u] = packUvec4(wh0, wh1);
+        shIn[base + 3u] = packUvec4(vec4(okInnov, dxy.x), vec4(dxy.y, subF.x, subF.y, confEffHr));
+    } else {
+        uint base = li * 4u;
+        shIn[base + 0u] = uvec4(0u);
+        shIn[base + 1u] = uvec4(0u);
+        shIn[base + 2u] = uvec4(0u);
+        shIn[base + 3u] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    for (uint r = 0u; r < 2u; ++r) {
+        uint iOff = r * 16u * 4u;
+        uint oOff = r * 16u * 2u;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, mlp1B, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shIn, iOff + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, mlp1W, (kt * 16u) * 2u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) { float v = acc[i]; acc[i] = (v >= 0.0) ? v : (0.125 * v); }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shOut, oOff, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+
+    if (px < pc.hrStride && py < pc.hrPadH) {
+        hrHidOut[hrIdx] = valid ? packSnorm8x16(shOut[li * 2u], shOut[li * 2u + 1u], 0.125) : uvec4(0u);
+    }
+}

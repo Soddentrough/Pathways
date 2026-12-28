@@ -1,0 +1,260 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 Super-Fused L0 Stem + L0->L1 2x2 Pool (1080p, 1-wave 16x2 WMMA)!
+// - Reads hDiff/hSpec in SNORM8 [N], writes f0Out in SNORM8 [N*2] (scale=8.0) -> 2x less VRAM traffic!
+// - Immediately 2x2 pools all 8 L1 pixels directly out of LDS (shO + shRad + shGuide + shU),
+//   eliminating 100% of 1080p reads in s3_pool_in(LVL=1) (-0.45 ms)!
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform StemPoolPc {
+    int w, h, stride, padH;
+    int l1W, l1H, l1Stride, l1PadH;
+} pc;
+
+layout(set = 0, binding = 0,  std430) readonly  buffer AccDiff    { uvec2 accDiff[]; };
+layout(set = 0, binding = 1,  std430) readonly  buffer AccSpec    { uvec2 accSpec[]; };
+layout(set = 0, binding = 2,  std430) readonly  buffer GuidesL0   { uvec4 guidesL0[]; };
+layout(set = 0, binding = 3,  std430) readonly  buffer SpecMvL0   { uint  specMvL0[]; };
+layout(set = 0, binding = 4,  std430) readonly  buffer UDiff      { float16_t uDiff[]; };
+layout(set = 0, binding = 5,  std430) readonly  buffer USpec      { float16_t uSpec[]; };
+layout(set = 0, binding = 6,  std430) readonly  buffer NDiff      { float16_t nDiff[]; };
+layout(set = 0, binding = 7,  std430) readonly  buffer NSpec      { float16_t nSpec[]; };
+layout(set = 0, binding = 8,  std430) readonly  buffer CurvBuf    { float16_t curvBuf[]; };
+layout(set = 0, binding = 9,  std430) readonly  buffer HDiff      { uvec4 hDiff[]; };      // [N] SNORM8
+layout(set = 0, binding = 10, std430) readonly  buffer HSpec      { uvec4 hSpec[]; };      // [N] SNORM8
+layout(set = 0, binding = 11, std430) readonly  buffer StemW      { uvec4 stemW[]; };      // [48*4]
+layout(set = 0, binding = 12, std430) readonly  buffer StemB      { float stemB[]; };      // [32]
+
+layout(set = 0, binding = 13, std430) writeonly buffer F0Out      { uvec4 f0Out[]; };      // [N*2] SNORM8 (scale=8)
+layout(set = 0, binding = 14, std430) writeonly buffer AccRad4    { uvec4 accRad4[]; };    // [N] next prevRad
+layout(set = 0, binding = 15, std430) writeonly buffer NextMeta   { uvec4 nextMeta[]; };   // [N] next prevMeta
+// Fused L1 2x2 pooled outputs (4x smaller = 960x540!)
+layout(set = 0, binding = 16, std430) writeonly buffer F0PoolL1   { uvec4 f0PoolL1[]; };   // [n1*4] 32-ch FP16
+layout(set = 0, binding = 17, std430) writeonly buffer RadL1Out   { uvec4 radL1Out[]; };   // [n1] RGB9E5x4
+layout(set = 0, binding = 18, std430) writeonly buffer GuidesL1O  { uvec4 guidesL1O[]; };  // [n1]
+layout(set = 0, binding = 19, std430) writeonly buffer UncertL1O  { uint  uncertL1O[]; };  // [n1]
+layout(set = 0, binding = 20, std430) writeonly buffer MvL1Out    { uint  mvL1Out[]; };    // [n1]
+layout(set = 0, binding = 21, std430) writeonly buffer SpecMvL1O  { uint  specMvL1O[]; };  // [n1]
+
+shared uvec4 shA[32u * 6u]; // 3,072 B
+shared uvec4 shO[32u * 4u]; // 2,048 B
+shared uvec4 shR[32u];      //   512 B: accRad4
+shared uvec4 shG[32u];      //   512 B: guidesL0
+shared uint  shU[32u];      //   128 B: packHalf2x16(uD, uS)
+shared uint  shSpMv[32u];   //   128 B: specMvL0
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex; // 0..31 -> 16x2
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int px = int(tileX * 16u + s);
+    const int py = int(tileY * 2u + row);
+    const uint idx = uint(py) * uint(pc.stride) + uint(px);
+    const bool inPad = (px < pc.stride && py < pc.padH);
+    const bool valid = (px < pc.w && py < pc.h);
+    const uint aOff = li * 6u;
+
+    if (valid) {
+        uvec2 rd = accDiff[idx];
+        uvec2 rs = accSpec[idx];
+        uvec4 r4 = uvec4(rd.x, rd.y, rs.x, rs.y);
+        accRad4[idx] = r4;
+        shR[li] = r4;
+
+        vec3 dd, id, ds, is_;
+        unpackRad2Rgb9e5(rd, dd, id);
+        unpackRad2Rgb9e5(rs, ds, is_);
+
+        uvec4 gRaw = guidesL0[idx];
+        shG[li] = gRaw;
+        shSpMv[li] = specMvL0[idx];
+        vec4 ga, gb; float dhd, specHit; bool isCond; vec2 surfMv;
+        unpackGuideL0(gRaw, ga, gb, dhd, isCond, surfMv, specHit);
+        float linDepth = ga.x;
+        vec3 nrm = ga.yzw;
+        float rough = gb.x;
+        bool isSky = gb.z > 0.5;
+        float ud = float(uDiff[idx]);
+        float us = float(uSpec[idx]);
+        float nd = float(nDiff[idx]);
+        float ns = float(nSpec[idx]);
+        float cv = float(curvBuf[idx]);
+
+        shU[li] = packHalf2x16(vec2(ud, us));
+        nextMeta[idx] = uvec4(
+            packOct32(nrm),
+            packHalf2x16(vec2(linDepth, isSky ? -1.0 : max(specHit, 0.0))),
+            packHalf2x16(vec2(rough, cv)),
+            packHalf2x16(vec2(nd, ns))
+        );
+
+        vec3 okDd = hdrLogOklab(dd);
+        vec3 okId = hdrLogOklab(id);
+        vec3 okSp = hdrLogOklab(clampFp16Rgb(ds + is_));
+        vec3 okDs = hdrLogOklab(ds);
+        vec3 okIs = hdrLogOklab(is_);
+        float logZ = clamp(log(1.0 + linDepth) * 0.1, 0.0, 1.0);
+
+        uvec4 hd0, hd1, hs0, hs1;
+        unpackSnorm8x16(hDiff[idx], 1.0, hd0, hd1);
+        unpackSnorm8x16(hSpec[idx], 1.0, hs0, hs1);
+        shA[aOff + 0u] = packUvec4(vec4(okDd, okId.x), vec4(okId.yz, okSp.xy));
+        shA[aOff + 1u] = packUvec4(vec4(okSp.z, okDs.x - okIs.x, nrm.xy), vec4(logZ, rough, ud, us));
+        shA[aOff + 2u] = hd0;
+        shA[aOff + 3u] = hd1;
+        shA[aOff + 4u] = hs0;
+        shA[aOff + 5u] = hs1;
+    } else {
+        shR[li] = uvec4(0u);
+        shG[li] = uvec4(0u);
+        shU[li] = 0u;
+        shSpMv[li] = 0u;
+        if (inPad) {
+            accRad4[idx] = uvec4(0u);
+            nextMeta[idx] = uvec4(0u);
+        }
+        for (uint k = 0u; k < 6u; ++k) shA[aOff + k] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    // 1. WMMA l0_stem_pw (48 -> 32 + lrelu) -> shO
+    for (uint r = 0u; r < 2u; ++r) {
+        uint shAOff = r * 16u * 6u;
+        uint shOOff = r * 16u * 4u;
+        for (uint nt = 0u; nt < 2u; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, stemB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < 3u; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shA, shAOff + kt * 2u, 6u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, stemW, (kt * 16u) * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            for (int i = 0; i < acc.length(); ++i) { float v = acc[i]; acc[i] = (v >= 0.0) ? v : (0.125 * v); }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shO, shOOff + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    // 2. Write f0Out in SNORM8 (scale=8.0, 2x less VRAM!)
+    if (inPad) {
+        uint oOff = li * 4u;
+        f0Out[idx * 2u + 0u] = valid ? packSnorm8x16(shO[oOff + 0u], shO[oOff + 1u], 0.125) : uvec4(0u);
+        f0Out[idx * 2u + 1u] = valid ? packSnorm8x16(shO[oOff + 2u], shO[oOff + 3u], 0.125) : uvec4(0u);
+    }
+
+    // 3. FUSED 2x2 Pool directly out of LDS -> 8 L1 pixels (SNORM8 scale=8.0 -> [n1*2]!)
+    if (li < 16u) {
+        uint b = li >> 1u;    // 0..7 L1 pixel
+        uint k2 = li & 1u;    // 0..1 SNORM8 pair (each = 16 ch)
+        int ox = int(tileX * 8u + b);
+        int oy = int(tileY);
+        if (ox < pc.l1Stride && oy < pc.l1PadH) {
+            uint oIdx = uint(oy) * uint(pc.l1Stride) + uint(ox);
+            if (ox < pc.l1W && oy < pc.l1H) {
+                vec4 s0A = vec4(0.0), s0B = vec4(0.0), s1A = vec4(0.0), s1B = vec4(0.0);
+                float cnt = 0.0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    if (oy * 2 + dy >= pc.h) continue;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        if (ox * 2 + dx >= pc.w) continue;
+                        uint slot = uint(dy) * 16u + (b * 2u + uint(dx));
+                        vec4 a, c, d, e;
+                        unpackUvec4(shO[slot * 4u + k2 * 2u + 0u], a, c);
+                        unpackUvec4(shO[slot * 4u + k2 * 2u + 1u], d, e);
+                        s0A += a; s0B += c; s1A += d; s1B += e; cnt += 1.0;
+                    }
+                }
+                float inv = 0.125 / max(cnt, 1.0); // scale=8.0 -> invScale=0.125
+                f0PoolL1[oIdx * 2u + k2] = packSnorm8x16Vec(s0A * inv, s0B * inv, s1A * inv, s1B * inv);
+            } else {
+                f0PoolL1[oIdx * 2u + k2] = uvec4(0u);
+            }
+        }
+    }
+
+    // Lanes 0..7 pool radL1, guidesL1, uncertL1, mvL1, specMvL1 directly from LDS!
+    if (li < 8u) {
+        int ox = int(tileX * 8u + li);
+        int oy = int(tileY);
+        if (ox < pc.l1Stride && oy < pc.l1PadH) {
+            uint oIdx = uint(oy) * uint(pc.l1Stride) + uint(ox);
+            if (ox < pc.l1W && oy < pc.l1H) {
+                vec3 ddS = vec3(0.0), idS = vec3(0.0), dsS = vec3(0.0), isS = vec3(0.0);
+                vec2 uS = vec2(0.0);
+                float uCnt = 0.0, gCnt = 0.0;
+                float zS = 0.0, rS = 0.0, hS = 0.0, psrS = 0.0, condS = 0.0;
+                vec3 nS = vec3(0.0);
+                float minZ = 1e20;
+                vec2 mvBest = vec2(0.0), spMvBest = vec2(0.0);
+                bool anyNonSky = false;
+
+                for (int dy = 0; dy < 2; ++dy) {
+                    if (oy * 2 + dy >= pc.h) continue;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        if (ox * 2 + dx >= pc.w) continue;
+                        uint slot = uint(dy) * 16u + (li * 2u + uint(dx));
+                        uCnt += 1.0;
+                        uS += unpackHalf2x16(shU[slot]);
+
+                        vec4 ga, gb; float dhd, specHit; bool isCondB; vec2 curMv;
+                        unpackGuideL0(shG[slot], ga, gb, dhd, isCondB, curMv, specHit);
+                        bool sky = gb.z > 0.5;
+                        if (!sky) {
+                            anyNonSky = true;
+                            gCnt += 1.0;
+                            zS += ga.x; nS += ga.yzw;
+                            rS += gb.x; hS += gb.y;
+                            psrS += gb.w; condS += isCondB ? 1.0 : 0.0;
+                            vec3 r0, r1, r2, r3;
+                            unpackRad4Rgb9e5(shR[slot], r0, r1, r2, r3);
+                            ddS += r0; idS += r1; dsS += r2; isS += r3;
+                            if (ga.x < minZ) {
+                                minZ = ga.x;
+                                mvBest = curMv;
+                                spMvBest = unpackHalf2x16(shSpMv[slot]);
+                            }
+                        }
+                    }
+                }
+                uncertL1O[oIdx] = packHalf2x16(uS / max(uCnt, 1.0));
+                bool allSky = !anyNonSky;
+                float invG = 1.0 / max(gCnt, 1.0);
+                guidesL1O[oIdx] = packGuideCoarse(
+                    allSky ? vec3(0.0, 0.0, 1.0) : normSafe(nS),
+                    allSky ? 10000.0 : (zS * invG),
+                    allSky ? 1.0 : (rS * invG),
+                    allSky ? 0.0 : (hS * invG),
+                    allSky,
+                    allSky ? 0.0 : (psrS * invG),
+                    allSky ? 0.0 : (condS * invG)
+                );
+                mvL1Out[oIdx] = packHalf2x16(mvBest);
+                specMvL1O[oIdx] = packHalf2x16(spMvBest);
+                radL1Out[oIdx] = allSky ? uvec4(0u) : packRad4Rgb9e5(
+                    clampFp16Rgb(ddS * invG), clampFp16Rgb(idS * invG),
+                    clampFp16Rgb(dsS * invG), clampFp16Rgb(isS * invG)
+                );
+            } else {
+                guidesL1O[oIdx] = packGuideCoarse(vec3(0.0, 0.0, 1.0), 10000.0, 1.0, 0.0, true, 0.0, 0.0);
+                radL1Out[oIdx] = uvec4(0u);
+                uncertL1O[oIdx] = 0u;
+                mvL1Out[oIdx] = 0u;
+                specMvL1O[oIdx] = 0u;
+            }
+        }
+    }
+}

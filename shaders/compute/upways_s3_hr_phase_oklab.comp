@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3/4 Pathways-Native 4-Tap Geometry-Aware Bilinear Gather + Variance-Aware HDR Log-Oklab Phase TAA.
+// Supports both 1gpu full-frame and mGPU Band-Parallel execution (bandLrY0, bandHrY0, fullLrH, fullHrH, bandPack).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant) uniform S3HrPhasePc {
+    int lrW, lrH, lrStride, hrW;
+    int hrH, fullLrH, fullHrW, fullHrH;
+    uint bandLrY0, bandHrY0, keepHrYStart, keepHrYEnd;
+    float jitterX, jitterY, maxHrWeight, hrClampSigma;
+    float exposureScale;
+    uint flags; // bit0=resetHistory, bit3=fusedBandPack, bit4=skipDisplayImg
+    uint pad0, pad1;
+} pc;
+
+layout(set = 0, binding = 0, std430)  readonly  buffer CleanRadIn  { uvec2 cleanRad[]; };  // [lrN] FP16 (r,g,b,instabLr)
+layout(set = 0, binding = 1, std430)  readonly  buffer GuidesIn    { uvec4 guidesL0[]; };  // [lrN] oct(n), (z,sh), flags, surfMv
+layout(set = 0, binding = 2, std430)  readonly  buffer MomentsIn   { uvec4 lrMoments[]; }; // [lrN]
+layout(set = 0, binding = 3, std430)  readonly  buffer HrPrevIn    { uvec2 hrPrev[]; };    // [hrN] FP16 RGBA (rgb, w) unscaled
+layout(set = 0, binding = 4, std430)  writeonly buffer HrNextOut   { uvec2 hrNext[]; };    // [hrN] FP16 RGBA (rgb, w) unscaled
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D uOutputColor;              // [hrW, hrH] exposure-scaled
+layout(set = 0, binding = 6, std430)  writeonly buffer BandPackOut { uint bandPack[]; };   // mGPU stitched band RGB9E5
+
+vec4 unpackHr(uvec2 p) {
+    vec2 rg = unpackHalf2x16(p.x);
+    vec2 bw = unpackHalf2x16(p.y);
+    return vec4(rg.x, rg.y, bw.x, bw.y);
+}
+
+uvec2 packHr(vec3 rgb, float w) {
+    return uvec2(packHalf2x16(rgb.rg), packHalf2x16(vec2(rgb.b, w)));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.hrW || p.y >= pc.hrH) return;
+
+    const int fullLrH = max(pc.fullLrH, pc.lrH);
+    const int fullHrH = max(pc.fullHrH, pc.hrH);
+    const float sx = float(pc.lrW) / float(max(pc.hrW, 1));
+    const float sy = float(fullLrH) / float(max(fullHrH, 1));
+    const vec2 c = vec2(
+        (float(p.x) + 0.5) * sx - 0.5 - pc.jitterX,
+        (float(p.y + int(pc.bandHrY0)) + 0.5) * sy - 0.5 - float(pc.bandLrY0) - pc.jitterY
+    );
+    const vec2 dxy = c - roundEven(c);
+    const float wPhase = exp(-3.0 * dot(dxy, dxy));
+
+    const ivec2 i0 = ivec2(floor(c));
+    const vec2 f = clamp(c - vec2(i0), vec2(0.0), vec2(1.0));
+    const float w4[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                                 (1.0 - f.x) * f.y, f.x * f.y);
+    const ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    vec3 rad4[4], n4[4];
+    float z4[4];
+    vec2 mvHr = vec2(0.0);
+    float instabHr = 0.0;
+    vec3 muOk = vec3(0.0), stdOk = vec3(0.0);
+    int dom = 0;
+    float bestW = -1.0;
+
+    for (int t = 0; t < 4; ++t) {
+        ivec2 q = clamp(i0 + off[t], ivec2(0), ivec2(pc.lrW - 1, pc.lrH - 1));
+        uint qi = uint(q.y) * uint(pc.lrStride) + uint(q.x);
+        vec4 cr = unpackHr(cleanRad[qi]);
+        uvec4 g = guidesL0[qi];
+        vec4 m0, m1;
+        unpackUvec4(lrMoments[qi], m0, m1);
+
+        rad4[t] = cr.rgb;
+        z4[t] = unpackHalf2x16(g.y).x;
+        n4[t] = unpackOct32(g.x);
+        float wt = w4[t];
+        mvHr += unpackHalf2x16(g.w) * wt;
+        instabHr += cr.a * wt;
+        muOk += m0.xyz * wt;
+        stdOk += m1.xyz * wt;
+        if (wt > bestW) { bestW = wt; dom = t; }
+    }
+    instabHr = clamp(instabHr, 0.0, 1.0);
+
+    const float zRef = z4[dom];
+    const vec3 nRef = n4[dom];
+    vec3 currNum = vec3(0.0);
+    float currDen = 0.0;
+    for (int t = 0; t < 4; ++t) {
+        float relDz = abs(z4[t] - zRef) / max(zRef, 0.10);
+        float nd = clamp(dot(n4[t], nRef), 0.1, 1.0);
+        float nd2 = nd * nd;
+        float wGeom = exp(-(relDz / 0.05) * (relDz / 0.05)) * (nd2 * nd2);
+        float ws = pow(max(w4[t], 0.0), 1.35) * wGeom + 1e-5 * w4[t];
+        currNum += rad4[t] * ws;
+        currDen += ws;
+    }
+    const vec3 currHr = clampFp16Rgb(currNum / max(currDen, 1e-6));
+    const uint hrIdx = uint(p.y) * uint(pc.hrW) + uint(p.x);
+
+    vec3 outHr = currHr;
+    float wTotal = wPhase;
+
+    if ((pc.flags & 1u) == 0u) {
+        vec2 prevC = vec2(float(p.x), float(p.y)) - mvHr * vec2(float(pc.hrW), float(fullHrH));
+        bool inb = (prevC.x >= -0.5) && (prevC.x < float(pc.hrW) - 0.5) &&
+                   (prevC.y >= -0.5) && (prevC.y < float(pc.hrH) - 0.5);
+        ivec2 pi0 = ivec2(floor(prevC));
+        vec2 pf = clamp(prevC - vec2(pi0), vec2(0.0), vec2(1.0));
+        float pw[4] = float[4]((1.0 - pf.x) * (1.0 - pf.y), pf.x * (1.0 - pf.y),
+                               (1.0 - pf.x) * pf.y, pf.x * pf.y);
+        vec4 prevAcc = vec4(0.0);
+        for (int t = 0; t < 4; ++t) {
+            ivec2 q = clamp(pi0 + off[t], ivec2(0), ivec2(pc.hrW - 1, pc.hrH - 1));
+            prevAcc += unpackHr(hrPrev[uint(q.y) * uint(pc.hrW) + uint(q.x)]) * pw[t];
+        }
+        vec3 warpedHr = clampFp16Rgb(sanRgb(prevAcc.rgb));
+        float warpedW = inb ? max(prevAcc.w, 0.0) : 0.0;
+
+        float gamma = pc.hrClampSigma * (1.0 - 0.65 * instabHr);
+        vec3 okW = hdrLogOklab(warpedHr);
+        vec3 okC = clamp(okW, muOk - gamma * stdOk, muOk + gamma * stdOk);
+        vec3 clampedHr = hdrLogOklabInv(okC);
+
+        float wKeep = clamp(warpedW * (1.0 - instabHr) * 0.92, 0.0, pc.maxHrWeight - 1.0);
+        wTotal = clamp(wKeep + wPhase, 1e-4, pc.maxHrWeight);
+        outHr = clampFp16Rgb(sanRgb((wKeep * clampedHr + wPhase * currHr) / wTotal));
+    }
+
+    hrNext[hrIdx] = packHr(outHr, wTotal);
+
+    vec3 dispOut = clampFp16Rgb(outHr * pc.exposureScale);
+    if ((pc.flags & 16u) == 0u) {
+        imageStore(uOutputColor, p, vec4(dispOut, 1.0));
+    }
+    if ((pc.flags & 8u) != 0u) {
+        uint fy = uint(p.y);
+        if (fy >= pc.keepHrYStart && fy < pc.keepHrYEnd) {
+            bandPack[(fy - pc.keepHrYStart) * uint(pc.fullHrW) + uint(p.x)] = packRGB9E5(dispOut);
+        }
+    }
+}

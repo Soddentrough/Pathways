@@ -213,9 +213,10 @@ void main() {
             (pc.pad0 == 0u) || ((pc.pad0 & 7u) != 0u) || (captureMlData != 0u));
 
         uint primaryRayMask = computeStochasticLodRayMask(RAY_MASK_ALL, ubo.flags, seed);
+        float primaryTMax = closestT;
         if (needHitXform) {
             traceClosestSceneHitMasked(
-                origin, direction, EPSILON, closestT, primaryRayMask,
+                origin, direction, EPSILON, primaryTMax, primaryRayMask,
                 closestT, closestTri, closestBary,
                 hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
             );
@@ -224,10 +225,56 @@ void main() {
             }
         } else {
             traceClosestSceneHitCompactMasked(
-                origin, direction, EPSILON, closestT, primaryRayMask,
+                origin, direction, EPSILON, primaryTMax, primaryRayMask,
                 closestT, closestTri, closestBary,
                 hitInstIdx, hitInstMatOffset, hitTriBufAddr
             );
+        }
+
+        // Advance primary ray through transparent alpha-cutout (`alphaMode == 1`) leaf holes and
+        // fully transparent `alphaMode == 2` decal cards so bounce-0 G-buffers always belong to the
+        // actual opaque surface shaded by the path instead of writing fake `vec3(1.0)` white albedo.
+        for (uint cutStep = 0u; cutStep < 8u && closestTri >= 0; ++cutStep) {
+            Triangle cTri = TriangleBufferRef(hitTriBufAddr).tris[uint(closestTri)];
+            uint cMatId = cTri.materialId + hitInstMatOffset;
+            if (cMatId >= pc.numMaterials) break;
+            ShadeMaterial cSm = shadeMaterials[cMatId];
+            uint cAlphaMode = smGetAlphaMode(cSm);
+            if (cAlphaMode != 1u && cAlphaMode != 2u) break;
+            float cAlpha = cSm.albedo.a;
+            uint cTex = smGetAlbedoTex(cSm);
+            if (cTex > 0u && cTex <= PATHWAYS_MAX_SCENE_TEXTURES) {
+                vec2 cUv = getTriangleUV(cTri, closestBary);
+                vec3 cNrm = needHitXform
+                    ? normalize(transpose(mat3(hitW2o)) * getTriangleNormal(cTri, closestBary))
+                    : normalize(mat3(instances[hitInstIdx].transform) * getTriangleNormal(cTri, closestBary));
+                float cSpread = computeBouncePixelSpreadAngle(abs(ubo.projInverse[1][1]), fh, pc.displayHeight, 0u, 0u);
+                float cLod = computeRayConeBaseLod(cTri.tanSigns >> 16u, closestT, direction, cNrm, cSpread, 0u, 0u);
+                cAlpha *= SAMPLE_SCENE_TEXTURE_LOD(cTex, cUv, cLod).a;
+            }
+            float cThresh = (cAlphaMode == 1u) ? smGetAlphaCutoff(cSm) : 0.05;
+            if (cAlpha >= cThresh) break;
+            float nextTMin = closestT + 0.001;
+            if (nextTMin >= primaryTMax) {
+                closestTri = -1;
+                break;
+            }
+            if (needHitXform) {
+                traceClosestSceneHitMasked(
+                    origin, direction, nextTMin, primaryTMax, primaryRayMask,
+                    closestT, closestTri, closestBary,
+                    hitInstIdx, hitInstMatOffset, hitO2w, hitW2o
+                );
+                if (closestTri >= 0) {
+                    hitTriBufAddr = instances[hitInstIdx].triangleBufferAddress;
+                }
+            } else {
+                traceClosestSceneHitCompactMasked(
+                    origin, direction, nextTMin, primaryTMax, primaryRayMask,
+                    closestT, closestTri, closestBary,
+                    hitInstIdx, hitInstMatOffset, hitTriBufAddr
+                );
+            }
         }
 
         float invSpp = 1.0 / float(max(pixelTotalSpp, 1u));

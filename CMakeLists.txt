@@ -187,6 +187,18 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/upways_v8_filt_3x3.comp
     ${SHADER_DIR}/compute/upways_v8_resolve_lr.comp
     ${SHADER_DIR}/compute/upways_v8_hr_resolve.comp
+    ${SHADER_DIR}/compute/upways_s3_prep_tssm_in.comp
+    ${SHADER_DIR}/compute/upways_s3_l0_stem.comp
+    ${SHADER_DIR}/compute/upways_s3_l2_ssm_prep.comp
+    ${SHADER_DIR}/compute/upways_s3_l2_ssm_post_moe.comp
+    ${SHADER_DIR}/compute/upways_s3_l2_rad_refine.comp
+    ${SHADER_DIR}/compute/upways_s3_l1_dec_aff.comp
+    ${SHADER_DIR}/compute/upways_s3_l1_spec_filt.comp
+    ${SHADER_DIR}/compute/upways_s3_l0_dec_resolve.comp
+    ${SHADER_DIR}/compute/upways_s3_lr_okmoments.comp
+    ${SHADER_DIR}/compute/upways_s3_hr_phase_oklab.comp
+    ${SHADER_DIR}/compute/upways_s3_hr_neural_p1.comp
+    ${SHADER_DIR}/compute/upways_s3_hr_neural_p2.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -362,6 +374,16 @@ add_specialized_wf_shader(upways_ms_pw_32_16_m0_a1.comp upways_ms_pw.comp -DIN_C
 add_specialized_wf_shader(upways_ms_pw_32_48_m0_a0.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=48 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=0)
 add_specialized_wf_shader(upways_ms_pw_16_16_m0_a0.comp upways_ms_pw.comp -DIN_C=16 -DOUT_C=16 -DA_C=16 -DB_C=0 -DMODE=0 -DACT=0)
 add_specialized_wf_shader(upways_ms_pw_32_64_m0_a0.comp upways_ms_pw.comp -DIN_C=32 -DOUT_C=64 -DA_C=32 -DB_C=0 -DMODE=0 -DACT=0)
+
+# Upways Stage 3 Spatial SSM + SoftMaterialMoE + Phase Oklab HR (UWSW v4) specializations
+add_specialized_wf_shader(upways_s3_tssm_diff.comp upways_s3_tssm_core.comp -DSTREAM=0)
+add_specialized_wf_shader(upways_s3_tssm_spec.comp upways_s3_tssm_core.comp -DSTREAM=1)
+add_specialized_wf_shader(upways_s3_pool_1.comp upways_s3_pool_in.comp -DLVL=1)
+add_specialized_wf_shader(upways_s3_pool_2.comp upways_s3_pool_in.comp -DLVL=2)
+add_specialized_wf_shader(upways_s3_block_48.comp upways_s3_dw_pw_block.comp -DCH=48)
+add_specialized_wf_shader(upways_s3_block_64.comp upways_s3_dw_pw_block.comp -DCH=64)
+add_specialized_wf_shader(upways_s3_l2_scan_feat.comp upways_s3_l2_ssm_scan.comp -DMODE=0)
+add_specialized_wf_shader(upways_s3_l2_scan_rad.comp upways_s3_l2_ssm_scan.comp -DMODE=1)
 
 add_specialized_wf_shader(wavefront_shade_diffuse_restir.comp wavefront_shade_diffuse.comp -DENABLE_RESTIR_PT=1 -DIS_PRIMARY_BOUNCE_ONLY=1)
 add_specialized_wf_shader(wavefront_shade_diffuse_sec_restir.comp wavefront_shade_diffuse.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1)

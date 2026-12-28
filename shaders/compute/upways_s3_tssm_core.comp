@@ -1,0 +1,246 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s3_common.glsl"
+
+// Stage 3 Pass 3: Concurrent Dual-Stream Selective Diagonal T-SSM Core (2-wave 16x2 Wave32 FP16 WMMA).
+// Compiled twice: -DSTREAM=0 (diffuse: dd, id) and -DSTREAM=1 (specular: ds, is) — or run concurrently
+// without any shared output races via separate accRad2 / uncert16 / nNext16 buffers!
+// Fuses: spatial_dw(32)+lrelu -> mid_pw(32->32)+lrelu -> state_head(32->32) + gate_head(32->3)
+//        + FP32 diagonal decay + MC 1/(n+1) history prior + physical disocclusion floor + convex EMA!
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform DimPc {
+    int w, h, stride, padH;
+    uint flags; // bit0=pure_ml_tssm (learned Kalman sample reliability)
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XIn       { uvec4 xIn[]; };        // [N*2] 32-ch SNORM8 (scale=8)
+layout(set = 0, binding = 1, std430) readonly  buffer HWarped   { uvec4 hWarped[]; };    // [N] 16-ch SNORM8 (scale=1)
+layout(set = 0, binding = 2, std430) readonly  buffer RawCur    { uvec2 rawCur[]; };     // [N] RGB9E5x2 (stream-split!)
+layout(set = 0, binding = 3, std430) readonly  buffer RawWarp   { uvec2 rawWarp[]; };    // [N] RGB9E5x2 (stream-split!)
+layout(set = 0, binding = 4, std430) readonly  buffer ConfCold  { uvec2 confCold[]; };   // [N] 8 B packed!
+layout(set = 0, binding = 5, std430) readonly  buffer Guides    { uvec4 guides[]; };     // unused (isSky packed in confCold)
+layout(set = 0, binding = 6, std430) readonly  buffer LogABuf   { float logA[]; };       // [16]
+layout(set = 0, binding = 7, std430) readonly  buffer DwW       { uvec4 dwW[]; };        // [9*4]
+layout(set = 0, binding = 8, std430) readonly  buffer DwB       { float dwB[]; };        // [32]
+layout(set = 0, binding = 9, std430) readonly  buffer MidW      { uvec4 midW[]; };       // [32*4]
+layout(set = 0, binding = 10, std430) readonly buffer MidB      { float midB[]; };       // [32]
+layout(set = 0, binding = 11, std430) readonly buffer StW       { uvec4 stW[]; };        // [32*4]
+layout(set = 0, binding = 12, std430) readonly buffer StB       { float stB[]; };        // [32]
+layout(set = 0, binding = 13, std430) readonly buffer GateW     { uvec4 gateW[]; };      // [32*2]
+layout(set = 0, binding = 14, std430) readonly buffer GateB     { float gateB[]; };      // [16]
+layout(set = 0, binding = 15, std430) writeonly buffer HNext    { uvec4 hNext[]; };      // [N*2] 16-ch FP16
+layout(set = 0, binding = 16, std430) writeonly buffer AccRad2  { uvec2 accRad2[]; };    // [N] RGB9E5x2
+layout(set = 0, binding = 17, std430) writeonly buffer Uncert16 { float16_t uncert16[]; };// [N]
+layout(set = 0, binding = 18, std430) writeonly buffer NNext16  { float16_t nNext16[]; }; // [N]
+
+// Compact 6.6 KB LDS (reuses shHalo for shMid + shGt and shDw for shSt!) -> 2x WGs/CU!
+shared uvec4 shHalo[4u * 18u * 4u]; // 4,608 B: halo -> mid [0..127] + gate [128..191]
+shared uvec4 shDw[2u * 16u * 4u];   // 2,048 B: dw -> st [0..127]
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint wave = li >> 5u;
+
+    const int baseX = int(tileX * 16u) - 1;
+    const int baseY = int(tileY * 2u) - 1;
+
+    // 1. Load 18x4 halo (SNORM8 [N*2] -> unpack 2x FP16 into shHalo!)
+    for (uint i = li; i < 4u * 18u * 2u; i += 64u) {
+        uint h2 = i & 1u;
+        uint pix = i >> 1u;
+        uint hy = pix / 18u;
+        uint hx = pix - hy * 18u;
+        int sx = clamp(baseX + int(hx), 0, pc.w - 1);
+        int sy = clamp(baseY + int(hy), 0, pc.h - 1);
+        uvec4 q = xIn[(uint(sy) * uint(pc.stride) + uint(sx)) * 2u + h2];
+        uvec4 fp0, fp1;
+        unpackSnorm8x16(q, 8.0, fp0, fp1);
+        shHalo[pix * 4u + h2 * 2u + 0u] = fp0;
+        shHalo[pix * 4u + h2 * 2u + 1u] = fp1;
+    }
+    barrier();
+
+    // 2. Depthwise 3x3 + LeakyReLU(0.125)
+    for (uint i = li; i < 2u * 16u * 4u; i += 64u) {
+        uint c8 = i & 3u;
+        uint pix = i >> 2u;
+        uint row = pix >> 4u;
+        uint s = pix & 15u;
+        uint bc = c8 * 8u;
+        vec2 a0 = vec2(dwB[bc + 0u], dwB[bc + 1u]);
+        vec2 a1 = vec2(dwB[bc + 2u], dwB[bc + 3u]);
+        vec2 a2 = vec2(dwB[bc + 4u], dwB[bc + 5u]);
+        vec2 a3 = vec2(dwB[bc + 6u], dwB[bc + 7u]);
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                uvec4 xv = shHalo[((row + ky) * 18u + (s + kx)) * 4u + c8];
+                uvec4 wv = dwW[(ky * 3u + kx) * 4u + c8];
+                a0 = fma(unpackHalf2x16(xv.x), unpackHalf2x16(wv.x), a0);
+                a1 = fma(unpackHalf2x16(xv.y), unpackHalf2x16(wv.y), a1);
+                a2 = fma(unpackHalf2x16(xv.z), unpackHalf2x16(wv.z), a2);
+                a3 = fma(unpackHalf2x16(xv.w), unpackHalf2x16(wv.w), a3);
+            }
+        }
+        a0 = mix(a0 * 0.125, a0, greaterThanEqual(a0, vec2(0.0)));
+        a1 = mix(a1 * 0.125, a1, greaterThanEqual(a1, vec2(0.0)));
+        a2 = mix(a2 * 0.125, a2, greaterThanEqual(a2, vec2(0.0)));
+        a3 = mix(a3 * 0.125, a3, greaterThanEqual(a3, vec2(0.0)));
+        shDw[i] = uvec4(packHalf2x16(a0), packHalf2x16(a1), packHalf2x16(a2), packHalf2x16(a3));
+    }
+    barrier();
+
+    // 3. mid_pw(32->32)+lrelu, state_head(32->32), gate_head(32->16) via Wave32 FP16 WMMA
+    const uint off4 = wave * 16u * 4u;
+    const uint off2 = wave * 16u * 2u;
+    for (uint nt = 0u; nt < 2u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, midB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shDw, off4 + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, midW, (kt * 16u) * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) {
+            float v = acc[i];
+            acc[i] = (v >= 0.0) ? v : (0.125 * v);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shHalo, off4 + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+
+    for (uint nt = 0u; nt < 2u; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, stB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shHalo, off4 + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, stW, (kt * 16u) * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shDw, off4 + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, gateB, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shHalo, off4 + kt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, gateW, (kt * 16u) * 2u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shHalo, 128u + off2, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // 4. Per-pixel FP32 selective diagonal decay + MC 1/(n+1) prior + disocc floor + convex EMA
+    if (li < 32u) {
+        uint row = li >> 4u;
+        uint s = li & 15u;
+        int px = int(tileX * 16u + s);
+        int py = int(tileY * 2u + row);
+        uint idx = uint(py) * uint(pc.stride) + uint(px);
+        if (px >= pc.w || py >= pc.h) {
+            hNext[idx] = uvec4(0u);
+            accRad2[idx] = uvec2(0u);
+            uncert16[idx] = float16_t(0.0);
+            nNext16[idx] = float16_t(0.0);
+            return;
+        }
+
+        uvec2 ccRaw = confCold[idx];
+        vec4 ccA = unpackUnorm4x8(ccRaw.x);
+        vec2 nW2 = unpackHalf2x16(ccRaw.y);
+        bool isSky = ((ccRaw.x >> 25u) & 1u) != 0u;
+        bool isCold = ((ccRaw.x >> 24u) & 1u) != 0u;
+#if STREAM == 0
+        float conf = clamp(ccA.x, 0.0, 1.0);
+        float nWarped = clamp(nW2.x, 0.0, 64.0);
+#else
+        float conf = clamp(ccA.y, 0.0, 1.0);
+        float nWarped = clamp(nW2.y, 0.0, 64.0);
+#endif
+        float validF = isCold ? 0.0 : conf;
+        bool forceCur = isCold || (conf < 1e-4);
+
+        // Vectorized 4-wide selective decay (eliminates 64-float local arrays -> ~50 fewer VGPRs!)
+        uint stBase = (row * 16u + s) * 4u;
+        vec4 dt0, dt1, dt2, dt3, hc0, hc1, hc2, hc3;
+        unpackUvec4(shDw[stBase + 0u], dt0, dt1);
+        unpackUvec4(shDw[stBase + 1u], dt2, dt3);
+        unpackUvec4(shDw[stBase + 2u], hc0, hc1);
+        unpackUvec4(shDw[stBase + 3u], hc2, hc3);
+
+        vec4 hw0, hw1, hw2, hw3;
+        unpackSnorm8x16Vec(hWarped[idx], hw0, hw1, hw2, hw3);
+
+        uvec4 hPack;
+        for (uint g = 0u; g < 4u; ++g) {
+            vec4 dtv = (g == 0u) ? dt0 : ((g == 1u) ? dt1 : ((g == 2u) ? dt2 : dt3));
+            vec4 hcv = (g == 0u) ? hc0 : ((g == 1u) ? hc1 : ((g == 2u) ? hc2 : hc3));
+            vec4 hwv = (g == 0u) ? hw0 : ((g == 1u) ? hw1 : ((g == 2u) ? hw2 : hw3));
+            uint c0 = g * 4u;
+            vec4 la = vec4(logA[c0 + 0u], logA[c0 + 1u], logA[c0 + 2u], logA[c0 + 3u]);
+            vec4 dts = vec4(softplusF(clamp(dtv.x, -8.0, 8.0)), softplusF(clamp(dtv.y, -8.0, 8.0)),
+                            softplusF(clamp(dtv.z, -8.0, 8.0)), softplusF(clamp(dtv.w, -8.0, 8.0)));
+            vec4 dec = exp(clamp(dts * (-exp(clamp(la, vec4(-8.0), vec4(2.0)))), vec4(-20.0), vec4(0.0))) * validF;
+            vec4 hn = isSky ? vec4(0.0) : mix(tanh(clamp(hcv, vec4(-12.0), vec4(12.0))), hwv, dec);
+            hPack[g] = packSnorm4x8(clamp(hn, vec4(-1.0), vec4(1.0)));
+        }
+        hNext[idx] = hPack;
+
+        vec4 g0, g1;
+        unpackUvec4(shHalo[128u + (row * 16u + s) * 2u], g0, g1);
+
+        // Exact MC 1/(n+1) history prior + physical disocclusion floor + optional pure-ML Kalman sample reliability
+        float nValid = clamp(nWarped * validF, 0.0, 63.0);
+        float alphaMc = clamp(1.0 / (nValid + 1.0), 1.0 / 64.0, 1.0 - 1e-4);
+        float mcLogit = log(alphaMc / (1.0 - alphaMc));
+        float d0 = clamp(g0.x, -5.0, 5.0);
+        float d1 = clamp(g0.y, -5.0, 5.0);
+        float a0Raw = max(sigm(clamp(mcLogit + d0, -10.0, 10.0)), 1.0 - validF);
+        float a1Raw = max(sigm(clamp(mcLogit + d1, -10.0, 10.0)), 1.0 - validF);
+        float a0 = forceCur ? 1.0 : a0Raw;
+        float a1 = forceCur ? 1.0 : a1Raw;
+        float ae0 = a0;
+        float ae1 = a1;
+        if ((pc.flags & 1u) != 0u && !forceCur) {
+            float rel0 = sigm(clamp(g0.w, -6.0, 6.0));
+            float rel1 = sigm(clamp(g1.x, -6.0, 6.0));
+            ae0 = a0 * rel0;
+            ae1 = a1 * rel1;
+        }
+        float uOut = isSky ? 0.0 : sigm(g0.z);
+        float nNext = isSky ? 0.0 : clamp(1.0 / max(0.5 * (a0 + a1), 1.0 / 64.0), 0.0, 64.0);
+
+        uvec2 rc = rawCur[idx];
+        uvec2 rw = rawWarp[idx];
+        vec3 e0 = (rc.x != 0u) ? unpackRGB9E5(rc.x) : vec3(0.0);
+        vec3 e1 = (rc.y != 0u) ? unpackRGB9E5(rc.y) : vec3(0.0);
+        vec3 w0 = (rw.x != 0u) ? unpackRGB9E5(rw.x) : vec3(0.0);
+        vec3 w1 = (rw.y != 0u) ? unpackRGB9E5(rw.y) : vec3(0.0);
+        vec3 acc0 = isSky ? vec3(0.0) : clampFp16Rgb(ae0 * e0 + (1.0 - ae0) * w0);
+        vec3 acc1 = isSky ? vec3(0.0) : clampFp16Rgb(ae1 * e1 + (1.0 - ae1) * w1);
+        accRad2[idx] = packRad2Rgb9e5(acc0, acc1);
+        uncert16[idx] = float16_t(uOut);
+        nNext16[idx] = float16_t(nNext);
+    }
+}
