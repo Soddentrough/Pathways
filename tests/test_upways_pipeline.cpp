@@ -1526,6 +1526,75 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // 5e. Live Upways Stage 3 Spatial SSM (Auto default, UWSW v4) 1x + 2x + DRS Resize + Validation
+            std::cout << "[TEST 5e] Live GPU " << targetGpu << " Upways Stage3Ssm (Auto default) 1x/2x + DRS..." << std::endl;
+            {
+                const auto s3Shaders = UpwaysPipeline::loadStudentShaders(loadSpv);
+                const std::string s3WeightsPath = UpwaysPipeline::resolveS3WeightsPath("");
+                check_true(s3Shaders.validS3(), "All Upways Stage3Ssm SPIR-V binaries loaded");
+                check_true(!s3WeightsPath.empty(), "Standalone UWSW v4 Stage3Ssm weights located");
+                const UpwaysModel autoModel = UpwaysPipeline::selectModel(
+                    vkCtx.getPhysicalDevice(), UpwaysModel::Auto, vkCtx.getInstance()
+                );
+                check_true(autoModel == UpwaysModel::Stage3Ssm, "UpwaysModel::Auto resolves to Stage3Ssm");
+                if (s3Shaders.validS3() && !s3WeightsPath.empty()) {
+                    UpwaysPipeline s3Pipe(
+                        device, vkCtx.getPhysicalDevice(), allocator,
+                        64u, 64u, 128u, 128u,
+                        passSpv, "", true,
+                        VK_FORMAT_R16G16B16A16_SFLOAT, UpwaysComputePrecision::Fp16, 128u,
+                        s3Shaders, UpwaysModel::Auto
+                    );
+                    check_true(s3Pipe.isInitialized() && s3Pipe.getModel() == UpwaysModel::Stage3Ssm,
+                               "UpwaysPipeline(Auto) initializes Stage3Ssm");
+                    bindGbuf(s3Pipe, g64Tex);
+                    Buffer s3HrRb(allocator, 128ULL * 128ULL * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    for (uint32_t f = 0u; f < 3u; ++f) {
+                        vkResetCommandBuffer(cmd, 0);
+                        vkBeginCommandBuffer(cmd, &beginInfo);
+                        s3Pipe.recordFrame(cmd, f, f == 0u, { (f == 1u) ? 0.25f : -0.25f, (f == 2u) ? 0.25f : -0.25f }, false, false, 1.0f);
+                        if (f == 2u) {
+                            VkMemoryBarrier2 rb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                            rb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                            rb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                            rb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                            rb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                            VkDependencyInfo rd{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                            rd.memoryBarrierCount = 1u; rd.pMemoryBarriers = &rb;
+                            vkCmdPipelineBarrier2(cmd, &rd);
+                            VkBufferImageCopy rHr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 128u, 128u, 1u } };
+                            vkCmdCopyImageToBuffer(cmd, s3Pipe.getOutputImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, s3HrRb.getBuffer(), 1u, &rHr);
+                        }
+                        vkEndCommandBuffer(cmd);
+                        VkSubmitInfo s{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                        s.commandBufferCount = 1u; s.pCommandBuffers = &cmd;
+                        check_true(vkQueueSubmit(queue, 1u, &s, VK_NULL_HANDLE) == VK_SUCCESS, "Submit Stage3Ssm 2x frame");
+                        vkQueueWaitIdle(queue);
+                    }
+                    check_true(s3Pipe.getLastPassTimings().valid, "Stage3Ssm VkQueryPool timings valid");
+                    s3HrRb.invalidate();
+                    const uint16_t* hrP = static_cast<const uint16_t*>(s3HrRb.map());
+                    bool hrOk = (hrP != nullptr);
+                    double hrSum = 0.0;
+                    if (hrP) {
+                        for (size_t i = 0; i < 128ULL * 128ULL * 4ULL; ++i) {
+                            const float v = glm::unpackHalf1x16(hrP[i]);
+                            if (!std::isfinite(v) || v < 0.0f) hrOk = false;
+                            if ((i & 3ULL) < 3ULL) hrSum += v;
+                        }
+                        s3HrRb.unmap();
+                    }
+                    check_true(hrOk && hrSum > 100.0, "Stage3Ssm 2x HR output is finite and non-zero");
+
+                    // Native 1.0x resize check (skips HR pass cleanly)
+                    s3Pipe.resize(64u, 64u, 64u, 64u, false, 64u);
+                    bindGbuf(s3Pipe, g64Tex);
+                    submitFrame(s3Pipe, 0u, true, { 0.0f, 0.0f }, false);
+                    submitFrame(s3Pipe, 1u, false, { 0.25f, -0.25f }, false);
+                }
+            }
+
             vkDeviceWaitIdle(device);
             vkDestroyCommandPool(device, cmdPool, nullptr);
             check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors in UpwaysPipeline tests");

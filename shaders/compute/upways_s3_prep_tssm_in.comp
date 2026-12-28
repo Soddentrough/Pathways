@@ -60,70 +60,63 @@ layout(set = 0, binding = 26, std430) writeonly buffer SpecMidOut   { uvec4 spec
 shared uvec4 shIn[32u * 6u];  // 3,072 B: reused for diff(48) then spec(48)
 shared uvec4 shOut[32u * 4u]; // 2,048 B: reused for diffMid(32) then specMid(32)
 
-void fetchPrevSpec6(ivec2 q, out vec3 ds, out vec3 is_) {
+void fetchPrevRad6(ivec2 q, bool isSpec, out vec3 a, out vec3 b) {
     ivec2 qc = clamp(q, ivec2(0), ivec2(pc.w - 1, pc.h - 1));
     uvec4 r = prevRad[uint(qc.y) * uint(pc.stride) + uint(qc.x)];
-    ds = (r.z != 0u) ? unpackRGB9E5(r.z) : vec3(0.0);
-    is_ = (r.w != 0u) ? unpackRGB9E5(r.w) : vec3(0.0);
-}
-
-void samplePrevSpecBilinear(vec2 c, out vec3 ds, out vec3 is_) {
-    vec2 f = floor(c);
-    vec2 frac = clamp(c - f, vec2(0.0), vec2(1.0));
-    ivec2 i0 = ivec2(f);
-    vec3 ds00, is00, ds10, is10, ds01, is01, ds11, is11;
-    fetchPrevSpec6(i0, ds00, is00);
-    fetchPrevSpec6(i0 + ivec2(1, 0), ds10, is10);
-    fetchPrevSpec6(i0 + ivec2(0, 1), ds01, is01);
-    fetchPrevSpec6(i0 + ivec2(1, 1), ds11, is11);
-    float w00 = (1.0 - frac.x) * (1.0 - frac.y);
-    float w10 = frac.x * (1.0 - frac.y);
-    float w01 = (1.0 - frac.x) * frac.y;
-    float w11 = frac.x * frac.y;
-    ds = w00 * ds00 + w10 * ds10 + w01 * ds01 + w11 * ds11;
-    is_ = w00 * is00 + w10 * is10 + w01 * is01 + w11 * is11;
-}
-
-void samplePrevSpecBicubic(vec2 c, out vec3 outDs, out vec3 outIs) {
-    vec2 tc = floor(c);
-    vec2 frac = clamp(c - tc, vec2(0.0), vec2(1.0));
-    vec2 f2 = frac * frac;
-    vec2 f3 = f2 * frac;
-    const float a = -0.55;
-    vec2 w0 = a * f3 - 2.0 * a * f2 + a * frac;
-    vec2 w1 = (a + 2.0) * f3 - (a + 3.0) * f2 + 1.0;
-    vec2 w2 = -(a + 2.0) * f3 + (2.0 * a + 3.0) * f2 - a * frac;
-    vec2 w3 = -a * f3 + a * f2;
-    vec2 s12 = max(w1 + w2, vec2(1e-6));
-    vec2 off12 = w2 / s12;
-
-    float wc = s12.x * s12.y;
-    float wl = w0.x * s12.y;
-    float wr = w3.x * s12.y;
-    float wt = s12.x * w0.y;
-    float wb = s12.x * w3.y;
-    float ws = max(wc + wl + wr + wt + wb, 1e-6);
-
-    vec3 accD = vec3(0.0), accS = vec3(0.0), td, ts;
-    samplePrevSpecBilinear(tc + off12, td, ts);                    accD += wc * td; accS += wc * ts;
-    samplePrevSpecBilinear(vec2(tc.x - 1.0, tc.y + off12.y), td, ts); accD += wl * td; accS += wl * ts;
-    samplePrevSpecBilinear(vec2(tc.x + 2.0, tc.y + off12.y), td, ts); accD += wr * td; accS += wr * ts;
-    samplePrevSpecBilinear(vec2(tc.x + off12.x, tc.y - 1.0), td, ts); accD += wt * td; accS += wt * ts;
-    samplePrevSpecBilinear(vec2(tc.x + off12.x, tc.y + 2.0), td, ts); accD += wb * td; accS += wb * ts;
-    accD /= ws;
-    accS /= ws;
-
-    ivec2 i0 = ivec2(tc);
-    vec3 mnD = vec3(1e20), mxD = vec3(0.0), mnS = vec3(1e20), mxS = vec3(0.0);
-    fetchPrevSpec6(i0, td, ts);                mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
-    fetchPrevSpec6(i0 + ivec2(1, 0), td, ts);  mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
-    fetchPrevSpec6(i0 + ivec2(0, 1), td, ts);  mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
-    fetchPrevSpec6(i0 + ivec2(1, 1), td, ts);  mnD = min(mnD, td); mxD = max(mxD, td); mnS = min(mnS, ts); mxS = max(mxS, ts);
-    outDs = clamp(accD, mnD, mxD);
-    outIs = clamp(accS, mnS, mxS);
-    if (max(abs(c.x - roundEven(c.x)), abs(c.y - roundEven(c.y))) < 1e-4) {
-        samplePrevSpecBilinear(c, outDs, outIs);
+    if (isSpec) {
+        a = (r.z != 0u) ? unpackRGB9E5(r.z) : vec3(0.0);
+        b = (r.w != 0u) ? unpackRGB9E5(r.w) : vec3(0.0);
+    } else {
+        a = (r.x != 0u) ? unpackRGB9E5(r.x) : vec3(0.0);
+        b = (r.y != 0u) ? unpackRGB9E5(r.y) : vec3(0.0);
     }
+}
+
+void samplePrevRadBicubic(vec2 c, bool isSpec, out vec3 outA, out vec3 outB) {
+    vec2 tc = floor(c);
+    vec2 f = clamp(c - tc, vec2(0.0), vec2(1.0));
+    if (max(abs(c.x - roundEven(c.x)), abs(c.y - roundEven(c.y))) < 1e-4) {
+        fetchPrevRad6(ivec2(roundEven(c)), isSpec, outA, outB);
+        return;
+    }
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    const float a = -0.55;
+    float wx[4] = float[4](
+        a * f3.x - 2.0 * a * f2.x + a * f.x,
+        (a + 2.0) * f3.x - (a + 3.0) * f2.x + 1.0,
+        -(a + 2.0) * f3.x + (2.0 * a + 3.0) * f2.x - a * f.x,
+        -a * f3.x + a * f2.x
+    );
+    float wy[4] = float[4](
+        a * f3.y - 2.0 * a * f2.y + a * f.y,
+        (a + 2.0) * f3.y - (a + 3.0) * f2.y + 1.0,
+        -(a + 2.0) * f3.y + (2.0 * a + 3.0) * f2.y - a * f.y,
+        -a * f3.y + a * f2.y
+    );
+    ivec2 i0 = ivec2(tc);
+    vec3 accA = vec3(0.0), accB = vec3(0.0);
+    vec3 mnA = vec3(1e20), mxA = vec3(0.0), mnB = vec3(1e20), mxB = vec3(0.0);
+    float wSum = 0.0;
+    for (int dy = -1; dy <= 2; ++dy) {
+        float wyv = wy[dy + 1];
+        for (int dx = -1; dx <= 2; ++dx) {
+            if ((dy == -1 || dy == 2) && (dx == -1 || dx == 2)) continue;
+            vec3 ta, tb;
+            fetchPrevRad6(i0 + ivec2(dx, dy), isSpec, ta, tb);
+            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) {
+                mnA = min(mnA, ta); mxA = max(mxA, ta);
+                mnB = min(mnB, tb); mxB = max(mxB, tb);
+            }
+            float w = wx[dx + 1] * wyv;
+            accA += ta * w;
+            accB += tb * w;
+            wSum += w;
+        }
+    }
+    float invW = 1.0 / max(wSum, 1e-6);
+    outA = clamp(accA * invW, mnA, mxA);
+    outB = clamp(accB * invW, mnB, mxB);
 }
 
 void main() {
@@ -242,12 +235,16 @@ void main() {
                 zVirtExp = clamp(-pvpV.z, 0.01, 10000.0);
             }
 
-            const vec2 dJit = vec2(pc.jitterX - pc.prevJitterX, pc.jitterY - pc.prevJitterY);
+            // Do not add subpixel jitter-delta to the LR recursive history warp:
+            // re-sampling prevRad by fractional dJit every frame causes O(sqrt(N)) recursive
+            // diffusion blur on flat-surface cast shadows; keeping LR history unjittered-aligned
+            // gives exact integer-tap static accumulation while preserving subpixel jitter phase
+            // in rawCur for HR super-resolution.
             const ivec2 soff[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
 
             // Surface reprojection (diffuse)
             {
-                const vec2 cSurf = vec2(p) - surfMv * fullSz + dJit;
+                const vec2 cSurf = vec2(p) - surfMv * fullSz;
                 const bool inSurf = (cSurf.x >= -0.5) && (cSurf.x < float(pc.w) - 0.5) &&
                                     (cSurf.y >= -0.5) && (cSurf.y < float(pc.h) - 0.5);
                 const ivec2 s0 = ivec2(floor(cSurf));
@@ -258,12 +255,14 @@ void main() {
                 const float effSigS = 0.05 / clamp(abs(nrm.z), 0.25, 1.0);
                 vec4 h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0), h3 = vec4(0.0);
                 [[dont_unroll]] for (int t = 0; t < 4; ++t) {
+                    if (sw[t] <= 1e-6) continue;
                     ivec2 q = s0 + soff[t];
                     if (q.x < 0 || q.x >= pc.w || q.y < 0 || q.y >= pc.h) continue;
                     uint qi = uint(q.y) * uint(pc.stride) + uint(q.x);
                     uvec4 pm = prevMeta[qi];
                     vec2 pds = unpackHalf2x16(pm.y);
-                    bool pSky = (pds.y < -0.5);
+                    bool pSky = (pds.y < -1.5);
+                    bool pPsr = (!pSky && pds.y < -0.25);
                     float pz = clamp(sanScalar(pds.x, 10000.0), 0.0, 10000.0);
                     vec3 pnRaw = unpackOct32(pm.x);
                     vec3 pn = (pc.camValid != 0u) ? normSafe(rotQuat(pc.quat, pnRaw)) : pnRaw;
@@ -274,6 +273,11 @@ void main() {
                         float wD = (relDz < 3.0 * effSigS) ? exp(-(relDz / effSigS) * (relDz / effSigS)) : 0.0;
                         float wN = clamp((dot(pn, nrm) - 0.65) / 0.35, 0.0, 1.0);
                         tapC = wD * wN;
+                        if (isPsr && pPsr) {
+                            // Dielectric PSR stochastically switches reflection vs refraction virtual hits;
+                            // preserve temporal accumulation across glass/water pixels without leaking background.
+                            tapC = max(tapC, 0.90);
+                        }
                     }
                     float ew = sw[t] * tapC;
                     if (ew <= 0.0) continue;
@@ -293,6 +297,13 @@ void main() {
                     wId = clampFp16Rgb(sanRgb(wId * inv));
                     hwD = packSnorm8x16Vec(h0 * inv, h1 * inv, h2 * inv, h3 * inv);
                     nDiffW = clamp(nDiffW * inv, 0.0, 64.0);
+                    float wBicD = clamp((confSurf - 0.82) / 0.14, 0.0, 1.0);
+                    if (wBicD > 1e-4 && max(abs(cSurf.x - roundEven(cSurf.x)), abs(cSurf.y - roundEven(cSurf.y))) >= 1e-4) {
+                        vec3 bDd, bId;
+                        samplePrevRadBicubic(cSurf, false, bDd, bId);
+                        wDd = clampFp16Rgb(mix(wDd, bDd, wBicD));
+                        wId = clampFp16Rgb(mix(wId, bId, wBicD));
+                    }
                 } else {
                     wDd = vec3(0.0); wId = vec3(0.0); nDiffW = 0.0;
                 }
@@ -301,7 +312,7 @@ void main() {
             // Specular reprojection
             {
                 const vec2 effMv = mix(specMv, surfMv, clamp((rough - 0.70) / 0.30, 0.0, 1.0));
-                const vec2 cSpec = vec2(p) - effMv * fullSz + dJit;
+                const vec2 cSpec = vec2(p) - effMv * fullSz;
                 const bool inSpec = (cSpec.x >= -0.5) && (cSpec.x < float(pc.w) - 0.5) &&
                                     (cSpec.y >= -0.5) && (cSpec.y < float(pc.h) - 0.5);
                 const ivec2 sp0 = ivec2(floor(cSpec));
@@ -316,14 +327,16 @@ void main() {
                 const float ggxCone = clamp((rough - 0.04) / 0.11, 0.0, 1.0);
                 vec4 h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0), h3 = vec4(0.0);
                 [[dont_unroll]] for (int t = 0; t < 4; ++t) {
+                    if (spw[t] <= 1e-6) continue;
                     ivec2 q = sp0 + soff[t];
                     if (q.x < 0 || q.x >= pc.w || q.y < 0 || q.y >= pc.h) continue;
                     uint qi = uint(q.y) * uint(pc.stride) + uint(q.x);
                     uvec4 pm = prevMeta[qi];
                     vec2 pds = unpackHalf2x16(pm.y);
-                    bool pSky = (pds.y < -0.5);
+                    bool pSky = (pds.y < -1.5);
+                    bool pPsr = (!pSky && pds.y < -0.25);
                     float pz = clamp(sanScalar(pds.x, 10000.0), 0.0, 10000.0);
-                    float ph = pSky ? 0.0 : max(sanScalar(pds.y, 0.0), 0.0);
+                    float ph = (pSky || pPsr) ? 0.0 : max(sanScalar(pds.y, 0.0), 0.0);
                     float pr = clamp(sanScalar(unpackHalf2x16(pm.z).x, 0.5), 0.0, 1.0);
                     vec3 pnRaw = unpackOct32(pm.x);
                     vec3 pn = (pc.camValid != 0u) ? normSafe(rotQuat(pc.quat, pnRaw)) : pnRaw;
@@ -341,6 +354,9 @@ void main() {
                         float wN = clamp((dot(pn, nrm) - minNd) / max(1.0 - minNd, 1e-3), 0.0, 1.0);
                         float wR = exp(-((pr - rough) / 0.25) * ((pr - rough) / 0.25));
                         tapC = wVh * wN * wR;
+                        if (isPsr && pPsr) {
+                            tapC = max(tapC, 0.90);
+                        }
                     }
                     float ew = spw[t] * tapC;
                     if (ew <= 0.0) continue;
@@ -360,10 +376,10 @@ void main() {
                     wIs = clampFp16Rgb(sanRgb(wIs * inv));
                     hwS = packSnorm8x16Vec(h0 * inv, h1 * inv, h2 * inv, h3 * inv);
                     nSpecW = clamp(nSpecW * inv, 0.0, 64.0);
-                    float wBic = clamp((confSpec - 0.82) / 0.14, 0.0, 1.0) * clamp((0.09 - rough) / 0.05, 0.0, 1.0);
-                    if (wBic > 1e-4) {
+                    float wBic = clamp((confSpec - 0.82) / 0.14, 0.0, 1.0);
+                    if (wBic > 1e-4 && max(abs(cSpec.x - roundEven(cSpec.x)), abs(cSpec.y - roundEven(cSpec.y))) >= 1e-4) {
                         vec3 bDs, bIs;
-                        samplePrevSpecBicubic(cSpec, bDs, bIs);
+                        samplePrevRadBicubic(cSpec, true, bDs, bIs);
                         wDs = clampFp16Rgb(mix(wDs, bDs, wBic));
                         wIs = clampFp16Rgb(mix(wIs, bIs, wBic));
                     }

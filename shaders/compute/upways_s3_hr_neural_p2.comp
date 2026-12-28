@@ -236,6 +236,7 @@ void main() {
         float alphaHr = (validHr > 0.5) ? alphaRaw : 1.0;
         vec3 hrBlend = clampFp16Rgb(sanRgb(alphaHr * currHr + (1.0 - alphaHr) * warpedHr));
 
+        vec3 hrStateRad = skyHr ? bilinRad : hrBlend;
         float gainHr = exp(0.12 * tanh(clamp(o1.y, -8.0, 8.0)));
         vec3 hrRefined = clampFp16Rgb(sanRgb(hrBlend * gainHr));
         vec3 hrOut = skyHr ? bilinRad : hrRefined;
@@ -247,7 +248,8 @@ void main() {
         vec4 hn0 = skyHr ? vec4(0.0) : mix(hc0, wh0, dec0);
         vec4 hn1 = skyHr ? vec4(0.0) : mix(hc1, wh1, dec1);
 
-        hrNextRad[hrIdx] = packHr(hrOut, 1.0);
+        // Store pre-gain hrStateRad in recurrent history to prevent multi-frame multiplicative drift
+        hrNextRad[hrIdx] = packHr(hrStateRad, 1.0);
         hrNextH[hrIdx] = uvec2(packSnorm4x8(clamp(hn0, vec4(-1.0), vec4(1.0))),
                                packSnorm4x8(clamp(hn1, vec4(-1.0), vec4(1.0))));
 

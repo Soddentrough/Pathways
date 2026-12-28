@@ -84,6 +84,7 @@ void main() {
         vec3 nrm = ga.yzw;
         float rough = gb.x;
         bool isSky = gb.z > 0.5;
+        bool isPsr = gb.w > 0.5;
         float ud = float(uDiff[idx]);
         float us = float(uSpec[idx]);
         float nd = float(nDiff[idx]);
@@ -93,7 +94,7 @@ void main() {
         shU[li] = packHalf2x16(vec2(ud, us));
         nextMeta[idx] = uvec4(
             packOct32(nrm),
-            packHalf2x16(vec2(linDepth, isSky ? -1.0 : max(specHit, 0.0))),
+            packHalf2x16(vec2(linDepth, isSky ? -2.0 : (isPsr ? -0.5 : max(specHit, 0.0)))),
             packHalf2x16(vec2(rough, cv)),
             packHalf2x16(vec2(nd, ns))
         );

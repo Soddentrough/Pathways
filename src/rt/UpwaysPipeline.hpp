@@ -168,7 +168,7 @@ inline constexpr const char* upwaysModelName(UpwaysModel model) noexcept {
         case UpwaysModel::V8:          return "v8";
         case UpwaysModel::Student:     return "student";
         case UpwaysModel::Passthrough: return "passthrough";
-        case UpwaysModel::Auto:        return "v8";
+        case UpwaysModel::Auto:        return "stage3_ssm";
     }
     return "passthrough";
 }
@@ -179,7 +179,7 @@ inline constexpr const char* upwaysModelDisplayName(UpwaysModel model) noexcept 
         case UpwaysModel::V8:          return "Upways V8 Exp12a (Wave32 FP16 WMMA)";
         case UpwaysModel::Student:     return "UpwaysStudent (Wave32 FP16 WMMA)";
         case UpwaysModel::Passthrough: return "Passthrough Stub (Wave32 WMMA)";
-        case UpwaysModel::Auto:        return "Auto (Upways V8 / Student Wave32 WMMA)";
+        case UpwaysModel::Auto:        return "Auto (Upways Stage 3 Spatial SSM Wave32 WMMA)";
     }
     return "Passthrough Stub (Wave32 WMMA)";
 }

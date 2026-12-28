@@ -1525,7 +1525,7 @@ void TelemetryReporter::printExecutionSummary() const {
             const double p3 = tally.getAvgDenoisePassMs(2);
             const double hc = tally.getAvgDenoisePassMs(3);
             const double passSum = p1 + p2 + p3 + hc;
-            Logger::info("      - Upways v6.3 GenSS-RT Neural Reconstructor: {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
+            Logger::info("      - Upways Neural Reconstructor: {:.3f} ms (Sub-Pass Sum: {:.3f} ms)",
                          avgDenoiseSrMs, passSum);
             Logger::info("          * Prep  (L0 Bilateral Temporal EMA & L1/L2 Pack): {:.3f} ms", p1);
             Logger::info("          * S1/2/3 (Illum Pyramid + Encoders + Sana-Flow):  {:.3f} ms", p2);

@@ -533,6 +533,9 @@ UpwaysModel UpwaysPipeline::selectModel(
         }
         return UpwaysModel::Student;
     }
+    if (wmma.fp16 && !resolveS3WeightsPath("").empty()) {
+        return UpwaysModel::Stage3Ssm;
+    }
     if (wmma.fp16 && !resolveV8WeightsPath("").empty()) {
         return UpwaysModel::V8;
     }
@@ -653,6 +656,8 @@ UpwaysPipeline::UpwaysPipeline(
             throw std::runtime_error("UpwaysPipeline: UpwaysStudent requested but weights file was not found.");
         }
         m_activeModel = UpwaysModel::Student;
+    } else if (requestedModel == UpwaysModel::Auto && sup.fp16 && studentShaders.validS3() && !resolvedS3Weights.empty()) {
+        m_activeModel = UpwaysModel::Stage3Ssm;
     } else if (requestedModel == UpwaysModel::Auto && sup.fp16 && studentShaders.validV8() && !resolvedV8Weights.empty()) {
         m_activeModel = UpwaysModel::V8;
     } else if (requestedModel == UpwaysModel::Auto && sup.fp16 && studentShaders.valid() && !resolvedWeights.empty()) {
