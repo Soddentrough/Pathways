@@ -84,6 +84,9 @@ Engine::Engine(const Config& config) : m_config(config) {
         m_window->setResizeCallback([this](uint32_t w, uint32_t h) {
             onResize(w, h);
         });
+        m_window->setHdrStateCallback([this]() {
+            onResize(m_config.width, m_config.height, true);
+        });
     }
 
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -238,7 +241,7 @@ Engine::Engine(const Config& config) : m_config(config) {
             2,
             m_swapchain->getImageCount(),
             m_swapchain->getHdrMode(),
-            m_config.hdr_paper_white_nits
+            getEffectiveHdrPaperWhiteNits()
         );
 
         m_window->setEventCallback([this](const SDL_Event& e) -> bool {
@@ -3869,14 +3872,38 @@ void Engine::renderFrame() {
     }
 
     if (!m_config.headless && m_gui && m_swapchain &&
-        m_gui->needsPipelineUpdate(m_swapchain->getFormat(), m_swapchain->getHdrMode(), m_config.hdr_paper_white_nits)) {
+        m_gui->needsPipelineUpdate(m_swapchain->getFormat(), m_swapchain->getHdrMode(), getEffectiveHdrPaperWhiteNits())) {
         vkDeviceWaitIdle(m_context->getDevice());
         m_gui->updateSwapchainFormat(
             m_swapchain->getFormat(),
             m_swapchain->getHdrMode(),
-            m_config.hdr_paper_white_nits,
+            getEffectiveHdrPaperWhiteNits(),
             m_swapchain->getImageCount()
         );
+    }
+
+    if (!m_config.headless && m_swapchain && m_swapchain->isHdr()) {
+#ifdef _WIN32
+        const bool canUpdateHdrMeta = m_swapchain->isExclusiveModeAcquired();
+#else
+        const bool canUpdateHdrMeta = true;
+#endif
+        if (canUpdateHdrMeta) {
+            const float effPeak = getEffectiveHdrPeakNits();
+            const float effPaperWhite = getEffectiveHdrPaperWhiteNits();
+            if (m_lastHdrMetaPeakNits < 0.0f ||
+                std::abs(effPeak - m_lastHdrMetaPeakNits) > 0.5f ||
+                std::abs(effPaperWhite - m_lastHdrMetaPaperWhiteNits) > 0.5f) {
+                const DisplayInfo* disp = m_window ? &m_window->getDisplayInfo() : nullptr;
+                float metaMin = disp ? disp->minLuminanceNits : 0.001f;
+                if (m_swapchain->getHdrMode() == HdrDisplayMode::HDR10 && disp && disp->compositorHdrLuminanceScale > 0.0f) {
+                    metaMin /= disp->compositorHdrLuminanceScale;
+                }
+                m_swapchain->setHdrMetadata(effPeak, effPaperWhite, metaMin, disp);
+                m_lastHdrMetaPeakNits = effPeak;
+                m_lastHdrMetaPaperWhiteNits = effPaperWhite;
+            }
+        }
     }
 
     bool sceneLoadingActive = isSceneLoading() || m_pendingSceneChange;
@@ -4352,8 +4379,8 @@ void Engine::renderFrame() {
     tonemapConstants.visualizeSplit = 0;
     tonemapConstants.tileSize = m_config.tile_size;
     tonemapConstants.displayMode = (m_swapchain && !m_config.headless) ? static_cast<uint32_t>(m_swapchain->getHdrMode()) : 0u;
-    tonemapConstants.peakNits = m_config.hdr_peak_nits;
-    tonemapConstants.paperWhiteNits = m_config.hdr_paper_white_nits;
+    tonemapConstants.peakNits = getEffectiveHdrPeakNits();
+    tonemapConstants.paperWhiteNits = getEffectiveHdrPaperWhiteNits();
 
     bool isMgpu = (m_mgpu && m_mgpu->isMultiGpuActive() && m_config.mgpu_mode != MultiGpuMode::Off);
     bool useAsyncComputeMerge = false;
@@ -4641,8 +4668,8 @@ void Engine::renderFrame() {
             fusedPC.exposure = m_config.exposure;
             fusedPC.applyACES = m_config.aces_tonemap ? 1u : 0u;
             fusedPC.displayMode = (m_swapchain && !m_config.headless) ? static_cast<uint32_t>(m_swapchain->getHdrMode()) : 0u;
-            fusedPC.peakNits = m_config.hdr_peak_nits;
-            fusedPC.paperWhiteNits = m_config.hdr_paper_white_nits;
+            fusedPC.peakNits = getEffectiveHdrPeakNits();
+            fusedPC.paperWhiteNits = getEffectiveHdrPaperWhiteNits();
             fusedPC.pad = 0;
 
             m_postProcess->recordFusedAccumTonemap(cmd, m_currentFrame, fusedPC);
@@ -5288,8 +5315,8 @@ void Engine::renderFrame() {
             : ((m_config.visualize_mgpu_split && isCheckerboard) ? 1u : 0u);
         tonemapConstants.tileSize = m_config.tile_size;
         tonemapConstants.displayMode = (m_swapchain && !m_config.headless) ? static_cast<uint32_t>(m_swapchain->getHdrMode()) : 0u;
-        tonemapConstants.peakNits = m_config.hdr_peak_nits;
-        tonemapConstants.paperWhiteNits = m_config.hdr_paper_white_nits;
+        tonemapConstants.peakNits = getEffectiveHdrPeakNits();
+        tonemapConstants.paperWhiteNits = getEffectiveHdrPaperWhiteNits();
         const bool useFusedMgpuTonemap = !useAsyncComputeMerge && !needDecoupledMgpuPost && !skipRayTracing && !mgpuPlan.isSampleBlendFsr3 &&
                                          !m_config.visualize_mgpu_split && (mgpuPlan.slot == m_currentFrame) &&
                                          m_postProcess && m_postProcess->hasFusedPipeline();
@@ -5678,6 +5705,29 @@ DenoiserPipeline::CameraMatrices Engine::buildDenoiserCameraMatrices(uint32_t wi
     return cm;
 }
 
+float Engine::getEffectiveHdrPaperWhiteNits() const {
+    const float base = (m_config.hdr_paper_white_nits > 0.0f) ? m_config.hdr_paper_white_nits : 200.0f;
+    if (!m_config.headless && m_swapchain && m_swapchain->getHdrMode() == HdrDisplayMode::HDR10 && m_window) {
+        const float scale = m_window->getDisplayInfo().compositorHdrLuminanceScale;
+        if (scale > 0.0f) {
+            return std::max(10.0f, base / scale);
+        }
+    }
+    return base;
+}
+
+float Engine::getEffectiveHdrPeakNits() const {
+    const float effPaperWhite = getEffectiveHdrPaperWhiteNits();
+    const float base = (m_config.hdr_peak_nits > 0.0f) ? m_config.hdr_peak_nits : 1000.0f;
+    if (!m_config.headless && m_swapchain && m_swapchain->getHdrMode() == HdrDisplayMode::HDR10 && m_window) {
+        const float scale = m_window->getDisplayInfo().compositorHdrLuminanceScale;
+        if (scale > 0.0f) {
+            return std::max(effPaperWhite, base / scale);
+        }
+    }
+    return std::max(effPaperWhite, base);
+}
+
 ReblurDenoiserPipeline::CameraMatrices Engine::buildReblurCameraMatrices(
     uint32_t width, uint32_t height, bool upscalerCoupled
 ) const {
@@ -5736,13 +5786,15 @@ void Engine::onResize(uint32_t newWidth, uint32_t newHeight, bool forceRecreate)
     if (m_presentation) {
         m_presentation->onResize(newWidth, newHeight, m_config, forceRecreate);
         syncPresentationPointers();
+        m_lastHdrMetaPeakNits = -1.0f;
+        m_lastHdrMetaPaperWhiteNits = -1.0f;
     }
 
     if (m_gui && m_swapchain) {
         m_gui->updateSwapchainFormat(
             m_swapchain->getFormat(),
             m_swapchain->getHdrMode(),
-            m_config.hdr_paper_white_nits,
+            getEffectiveHdrPaperWhiteNits(),
             m_swapchain->getImageCount()
         );
     }
@@ -6039,7 +6091,7 @@ bool Engine::saveScreenshot(const std::string& customPath) {
     };
 
     const HdrDisplayMode hdrMode = (!m_config.headless && m_swapchain) ? m_swapchain->getHdrMode() : HdrDisplayMode::SDR;
-    const float paperWhiteNits = (m_config.hdr_paper_white_nits > 0.0f) ? m_config.hdr_paper_white_nits : 200.0f;
+    const float paperWhiteNits = getEffectiveHdrPaperWhiteNits();
 
     if (outFmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || outFmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
         const uint32_t* src32 = static_cast<const uint32_t*>(staging.map());

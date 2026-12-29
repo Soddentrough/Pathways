@@ -23,9 +23,12 @@ struct DisplayInfo {
     bool isUltraWide = false;
     bool isDesktopHdr = false;
     bool isDisplayHdrCapable = false;
+    bool hasQueriedPeakLuminance = false;
     float maxLuminanceNits = 1000.0f;
     float minLuminanceNits = 0.001f;
     float maxFullFrameLuminanceNits = 800.0f;
+    float sdrWhiteLevelNits = 203.0f;
+    float compositorHdrLuminanceScale = 1.0f;
     float redPrimary[2] = { 0.680f, 0.320f };
     float greenPrimary[2] = { 0.265f, 0.690f };
     float bluePrimary[2] = { 0.150f, 0.060f };
@@ -70,11 +73,13 @@ public:
     using MouseMoveCallback = std::function<void(float xrel, float yrel)>;
     using EventCallback = std::function<bool(const SDL_Event&)>;
     using ResizeCallback = std::function<void(uint32_t width, uint32_t height)>;
+    using HdrStateCallback = std::function<void()>;
 
     void setKeyCallback(KeyCallback cb) { m_keyCallback = cb; }
     void setMouseMoveCallback(MouseMoveCallback cb) { m_mouseCallback = cb; }
     void setEventCallback(EventCallback cb) { m_eventCallback = cb; }
     void setResizeCallback(ResizeCallback cb) { m_resizeCallback = cb; }
+    void setHdrStateCallback(HdrStateCallback cb) { m_hdrStateCallback = std::move(cb); }
     void setRelativeMouseMode(bool enabled);
 
 private:
@@ -83,6 +88,8 @@ private:
     void applyWin32ComposedBorderless(bool showGuard);
     void releaseWin32ComposedBorderless();
     void* m_composedGuardHwnd = nullptr;
+#elif defined(__linux__)
+    void queryLinuxEdidHdrInfo();
 #endif
     bool m_headless = false;
     bool m_shouldClose = false;
@@ -101,6 +108,7 @@ private:
     MouseMoveCallback m_mouseCallback;
     EventCallback m_eventCallback;
     ResizeCallback m_resizeCallback;
+    HdrStateCallback m_hdrStateCallback;
 };
 
 } // namespace pathways

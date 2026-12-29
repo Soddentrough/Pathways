@@ -308,7 +308,7 @@ void TelemetryReporter::dumpOutputFiles() {
             u = std::clamp(u, 0.0f, 1.0f);
             return (u <= 0.0031308f) ? (12.92f * u) : (1.055f * std::pow(u, 1.0f / 2.4f) - 0.055f);
         };
-        const float paperWhiteNits = (m_engine->m_config.hdr_paper_white_nits > 0.0f) ? m_engine->m_config.hdr_paper_white_nits : 200.0f;
+        const float paperWhiteNits = m_engine->getEffectiveHdrPaperWhiteNits();
 
         if (fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
             const uint32_t* raw32 = static_cast<const uint32_t*>(m_engine->m_uiDumpBuffer->map());

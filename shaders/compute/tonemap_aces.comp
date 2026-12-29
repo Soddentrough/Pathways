@@ -66,38 +66,36 @@ vec3 LinearToST2084(vec3 L) {
     return clamp(num / den, vec3(0.0), vec3(1.0));
 }
 
-// Filmic HDR S-Curve Tone Mapping
-// Maps scene linear radiance [0, inf) into target absolute display luminance [0, peakNits]
-// - Anchors true blacks (x -> 0 => L -> 0).
-// - Preserves contrast and filmic response in midtones anchored to paper white.
-// - Diffuse white (x = 1.0) maps precisely to paperWhite nits.
-// - Asymptotically rolls off HDR specular highlights (x > 1.0) up to peak display nits.
-float FilmicHdrLuminance(float x, float paperWhite, float peakNits) {
-    if (x <= 1e-6) return 0.0;
-    const float ACES_AT_1 = 0.803797f;
-    if (x <= 1.0) {
-        float m = ACESFilm(vec3(x)).r;
-        return (m / ACES_AT_1) * paperWhite;
-    } else {
-        float headroom = max(peakNits - paperWhite, 0.0);
-        float extra = x - 1.0;
-        float k = max(1.5 * (headroom / max(paperWhite, 100.0)), 1.0);
-        float shoulder = headroom > 0.0 ? (headroom * (extra / (extra + k))) : 0.0;
-        return paperWhite + shoulder;
+// Filmic HDR Per-Channel Tone Mapping Curve (C1-continuous ACES-anchored)
+// - For x <= 0.5: evaluates Narkowicz ACESFilm directly, matching SDR ACES shadow
+//   toe, midtone contrast, and per-channel color saturation (no +24.4% lift or
+//   luminance-only shadow desaturation).
+// - For x > 0.5: attaches a C1-continuous rational highlight shoulder asymptotically
+//   approaching P = peakNits / paperWhite, rolling off specular peaks smoothly
+//   without hard-clipping individual color channels.
+float FilmicHdrChannel(float x, float P) {
+    if (x <= 0.0) return 0.0;
+    const float X0 = 0.5f;
+    if (x <= X0) {
+        return ACESFilm(vec3(x)).r;
     }
+    const float Y0 = 0.6163070f; // ACESFilm(0.5)
+    const float S0 = 0.6510820f; // ACESFilm'(0.5)
+    float h = max(P - Y0, 1e-4f);
+    float t = x - X0;
+    return Y0 + (h * S0 * t) / (h + S0 * t);
 }
 
 vec3 TonemapHDR(vec3 color, float paperWhite, float peakNits) {
-    float inLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    if (inLum <= 1e-6) {
-        return vec3(0.0);
-    }
-    // Compute mapped absolute display luminance in cd/m^2 (nits)
-    float outLumNits = FilmicHdrLuminance(inLum, paperWhite, peakNits);
-    // Convert target luminance in nits to scRGB units (1.0 = 80 nits)
-    float outLumScRgb = outLumNits / 80.0;
-    // Scale color preserving chromaticity
-    return color * (outLumScRgb / inLum);
+    float safeWhite = max(paperWhite, 1.0f);
+    float P = max(peakNits / safeWhite, 1.0f);
+    vec3 mapped = vec3(
+        FilmicHdrChannel(color.r, P),
+        FilmicHdrChannel(color.g, P),
+        FilmicHdrChannel(color.b, P)
+    );
+    // Scale normalized HDR curve output [0, P] to scRGB units (1.0 = 80 nits)
+    return mapped * (safeWhite / 80.0f);
 }
 
 void main() {
@@ -155,7 +153,7 @@ void main() {
             scRgbColor = clamp(linearColor * sWhite, vec3(0.0), vec3(sPeak));
         }
         // Convert Rec.709 linear primaries to Rec.2020 linear primaries
-        vec3 rec2020Linear = REC709_TO_REC2020 * scRgbColor;
+        vec3 rec2020Linear = max(REC709_TO_REC2020 * scRgbColor, vec3(0.0));
         // Convert scRGB units (1.0 = 80 nits) to absolute PQ units (1.0 = 10,000 nits)
         vec3 normalizedL = rec2020Linear / 125.0;
         finalColor = LinearToST2084(normalizedL);

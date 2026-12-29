@@ -96,28 +96,29 @@ vec3 LinearToST2084(vec3 L) {
     return clamp(num / den, vec3(0.0), vec3(1.0));
 }
 
-// Filmic HDR S-Curve Luminance Mapping
-float FilmicHdrLuminance(float x, float paperWhite, float peakNits) {
-    if (x <= 1e-6) return 0.0;
-    const float ACES_AT_1 = 0.803797f;
-    if (x <= 1.0) {
-        float m = ACESFilm(vec3(x)).r;
-        return (m / ACES_AT_1) * paperWhite;
-    } else {
-        float headroom = max(peakNits - paperWhite, 0.0);
-        float extra = x - 1.0;
-        float k = max(1.5 * (headroom / max(paperWhite, 100.0)), 1.0);
-        float shoulder = headroom > 0.0 ? (headroom * (extra / (extra + k))) : 0.0;
-        return paperWhite + shoulder;
+// Filmic HDR Per-Channel Tone Mapping Curve (C1-continuous ACES-anchored)
+float FilmicHdrChannel(float x, float P) {
+    if (x <= 0.0) return 0.0;
+    const float X0 = 0.5f;
+    if (x <= X0) {
+        return ACESFilm(vec3(x)).r;
     }
+    const float Y0 = 0.6163070f; // ACESFilm(0.5)
+    const float S0 = 0.6510820f; // ACESFilm'(0.5)
+    float h = max(P - Y0, 1e-4f);
+    float t = x - X0;
+    return Y0 + (h * S0 * t) / (h + S0 * t);
 }
 
 vec3 TonemapHDR(vec3 color, float paperWhite, float peakNits) {
-    float inLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    if (inLum <= 1e-6) return vec3(0.0);
-    float outLumNits = FilmicHdrLuminance(inLum, paperWhite, peakNits);
-    float outLumScRgb = outLumNits / 80.0;
-    return color * (outLumScRgb / inLum);
+    float safeWhite = max(paperWhite, 1.0f);
+    float P = max(peakNits / safeWhite, 1.0f);
+    vec3 mapped = vec3(
+        FilmicHdrChannel(color.r, P),
+        FilmicHdrChannel(color.g, P),
+        FilmicHdrChannel(color.b, P)
+    );
+    return mapped * (safeWhite / 80.0f);
 }
 
 void main() {
@@ -185,7 +186,7 @@ void main() {
             float sPeak = pc.peakNits / 80.0;
             scRgbColor = clamp(linearColor * sWhite, vec3(0.0), vec3(sPeak));
         }
-        vec3 rec2020Linear = REC709_TO_REC2020 * scRgbColor;
+        vec3 rec2020Linear = max(REC709_TO_REC2020 * scRgbColor, vec3(0.0));
         vec3 normalizedL = rec2020Linear / 125.0;
         finalColor = LinearToST2084(normalizedL);
     }

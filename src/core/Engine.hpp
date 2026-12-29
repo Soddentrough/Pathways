@@ -150,6 +150,8 @@ public:
     [[nodiscard]] uint32_t getValidationErrors() const noexcept { return m_context ? m_context->getValidationErrors() : 0u; }
     Config& getMutableConfig() noexcept { return m_config; }
     const Config& getConfig() const noexcept { return m_config; }
+    float getEffectiveHdrPaperWhiteNits() const;
+    float getEffectiveHdrPeakNits() const;
     void requestAccumulationReset() noexcept { m_resetAccumulation = true; }
 
 private:
@@ -172,6 +174,8 @@ private:
     bool m_pendingToggleFullscreen = false;
     uint32_t m_pendingResizeW = 0;
     uint32_t m_pendingResizeH = 0;
+    float m_lastHdrMetaPeakNits = -1.0f;
+    float m_lastHdrMetaPaperWhiteNits = -1.0f;
 
     Config m_config;
     std::unique_ptr<Window> m_window;

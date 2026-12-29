@@ -3,7 +3,9 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #include "stb_image.h"
 
@@ -38,6 +40,7 @@ void Window::queryDxgiHdrInfo() {
                             m_displayInfo.isDisplayHdrCapable = true;
                         }
                         if (desc1.MaxLuminance > 0.0f) {
+                            m_displayInfo.hasQueriedPeakLuminance = true;
                             m_displayInfo.maxLuminanceNits = desc1.MaxLuminance;
                             m_displayInfo.minLuminanceNits = desc1.MinLuminance;
                             m_displayInfo.maxFullFrameLuminanceNits = desc1.MaxFullFrameLuminance;
@@ -208,6 +211,227 @@ void Window::releaseWin32ComposedBorderless() {
         m_composedGuardHwnd = nullptr;
     }
 }
+#elif defined(__linux__)
+namespace {
+std::string readTrimmedSysfsLine(const std::filesystem::path& path) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return {};
+    std::string line;
+    std::getline(ifs, line);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+        line.pop_back();
+    }
+    return line;
+}
+
+std::vector<uint8_t> readBinarySysfsFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return {};
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+}
+
+std::string extractEdidMonitorName(const std::vector<uint8_t>& edid) {
+    if (edid.size() < 128) return {};
+    for (size_t off = 54; off + 18 <= 126; off += 18) {
+        if (edid[off] == 0x00 && edid[off + 1] == 0x00 &&
+            edid[off + 2] == 0x00 && edid[off + 3] == 0xFC) {
+            std::string name;
+            for (size_t i = 5; i < 18; ++i) {
+                const uint8_t ch = edid[off + i];
+                if (ch == 0x0A || ch == 0x00) break;
+                name.push_back(static_cast<char>(ch));
+            }
+            while (!name.empty() && name.back() == ' ') {
+                name.pop_back();
+            }
+            return name;
+        }
+    }
+    return {};
+}
+
+struct ParsedEdidHdr {
+    bool valid = false;
+    bool hasPeak = false;
+    bool hasMaxFall = false;
+    bool hasMin = false;
+    bool hasPrimaries = false;
+    float maxLuminanceNits = 1000.0f;
+    float maxFullFrameLuminanceNits = 800.0f;
+    float minLuminanceNits = 0.001f;
+    float redPrimary[2] = { 0.680f, 0.320f };
+    float greenPrimary[2] = { 0.265f, 0.690f };
+    float bluePrimary[2] = { 0.150f, 0.060f };
+    float whitePoint[2] = { 0.3127f, 0.3290f };
+};
+
+ParsedEdidHdr parseEdidHdrMetadata(const std::vector<uint8_t>& edid) {
+    ParsedEdidHdr out{};
+    if (edid.size() < 128) return out;
+
+    const uint8_t extCount = edid[126];
+    for (uint8_t e = 0; e < extCount; ++e) {
+        const size_t base = static_cast<size_t>(e + 1u) * 128u;
+        if (base + 128u > edid.size()) break;
+        if (edid[base] != 0x02u || edid[base + 1u] < 0x03u) continue;
+
+        const uint8_t dtdStart = edid[base + 2u];
+        if (dtdStart < 4u || dtdStart > 127u) continue;
+
+        size_t offset = 4u;
+        while (offset < dtdStart) {
+            const uint8_t header = edid[base + offset];
+            const uint8_t tag = (header >> 5u) & 0x07u;
+            const uint8_t len = header & 0x1Fu;
+            if (offset + 1u + len > dtdStart || offset + 1u + len > 128u) break;
+
+            // Extended tag (7) with extended code 0x06 = HDR Static Metadata Data Block
+            if (tag == 7u && len >= 3u && edid[base + offset + 1u] == 0x06u) {
+                const uint8_t eotf = edid[base + offset + 2u];
+                if ((eotf & 0x04u) != 0u) { // SMPTE ST 2084 (PQ)
+                    out.valid = true;
+                    if (len >= 4u) {
+                        const uint8_t cvMax = edid[base + offset + 4u];
+                        if (cvMax != 0u) {
+                            out.maxLuminanceNits = std::clamp(
+                                50.0f * std::pow(2.0f, static_cast<float>(cvMax) / 32.0f),
+                                200.0f, 10000.0f
+                            );
+                            out.hasPeak = true;
+                        }
+                    }
+                    if (len >= 5u) {
+                        const uint8_t cvMaxFall = edid[base + offset + 5u];
+                        if (cvMaxFall != 0u) {
+                            const float rawFall = 50.0f * std::pow(2.0f, static_cast<float>(cvMaxFall) / 32.0f);
+                            out.maxFullFrameLuminanceNits = std::clamp(rawFall, 100.0f, out.maxLuminanceNits);
+                            out.hasMaxFall = true;
+                        }
+                    }
+                    if (len >= 6u) {
+                        const uint8_t cvMin = edid[base + offset + 6u];
+                        if (cvMin != 0u) {
+                            const float minRatio = static_cast<float>(cvMin) / 255.0f;
+                            out.minLuminanceNits = std::clamp(
+                                out.maxLuminanceNits * (minRatio * minRatio) / 100.0f,
+                                0.0001f, 5.0f
+                            );
+                            out.hasMin = true;
+                        }
+                    }
+                }
+            }
+            offset += 1u + len;
+        }
+    }
+
+    // Standard 10-bit CIE 1931 chromaticity coordinates from EDID Block 0 bytes 25..34
+    auto decodeCoord = [](uint8_t msb, uint8_t lsb) -> float {
+        const uint32_t v = (static_cast<uint32_t>(msb) << 2u) | (static_cast<uint32_t>(lsb) & 0x03u);
+        return static_cast<float>(v) / 1024.0f;
+    };
+    const uint8_t rgLow = edid[25];
+    const uint8_t bwLow = edid[26];
+    const float rx = decodeCoord(edid[27], rgLow >> 6u);
+    const float ry = decodeCoord(edid[28], rgLow >> 4u);
+    const float gx = decodeCoord(edid[29], rgLow >> 2u);
+    const float gy = decodeCoord(edid[30], rgLow);
+    const float bx = decodeCoord(edid[31], bwLow >> 6u);
+    const float by = decodeCoord(edid[32], bwLow >> 4u);
+    const float wx = decodeCoord(edid[33], bwLow >> 2u);
+    const float wy = decodeCoord(edid[34], bwLow);
+    auto validCoord = [](float c) { return c > 0.0f && c < 1.0f; };
+    if (validCoord(rx) && validCoord(ry) && validCoord(gx) && validCoord(gy) &&
+        validCoord(bx) && validCoord(by) && validCoord(wx) && validCoord(wy)) {
+        out.redPrimary[0] = rx;   out.redPrimary[1] = ry;
+        out.greenPrimary[0] = gx; out.greenPrimary[1] = gy;
+        out.bluePrimary[0] = bx;  out.bluePrimary[1] = by;
+        out.whitePoint[0] = wx;   out.whitePoint[1] = wy;
+        out.hasPrimaries = true;
+    }
+
+    return out;
+}
+} // namespace
+
+void Window::queryLinuxEdidHdrInfo() {
+    try {
+        std::error_code ec;
+        const std::filesystem::path drmRoot("/sys/class/drm");
+        if (!std::filesystem::exists(drmRoot, ec) || ec) {
+            return;
+        }
+
+        std::string bestConnector;
+        ParsedEdidHdr bestHdr{};
+        bool foundNameMatch = false;
+
+        for (const auto& entry : std::filesystem::directory_iterator(drmRoot, ec)) {
+            if (ec) break;
+            if (!entry.is_directory(ec) || ec) continue;
+
+            const std::string entryName = entry.path().filename().string();
+            if (!entryName.starts_with("card") || entryName.find('-') == std::string::npos) {
+                continue;
+            }
+
+            const std::filesystem::path dir = entry.path();
+            if (readTrimmedSysfsLine(dir / "status") != "connected") continue;
+            if (readTrimmedSysfsLine(dir / "enabled") != "enabled") continue;
+
+            const std::vector<uint8_t> edid = readBinarySysfsFile(dir / "edid");
+            if (edid.size() < 128) continue;
+
+            const ParsedEdidHdr parsed = parseEdidHdrMetadata(edid);
+            if (!parsed.valid) continue;
+
+            const std::string monName = extractEdidMonitorName(edid);
+            const bool nameMatches = (!monName.empty() && !m_displayInfo.displayName.empty() &&
+                                      m_displayInfo.displayName.find(monName) != std::string::npos);
+
+            if (!bestHdr.valid || (nameMatches && !foundNameMatch)) {
+                bestHdr = parsed;
+                bestConnector = entryName;
+                foundNameMatch = nameMatches;
+                if (nameMatches) {
+                    break;
+                }
+            }
+        }
+
+        if (bestHdr.valid) {
+            m_displayInfo.isDisplayHdrCapable = true;
+            if (bestHdr.hasPeak) {
+                m_displayInfo.maxLuminanceNits = bestHdr.maxLuminanceNits;
+                m_displayInfo.hasQueriedPeakLuminance = true;
+            }
+            if (bestHdr.hasMaxFall) {
+                m_displayInfo.maxFullFrameLuminanceNits = bestHdr.maxFullFrameLuminanceNits;
+            }
+            if (bestHdr.hasMin) {
+                m_displayInfo.minLuminanceNits = bestHdr.minLuminanceNits;
+            }
+            if (bestHdr.hasPrimaries) {
+                m_displayInfo.redPrimary[0] = bestHdr.redPrimary[0];
+                m_displayInfo.redPrimary[1] = bestHdr.redPrimary[1];
+                m_displayInfo.greenPrimary[0] = bestHdr.greenPrimary[0];
+                m_displayInfo.greenPrimary[1] = bestHdr.greenPrimary[1];
+                m_displayInfo.bluePrimary[0] = bestHdr.bluePrimary[0];
+                m_displayInfo.bluePrimary[1] = bestHdr.bluePrimary[1];
+                m_displayInfo.whitePoint[0] = bestHdr.whitePoint[0];
+                m_displayInfo.whitePoint[1] = bestHdr.whitePoint[1];
+            }
+            Logger::info("Linux DRM EDID HDR ({}): Peak={:.1f} nits, MaxFALL={:.1f} nits, Min={:.4f} nits",
+                         bestConnector,
+                         m_displayInfo.maxLuminanceNits,
+                         m_displayInfo.maxFullFrameLuminanceNits,
+                         m_displayInfo.minLuminanceNits);
+        }
+    } catch (const std::exception& e) {
+        Logger::debug("Linux EDID HDR probe skipped: {}", e.what());
+    }
+}
 #endif
 
 Window::Window(const Config& config)
@@ -310,6 +534,8 @@ Window::Window(const Config& config)
 
 #ifdef _WIN32
         queryDxgiHdrInfo();
+#elif defined(__linux__)
+        queryLinuxEdidHdrInfo();
 #endif
     }
 
@@ -417,15 +643,33 @@ Window::Window(const Config& config)
         }
         float headroom = SDL_GetFloatProperty(winProps, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
         float sdrWhite = SDL_GetFloatProperty(winProps, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f);
-        if (headroom > 1.0f && m_displayInfo.maxLuminanceNits <= 0.0f) {
+        if (!m_displayInfo.hasQueriedPeakLuminance && headroom > 1.0f && headroom <= 15.0f) {
             float baseWhite = (config.hdr_paper_white_nits > 0.0f) ? config.hdr_paper_white_nits : 200.0f;
             float calculatedPeak = baseWhite * headroom;
             m_displayInfo.maxLuminanceNits = std::clamp(calculatedPeak, 400.0f, 10000.0f);
+            m_displayInfo.hasQueriedPeakLuminance = true;
         }
-        Logger::info("SDL3 HDR Status: Display HDR: {}, Window HDR: {}, Headroom: {:.2f}x, SDR White: {:.2f} (Target Peak: {:.1f} nits)",
+        m_displayInfo.sdrWhiteLevelNits = (sdrWhite > 0.1f) ? (sdrWhite * 80.0f) : 203.0f;
+#if defined(__linux__)
+        const char* videoDriver = SDL_GetCurrentVideoDriver();
+        const bool isWayland = (videoDriver && std::strcmp(videoDriver, "wayland") == 0);
+        if (m_displayInfo.isDesktopHdr && isWayland && sdrWhite > 0.1f) {
+            m_displayInfo.compositorHdrLuminanceScale = std::clamp((sdrWhite * 80.0f) / 203.0f, 0.25f, 4.0f);
+            if (std::abs(m_displayInfo.compositorHdrLuminanceScale - 1.0f) > 0.02f) {
+                Logger::info("Wayland HDR PQ reference-luminance scaling detected: output ref={:.1f} nits vs 203.0 nits PQ default (auto-compensating by {:.2f}x).",
+                             m_displayInfo.sdrWhiteLevelNits, m_displayInfo.compositorHdrLuminanceScale);
+            }
+        } else {
+            m_displayInfo.compositorHdrLuminanceScale = 1.0f;
+        }
+#else
+        m_displayInfo.compositorHdrLuminanceScale = 1.0f;
+#endif
+        Logger::info("SDL3 HDR Status: Display HDR: {}, Window HDR: {}, Headroom: {:.2f}x, SDR White: {:.2f} ({:.1f} nits, CompScale: {:.2f}x, Target Peak: {:.1f} nits)",
                      m_displayInfo.isDisplayHdrCapable ? "CAPABLE" : "SDR",
                      m_displayInfo.isDesktopHdr ? "ACTIVE" : "INACTIVE",
-                     headroom, sdrWhite, m_displayInfo.maxLuminanceNits);
+                     headroom, sdrWhite, m_displayInfo.sdrWhiteLevelNits,
+                     m_displayInfo.compositorHdrLuminanceScale, m_displayInfo.maxLuminanceNits);
     }
     if (config.custom_hdr_peak && config.hdr_peak_nits > 0.0f) {
         m_displayInfo.maxLuminanceNits = config.hdr_peak_nits;
@@ -783,20 +1027,51 @@ void Window::pollEvents() {
             case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: {
                 SDL_PropertiesID wp = SDL_GetWindowProperties(m_window);
                 if (wp) {
+                    const bool prevDesktopHdr = m_displayInfo.isDesktopHdr;
+                    const bool prevCapable = m_displayInfo.isDisplayHdrCapable;
+                    const float prevScale = m_displayInfo.compositorHdrLuminanceScale;
+                    const float prevPeak = m_displayInfo.maxLuminanceNits;
+
                     bool hdr = SDL_GetBooleanProperty(wp, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
                     float headroom = SDL_GetFloatProperty(wp, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
+                    float sdrWhite = SDL_GetFloatProperty(wp, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f);
                     m_displayInfo.isDisplayHdrCapable = hdr;
                     m_displayInfo.isDesktopHdr = hdr;
 #ifdef _WIN32
                     queryDxgiHdrInfo();
+#elif defined(__linux__)
+                    queryLinuxEdidHdrInfo();
 #endif
-                    if (headroom > 1.0f && m_displayInfo.maxLuminanceNits <= 0.0f) {
+                    if (!m_displayInfo.hasQueriedPeakLuminance && headroom > 1.0f && headroom <= 15.0f) {
                         m_displayInfo.maxLuminanceNits = std::clamp(200.0f * headroom, 400.0f, 10000.0f);
+                        m_displayInfo.hasQueriedPeakLuminance = true;
                     }
-                    Logger::info("SDL_EVENT_WINDOW_HDR_STATE_CHANGED: HDR active={}, headroom={:.2f}x (Peak: {:.1f} nits)",
-                                 hdr, headroom, m_displayInfo.maxLuminanceNits);
-                    if (m_resizeCallback) {
-                        m_resizeCallback(m_width, m_height);
+                    m_displayInfo.sdrWhiteLevelNits = (sdrWhite > 0.1f) ? (sdrWhite * 80.0f) : 203.0f;
+#if defined(__linux__)
+                    const char* videoDriver = SDL_GetCurrentVideoDriver();
+                    const bool isWayland = (videoDriver && std::strcmp(videoDriver, "wayland") == 0);
+                    if (m_displayInfo.isDesktopHdr && isWayland && sdrWhite > 0.1f) {
+                        m_displayInfo.compositorHdrLuminanceScale = std::clamp((sdrWhite * 80.0f) / 203.0f, 0.25f, 4.0f);
+                    } else {
+                        m_displayInfo.compositorHdrLuminanceScale = 1.0f;
+                    }
+#else
+                    m_displayInfo.compositorHdrLuminanceScale = 1.0f;
+#endif
+                    Logger::info("SDL_EVENT_WINDOW_HDR_STATE_CHANGED: HDR active={}, headroom={:.2f}x, SDR white={:.1f} nits, CompScale={:.2f}x (Peak: {:.1f} nits)",
+                                 hdr, headroom, m_displayInfo.sdrWhiteLevelNits,
+                                 m_displayInfo.compositorHdrLuminanceScale, m_displayInfo.maxLuminanceNits);
+
+                    const bool hdrChanged = (m_displayInfo.isDesktopHdr != prevDesktopHdr) ||
+                                            (m_displayInfo.isDisplayHdrCapable != prevCapable) ||
+                                            (std::abs(m_displayInfo.compositorHdrLuminanceScale - prevScale) > 0.01f) ||
+                                            (std::abs(m_displayInfo.maxLuminanceNits - prevPeak) > 1.0f);
+                    if (hdrChanged) {
+                        if (m_hdrStateCallback) {
+                            m_hdrStateCallback();
+                        } else if (m_resizeCallback) {
+                            m_resizeCallback(m_width, m_height);
+                        }
                     }
                 }
                 break;

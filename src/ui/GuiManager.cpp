@@ -3086,7 +3086,7 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
             if (stats.is_hdr_display) {
                 ImGui::Spacing();
                 ImGui::TextDisabled("HDR Calibration:");
-                if (ImGui::SliderFloat("Peak Luminance", &config.hdr_peak_nits, 400.0f, 4000.0f, "%.0f nits")) {
+                if (ImGui::SliderFloat("Peak Luminance", &config.hdr_peak_nits, 250.0f, 4000.0f, "%.0f nits")) {
                     settingsChanged = true;
                 }
                 if (ImGui::SliderFloat("Paper White", &config.hdr_paper_white_nits, 80.0f, 500.0f, "%.0f nits")) {
@@ -3102,6 +3102,10 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::BulletText("Color Space: %s", stats.swapchain_color_space_str.c_str());
                 ImGui::BulletText("Swap Format: %s", stats.swapchain_format_str.c_str());
                 ImGui::BulletText("HDR Mode:    %s", stats.hdr_mode_str.c_str());
+                if (std::abs(displayInfo->compositorHdrLuminanceScale - 1.0f) > 0.02f) {
+                    ImGui::BulletText("Compositor PQ Scale: %.2fx (output ref %.0f nits)",
+                                      displayInfo->compositorHdrLuminanceScale, displayInfo->sdrWhiteLevelNits);
+                }
                 ImGui::TreePop();
             }
         }

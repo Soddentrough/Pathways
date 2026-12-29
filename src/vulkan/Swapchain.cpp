@@ -305,12 +305,26 @@ Swapchain::Swapchain(VkDevice device, VkPhysicalDevice physicalDevice, VkSurface
     }
 #endif
 
-    // Only send static CTA-861 HDR InfoFrames via vkSetHdrMetadataEXT when in Hardware Exclusive Fullscreen.
-    // In windowed and borderless fullscreen modes, Windows DWM manages HDR output metadata directly.
-    // Sending CTA-861 InfoFrames over HDMI in windowed mode forces the display (e.g. LG OLED TVs) to renegotiate the link, causing audio dropouts.
-    if (m_hdrMode != HdrDisplayMode::SDR && exclusiveFullscreen) {
+    // Windows: only send static CTA-861 HDR InfoFrames via vkSetHdrMetadataEXT in Hardware Exclusive Fullscreen,
+    // because in windowed/borderless modes DWM manages HDR metadata and HDMI InfoFrames cause TV link renegotiations.
+    // Linux/Wayland: always send HDR metadata so Mesa WSI forwards mastering luminance/MaxCLL/MaxFALL via wp_color_management_v1.
+#ifdef _WIN32
+    const bool shouldSendMetadata = (m_hdrMode != HdrDisplayMode::SDR && exclusiveFullscreen);
+#else
+    const bool shouldSendMetadata = (m_hdrMode != HdrDisplayMode::SDR);
+#endif
+    if (shouldSendMetadata) {
         float minNits = displayInfo ? displayInfo->minLuminanceNits : 0.001f;
-        setHdrMetadata(peakNits, paperWhiteNits, minNits, displayInfo);
+        float metaPeak = peakNits;
+        float metaPaperWhite = paperWhiteNits;
+        float metaMin = minNits;
+        if (m_hdrMode == HdrDisplayMode::HDR10 && displayInfo && displayInfo->compositorHdrLuminanceScale > 0.0f) {
+            const float invScale = 1.0f / displayInfo->compositorHdrLuminanceScale;
+            metaPeak *= invScale;
+            metaPaperWhite *= invScale;
+            metaMin *= invScale;
+        }
+        setHdrMetadata(metaPeak, metaPaperWhite, metaMin, displayInfo);
     }
 
     vkGetSwapchainImagesKHR(m_device, m_swapchain, &imageCount, nullptr);
@@ -409,7 +423,12 @@ void Swapchain::setHdrMetadata(float peakNits, float paperWhiteNits, float minNi
 
     VkHdrMetadataEXT meta{};
     meta.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-    if (displayInfo && displayInfo->isDisplayHdrCapable && displayInfo->maxLuminanceNits > 0.0f) {
+    auto validPrimary = [](const float p[2]) {
+        return p[0] > 0.0f && p[0] < 1.0f && p[1] > 0.0f && p[1] < 1.0f;
+    };
+    if (displayInfo && displayInfo->isDisplayHdrCapable && displayInfo->maxLuminanceNits > 0.0f &&
+        validPrimary(displayInfo->redPrimary) && validPrimary(displayInfo->greenPrimary) &&
+        validPrimary(displayInfo->bluePrimary) && validPrimary(displayInfo->whitePoint)) {
         meta.displayPrimaryRed = { displayInfo->redPrimary[0], displayInfo->redPrimary[1] };
         meta.displayPrimaryGreen = { displayInfo->greenPrimary[0], displayInfo->greenPrimary[1] };
         meta.displayPrimaryBlue = { displayInfo->bluePrimary[0], displayInfo->bluePrimary[1] };
@@ -421,10 +440,13 @@ void Swapchain::setHdrMetadata(float peakNits, float paperWhiteNits, float minNi
         meta.displayPrimaryBlue = { 0.131f, 0.046f };
         meta.whitePoint = { 0.3127f, 0.3290f };
     }
-    meta.maxLuminance = peakNits;
-    meta.minLuminance = minNits > 0.0f ? minNits : 0.001f;
-    meta.maxContentLightLevel = peakNits;
-    meta.maxFrameAverageLightLevel = paperWhiteNits;
+    const float safePeakInput = (peakNits > 0.0f) ? peakNits : 1000.0f;
+    const float minLum = std::clamp(minNits, 0.0001f, std::max(0.001f, safePeakInput * 0.1f));
+    const float maxLum = std::max(safePeakInput, minLum + 1.0f);
+    meta.maxLuminance = maxLum;
+    meta.minLuminance = minLum;
+    meta.maxContentLightLevel = maxLum;
+    meta.maxFrameAverageLightLevel = std::clamp(paperWhiteNits, minLum, maxLum);
 
     pfnSetMeta(m_device, 1, &m_swapchain, &meta);
     Logger::info("Applied HDR Metadata (CTA-861): Peak={:.1f} nits, PaperWhite={:.1f} nits, Min={:.4f} nits",

@@ -42,7 +42,7 @@ void main() {
     }
 
     vec3 lin709 = srgbToLinear(clamp(srgbCol.rgb, vec3(0.0), vec3(1.0)));
-    float paperWhite = clamp(kPaperWhiteNits, 80.0, 1000.0);
+    float paperWhite = clamp(kPaperWhiteNits, 20.0, 1000.0);
 
     if (kHdrMode == 1u) {
         fColor = vec4(lin709 * (paperWhite / 80.0), srgbCol.a);
