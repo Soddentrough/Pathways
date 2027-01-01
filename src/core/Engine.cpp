@@ -6560,9 +6560,6 @@ void Engine::rebuildCompareCatalog() {
     const bool hasFp16Wmma = m_context && m_context->hasFp16CooperativeMatrix() && m_context->supportsUpwaysWmma();
     const bool hasFp8 = m_context && m_context->hasShaderFloat8() && m_context->hasFp8CooperativeMatrix() && m_context->supportsUpwaysWmma();
     const bool hasInt8Wmma = m_context && m_context->hasInt8CooperativeMatrix() && m_context->supportsUpwaysWmma();
-    const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
-        m_context->getPhysicalDevice(), m_context->getDevice(), 3u
-    );
 
     size_t discoveredCount = 0u;
     if (hasFp16Wmma) {
@@ -6588,9 +6585,6 @@ void Engine::rebuildCompareCatalog() {
         if (hasInt8Wmma) {
             m_compareCatalog.push_back({ "Upways Passthrough (INT8)", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Int8, "", true });
         }
-    }
-    if (hasFsr3) {
-        m_compareCatalog.push_back({ "FSR 3.1 + ReBLUR", DenoiserMode::Reblur, UpscalerMode::FSR, FsrVersion::Fsr3, UpwaysModel::Auto, UpwaysPrecision::Auto, "", true });
     }
     m_compareCatalog.push_back({ "ReBLUR v2 (Native 1.0x)", DenoiserMode::Reblur, UpscalerMode::None, FsrVersion::Auto, UpwaysModel::Auto, UpwaysPrecision::Auto, "", false });
     m_compareCatalog.push_back({ "Off (Pure MC)", DenoiserMode::None, UpscalerMode::None, FsrVersion::Auto, UpwaysModel::Auto, UpwaysPrecision::Auto, "", false });
@@ -6857,14 +6851,11 @@ void Engine::flipUpwaysModelAB() {
         return;
     }
 
-    // First-press smart A/B default: Stage 3 SSM <-> S4c-Lite v2b (or FSR 3.1 + ReBLUR / Off Pure MC)
+    // First-press smart A/B default: Stage 3 SSM <-> S4c-Lite v2b (or Off Pure MC)
     const bool hasWmma = m_context && m_context->supportsUpwaysWmma();
     const bool hasFp16Wmma = m_context && m_context->hasFp16CooperativeMatrix() && m_context->supportsUpwaysWmma();
     const bool hasS3 = hasFp16Wmma && !UpwaysPipeline::resolveS3WeightsPath("").empty();
     const bool hasS4 = hasFp16Wmma && !UpwaysPipeline::resolveS4WeightsPath("").empty();
-    const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
-        m_context->getPhysicalDevice(), m_context->getDevice(), 3u
-    );
     const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
 
     AbModelState alt{};
@@ -6885,11 +6876,6 @@ void Engine::flipUpwaysModelAB() {
             alt.upwaysModel = UpwaysModel::Stage3Ssm;
             alt.upwaysPrecision = UpwaysPrecision::Fp16;
             alt.upwaysSuperRes = true;
-            alt.renderScale = activeScale;
-        } else if (hasFsr3) {
-            alt.denoiser = DenoiserMode::Reblur;
-            alt.upscaler = UpscalerMode::FSR;
-            alt.fsrVersion = FsrVersion::Fsr3;
             alt.renderScale = activeScale;
         } else {
             alt.denoiser = DenoiserMode::None;
