@@ -108,6 +108,11 @@ struct FrameStats {
     std::string upways_model_str = "none";
     std::string upways_version_str = "none";
     std::string upways_precision_str = "none";
+    std::string upways_weights_file = "";
+    std::vector<std::string> compare_model_labels;
+    int current_compare_model_index = -1;
+    bool ab_has_pinned_a = false;
+    std::string ab_pinned_a_label = "";
     float render_scale = 1.0f;
     uint32_t spp = 0;
     uint32_t max_bounces = 0;

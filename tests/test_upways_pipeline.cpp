@@ -1602,6 +1602,14 @@ int main(int argc, char** argv) {
                 const std::string s4WeightsPath = UpwaysPipeline::resolveS4WeightsPath("");
                 check_true(s4Shaders.validS4(), "All 19 Upways S4cLiteV2b SPIR-V binaries loaded");
                 check_true(!s4WeightsPath.empty(), "Standalone UWSW v5 S4cLiteV2b weights located");
+                const auto discoveredModels = UpwaysPipeline::discoverAvailableModels("");
+                bool foundDiscS4 = false;
+                bool foundDiscS3 = false;
+                for (const auto& dm : discoveredModels) {
+                    if (dm.model == UpwaysModel::S4cLiteV2b && dm.uwswVersion == 5u) foundDiscS4 = true;
+                    if (dm.model == UpwaysModel::Stage3Ssm && dm.uwswVersion == 4u) foundDiscS3 = true;
+                }
+                check_true(foundDiscS4 && foundDiscS3, "discoverAvailableModels finds both S4cLiteV2b (v5) and Stage3Ssm (v4)");
                 const UpwaysModel s4Model = UpwaysPipeline::selectModel(
                     vkCtx.getPhysicalDevice(), UpwaysModel::S4cLiteV2b, vkCtx.getInstance()
                 );

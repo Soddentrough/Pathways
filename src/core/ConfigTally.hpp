@@ -26,12 +26,15 @@ struct ConfigKey {
     AccumFormat accum_format = AccumFormat::RGBA16_SFLOAT;
     uint32_t tile_size = 64;
     bool enable_nrc = false;
+    std::string upways_model_label = "";
 
     bool operator==(const ConfigKey& o) const {
         if (scene_name != o.scene_name) return false;
         if (mgpu_mode != o.mgpu_mode) return false;
         if (denoiser != o.denoiser) return false;
         if (upscaler != o.upscaler) return false;
+        if ((denoiser == DenoiserMode::Upways || upscaler == UpscalerMode::Upways) &&
+            upways_model_label != o.upways_model_label) return false;
         if (upscaler == UpscalerMode::FSR && fsr_version != o.fsr_version) return false;
         if (upscaler != UpscalerMode::None && std::abs(render_scale - o.render_scale) > 0.001f) return false;
         if (mgpu_mode != MultiGpuMode::Off && upscaler != UpscalerMode::None && mgpu_upscale_mode != o.mgpu_upscale_mode) return false;
@@ -66,7 +69,9 @@ struct ConfigKey {
         if (denoiser == DenoiserMode::None) {
             denoiserStr = " [Pure MC]";
         } else if (denoiser == DenoiserMode::Upways) {
-            denoiserStr = " [Upways]";
+            denoiserStr = upways_model_label.empty()
+                ? " [Upways]"
+                : std::format(" [Upways: {}]", upways_model_label);
         } else if (denoiser == DenoiserMode::FfxRayRegeneration) {
             denoiserStr = " [FFX Ray Regeneration]";
         } else if (denoiser == DenoiserMode::Reblur) {

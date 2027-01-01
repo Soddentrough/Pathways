@@ -429,6 +429,15 @@ FrameStats TelemetryReporter::getStats() const {
     stats.ab_toast_title = m_engine->m_abToastTitle;
     stats.ab_toast_detail = m_engine->m_abToastDetail;
     stats.ab_toast_timer = m_engine->m_abToastTimer;
+    stats.compare_model_labels.reserve(m_engine->m_compareCatalog.size());
+    for (const auto& entry : m_engine->m_compareCatalog) {
+        stats.compare_model_labels.push_back(entry.label);
+    }
+    stats.current_compare_model_index = m_engine->findCurrentCompareCatalogIndex();
+    stats.ab_has_pinned_a = m_engine->m_hasPinnedAbState;
+    if (m_engine->m_hasPinnedAbState) {
+        stats.ab_pinned_a_label = m_engine->formatAbStateLabel(m_engine->m_pinnedAbState);
+    }
 
     stats.is_scene_loading = m_engine->isSceneLoading() || m_engine->m_pendingSceneChange;
     stats.loading_scene_name = m_engine->getLoadingSceneName();
@@ -837,16 +846,25 @@ FrameStats TelemetryReporter::getStats() const {
                           : ((activeModel == UpwaysModel::Student) ? "student-v2" : "passthrough")));
         if (upw && upw->isInitialized()) {
             stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
+            const std::string& wp = upw->getWeightsPath();
+            if (!wp.empty()) {
+                stats.upways_weights_file = std::filesystem::path(wp).filename().string();
+            }
         } else {
             stats.upways_precision_str = upwaysPrecisionName(UpwaysPipeline::selectPrecision(
                 m_engine->m_context->getPhysicalDevice(),
                 m_engine->m_config.upways_precision,
                 m_engine->m_context->getInstance()));
+            const std::string wp = UpwaysPipeline::resolveWeightsPathForModel(activeModel, m_engine->m_config.upways_weights_path);
+            if (!wp.empty()) {
+                stats.upways_weights_file = std::filesystem::path(wp).filename().string();
+            }
         }
     } else {
         stats.upways_model_str = "none";
         stats.upways_version_str = "none";
         stats.upways_precision_str = "none";
+        stats.upways_weights_file = "";
     }
     {
         static VkDevice s_cachedDevice = VK_NULL_HANDLE;
@@ -1319,6 +1337,25 @@ void TelemetryReporter::recordFrameTally(double frameTimeMs, double primRtMs, do
     uint32_t numDenoisePasses = 0;
 
     const bool isUpways = (key.denoiser == DenoiserMode::Upways || key.upscaler == UpscalerMode::Upways);
+    if (isUpways) {
+        const UpwaysPipeline* upwPtr = (m_engine->m_superResolution) ? m_engine->m_superResolution->getUpwaysPipeline() : nullptr;
+        const UpwaysModel activeM = (upwPtr && upwPtr->isInitialized())
+            ? upwPtr->getModel()
+            : (m_engine->m_context
+                   ? UpwaysPipeline::selectModel(m_engine->m_context->getPhysicalDevice(), m_engine->m_config.upways_model, m_engine->m_context->getInstance())
+                   : m_engine->m_config.upways_model);
+        const std::string baseName = upwaysModelName(activeM);
+        const std::string wp = (upwPtr && upwPtr->isInitialized())
+            ? upwPtr->getWeightsPath()
+            : UpwaysPipeline::resolveWeightsPathForModel(activeM, m_engine->m_config.upways_weights_path);
+        const std::string stem = wp.empty() ? "" : std::filesystem::path(wp).stem().string();
+        if (!stem.empty() && stem != ("upways_" + baseName) && stem != baseName &&
+            !(activeM == UpwaysModel::Stage3Ssm && stem == "upways_s3_ssm")) {
+            key.upways_model_label = baseName + "/" + stem;
+        } else {
+            key.upways_model_label = baseName;
+        }
+    }
 
     if (isUpways && m_engine->m_superResolution && m_engine->m_superResolution->getUpwaysPipeline()) {
         auto* upw = m_engine->m_superResolution->getUpwaysPipeline();

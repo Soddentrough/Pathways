@@ -1676,81 +1676,82 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 stats.supports_fsr_rr ? "AMD FSR Ray Regeneration 1.2.1 (Vulkan SDK Denoiser Provider)."
                                       : "Unavailable on Vulkan: FidelityFX SDK 2.4.0 does not ship amd_fidelityfx_denoiser_vk (stub active).");
 
-            if (stats.supports_upways) {
+            if (!stats.compare_model_labels.empty()) {
                 ImGui::Spacing();
-                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Upways Model (Live A/B | D-Pad L/R or B):");
-                const float abBtnW = (availW - spacingX * 2.0f) / 3.0f;
-                const bool upwaysOn = (config.denoiser_mode == DenoiserMode::Upways || config.upscaler_mode == UpscalerMode::Upways);
-                const bool fp16WmmaSupp = stats.has_fp16_coop_matrix;
-                const bool activeS3 = upwaysOn && (stats.upways_model_str == "stage3_ssm");
-                const bool activeS4 = upwaysOn && (stats.upways_model_str == "s4c_lite_v2b");
+                ImGui::PushID("QuickCompareBar");
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f),
+                                   "Model Compare (%zu)  [ [ / ] Cycle · B Flip ]:",
+                                   stats.compare_model_labels.size());
+                const float rescanW = 64.0f * s;
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - rescanW);
+                if (ImGui::SmallButton("Rescan")) {
+                    if (actions) actions->rescanUpwaysModels = true;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Rescan data/models/ for newly exported UWSW checkpoints.");
+                }
 
-                auto activateUpwaysModelBtn = [&](const char* lbl, bool active, bool supported, const char* tip, auto applyFn) {
-                    if (!supported) {
-                        ImGui::BeginDisabled(true);
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.16f, 0.18f, 0.35f));
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.16f, 0.18f, 0.35f));
-                        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.16f, 0.18f, 0.35f));
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.42f, 0.44f, 0.48f, 0.55f));
-                    } else if (active) {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.54f, 0.42f, 1.0f));
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.64f, 0.50f, 1.0f));
-                    } else {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.18f, 0.24f, 1.0f));
-                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.28f, 0.38f, 1.0f));
-                    }
-                    if (ImGui::Button(lbl, ImVec2(abBtnW, 26.0f * s)) && supported) {
-                        applyFn();
-                        settingsChanged = true;
-                        if (actions) {
-                            actions->resetAccumulation = true;
-                            actions->triggerAbToast = true;
+                const char* curComparePreview = "Select Model / Checkpoint...";
+                if (stats.current_compare_model_index >= 0 &&
+                    stats.current_compare_model_index < static_cast<int>(stats.compare_model_labels.size())) {
+                    curComparePreview = stats.compare_model_labels[static_cast<size_t>(stats.current_compare_model_index)].c_str();
+                }
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::BeginCombo("##CompareModelCombo", curComparePreview)) {
+                    for (int i = 0; i < static_cast<int>(stats.compare_model_labels.size()); ++i) {
+                        const bool isCur = (i == stats.current_compare_model_index);
+                        if (ImGui::Selectable(stats.compare_model_labels[static_cast<size_t>(i)].c_str(), isCur)) {
+                            if (actions) actions->selectCompareModelIndex = i;
                         }
+                        if (isCur) ImGui::SetItemDefaultFocus();
                     }
-                    if (!supported) {
-                        ImGui::PopStyleColor(4);
-                        ImGui::EndDisabled();
-                    } else {
-                        ImGui::PopStyleColor(2);
-                    }
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && tip) {
-                        ImGui::SetTooltip("%s", tip);
-                    }
-                };
+                    ImGui::EndCombo();
+                }
 
-                auto ensureUpwaysActive = [&]() {
-                    m_fsr4StubSelected = false;
-                    config.denoiser_mode = DenoiserMode::Upways;
-                    if (config.upscaler_mode != UpscalerMode::FSR && config.upscaler_mode != UpscalerMode::Upways) {
-                        config.upscaler_mode = UpscalerMode::Upways;
-                        config.upways_superres = true;
-                        if (config.render_scale >= 0.999f) config.render_scale = 0.5f;
-                    }
-                };
-
-                activateUpwaysModelBtn("Stage 3 SSM", activeS3, fp16WmmaSupp,
-                    "Upways Stage 3 Spatial SSM + SoftMoE (Wave32 FP16 WMMA, default Auto model).", [&]() {
-                        ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::Stage3Ssm;
-                        config.upways_precision = UpwaysPrecision::Fp16;
-                    });
+                const float cmpBtnW = (availW - spacingX * 3.0f) / 4.0f;
+                if (ImGui::Button("< Prev ([)", ImVec2(cmpBtnW, 26.0f * s))) {
+                    if (actions) actions->cycleCompareModelDelta = -1;
+                }
                 ImGui::SameLine();
-                activateUpwaysModelBtn("S4c-Lite v2b", activeS4, fp16WmmaSupp,
-                    "Upways S4c-Lite RegMLP v2b (247K-param S2D FasterNet + Convex V-Cycle + 1-Pass RegMLP HR, Wave32 FP16 WMMA).", [&]() {
-                        ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::S4cLiteV2b;
-                        config.upways_precision = UpwaysPrecision::Fp16;
-                    });
+                if (ImGui::Button("Next (]) >", ImVec2(cmpBtnW, 26.0f * s))) {
+                    if (actions) actions->cycleCompareModelDelta = 1;
+                }
+                ImGui::SameLine();
+                if (stats.ab_has_pinned_a) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.46f, 0.10f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.54f, 0.14f, 1.0f));
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.24f, 0.34f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.34f, 0.46f, 1.0f));
+                }
+                if (ImGui::Button(stats.ab_has_pinned_a ? "Unpin A" : "Pin A", ImVec2(cmpBtnW, 26.0f * s))) {
+                    if (actions) actions->togglePinModelA = true;
+                }
+                ImGui::PopStyleColor(2);
+                if (ImGui::IsItemHovered()) {
+                    if (stats.ab_has_pinned_a) {
+                        ImGui::SetTooltip("Pinned Slot A: %s\nClick to unpin.", stats.ab_pinned_a_label.c_str());
+                    } else {
+                        ImGui::SetTooltip("Pin current model as reference Slot A so you can cycle candidates and blink A <-> Current with B.");
+                    }
+                }
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.36f, 0.64f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.46f, 0.78f, 1.0f));
-                if (ImGui::Button("Flip A/B", ImVec2(abBtnW, 26.0f * s))) {
+                if (ImGui::Button("Flip A/B", ImVec2(cmpBtnW, 26.0f * s))) {
                     if (actions) actions->flipUpwaysModelAB = true;
                 }
                 ImGui::PopStyleColor(2);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Instant blink A/B toggle between the current model and previous model (Key: B).");
+                    ImGui::SetTooltip("Instant blink A/B toggle (Key: B): flips Pinned A <-> Current, or last two models when unpinned.");
                 }
+
+                if (stats.ab_has_pinned_a) {
+                    ImGui::TextColored(ImVec4(0.96f, 0.74f, 0.26f, 1.0f),
+                                       "Slot A Pinned: %s  (tap B to blink A <-> Current)",
+                                       stats.ab_pinned_a_label.c_str());
+                }
+                ImGui::PopID();
             }
 
             if (config.denoiser_mode != DenoiserMode::None || config.upscaler_mode == UpscalerMode::Upways) {
@@ -1760,20 +1761,23 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     ? "passthrough"
                     : stats.upways_version_str.c_str();
                 const char* backendKind = "WMMA";
+                const std::string wtSuffix = stats.upways_weights_file.empty()
+                    ? ""
+                    : std::format(" · {}", stats.upways_weights_file);
                 if (config.upscaler_mode == UpscalerMode::Upways) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active: Upways %s %s [%s] SR (%ux%u -> %ux%u | %.2f ms)",
+                                       "Active: Upways %s %s [%s]%s SR (%ux%u -> %ux%u | %.2f ms)",
                                        activeVer, backendKind, stats.upways_precision_str.c_str(),
-                                       rW, rH, config.width, config.height, stats.upways_time_ms);
+                                       wtSuffix.c_str(), rW, rH, config.width, config.height, stats.upways_time_ms);
                 } else if (config.denoiser_mode == DenoiserMode::Upways && config.upscaler_mode == UpscalerMode::FSR) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active: Upways %s %s [%s] Denoiser (%ux%u -> %s | %.2f ms)",
-                                       activeVer, backendKind, stats.upways_precision_str.c_str(), rW, rH,
+                                       "Active: Upways %s %s [%s]%s Denoiser (%ux%u -> %s | %.2f ms)",
+                                       activeVer, backendKind, stats.upways_precision_str.c_str(), wtSuffix.c_str(), rW, rH,
                                        isFsr4Selected ? "FSR 4.1.2 ML" : "FSR 3.1.6", stats.upways_time_ms);
                 } else if (config.denoiser_mode == DenoiserMode::Upways) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
-                                       "Active: Upways %s %s [%s] Denoiser (Native %ux%u | %.2f ms)",
-                                       activeVer, backendKind, stats.upways_precision_str.c_str(),
+                                       "Active: Upways %s %s [%s]%s Denoiser (Native %ux%u | %.2f ms)",
+                                       activeVer, backendKind, stats.upways_precision_str.c_str(), wtSuffix.c_str(),
                                        rW, rH, stats.upways_time_ms);
                 } else if (config.denoiser_mode == DenoiserMode::Reblur && config.upscaler_mode == UpscalerMode::FSR) {
                     ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),

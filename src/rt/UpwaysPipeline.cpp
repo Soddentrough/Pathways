@@ -430,6 +430,116 @@ std::string UpwaysPipeline::resolveS4WeightsPath(const std::string& requestedPat
     return {};
 }
 
+std::string UpwaysPipeline::resolveWeightsPathForModel(UpwaysModel model, const std::string& requestedPath) {
+    switch (model) {
+        case UpwaysModel::S4cLiteV2b:
+            return resolveS4WeightsPath(requestedPath);
+        case UpwaysModel::Stage3Ssm:
+            return resolveS3WeightsPath(requestedPath);
+        case UpwaysModel::V8:
+            return resolveV8WeightsPath(requestedPath);
+        case UpwaysModel::Student:
+            return resolveStudentWeightsPath(requestedPath);
+        case UpwaysModel::Auto: {
+            std::string p = resolveS3WeightsPath(requestedPath);
+            if (!p.empty()) return p;
+            p = resolveV8WeightsPath(requestedPath);
+            if (!p.empty()) return p;
+            return resolveStudentWeightsPath(requestedPath);
+        }
+        case UpwaysModel::Passthrough:
+        default:
+            return {};
+    }
+}
+
+std::vector<UpwaysDiscoveredModel> UpwaysPipeline::discoverAvailableModels(const std::string& extraWeightsPath) {
+    namespace fs = std::filesystem;
+    std::vector<UpwaysDiscoveredModel> out;
+    std::vector<std::string> seenNorm;
+
+    auto tryAddFile = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!fs::is_regular_file(p, ec)) return;
+
+        fs::path normPath = fs::weakly_canonical(p, ec);
+        if (ec) normPath = p.lexically_normal();
+        const std::string normStr = normPath.string();
+        for (const auto& s : seenNorm) {
+            if (s == normStr) return;
+        }
+
+        std::ifstream f(p, std::ios::binary);
+        char hdr[8]{};
+        if (!f.read(hdr, 8)) return;
+        if (std::memcmp(hdr, "UWSW", 4u) != 0) return;
+
+        uint32_t ver = 0u;
+        std::memcpy(&ver, hdr + 4, 4u);
+
+        UpwaysModel model = UpwaysModel::Passthrough;
+        const char* archLabel = nullptr;
+        switch (ver) {
+            case 5u:
+                model = UpwaysModel::S4cLiteV2b;
+                archLabel = "S4c-Lite v2b";
+                break;
+            case 4u:
+                model = UpwaysModel::Stage3Ssm;
+                archLabel = "Stage 3 SSM";
+                break;
+            case 3u:
+                model = UpwaysModel::V8;
+                archLabel = "V8 Exp12a";
+                break;
+            case 2u:
+                model = UpwaysModel::Student;
+                archLabel = "Student MS";
+                break;
+            case 1u:
+                model = UpwaysModel::Student;
+                archLabel = "Student";
+                break;
+            default:
+                return;
+        }
+
+        UpwaysDiscoveredModel entry{};
+        entry.model = model;
+        entry.uwswVersion = ver;
+        entry.weightsPath = p.string();
+        entry.fileName = p.filename().string();
+        entry.displayName = std::string(archLabel) + " · " + p.stem().string();
+        seenNorm.push_back(normStr);
+        out.push_back(std::move(entry));
+    };
+
+    const std::array<const char*, 3> dirCandidates{
+        "data/models",
+        "../data/models",
+        "../../data/models"
+    };
+    for (const char* d : dirCandidates) {
+        std::error_code ec;
+        if (fs::is_directory(d, ec)) {
+            for (const auto& de : fs::directory_iterator(d, ec)) {
+                if (ec) break;
+                tryAddFile(de.path());
+            }
+            break;
+        }
+    }
+    if (!extraWeightsPath.empty()) {
+        tryAddFile(fs::path(extraWeightsPath));
+    }
+
+    std::sort(out.begin(), out.end(), [](const UpwaysDiscoveredModel& a, const UpwaysDiscoveredModel& b) {
+        if (a.uwswVersion != b.uwswVersion) return a.uwswVersion > b.uwswVersion;
+        return a.fileName < b.fileName;
+    });
+    return out;
+}
+
 UpwaysStudentShaders UpwaysPipeline::loadStudentShaders(
     const std::function<std::vector<char>(const std::string&)>& loader
 ) {
@@ -754,21 +864,25 @@ UpwaysPipeline::UpwaysPipeline(
     initRenderResources();
     initDisplayResources();
     if (m_activeModel == UpwaysModel::S4cLiteV2b) {
+        m_weightsPath = resolvedS4Weights;
         initS4StaticResources(studentShaders, resolvedS4Weights);
         initS4LrBuffers();
         initS4HrBuffers();
         refreshS4Descriptors();
     } else if (m_activeModel == UpwaysModel::Stage3Ssm) {
+        m_weightsPath = resolvedS3Weights;
         initS3StaticResources(studentShaders, resolvedS3Weights);
         initS3LrBuffers();
         initS3HrBuffers();
         refreshS3Descriptors();
     } else if (m_activeModel == UpwaysModel::V8) {
+        m_weightsPath = resolvedV8Weights;
         initV8StaticResources(studentShaders, resolvedV8Weights);
         initV8LrBuffers();
         initV8HrBuffers();
         refreshV8Descriptors();
     } else if (m_activeModel == UpwaysModel::Student) {
+        m_weightsPath = resolvedWeights;
         initStudentStaticResources(studentShaders, resolvedWeights);
         if (m_stIsMs) {
             initStudentMsLrBuffers();

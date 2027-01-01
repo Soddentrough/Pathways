@@ -17,6 +17,10 @@ struct GuiActions {
     bool resetAccumulation = false;
     bool flipUpwaysModelAB = false;
     bool triggerAbToast = false;
+    int selectCompareModelIndex = -1;
+    int cycleCompareModelDelta = 0;
+    bool togglePinModelA = false;
+    bool rescanUpwaysModels = false;
     bool toggleFullscreen = false;
     bool takeScreenshot = false;
     bool toggleGui = false;

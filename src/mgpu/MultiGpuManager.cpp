@@ -3146,12 +3146,15 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
             : UpwaysPipeline::selectPrecision(
                 node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
             );
+        const std::string targetWeights = UpwaysPipeline::resolveWeightsPathForModel(targetModel, m_config.upways_weights_path);
         const bool modelMismatch = node->upwaysPipeline &&
                                    (node->upwaysPipeline->getModel() != targetModel);
+        const bool weightsMismatch = node->upwaysPipeline &&
+                                     (node->upwaysPipeline->getWeightsPath() != targetWeights);
         const bool precMismatch = node->upwaysPipeline &&
                                   (node->upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
                                   (node->upwaysPipeline->getPrecision() != targetPrec);
-        if (node->upwaysPipeline && (modelMismatch || precMismatch)) {
+        if (node->upwaysPipeline && (modelMismatch || weightsMismatch || precMismatch)) {
             vkDeviceWaitIdle(device);
             node->upwaysPipeline.reset();
             node->resetUpwaysBindingCache();

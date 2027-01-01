@@ -431,13 +431,16 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
         const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student || targetModel == UpwaysModel::V8 || targetModel == UpwaysModel::Stage3Ssm || targetModel == UpwaysModel::S4cLiteV2b)
             ? UpwaysComputePrecision::Fp16
             : UpwaysPipeline::selectPrecision(m_physicalDevice, cfgStub.upways_precision, m_instance);
+        const std::string targetWeights = UpwaysPipeline::resolveWeightsPathForModel(targetModel, cfgStub.upways_weights_path);
         const bool modelMismatch = m_upwaysPipeline &&
                                    (m_upwaysPipeline->getModel() != targetModel);
+        const bool weightsMismatch = m_upwaysPipeline &&
+                                     (m_upwaysPipeline->getWeightsPath() != targetWeights);
         const bool precMismatch = m_upwaysPipeline &&
                                   (m_upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
                                   (m_upwaysPipeline->getPrecision() != targetPrec);
         bool recreated = false;
-        if (m_upwaysPipeline && (modelMismatch || precMismatch)) {
+        if (m_upwaysPipeline && (modelMismatch || weightsMismatch || precMismatch)) {
             vkDeviceWaitIdle(m_device);
             destroyUpwaysPipelines();
             recreated = true;
@@ -586,12 +589,15 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
     const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student || targetModel == UpwaysModel::V8 || targetModel == UpwaysModel::Stage3Ssm || targetModel == UpwaysModel::S4cLiteV2b)
         ? UpwaysComputePrecision::Fp16
         : UpwaysPipeline::selectPrecision(m_physicalDevice, config.upways_precision, m_instance);
+    const std::string targetWeights = UpwaysPipeline::resolveWeightsPathForModel(targetModel, config.upways_weights_path);
     const bool modelMismatch = m_upwaysPipeline &&
                                (m_upwaysPipeline->getModel() != targetModel);
+    const bool weightsMismatch = m_upwaysPipeline &&
+                                 (m_upwaysPipeline->getWeightsPath() != targetWeights);
     const bool precMismatch = m_upwaysPipeline &&
                               (m_upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
                               (m_upwaysPipeline->getPrecision() != targetPrec);
-    if (m_upwaysPipeline && (modelMismatch || precMismatch)) {
+    if (m_upwaysPipeline && (modelMismatch || weightsMismatch || precMismatch)) {
         vkDeviceWaitIdle(m_device);
         destroyUpwaysPipelines();
     }

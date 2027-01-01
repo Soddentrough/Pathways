@@ -366,6 +366,14 @@ struct alignas(16) UpwaysPassthroughPushConstants {
 };
 static_assert(sizeof(UpwaysPassthroughPushConstants) == 64, "UpwaysPassthroughPushConstants must be 64 bytes");
 
+struct UpwaysDiscoveredModel {
+    UpwaysModel model = UpwaysModel::Passthrough;
+    uint32_t uwswVersion = 0u;
+    std::string weightsPath;
+    std::string fileName;
+    std::string displayName; // e.g. "S4c-Lite v2b · upways_s4c_lite_v2b"
+};
+
 /**
  * Clean Vulkan 1.4+ / RDNA 3-4 (`VK_KHR_cooperative_matrix`, Wave32) interface hook
  * for Upways renderer-reconstructor co-design.
@@ -381,6 +389,8 @@ public:
     static std::string resolveV8WeightsPath(const std::string& requestedPath);
     static std::string resolveS3WeightsPath(const std::string& requestedPath);
     static std::string resolveS4WeightsPath(const std::string& requestedPath);
+    static std::string resolveWeightsPathForModel(UpwaysModel model, const std::string& requestedPath = "");
+    static std::vector<UpwaysDiscoveredModel> discoverAvailableModels(const std::string& extraWeightsPath = "");
     static UpwaysStudentShaders loadStudentShaders(
         const std::function<std::vector<char>(const std::string&)>& loader
     );
@@ -511,6 +521,7 @@ public:
     [[nodiscard]] bool isHistoryValid() const noexcept { return m_historyValid; }
     [[nodiscard]] UpwaysModel getModel() const noexcept { return m_activeModel; }
     [[nodiscard]] UpwaysComputePrecision getPrecision() const noexcept { return m_precision; }
+    [[nodiscard]] const std::string& getWeightsPath() const noexcept { return m_weightsPath; }
     [[nodiscard]] bool usesFp8CoopMatrix() const noexcept { return m_activeModel == UpwaysModel::Passthrough && m_precision == UpwaysComputePrecision::Fp8; }
     [[nodiscard]] bool isInitialized() const noexcept {
         return m_outputImage != nullptr &&
@@ -650,6 +661,7 @@ private:
     VkFormat               m_imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     UpwaysComputePrecision m_precision = UpwaysComputePrecision::Fp8;
     UpwaysModel            m_activeModel = UpwaysModel::Passthrough;
+    std::string            m_weightsPath;
     double                 m_timestampPeriodNs = 1.0;
     VkDeviceSize           m_minStorageOffsetAlign = 64u;
 

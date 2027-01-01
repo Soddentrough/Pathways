@@ -454,6 +454,7 @@ private:
     FsrVersion m_lastFsrVersion = FsrVersion::Auto;
     UpwaysModel m_lastUpwaysModel = UpwaysModel::Auto;
     UpwaysPrecision m_lastUpwaysPrecision = UpwaysPrecision::Auto;
+    std::string m_lastUpwaysWeightsPath = "";
     uint32_t m_lastTileSize = 64;
     uint32_t m_lastBatchCount = 0;
     uint32_t m_lastBatchPixels = 0;
@@ -541,6 +542,7 @@ private:
         FsrVersion fsrVersion = FsrVersion::Auto;
         UpwaysModel upwaysModel = UpwaysModel::Auto;
         UpwaysPrecision upwaysPrecision = UpwaysPrecision::Auto;
+        std::string upwaysWeightsPath = "";
         bool upwaysSuperRes = false;
         float renderScale = 1.0f;
 
@@ -550,23 +552,44 @@ private:
                    fsrVersion == o.fsrVersion &&
                    upwaysModel == o.upwaysModel &&
                    upwaysPrecision == o.upwaysPrecision &&
+                   upwaysWeightsPath == o.upwaysWeightsPath &&
                    upwaysSuperRes == o.upwaysSuperRes;
         }
+    };
+    struct CompareModelEntry {
+        std::string label;
+        DenoiserMode denoiser = DenoiserMode::None;
+        UpscalerMode upscaler = UpscalerMode::None;
+        FsrVersion fsrVer = FsrVersion::Auto;
+        UpwaysModel upwaysModel = UpwaysModel::Auto;
+        UpwaysPrecision upwaysPrecision = UpwaysPrecision::Auto;
+        std::string upwaysWeightsPath;
+        bool usesScale = false;
     };
     AbModelState captureAbModelState() const noexcept;
     void applyAbModelState(const AbModelState& st);
     void syncAbModelHistory();
     void showAbModelToast();
+    void rebuildCompareCatalog();
+    int findCurrentCompareCatalogIndex() const;
+    void selectCompareCatalogIndex(int idx);
+    void togglePinAbModelA();
+    std::string formatAbStateLabel(const AbModelState& st) const;
     void cycleUpwaysModel(int delta);
     void flipUpwaysModelAB();
     void recordLiveHrGuidePassIfNeeded(VkCommandBuffer cmd);
 
     std::unique_ptr<HrPrimaryGuidePass> m_liveHrGuidePass;
 
+    std::vector<CompareModelEntry> m_compareCatalog;
     AbModelState m_currentAbState{};
     bool m_hasCurrentAbState = false;
     AbModelState m_prevAbState{};
     bool m_hasPrevAbState = false;
+    AbModelState m_pinnedAbState{};
+    bool m_hasPinnedAbState = false;
+    AbModelState m_lastUnpinnedBState{};
+    bool m_hasLastUnpinnedBState = false;
     float m_lastAbUpscaleScale = 0.6666667f;
     std::string m_abToastTitle = "";
     std::string m_abToastDetail = "";
