@@ -432,7 +432,6 @@ void SuperResolutionManager::resize(uint32_t width, uint32_t height, float rende
             ? UpwaysComputePrecision::Fp16
             : UpwaysPipeline::selectPrecision(m_physicalDevice, cfgStub.upways_precision, m_instance);
         const bool modelMismatch = m_upwaysPipeline &&
-                                   (cfgStub.upways_model != UpwaysModel::Auto) &&
                                    (m_upwaysPipeline->getModel() != targetModel);
         const bool precMismatch = m_upwaysPipeline &&
                                   (m_upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&
@@ -588,7 +587,6 @@ bool SuperResolutionManager::dispatchUpways(VkCommandBuffer cmd, bool resetHisto
         ? UpwaysComputePrecision::Fp16
         : UpwaysPipeline::selectPrecision(m_physicalDevice, config.upways_precision, m_instance);
     const bool modelMismatch = m_upwaysPipeline &&
-                               (config.upways_model != UpwaysModel::Auto) &&
                                (m_upwaysPipeline->getModel() != targetModel);
     const bool precMismatch = m_upwaysPipeline &&
                               (m_upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&

@@ -3141,13 +3141,12 @@ void MultiGpuManager::executeSecondaryWork(const SecondaryWorkPacket& packet) {
         const UpwaysModel targetModel = UpwaysPipeline::selectModel(
             node->context->getPhysicalDevice(), m_config.upways_model, m_primaryContext->getInstance()
         );
-        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student)
+        const UpwaysComputePrecision targetPrec = (targetModel == UpwaysModel::Student || targetModel == UpwaysModel::V8 || targetModel == UpwaysModel::Stage3Ssm || targetModel == UpwaysModel::S4cLiteV2b)
             ? UpwaysComputePrecision::Fp16
             : UpwaysPipeline::selectPrecision(
                 node->context->getPhysicalDevice(), m_config.upways_precision, m_primaryContext->getInstance()
             );
         const bool modelMismatch = node->upwaysPipeline &&
-                                   (m_config.upways_model != UpwaysModel::Auto) &&
                                    (node->upwaysPipeline->getModel() != targetModel);
         const bool precMismatch = node->upwaysPipeline &&
                                   (node->upwaysPipeline->getModel() == UpwaysModel::Passthrough) &&

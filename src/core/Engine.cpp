@@ -6488,10 +6488,30 @@ void Engine::syncAbModelHistory() {
 void Engine::showAbModelToast() {
     std::string title;
     if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
+        const UpwaysModel resolvedModel = m_context
+            ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
+            : m_config.upways_model;
         const UpwaysComputePrecision prec = m_context
             ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
-            : UpwaysComputePrecision::Fp8;
-        title = std::string("Upways Passthrough [") + upwaysPrecisionDisplayName(prec) + "]";
+            : UpwaysComputePrecision::Fp16;
+        switch (resolvedModel) {
+            case UpwaysModel::S4cLiteV2b:
+                title = "Upways S4c-Lite v2b [FP16 WMMA]";
+                break;
+            case UpwaysModel::Stage3Ssm:
+                title = "Upways Stage 3 SSM [FP16 WMMA]";
+                break;
+            case UpwaysModel::V8:
+                title = "Upways V8 Exp12a [FP16 WMMA]";
+                break;
+            case UpwaysModel::Student:
+                title = "Upways Student [FP16 WMMA]";
+                break;
+            case UpwaysModel::Passthrough:
+            default:
+                title = std::string("Upways Passthrough [") + upwaysPrecisionDisplayName(prec) + "]";
+                break;
+        }
         if (m_config.upscaler_mode == UpscalerMode::FSR) {
             title += " + FSR";
         } else if (m_config.upscaler_mode != UpscalerMode::Upways) {
@@ -6594,18 +6614,29 @@ void Engine::cycleUpwaysModel(int delta) {
         bool usesScale;
     };
 
+    const bool hasFp16Wmma = m_context && m_context->hasFp16CooperativeMatrix() && m_context->supportsUpwaysWmma();
     const bool hasFp8 = m_context && m_context->hasShaderFloat8() && m_context->hasFp8CooperativeMatrix() && m_context->supportsUpwaysWmma();
     const bool hasInt8Wmma = m_context && m_context->hasInt8CooperativeMatrix() && m_context->supportsUpwaysWmma();
+    const bool hasS3 = hasFp16Wmma && !UpwaysPipeline::resolveS3WeightsPath("").empty();
+    const bool hasS4 = hasFp16Wmma && !UpwaysPipeline::resolveS4WeightsPath("").empty();
     const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
         m_context->getPhysicalDevice(), m_context->getDevice(), 3u
     );
 
     std::vector<Preset> presets;
-    if (hasFp8) {
-        presets.push_back({ "Upways FP8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Fp8, true });
+    if (hasS3) {
+        presets.push_back({ "Upways Stage 3 SSM", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Stage3Ssm, UpwaysPrecision::Fp16, true });
     }
-    if (hasInt8Wmma) {
-        presets.push_back({ "Upways INT8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Int8, true });
+    if (hasS4) {
+        presets.push_back({ "Upways S4c-Lite v2b", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::S4cLiteV2b, UpwaysPrecision::Fp16, true });
+    }
+    if (!hasS3 && !hasS4) {
+        if (hasFp8) {
+            presets.push_back({ "Upways FP8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Fp8, true });
+        }
+        if (hasInt8Wmma) {
+            presets.push_back({ "Upways INT8", DenoiserMode::Upways, UpscalerMode::Upways, FsrVersion::Auto, UpwaysModel::Passthrough, UpwaysPrecision::Int8, true });
+        }
     }
     if (hasFsr3) {
         presets.push_back({ "FSR 3.1 + ReBLUR", DenoiserMode::Reblur, UpscalerMode::FSR, FsrVersion::Fsr3, UpwaysModel::Auto, UpwaysPrecision::Auto, true });
@@ -6619,6 +6650,9 @@ void Engine::cycleUpwaysModel(int delta) {
     syncAbModelHistory();
     const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
 
+    const UpwaysModel curResolvedModel = m_context
+        ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
+        : m_config.upways_model;
     const UpwaysComputePrecision curResolvedPrec = m_context
         ? UpwaysPipeline::selectPrecision(m_context->getPhysicalDevice(), m_config.upways_precision, m_context->getInstance())
         : UpwaysComputePrecision::Int8;
@@ -6628,8 +6662,13 @@ void Engine::cycleUpwaysModel(int delta) {
         const auto& p = presets[static_cast<size_t>(i)];
         if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
             if (p.denoiser != DenoiserMode::Upways) continue;
-            if ((p.upwaysPrecision == UpwaysPrecision::Fp8 && curResolvedPrec == UpwaysComputePrecision::Fp8) ||
-                (p.upwaysPrecision == UpwaysPrecision::Int8 && curResolvedPrec == UpwaysComputePrecision::Int8)) {
+            if (p.upwaysModel == UpwaysModel::Passthrough && curResolvedModel == UpwaysModel::Passthrough) {
+                if ((p.upwaysPrecision == UpwaysPrecision::Fp8 && curResolvedPrec == UpwaysComputePrecision::Fp8) ||
+                    (p.upwaysPrecision == UpwaysPrecision::Int8 && curResolvedPrec == UpwaysComputePrecision::Int8)) {
+                    curIdx = i;
+                    break;
+                }
+            } else if (p.upwaysModel == curResolvedModel) {
                 curIdx = i;
                 break;
             }
@@ -6680,27 +6719,49 @@ void Engine::flipUpwaysModelAB() {
         return;
     }
 
-    // First-press smart A/B default: Upways <-> FSR 3.1 + ReBLUR (or Off Pure MC)
+    // First-press smart A/B default: Stage 3 SSM <-> S4c-Lite v2b (or FSR 3.1 + ReBLUR / Off Pure MC)
     const bool hasWmma = m_context && m_context->supportsUpwaysWmma();
+    const bool hasFp16Wmma = m_context && m_context->hasFp16CooperativeMatrix() && m_context->supportsUpwaysWmma();
+    const bool hasS3 = hasFp16Wmma && !UpwaysPipeline::resolveS3WeightsPath("").empty();
+    const bool hasS4 = hasFp16Wmma && !UpwaysPipeline::resolveS4WeightsPath("").empty();
     const bool hasFsr3 = m_context && FfxSdkRuntime::instance().isUpscalerVersionSupported(
         m_context->getPhysicalDevice(), m_context->getDevice(), 3u
     );
     const float activeScale = (m_config.render_scale < 0.999f) ? m_config.render_scale : m_lastAbUpscaleScale;
 
     AbModelState alt{};
-    if ((m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) && hasFsr3) {
-        alt.denoiser = DenoiserMode::Reblur;
-        alt.upscaler = UpscalerMode::FSR;
-        alt.fsrVersion = FsrVersion::Fsr3;
-        alt.renderScale = activeScale;
-    } else if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
-        alt.denoiser = DenoiserMode::None;
-        alt.upscaler = UpscalerMode::None;
-        alt.renderScale = 1.0f;
+    if (m_config.denoiser_mode == DenoiserMode::Upways || m_config.upscaler_mode == UpscalerMode::Upways) {
+        const UpwaysModel curResolvedModel = m_context
+            ? UpwaysPipeline::selectModel(m_context->getPhysicalDevice(), m_config.upways_model, m_context->getInstance())
+            : m_config.upways_model;
+        if (curResolvedModel == UpwaysModel::Stage3Ssm && hasS4) {
+            alt.denoiser = DenoiserMode::Upways;
+            alt.upscaler = UpscalerMode::Upways;
+            alt.upwaysModel = UpwaysModel::S4cLiteV2b;
+            alt.upwaysPrecision = UpwaysPrecision::Fp16;
+            alt.upwaysSuperRes = true;
+            alt.renderScale = activeScale;
+        } else if (curResolvedModel == UpwaysModel::S4cLiteV2b && hasS3) {
+            alt.denoiser = DenoiserMode::Upways;
+            alt.upscaler = UpscalerMode::Upways;
+            alt.upwaysModel = UpwaysModel::Stage3Ssm;
+            alt.upwaysPrecision = UpwaysPrecision::Fp16;
+            alt.upwaysSuperRes = true;
+            alt.renderScale = activeScale;
+        } else if (hasFsr3) {
+            alt.denoiser = DenoiserMode::Reblur;
+            alt.upscaler = UpscalerMode::FSR;
+            alt.fsrVersion = FsrVersion::Fsr3;
+            alt.renderScale = activeScale;
+        } else {
+            alt.denoiser = DenoiserMode::None;
+            alt.upscaler = UpscalerMode::None;
+            alt.renderScale = 1.0f;
+        }
     } else if (hasWmma) {
         alt.denoiser = DenoiserMode::Upways;
         alt.upscaler = UpscalerMode::Upways;
-        alt.upwaysModel = UpwaysModel::Passthrough;
+        alt.upwaysModel = UpwaysModel::Auto;
         alt.upwaysPrecision = UpwaysPrecision::Auto;
         alt.upwaysSuperRes = true;
         alt.renderScale = activeScale;

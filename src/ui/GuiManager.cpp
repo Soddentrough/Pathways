@@ -996,19 +996,30 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     const auto& dp = stats.denoiser_profiler_stats;
                     const double totMs = dp.total_pass_ms > 0.0001 ? dp.total_pass_ms : stats.upways_time_ms;
                     if (dp.mode == "upways") {
-                        if (stats.upways_model_str == "deck-v1") {
+                        if (stats.upways_model_str == "s4c_lite_v2b") {
+                            ImGui::Text("  Upways S4c-Lite v2b:   %.3f ms", totMs);
+                            ImGui::TextDisabled("    - Prep + Dual-MV:    %.3f ms", dp.temporal_ms);
+                            ImGui::TextDisabled("    - S2D FasterNet:     %.3f ms", dp.neural_guide_ms);
+                            ImGui::TextDisabled("    - V-Cycle + Moments: %.3f ms", dp.upscale_resolve_ms);
+                            ImGui::TextDisabled("    - RegMLP v2b HR:     %.3f ms", dp.history_copy_ms);
+                        } else if (stats.upways_model_str == "deck-v1") {
                             ImGui::Text("  Upways Deck Lite v1: %.3f ms", totMs);
+                            ImGui::TextDisabled("    - Prep (L0 EMA):     %.3f ms", dp.temporal_ms);
+                            ImGui::TextDisabled("    - DP4a+DW Backbone:  %.3f ms", dp.neural_guide_ms);
+                            ImGui::TextDisabled("    - L0 Resolve MLP:    %.3f ms", dp.upscale_resolve_ms);
+                            ImGui::TextDisabled("    - Stage 4 HR SR:     %.3f ms", dp.history_copy_ms);
                         } else {
-                            ImGui::Text("  Upways v6.4 GenSS-RT:  %.3f ms", totMs);
+                            ImGui::Text(
+                                (stats.upways_model_str == "stage3_ssm")
+                                    ? "  Upways Stage 3 SSM:    %.3f ms"
+                                    : "  Upways Neural WMMA:    %.3f ms",
+                                totMs
+                            );
+                            ImGui::TextDisabled("    - Prep (L0 EMA):     %.3f ms", dp.temporal_ms);
+                            ImGui::TextDisabled("    - S1/S2Enc/S3Flow:   %.3f ms", dp.neural_guide_ms);
+                            ImGui::TextDisabled("    - Dec+L0 Resolve:    %.3f ms", dp.upscale_resolve_ms);
+                            ImGui::TextDisabled("    - Stage 4 HR SR:     %.3f ms", dp.history_copy_ms);
                         }
-                        ImGui::TextDisabled("    - Prep (L0 EMA):     %.3f ms", dp.temporal_ms);
-                        ImGui::TextDisabled(
-                            (stats.upways_model_str == "deck-v1") ? "    - DP4a+DW Backbone:  %.3f ms" : "    - S1/S2Enc/S3Flow:   %.3f ms",
-                            dp.neural_guide_ms);
-                        ImGui::TextDisabled(
-                            (stats.upways_model_str == "deck-v1") ? "    - L0 Resolve MLP:    %.3f ms" : "    - Dec+L0 Resolve:    %.3f ms",
-                            dp.upscale_resolve_ms);
-                        ImGui::TextDisabled("    - Stage 4 HR SR:     %.3f ms", dp.history_copy_ms);
                     } else if (dp.mode == "reblur") {
                         ImGui::Text("  ReBLUR v2 (3-Pass):    %.3f ms", totMs);
                         ImGui::TextDisabled("    - Temporal + VMV:    %.3f ms", dp.temporal_ms);
@@ -1670,10 +1681,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "Upways Model (Live A/B | D-Pad L/R or B):");
                 const float abBtnW = (availW - spacingX * 2.0f) / 3.0f;
                 const bool upwaysOn = (config.denoiser_mode == DenoiserMode::Upways || config.upscaler_mode == UpscalerMode::Upways);
-                const bool fp8Supp = stats.has_shader_float8 && stats.has_fp8_coop_matrix;
-                const bool int8WmmaSupp = stats.has_int8_coop_matrix;
-                const bool activeFp8 = upwaysOn && stats.upways_precision_str == "fp8";
-                const bool activeInt8 = upwaysOn && stats.upways_precision_str == "int8";
+                const bool fp16WmmaSupp = stats.has_fp16_coop_matrix;
+                const bool activeS3 = upwaysOn && (stats.upways_model_str == "stage3_ssm");
+                const bool activeS4 = upwaysOn && (stats.upways_model_str == "s4c_lite_v2b");
 
                 auto activateUpwaysModelBtn = [&](const char* lbl, bool active, bool supported, const char* tip, auto applyFn) {
                     if (!supported) {
@@ -1718,18 +1728,18 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     }
                 };
 
-                activateUpwaysModelBtn("Upways FP8", activeFp8, fp8Supp,
-                    "Upways Vulkan 1.4+ Wave32 FP8 E4M3fn WMMA (RDNA 4 primary tier).", [&]() {
+                activateUpwaysModelBtn("Stage 3 SSM", activeS3, fp16WmmaSupp,
+                    "Upways Stage 3 Spatial SSM + SoftMoE (Wave32 FP16 WMMA, default Auto model).", [&]() {
                         ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::Auto;
-                        config.upways_precision = UpwaysPrecision::Fp8;
+                        config.upways_model = UpwaysModel::Stage3Ssm;
+                        config.upways_precision = UpwaysPrecision::Fp16;
                     });
                 ImGui::SameLine();
-                activateUpwaysModelBtn("Upways INT8", activeInt8, int8WmmaSupp,
-                    "Upways Vulkan 1.4+ Wave32 INT8 WMMA (RDNA 3/3.5/4 cooperative matrix).", [&]() {
+                activateUpwaysModelBtn("S4c-Lite v2b", activeS4, fp16WmmaSupp,
+                    "Upways S4c-Lite RegMLP v2b (247K-param S2D FasterNet + Convex V-Cycle + 1-Pass RegMLP HR, Wave32 FP16 WMMA).", [&]() {
                         ensureUpwaysActive();
-                        config.upways_model = UpwaysModel::Auto;
-                        config.upways_precision = UpwaysPrecision::Int8;
+                        config.upways_model = UpwaysModel::S4cLiteV2b;
+                        config.upways_precision = UpwaysPrecision::Fp16;
                     });
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.36f, 0.64f, 1.0f));
