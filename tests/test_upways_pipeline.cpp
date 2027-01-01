@@ -1595,6 +1595,110 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // 5f. Live Upways S4c-Lite RegMLP v2b (opt-in, UWSW v5) 2x + 1x + DRS Resize + Validation
+            std::cout << "[TEST 5f] Live GPU " << targetGpu << " Upways S4cLiteV2b (opt-in, UWSW v5) 2x/1x + DRS..." << std::endl;
+            {
+                const auto s4Shaders = UpwaysPipeline::loadStudentShaders(loadSpv);
+                const std::string s4WeightsPath = UpwaysPipeline::resolveS4WeightsPath("");
+                check_true(s4Shaders.validS4(), "All 19 Upways S4cLiteV2b SPIR-V binaries loaded");
+                check_true(!s4WeightsPath.empty(), "Standalone UWSW v5 S4cLiteV2b weights located");
+                const UpwaysModel s4Model = UpwaysPipeline::selectModel(
+                    vkCtx.getPhysicalDevice(), UpwaysModel::S4cLiteV2b, vkCtx.getInstance()
+                );
+                check_true(s4Model == UpwaysModel::S4cLiteV2b, "Explicit S4cLiteV2b resolves to S4cLiteV2b");
+                if (s4Shaders.validS4() && !s4WeightsPath.empty()) {
+                    UpwaysPipeline s4Pipe(
+                        device, vkCtx.getPhysicalDevice(), allocator,
+                        64u, 64u, 128u, 128u,
+                        passSpv, "", true,
+                        VK_FORMAT_R16G16B16A16_SFLOAT, UpwaysComputePrecision::Fp16, 128u,
+                        s4Shaders, UpwaysModel::S4cLiteV2b
+                    );
+                    check_true(s4Pipe.isInitialized() && s4Pipe.getModel() == UpwaysModel::S4cLiteV2b,
+                               "UpwaysPipeline(S4cLiteV2b) initializes S4cLiteV2b");
+                    check_true(s4Pipe.getPrecision() == UpwaysComputePrecision::Fp16,
+                               "S4cLiteV2b uses Wave32 FP16 precision");
+                    bindGbuf(s4Pipe, g64Tex);
+                    Buffer s4HrRb(allocator, 128ULL * 128ULL * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    for (uint32_t f = 0u; f < 3u; ++f) {
+                        vkResetCommandBuffer(cmd, 0);
+                        vkBeginCommandBuffer(cmd, &beginInfo);
+                        s4Pipe.recordFrame(cmd, f, f == 0u, { (f == 1u) ? 0.25f : -0.25f, (f == 2u) ? 0.25f : -0.25f }, false, false, 1.0f);
+                        if (f == 2u) {
+                            VkMemoryBarrier2 rb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                            rb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                            rb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                            rb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                            rb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                            VkDependencyInfo rd{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                            rd.memoryBarrierCount = 1u; rd.pMemoryBarriers = &rb;
+                            vkCmdPipelineBarrier2(cmd, &rd);
+                            VkBufferImageCopy rHr{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 128u, 128u, 1u } };
+                            vkCmdCopyImageToBuffer(cmd, s4Pipe.getOutputImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, s4HrRb.getBuffer(), 1u, &rHr);
+                        }
+                        vkEndCommandBuffer(cmd);
+                        VkSubmitInfo s{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                        s.commandBufferCount = 1u; s.pCommandBuffers = &cmd;
+                        check_true(vkQueueSubmit(queue, 1u, &s, VK_NULL_HANDLE) == VK_SUCCESS, "Submit S4cLiteV2b 2x frame");
+                        vkQueueWaitIdle(queue);
+                    }
+                    check_true(s4Pipe.getLastPassTimings().valid, "S4cLiteV2b VkQueryPool timings valid");
+                    s4HrRb.invalidate();
+                    const uint16_t* hrP = static_cast<const uint16_t*>(s4HrRb.map());
+                    bool hrOk = (hrP != nullptr);
+                    double hrSum = 0.0;
+                    if (hrP) {
+                        for (size_t i = 0; i < 128ULL * 128ULL * 4ULL; ++i) {
+                            const float v = glm::unpackHalf1x16(hrP[i]);
+                            if (!std::isfinite(v) || v < 0.0f) hrOk = false;
+                            if ((i & 3ULL) < 3ULL) hrSum += v;
+                        }
+                        s4HrRb.unmap();
+                    }
+                    check_true(hrOk && hrSum > 100.0, "S4cLiteV2b 2x HR output is finite and non-zero");
+
+                    // Native 1.0x resize check (RegMLP v2b always runs at 1.0x too)
+                    s4Pipe.resize(64u, 64u, 64u, 64u, false, 64u);
+                    bindGbuf(s4Pipe, g64Tex);
+                    submitFrame(s4Pipe, 0u, true, { 0.0f, 0.0f }, false);
+                    submitFrame(s4Pipe, 1u, false, { 0.25f, -0.25f }, false);
+                    Buffer s4NatRb(allocator, 64ULL * 64ULL * 8ULL, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+                    vkResetCommandBuffer(cmd, 0);
+                    vkBeginCommandBuffer(cmd, &beginInfo);
+                    s4Pipe.recordFrame(cmd, 2u, false, { -0.25f, 0.25f }, false, false, 1.0f);
+                    VkMemoryBarrier2 nrb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+                    nrb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    nrb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    nrb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    nrb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    VkDependencyInfo nrd{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+                    nrd.memoryBarrierCount = 1u; nrd.pMemoryBarriers = &nrb;
+                    vkCmdPipelineBarrier2(cmd, &nrd);
+                    VkBufferImageCopy rNat{ 0u, 0u, 0u, { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u }, { 0, 0, 0 }, { 64u, 64u, 1u } };
+                    vkCmdCopyImageToBuffer(cmd, s4Pipe.getOutputImage()->getImage(), VK_IMAGE_LAYOUT_GENERAL, s4NatRb.getBuffer(), 1u, &rNat);
+                    vkEndCommandBuffer(cmd);
+                    VkSubmitInfo ns{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    ns.commandBufferCount = 1u; ns.pCommandBuffers = &cmd;
+                    check_true(vkQueueSubmit(queue, 1u, &ns, VK_NULL_HANDLE) == VK_SUCCESS, "Submit S4cLiteV2b 1x frame");
+                    vkQueueWaitIdle(queue);
+                    s4NatRb.invalidate();
+                    const uint16_t* natP = static_cast<const uint16_t*>(s4NatRb.map());
+                    bool natOk = (natP != nullptr);
+                    double natSum = 0.0;
+                    if (natP) {
+                        for (size_t i = 0; i < 64ULL * 64ULL * 4ULL; ++i) {
+                            const float v = glm::unpackHalf1x16(natP[i]);
+                            if (!std::isfinite(v) || v < 0.0f) natOk = false;
+                            if ((i & 3ULL) < 3ULL) natSum += v;
+                        }
+                        s4NatRb.unmap();
+                    }
+                    check_true(natOk && natSum > 25.0, "S4cLiteV2b 1x output is finite and non-zero");
+                }
+            }
+
             vkDeviceWaitIdle(device);
             vkDestroyCommandPool(device, cmdPool, nullptr);
             check_true(vkCtx.getValidationErrors() == 0u, "Zero Vulkan validation errors in UpwaysPipeline tests");

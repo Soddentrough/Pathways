@@ -460,6 +460,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
         if (isDeck) {
             modelFullLabel = std::format("Upways Deck Lite v1 (INT8 DP4a · {})", modeRole);
             modelGraphTag = "Deck Lite v1 [INT8 DP4a]";
+        } else if (stats.upways_model_str == "s4c_lite_v2b") {
+            modelFullLabel = std::format("Upways S4c-Lite RegMLP v2b (FP16 WMMA · {})", modeRole);
+            modelGraphTag = "Upways S4c-Lite v2b [FP16 WMMA]";
         } else if (stats.upways_model_str == "stage3_ssm") {
             modelFullLabel = std::format("Upways Stage 3 Spatial SSM (FP16 WMMA · {})", modeRole);
             modelGraphTag = "Upways S3 SSM [FP16 WMMA]";
@@ -1583,8 +1586,9 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                     (hwMl && isFsr4Selected) ? "AMD FSR 4.1.2 ML" :
                     isFsr3Selected ? "AMD FSR 3.1.6" :
                     (config.upscaler_mode == UpscalerMode::Upways)
-                        ? ((stats.upways_model_str == "stage3_ssm") ? "Upways Stage 3 Spatial SSM [FP16 WMMA] SR"
-                           : ((stats.upways_model_str == "deck-v1") ? "Upways Deck Lite [INT8 DP4a] SR" : "Upways WMMA Neural SR"))
+                        ? ((stats.upways_model_str == "s4c_lite_v2b") ? "Upways S4c-Lite RegMLP v2b [FP16 WMMA] SR"
+                           : ((stats.upways_model_str == "stage3_ssm") ? "Upways Stage 3 Spatial SSM [FP16 WMMA] SR"
+                              : ((stats.upways_model_str == "deck-v1") ? "Upways Deck Lite [INT8 DP4a] SR" : "Upways WMMA Neural SR")))
                         : "Disabled";
                 ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f),
                                    "Active: %s  |  %ux%u -> %ux%u (%.0f%% Scale)",
@@ -2798,6 +2802,8 @@ bool GuiManager::render(VkCommandBuffer cmd, VkImageView targetView, uint32_t wi
                 const ModelOption modelOptions[] = {
                     { UpwaysModel::Auto, "Auto (Upways Stage 3 Spatial SSM Wave32 WMMA)", stats.supports_upways,
                       "Automatically selects Upways Stage 3 Spatial SSM + SoftMoE Wave32 FP16 WMMA when weights are available." },
+                    { UpwaysModel::S4cLiteV2b, "Upways S4c-Lite RegMLP v2b (Opt-in Wave32 FP16 WMMA)", stats.supports_upways && stats.has_fp16_coop_matrix,
+                      "L1-resident 247K-param S2D FasterNet + pure convex V-cycle pyramid + single-pass RegisterMLPHRResolverV2b." },
                     { UpwaysModel::Stage3Ssm, "Upways Stage 3 Spatial SSM + SoftMoE (Wave32 FP16 WMMA)", stats.supports_upways && stats.has_fp16_coop_matrix,
                       "Fused Wave32 FP16 WMMA + SNORM8: Dual-MV T-SSM + 2D Spatial SSM + SoftMaterialMoE + 1-Pass Catmull-Rom Phase HR." },
                     { UpwaysModel::V8, "Upways V8 Exp12a (Legacy Wave32 FP16 WMMA + HR Guide)", stats.supports_upways && stats.has_fp16_coop_matrix,

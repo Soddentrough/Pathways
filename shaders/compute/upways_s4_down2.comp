@@ -1,0 +1,97 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s4_common.glsl"
+
+// S4c_Lite_RegMLP_HR_v2b 2x2 strided Conv2d(IN_C -> OUT_C, k=2, s=2) via Wave32 FP16 WMMA.
+// Replicate-clamps odd input dimensions to match F.pad(..., mode="replicate").
+layout(local_size_x = 32) in;
+
+#ifndef IN_C
+#define IN_C 48
+#endif
+#ifndef OUT_C
+#define OUT_C 64
+#endif
+
+const uint U_IN  = uint(IN_C) / 8u;
+const uint U_4IN = U_IN * 4u;
+const uint T_4IN = (uint(IN_C) * 4u) / 16u;
+const uint U_OUT = uint(OUT_C) / 8u;
+const uint T_OUT = uint(OUT_C) / 16u;
+
+layout(push_constant) uniform DownPc {
+    int inW, inH, inS;
+    int outW, outH, outS, outPH;
+    int pad0;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XIn   { uvec4 xIn[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer DW    { uvec4 dW[]; };   // [4*IN_C * U_OUT]
+layout(set = 0, binding = 2, std430) readonly  buffer DB    { float dB[]; };   // [OUT_C]
+layout(set = 0, binding = 3, std430) writeonly buffer XOut  { uvec4 xOut[]; };
+
+shared uvec4 shIn[32u * U_4IN];
+shared uvec4 shOut[32u * U_OUT];
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex; // 0..31 -> 16x2
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int px = int(tileX * 16u + s);
+    const int py = int(tileY * 2u + row);
+    const bool inPad = (px < pc.outS && py < pc.outPH);
+    const bool valid = (px < pc.outW && py < pc.outH);
+
+    const uint inBase = li * U_4IN;
+    if (valid) {
+        // Exact order matching export_s4_weights.py `_pack_down2_f16`: ((dy*2+dx)*IN_C + ic)
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                int sx = min(px * 2 + dx, pc.inW - 1);
+                int sy = min(py * 2 + dy, pc.inH - 1);
+                uint sBase = (uint(sy) * uint(pc.inS) + uint(sx)) * U_IN;
+                uint dBase = inBase + uint(dy * 2 + dx) * U_IN;
+                for (uint k = 0u; k < U_IN; ++k) shIn[dBase + k] = xIn[sBase + k];
+            }
+        }
+    } else {
+        for (uint k = 0u; k < U_4IN; ++k) shIn[inBase + k] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint aOff = r * 16u * U_4IN;
+        for (uint nt = 0u; nt < T_OUT; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, dB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < T_4IN; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shIn, aOff + kt * 2u, U_4IN, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, dW, (kt * 16u) * U_OUT + nt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shOut, r * 16u * U_OUT + nt * 2u, U_OUT, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    if (inPad) {
+        uint oBase = (uint(py) * uint(pc.outS) + uint(px)) * U_OUT;
+        if (valid) {
+            for (uint k = 0u; k < U_OUT; ++k) xOut[oBase + k] = shOut[li * U_OUT + k];
+        } else {
+            for (uint k = 0u; k < U_OUT; ++k) xOut[oBase + k] = uvec4(0u);
+        }
+    }
+}

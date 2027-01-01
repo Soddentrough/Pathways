@@ -1,0 +1,264 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s4_common.glsl"
+
+// S4c_Lite_RegMLP_HR_v2b Progressive V-Cycle convex pyramid filter + downward gather + blend.
+// Specialized by:
+//   -DCH=96 -DMODE=3 : L3 filter-only (filt3)
+//   -DCH=64 -DMODE=2 : L2 filter + gather(L3) + blend
+//   -DCH=48 -DMODE=1 : L1 filter + gather(L2) + blend + state_head -> nextHHalf
+//   -DCH=32 -DMODE=0 : L0 filter + gather(L1) + blend + remodulate -> cleanRadLr, okLr, uCleanRadLrImg
+layout(local_size_x = 32) in;
+
+#ifndef CH
+#define CH 32
+#endif
+#ifndef MODE
+#define MODE 0
+#endif
+
+const uint U_CH = uint(CH) / 8u;
+const uint T_CH = uint(CH) / 16u;
+
+layout(push_constant) uniform VcPc {
+    int w, h, s, pH;
+    int cW, cH, cS, flags; // flags bit4 = skipDisplayImg
+    float exposureScale;
+    uint pad0, pad1, pad2;
+} pc;
+
+layout(set = 0, binding = 0,  std430) readonly  buffer FeatIn      { uvec4 featIn[]; };      // [N * U_CH] FP16
+layout(set = 0, binding = 1,  std430) readonly  buffer VcW         { uvec4 vcW[]; };         // [CH * 4]
+layout(set = 0, binding = 2,  std430) readonly  buffer VcB         { float vcB[]; };         // [32]
+layout(set = 0, binding = 3,  std430) readonly  buffer DiffFine    { uvec2 diffFine[]; };
+layout(set = 0, binding = 4,  std430) readonly  buffer SpecFine    { uvec2 specFine[]; };
+layout(set = 0, binding = 5,  std430) readonly  buffer DiffCoarse  { uvec2 diffCoarse[]; };  // MODE < 3
+layout(set = 0, binding = 6,  std430) readonly  buffer SpecCoarse  { uvec2 specCoarse[]; };  // MODE < 3
+layout(set = 0, binding = 7,  std430) readonly  buffer StHeadW     { uvec4 stHeadW[]; };     // MODE == 1 [48*2]
+layout(set = 0, binding = 8,  std430) readonly  buffer StHeadB     { float stHeadB[]; };     // MODE == 1 [16]
+layout(set = 0, binding = 9,  std430) readonly  buffer SkyH1In     { uint  skyH1[]; };       // MODE == 1
+layout(set = 0, binding = 10, std430) readonly  buffer GuidesL0    { uvec4 guidesL0[]; };    // MODE == 0
+layout(set = 0, binding = 11, std430) readonly  buffer RadRemodIn  { uvec4 radRemod[]; };    // MODE == 0
+layout(set = 0, binding = 12, std430) writeonly buffer DiffOut     { uvec2 diffOut[]; };     // MODE > 0
+layout(set = 0, binding = 13, std430) writeonly buffer SpecOut     { uvec2 specOut[]; };     // MODE > 0
+layout(set = 0, binding = 14, std430) writeonly buffer NextHHalf   { uvec4 nextHHalf[]; };   // MODE == 1 [N*2]
+layout(set = 0, binding = 15, std430) writeonly buffer CleanRadOut { uvec2 cleanRadOut[]; }; // MODE == 0 [N] FP16x4
+layout(set = 0, binding = 16, std430) writeonly buffer OkLrOut     { uvec2 okLrOut[]; };     // MODE == 0 [N] FP16x4
+layout(set = 0, binding = 17, rgba16f) writeonly uniform image2D uCleanRadLr;                // MODE == 0
+
+shared uvec4 shFeat[32u * U_CH];
+shared uvec4 shOut[32u * 4u]; // 32 x 32 FP16: [flD(9), flS(9), gD(4), gS(4), b(4), pad(2)]
+#if MODE == 1
+shared uvec4 shSt[32u * 2u];  // 32 x 16 FP16
+#endif
+
+void sampleCoarseRad(int ox, int oy, out vec3 d0, out vec3 d1, out vec3 s0, out vec3 s1, float sx, float sy, int px, int py) {
+    float cx = (float(px) + 0.5) * sx - 0.5;
+    float cy = (float(py) + 0.5) * sy - 0.5;
+    ivec2 i0 = ivec2(floor(vec2(cx, cy)));
+    vec2 f = clamp(vec2(cx, cy) - vec2(i0), vec2(0.0), vec2(1.0));
+    float w[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+    d0 = vec3(0.0); d1 = vec3(0.0); s0 = vec3(0.0); s1 = vec3(0.0);
+    for (int t = 0; t < 4; ++t) {
+        // Exact F.pad(coarse, (1,1,1,1), mode="replicate") shifted index clamped to [0, cW-1]x[0, cH-1]
+        ivec2 qc = clamp(i0 + off[t] + ivec2(ox, oy), ivec2(0), ivec2(pc.cW - 1, pc.cH - 1));
+        uint qi = uint(qc.y) * uint(pc.cS) + uint(qc.x);
+        vec3 td0, td1, ts0, ts1;
+        unpackRad2Rgb9e5(diffCoarse[qi], td0, td1);
+        unpackRad2Rgb9e5(specCoarse[qi], ts0, ts1);
+        d0 += td0 * w[t]; d1 += td1 * w[t];
+        s0 += ts0 * w[t]; s1 += ts1 * w[t];
+    }
+}
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex; // 0..31 -> 16x2
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int px = int(tileX * 16u + s);
+    const int py = int(tileY * 2u + row);
+    const uint idx = uint(py) * uint(pc.s) + uint(px);
+    const bool inPad = (px < pc.s && py < pc.pH);
+    const bool valid = (px < pc.w && py < pc.h);
+
+    const uint fBase = li * U_CH;
+    if (valid) {
+        uint gBase = idx * U_CH;
+        for (uint k = 0u; k < U_CH; ++k) shFeat[fBase + k] = featIn[gBase + k];
+    } else {
+        for (uint k = 0u; k < U_CH; ++k) shFeat[fBase + k] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    // 1. WMMA vcK (CH -> 32)
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint aOff = r * 16u * U_CH;
+        for (uint nt = 0u; nt < 2u; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, vcB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < T_CH; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shFeat, aOff + kt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, vcW, (kt * 16u) * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shOut, r * 16u * 4u + nt * 2u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+
+#if MODE == 1
+    // Also compute state_head(48 -> 16) while d1 is hot in shFeat!
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint aOff = r * 16u * U_CH;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, stHeadB, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < T_CH; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shFeat, aOff + kt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, stHeadW, (kt * 16u) * 2u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shSt, r * 16u * 2u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#endif
+    subgroupMemoryBarrierShared();
+
+    if (!inPad) return;
+    if (!valid) {
+#if MODE > 0
+        diffOut[idx] = uvec2(0u);
+        specOut[idx] = uvec2(0u);
+#endif
+#if MODE == 1
+        nextHHalf[idx * 2u + 0u] = uvec4(0u);
+        nextHHalf[idx * 2u + 1u] = uvec4(0u);
+#endif
+#if MODE == 0
+        cleanRadOut[idx] = uvec2(0u);
+        okLrOut[idx] = uvec2(0u);
+#endif
+        return;
+    }
+
+#if MODE == 1
+    {
+        bool sk = (skyH1[idx] != 0u);
+        if (sk) {
+            nextHHalf[idx * 2u + 0u] = uvec4(0u);
+            nextHHalf[idx * 2u + 1u] = uvec4(0u);
+        } else {
+            vec4 a0, a1, b0, b1;
+            unpackUvec4(shSt[li * 2u + 0u], a0, a1);
+            unpackUvec4(shSt[li * 2u + 1u], b0, b1);
+            nextHHalf[idx * 2u + 0u] = packUvec4(tanh(clamp(a0, vec4(-10.0), vec4(10.0))), tanh(clamp(a1, vec4(-10.0), vec4(10.0))));
+            nextHHalf[idx * 2u + 1u] = packUvec4(tanh(clamp(b0, vec4(-10.0), vec4(10.0))), tanh(clamp(b1, vec4(-10.0), vec4(10.0))));
+        }
+    }
+#endif
+
+    vec4 v[8];
+    for (uint k = 0u; k < 4u; ++k) {
+        unpackUvec4(shOut[li * 4u + k], v[k * 2u + 0u], v[k * 2u + 1u]);
+    }
+    float flD[9], flS[9];
+    float maxFd = -1e30, maxFs = -1e30;
+    for (int i = 0; i < 9; ++i) {
+        flD[i] = v[i >> 2][i & 3];
+        int si = 9 + i;
+        flS[i] = v[si >> 2][si & 3];
+        maxFd = max(maxFd, flD[i]);
+        maxFs = max(maxFs, flS[i]);
+    }
+    float wd[9], ws[9], sumWd = 0.0, sumWs = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        wd[i] = exp(flD[i] - maxFd); sumWd += wd[i];
+        ws[i] = exp(flS[i] - maxFs); sumWs += ws[i];
+    }
+    float invWd = 1.0 / max(sumWd, 1e-12);
+    float invWs = 1.0 / max(sumWs, 1e-12);
+
+    vec3 df0 = vec3(0.0), df1 = vec3(0.0), sf0 = vec3(0.0), sf1 = vec3(0.0);
+    int kTap = 0;
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            int qx = clamp(px + ox, 0, pc.w - 1);
+            int qy = clamp(py + oy, 0, pc.h - 1);
+            uint qi = uint(qy) * uint(pc.s) + uint(qx);
+            vec3 td0, td1, ts0, ts1;
+            unpackRad2Rgb9e5(diffFine[qi], td0, td1);
+            unpackRad2Rgb9e5(specFine[qi], ts0, ts1);
+            float wtD = wd[kTap] * invWd;
+            float wtS = ws[kTap] * invWs;
+            df0 += td0 * wtD; df1 += td1 * wtD;
+            sf0 += ts0 * wtS; sf1 += ts1 * wtS;
+            kTap++;
+        }
+    }
+
+#if MODE < 3
+    // Downward gather from coarse (4 bilinear shifted taps: (0,0), (+1,0), (0,+1), (0,-1)) + sigmoid blend
+    float gd[4] = float[4](v[4].z, v[4].w, v[5].x, v[5].y);
+    float gs[4] = float[4](v[5].z, v[5].w, v[6].x, v[6].y);
+    float mGd = max(max(gd[0], gd[1]), max(gd[2], gd[3]));
+    float mGs = max(max(gs[0], gs[1]), max(gs[2], gs[3]));
+    float wGd[4], wGs[4], sGd = 0.0, sGs = 0.0;
+    for (int t = 0; t < 4; ++t) {
+        wGd[t] = exp(gd[t] - mGd); sGd += wGd[t];
+        wGs[t] = exp(gs[t] - mGs); sGs += wGs[t];
+    }
+    float sx = float(pc.cW) / float(max(pc.w, 1));
+    float sy = float(pc.cH) / float(max(pc.h, 1));
+    const ivec2 gOff[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1));
+    vec3 cd0 = vec3(0.0), cd1 = vec3(0.0), cs0 = vec3(0.0), cs1 = vec3(0.0);
+    for (int t = 0; t < 4; ++t) {
+        vec3 td0, td1, ts0, ts1;
+        sampleCoarseRad(gOff[t].x, gOff[t].y, td0, td1, ts0, ts1, sx, sy, px, py);
+        float wdT = wGd[t] / max(sGd, 1e-12);
+        float wsT = wGs[t] / max(sGs, 1e-12);
+        cd0 += td0 * wdT; cd1 += td1 * wdT;
+        cs0 += ts0 * wsT; cs1 += ts1 * wsT;
+    }
+    float bd0 = sigm(v[6].z), bd1 = sigm(v[6].w);
+    float bs0 = sigm(v[7].x), bs1 = sigm(v[7].y);
+    df0 = bd0 * df0 + (1.0 - bd0) * cd0;
+    df1 = bd1 * df1 + (1.0 - bd1) * cd1;
+    sf0 = bs0 * sf0 + (1.0 - bs0) * cs0;
+    sf1 = bs1 * sf1 + (1.0 - bs1) * cs1;
+#endif
+
+#if MODE > 0
+    diffOut[idx] = packRad2Rgb9e5(clampFp16Rgb(df0), clampFp16Rgb(df1));
+    specOut[idx] = packRad2Rgb9e5(clampFp16Rgb(sf0), clampFp16Rgb(sf1));
+#else
+    bool isSky = guideL0IsSky(guidesL0[idx]);
+    vec3 ad, asp, skipEff;
+    unpackRadRemodFp16(radRemod[idx], ad, asp, skipEff);
+    vec3 outDd = isSky ? vec3(0.0) : clampFp16Rgb(sanRgb(df0));
+    vec3 outId = isSky ? vec3(0.0) : clampFp16Rgb(sanRgb(df1));
+    vec3 outDs = isSky ? vec3(0.0) : clampFp16Rgb(sanRgb(sf0));
+    vec3 outIs = isSky ? vec3(0.0) : clampFp16Rgb(sanRgb(sf1));
+    vec3 cleanLr = isSky ? skipEff : clampFp16Rgb(sanRgb((outDd + outId) * ad + (outDs + outIs) * asp + skipEff));
+    vec3 ok = hdrLogOklab(cleanLr);
+    cleanRadOut[idx] = uvec2(packHalf2x16(cleanLr.rg), packHalf2x16(vec2(cleanLr.b, 0.0)));
+    okLrOut[idx] = uvec2(packHalf2x16(ok.xy), packHalf2x16(vec2(ok.z, 0.0)));
+    if ((pc.flags & 16u) == 0u) {
+        imageStore(uCleanRadLr, ivec2(px, py), vec4(cleanLr, 1.0));
+    }
+#endif
+}

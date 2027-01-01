@@ -362,7 +362,7 @@ void Config::printUsage(const char* progName) {
               << "  --reblur                Shortcut to enable Analytical ReBLUR real-time denoiser\n"
               << "  --upways                Shortcut to enable Upways real-time denoiser\n"
               << "  --scaler <algo> [preset] Super-resolution upscaler: 'upways', 'fsr' ('fsr3'/'fsr4'), or 'none' [default: none]\n"
-              << "  --upways-model <m>      Upways Vulkan 1.4+ Wave32 WMMA mode: 'auto' [default], 'v8', 'stage3_ssm', 'student', or 'passthrough'\n"
+              << "  --upways-model <m>      Upways Vulkan 1.4+ Wave32 WMMA mode: 'auto' [default], 's4c_lite_v2b', 'stage3_ssm', 'v8', 'student', or 'passthrough'\n"
               << "  --upways-precision <m>  Upways Wave32 WMMA precision: 'auto' [default: FP8->INT8->FP16], 'fp8', 'int8', 'fp16'\n"
               << "  --upways-band-halo <n>  mGPU Upways Band-Parallel LR halo rows per side (8..64, multiple of 4; default: 24)\n"
               << "  --adaptive-ray-budget <k> Closed-loop R8_UNORM adaptive wavefront extra ray cap K (0..8, default: 0)\n"
@@ -1192,10 +1192,12 @@ Config Config::parse(int argc, char* argv[]) {
                 cfg.upways_model = UpwaysModel::V8;
             } else if (v == "stage3_ssm" || v == "stage3-ssm" || v == "s3_ssm" || v == "s3") {
                 cfg.upways_model = UpwaysModel::Stage3Ssm;
+            } else if (v == "s4c_lite_v2b" || v == "s4c-lite-v2b" || v == "s4c_lite" || v == "s4c" || v == "s4") {
+                cfg.upways_model = UpwaysModel::S4cLiteV2b;
             } else if (v == "auto" || v == "wmma") {
                 cfg.upways_model = UpwaysModel::Auto;
             } else {
-                throw std::runtime_error("Unsupported --upways-model '" + raw + "': expected 'auto', 'v8', 'stage3_ssm', 'student', or 'passthrough'.");
+                throw std::runtime_error("Unsupported --upways-model '" + raw + "': expected 'auto', 's4c_lite_v2b', 'stage3_ssm', 'v8', 'student', or 'passthrough'.");
             }
         };
         if (arg == "--upways-model" && i + 1 < argc) {

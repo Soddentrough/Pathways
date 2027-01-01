@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s4_common.glsl"
+
+// S4c_Lite_RegMLP_HR_v2b LR 3x3 Oklab moments (replicate-padded box mean & std)
+// packed with lr_compact(8) into lrAux[N * 2] FP16: [lrCompact(8), mu_ok(3), std_ok(3), 0, 0].
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform MomPc {
+    int w, h, s, pH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer LrCompIn { uvec4 lrComp[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer OkLrIn   { uvec2 okLr[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer LrAuxOut { uvec4 lrAux[]; }; // [N * 2]
+
+void main() {
+    int px = int(gl_GlobalInvocationID.x);
+    int py = int(gl_GlobalInvocationID.y);
+    if (px >= pc.s || py >= pc.pH) return;
+    uint idx = uint(py) * uint(pc.s) + uint(px);
+    if (px >= pc.w || py >= pc.h) {
+        lrAux[idx * 2u + 0u] = uvec4(0u);
+        lrAux[idx * 2u + 1u] = uvec4(0u);
+        return;
+    }
+    vec3 sum = vec3(0.0);
+    vec3 sum2 = vec3(0.0);
+    for (int oy = -1; oy <= 1; ++oy) {
+        int qy = clamp(py + oy, 0, pc.h - 1);
+        for (int ox = -1; ox <= 1; ++ox) {
+            int qx = clamp(px + ox, 0, pc.w - 1);
+            uvec2 raw = okLr[uint(qy) * uint(pc.s) + uint(qx)];
+            vec2 p0 = unpackHalf2x16(raw.x);
+            vec2 p1 = unpackHalf2x16(raw.y);
+            vec3 o = vec3(p0.x, p0.y, p1.x);
+            sum += o;
+            sum2 += o * o;
+        }
+    }
+    vec3 mu = sum * (1.0 / 9.0);
+    vec3 stdV = sqrt(max(sum2 * (1.0 / 9.0) - mu * mu, vec3(0.0)) + 1e-6);
+    lrAux[idx * 2u + 0u] = lrComp[idx];
+    lrAux[idx * 2u + 1u] = packUvec4(vec4(mu, stdV.x), vec4(stdV.yz, 0.0, 0.0));
+}

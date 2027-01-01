@@ -1,0 +1,115 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s4_common.glsl"
+
+// S4c_Lite_RegMLP_HR_v2b exact learned soft 2x2 upward partitioning pool.
+// Specialized by -DPYR_LVL=0 (L0->L1, uses p0), -DPYR_LVL=1 (L1->L2, part1 on f1[48]), -DPYR_LVL=2 (L2->L3, part2 on f2[64]).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#ifndef PYR_LVL
+#define PYR_LVL 0
+#endif
+
+layout(push_constant) uniform PoolPc {
+    int fW, fH, fS;
+    int cW, cH, cS, cPH;
+    int pad0;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer DiffIn  { uvec2 diffIn[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer SpecIn  { uvec2 specIn[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer MaskIn  { uint  maskIn[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer AuxIn   { uint  auxIn[]; };   // LVL0: p0[half2]; LVL1/2: feat[uvec4]
+layout(set = 0, binding = 4, std430) readonly  buffer PartW   { float partW[]; };   // LVL1/2: [2 * C]
+layout(set = 0, binding = 5, std430) readonly  buffer PartB   { float partB[]; };   // LVL1/2: [2]
+layout(set = 0, binding = 6, std430) writeonly buffer DiffOut { uvec2 diffOut[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer SpecOut { uvec2 specOut[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer MaskOut { uint  maskOut[]; };
+
+vec2 evalPartLogit(int fx, int fy) {
+    uint fi = uint(fy) * uint(pc.fS) + uint(fx);
+#if PYR_LVL == 0
+    return unpackHalf2x16(auxIn[fi]);
+#else
+    const uint C = (PYR_LVL == 1) ? 48u : 64u;
+    const uint U = C / 8u;
+    float s0 = partB[0];
+    float s1 = partB[1];
+    uint base = fi * U * 4u; // AuxIn is uint[] view of uvec4[]
+    for (uint k = 0u; k < U; ++k) {
+        uvec4 q = uvec4(auxIn[base + k * 4u + 0u], auxIn[base + k * 4u + 1u],
+                        auxIn[base + k * 4u + 2u], auxIn[base + k * 4u + 3u]);
+        vec4 a, b;
+        unpackUvec4(q, a, b);
+        uint cb = k * 8u;
+        s0 += a.x * partW[cb + 0u] + a.y * partW[cb + 1u] + a.z * partW[cb + 2u] + a.w * partW[cb + 3u]
+            + b.x * partW[cb + 4u] + b.y * partW[cb + 5u] + b.z * partW[cb + 6u] + b.w * partW[cb + 7u];
+        uint cb1 = C + cb;
+        s1 += a.x * partW[cb1 + 0u] + a.y * partW[cb1 + 1u] + a.z * partW[cb1 + 2u] + a.w * partW[cb1 + 3u]
+            + b.x * partW[cb1 + 4u] + b.y * partW[cb1 + 5u] + b.z * partW[cb1 + 6u] + b.w * partW[cb1 + 7u];
+    }
+    return vec2(s0, s1);
+#endif
+}
+
+void main() {
+    int cx = int(gl_GlobalInvocationID.x);
+    int cy = int(gl_GlobalInvocationID.y);
+    if (cx >= pc.cS || cy >= pc.cPH) return;
+    uint ci = uint(cy) * uint(pc.cS) + uint(cx);
+    if (cx >= pc.cW || cy >= pc.cH) {
+        diffOut[ci] = uvec2(0u);
+        specOut[ci] = uvec2(0u);
+        maskOut[ci] = 0u;
+        return;
+    }
+
+    vec3 d0[4], d1[4], s0[4], s1[4];
+    float ld[4], ls[4], m[4];
+    float mSum = 0.0;
+    float maxD = -1e30, maxS = -1e30;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            int rawX = cx * 2 + dx;
+            int rawY = cy * 2 + dy;
+            bool inOrig = (rawX < pc.fW && rawY < pc.fH);
+            int fx = min(rawX, pc.fW - 1);
+            int fy = min(rawY, pc.fH - 1);
+            uint fi = uint(fy) * uint(pc.fS) + uint(fx);
+            int t = dy * 2 + dx;
+            unpackRad2Rgb9e5(diffIn[fi], d0[t], d1[t]);
+            unpackRad2Rgb9e5(specIn[fi], s0[t], s1[t]);
+            float mk = inOrig ? ((maskIn[fi] != 0u) ? 1.0 : 0.0) : 0.0;
+            m[t] = mk;
+            mSum += mk;
+            vec2 lg = evalPartLogit(fx, fy);
+            ld[t] = (mk > 0.5) ? lg.x : -30.0;
+            ls[t] = (mk > 0.5) ? lg.y : -30.0;
+            maxD = max(maxD, ld[t]);
+            maxS = max(maxS, ls[t]);
+        }
+    }
+
+    float wd[4], ws[4], sd = 0.0, ss = 0.0;
+    for (int t = 0; t < 4; ++t) {
+        wd[t] = exp(ld[t] - maxD); sd += wd[t];
+        ws[t] = exp(ls[t] - maxS); ss += ws[t];
+    }
+    float invD = 1.0 / max(sd, 1e-12);
+    float invS = 1.0 / max(ss, 1e-12);
+
+    vec3 pd0 = vec3(0.0), pd1 = vec3(0.0), ps0 = vec3(0.0), ps1 = vec3(0.0);
+    for (int t = 0; t < 4; ++t) {
+        float wdt = wd[t] * invD;
+        float wst = ws[t] * invS;
+        pd0 += d0[t] * wdt; pd1 += d1[t] * wdt;
+        ps0 += s0[t] * wst; ps1 += s1[t] * wst;
+    }
+
+    diffOut[ci] = packRad2Rgb9e5(clampFp16Rgb(pd0), clampFp16Rgb(pd1));
+    specOut[ci] = packRad2Rgb9e5(clampFp16Rgb(ps0), clampFp16Rgb(ps1));
+    maskOut[ci] = (mSum > 0.5) ? 1u : 0u;
+}

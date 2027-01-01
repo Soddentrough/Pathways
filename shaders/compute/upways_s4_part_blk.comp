@@ -1,0 +1,204 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s4_common.glsl"
+
+// S4c_Lite_RegMLP_HR_v2b FasterNet PartialResBlk (Wave32 FP16 WMMA, 2 waves = 16x2 tile):
+//   x_p = cat(Conv3x3(x[:, :P]), x[:, P:])
+//   out = x + pw2(GELU(pw1(x_p)))
+// Specialized for:
+//   (CH=48, EXP=64,  P=12, P_PAD=16)  -- 540p
+//   (CH=64, EXP=96,  P=16, P_PAD=16)  -- 270p
+//   (CH=96, EXP=128, P=24, P_PAD=32)  -- 135p
+layout(local_size_x = 64) in;
+
+#ifndef CH
+#define CH 48
+#endif
+#ifndef EXP
+#define EXP 64
+#endif
+#ifndef P_CH
+#define P_CH 12
+#endif
+#ifndef P_PAD
+#define P_PAD 16
+#endif
+
+const uint U_CH   = uint(CH) / 8u;
+const uint T_CH   = uint(CH) / 16u;
+const uint U_EXP  = uint(EXP) / 8u;
+const uint T_EXP  = uint(EXP) / 16u;
+const uint U_P    = uint(P_PAD) / 8u;
+const uint T_P    = uint(P_PAD) / 16u;
+const uint U_MAX  = (U_EXP > U_CH) ? U_EXP : U_CH;
+
+layout(push_constant) uniform DimPc {
+    int w, h, stride, padH;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer XIn     { uvec4 xIn[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer PconvW  { uvec4 pconvW[]; }; // [9 * P_PAD * U_P]
+layout(set = 0, binding = 2, std430) readonly  buffer PconvB  { float pconvB[]; }; // [P_PAD]
+layout(set = 0, binding = 3, std430) readonly  buffer Pw1W    { uvec4 pw1W[]; };   // [CH * U_EXP]
+layout(set = 0, binding = 4, std430) readonly  buffer Pw1B    { float pw1B[]; };   // [EXP]
+layout(set = 0, binding = 5, std430) readonly  buffer Pw2W    { uvec4 pw2W[]; };   // [EXP * U_CH]
+layout(set = 0, binding = 6, std430) readonly  buffer Pw2B    { float pw2B[]; };   // [CH]
+layout(set = 0, binding = 7, std430) writeonly buffer XOut    { uvec4 xOut[]; };
+
+shared uvec4 shHalo[4u * 18u * U_P];   // P_PAD halo for 18x4 patch
+shared uvec4 shX[32u * U_CH];          // original residual input
+shared uvec4 shXp[32u * U_CH];         // post-pconv input to pw1 (and pw2 output)
+shared uvec4 shMid[32u * U_MAX];       // pconv output / pw1 output
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex;
+    const uint wave = li >> 5u; // row 0 or 1
+
+    const int baseX = int(tileX * 16u) - 1;
+    const int baseY = int(tileY * 2u) - 1;
+
+    // 1. Load 18x4 halo of first P_CH channels (zero-masking [P_CH..P_PAD)).
+    const uint haloTot = 4u * 18u * U_P;
+    for (uint i = li; i < haloTot; i += 64u) {
+        uint k = i % U_P;
+        uint pix = i / U_P;
+        uint hy = pix / 18u;
+        uint hx = pix - hy * 18u;
+        int sx = clamp(baseX + int(hx), 0, pc.w - 1);
+        int sy = clamp(baseY + int(hy), 0, pc.h - 1);
+        uvec4 v = xIn[(uint(sy) * uint(pc.stride) + uint(sx)) * U_CH + k];
+        if (P_CH == 12 && k == 1u) {
+            v.z = 0u;
+            v.w = 0u;
+        } else if (P_CH == 24 && k == 3u) {
+            v = uvec4(0u);
+        }
+        shHalo[i] = v;
+    }
+
+    // 2. Load center 16x2 full CH channels into shX (and shXp tail [P_CH..CH) later).
+    const uint xTot = 32u * U_CH;
+    for (uint i = li; i < xTot; i += 64u) {
+        uint k = i % U_CH;
+        uint pix = i / U_CH;
+        uint row = pix >> 4u;
+        uint s = pix & 15u;
+        int sx = clamp(int(tileX * 16u + s), 0, pc.w - 1);
+        int sy = clamp(int(tileY * 2u + row), 0, pc.h - 1);
+        uvec4 v = xIn[(uint(sy) * uint(pc.stride) + uint(sx)) * U_CH + k];
+        shX[i] = v;
+        shXp[i] = v;
+    }
+    barrier();
+
+    // 3. Dense 3x3 pconv via Wave32 FP16 WMMA directly on shHalo (row=wave).
+    for (uint nt = 0u; nt < T_P; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pconvB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                uint tap = ky * 3u + kx;
+                uint wTapBase = tap * uint(P_PAD) * U_P;
+                uint hRowBase = ((wave + ky) * 18u + kx) * U_P;
+                for (uint kt = 0u; kt < T_P; ++kt) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                    coopMatLoad(a, shHalo, hRowBase + kt * 2u, U_P, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, pconvW, wTapBase + (kt * 16u) * U_P + nt * 2u, U_P, gl_CooperativeMatrixLayoutRowMajor);
+                    acc = coopMatMulAdd(a, b, acc);
+                }
+            }
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shMid, wave * 16u * U_P + nt * 2u, U_P, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // Merge pconv output [0..P_CH) into shXp, preserving untouched [P_CH..CH) from shX!
+    for (uint i = li; i < 32u * U_P; i += 64u) {
+        uint k = i % U_P;
+        uint pix = i / U_P;
+        uvec4 pv = shMid[i];
+        if (P_CH == 12 && k == 1u) {
+            uvec4 orig = shX[pix * U_CH + 1u];
+            shXp[pix * U_CH + 1u] = uvec4(pv.x, pv.y, orig.z, orig.w);
+        } else if (P_CH == 24 && k == 3u) {
+            // [24..32) belong to untouched tail — leave shXp as shX
+        } else {
+            shXp[pix * U_CH + k] = pv;
+        }
+    }
+    barrier();
+
+    // 4. WMMA pw1 (CH -> EXP) + GELU -> shMid
+    const uint wOffX = wave * 16u * U_CH;
+    const uint wOffE = wave * 16u * U_EXP;
+    for (uint nt = 0u; nt < T_EXP; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pw1B, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < T_CH; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shXp, wOffX + kt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pw1W, (kt * 16u) * U_EXP + nt * 2u, U_EXP, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) {
+            acc[i] = geluF(acc[i]);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shMid, wOffE + nt * 2u, U_EXP, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+
+    // 5. WMMA pw2 (EXP -> CH) -> shXp
+    for (uint nt = 0u; nt < T_CH; ++nt) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        coopMatLoad(acc, pw2B, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint kt = 0u; kt < T_EXP; ++kt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, shMid, wOffE + kt * 2u, U_EXP, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, pw2W, (kt * 16u) * U_CH + nt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+        coopMatStore(o16, shXp, wOffX + nt * 2u, U_CH, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // 6. Residual add shX + shXp -> write FP16 output
+    for (uint i = li; i < xTot; i += 64u) {
+        uint k = i % U_CH;
+        uint pix = i / U_CH;
+        uint row = pix >> 4u;
+        uint s = pix & 15u;
+        int px = int(tileX * 16u + s);
+        int py = int(tileY * 2u + row);
+        if (px >= pc.stride || py >= pc.padH) continue;
+        uint oIdx = (uint(py) * uint(pc.stride) + uint(px)) * U_CH + k;
+        if (px >= pc.w || py >= pc.h) {
+            xOut[oIdx] = uvec4(0u);
+            continue;
+        }
+        uvec4 r = shX[i];
+        uvec4 d = shXp[i];
+        xOut[oIdx] = uvec4(
+            packHalf2x16(unpackHalf2x16(r.x) + unpackHalf2x16(d.x)),
+            packHalf2x16(unpackHalf2x16(r.y) + unpackHalf2x16(d.y)),
+            packHalf2x16(unpackHalf2x16(r.z) + unpackHalf2x16(d.z)),
+            packHalf2x16(unpackHalf2x16(r.w) + unpackHalf2x16(d.w))
+        );
+    }
+}

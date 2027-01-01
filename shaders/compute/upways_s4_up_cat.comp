@@ -1,0 +1,124 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "upways_s4_common.glsl"
+
+// S4c_Lite_RegMLP_HR_v2b bilinear upsample + concat skip + 1x1 WMMA projection.
+// Specialized for:
+//   (COARSE_C=96, FINE_C=64) -- up2: 135p -> 270p
+//   (COARSE_C=64, FINE_C=48) -- up1: 270p -> 540p
+layout(local_size_x = 32) in;
+
+#ifndef COARSE_C
+#define COARSE_C 96
+#endif
+#ifndef FINE_C
+#define FINE_C 64
+#endif
+
+const uint U_C   = uint(COARSE_C) / 8u;
+const uint U_F   = uint(FINE_C) / 8u;
+const uint U_IN  = U_C + U_F;
+const uint T_IN  = uint(COARSE_C + FINE_C) / 16u;
+const uint T_OUT = uint(FINE_C) / 16u;
+
+layout(push_constant) uniform UpPc {
+    int cW, cH, cS;
+    int fW, fH, fS, fPH;
+    int pad0;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer CoarseIn { uvec4 coarseIn[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer FineIn   { uvec4 fineIn[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer UpW      { uvec4 upW[]; };    // [(COARSE_C+FINE_C) * U_F]
+layout(set = 0, binding = 3, std430) readonly  buffer UpB      { float upB[]; };    // [FINE_C]
+layout(set = 0, binding = 4, std430) writeonly buffer OutBuf   { uvec4 outBuf[]; };
+
+shared uvec4 shIn[32u * U_IN];
+shared uvec4 shOut[32u * U_F];
+
+void main() {
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationIndex; // 0..31 -> 16x2
+    const uint row = li >> 4u;
+    const uint s = li & 15u;
+    const int px = int(tileX * 16u + s);
+    const int py = int(tileY * 2u + row);
+    const bool inPad = (px < pc.fS && py < pc.fPH);
+    const bool valid = (px < pc.fW && py < pc.fH);
+
+    const uint inBase = li * U_IN;
+    if (valid) {
+        // Exact F.interpolate(..., mode="bilinear", align_corners=False)
+        const float sx = float(pc.cW) / float(max(pc.fW, 1));
+        const float sy = float(pc.cH) / float(max(pc.fH, 1));
+        const float cx = (float(px) + 0.5) * sx - 0.5;
+        const float cy = (float(py) + 0.5) * sy - 0.5;
+        const ivec2 i0 = ivec2(floor(vec2(cx, cy)));
+        const vec2 f = clamp(vec2(cx, cy) - vec2(i0), vec2(0.0), vec2(1.0));
+        const float w[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                                    (1.0 - f.x) * f.y, f.x * f.y);
+        const ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+        const ivec2 q[4] = ivec2[4](
+            clamp(i0 + off[0], ivec2(0), ivec2(pc.cW - 1, pc.cH - 1)),
+            clamp(i0 + off[1], ivec2(0), ivec2(pc.cW - 1, pc.cH - 1)),
+            clamp(i0 + off[2], ivec2(0), ivec2(pc.cW - 1, pc.cH - 1)),
+            clamp(i0 + off[3], ivec2(0), ivec2(pc.cW - 1, pc.cH - 1))
+        );
+        const uint qi[4] = uint[4](
+            (uint(q[0].y) * uint(pc.cS) + uint(q[0].x)) * U_C,
+            (uint(q[1].y) * uint(pc.cS) + uint(q[1].x)) * U_C,
+            (uint(q[2].y) * uint(pc.cS) + uint(q[2].x)) * U_C,
+            (uint(q[3].y) * uint(pc.cS) + uint(q[3].x)) * U_C
+        );
+        for (uint k = 0u; k < U_C; ++k) {
+            vec4 a0, a1, b0, b1, c0, c1, d0, d1;
+            unpackUvec4(coarseIn[qi[0] + k], a0, a1);
+            unpackUvec4(coarseIn[qi[1] + k], b0, b1);
+            unpackUvec4(coarseIn[qi[2] + k], c0, c1);
+            unpackUvec4(coarseIn[qi[3] + k], d0, d1);
+            vec4 s0 = a0 * w[0] + b0 * w[1] + c0 * w[2] + d0 * w[3];
+            vec4 s1 = a1 * w[0] + b1 * w[1] + c1 * w[2] + d1 * w[3];
+            shIn[inBase + k] = packUvec4(s0, s1);
+        }
+        uint fBase = (uint(py) * uint(pc.fS) + uint(px)) * U_F;
+        for (uint k = 0u; k < U_F; ++k) shIn[inBase + U_C + k] = fineIn[fBase + k];
+    } else {
+        for (uint k = 0u; k < U_IN; ++k) shIn[inBase + k] = uvec4(0u);
+    }
+    subgroupMemoryBarrierShared();
+
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint aOff = r * 16u * U_IN;
+        for (uint nt = 0u; nt < T_OUT; ++nt) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(acc, upB, nt * 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint kt = 0u; kt < T_IN; ++kt) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, shIn, aOff + kt * 2u, U_IN, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, upW, (kt * 16u) * U_F + nt * 2u, U_F, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o16 =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+            coopMatStore(o16, shOut, r * 16u * U_F + nt * 2u, U_F, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    subgroupMemoryBarrierShared();
+
+    if (inPad) {
+        uint oBase = (uint(py) * uint(pc.fS) + uint(px)) * U_F;
+        if (valid) {
+            for (uint k = 0u; k < U_F; ++k) outBuf[oBase + k] = shOut[li * U_F + k];
+        } else {
+            for (uint k = 0u; k < U_F; ++k) outBuf[oBase + k] = uvec4(0u);
+        }
+    }
+}

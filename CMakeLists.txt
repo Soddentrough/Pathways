@@ -200,6 +200,11 @@ set(SHADER_FILES
     ${SHADER_DIR}/compute/upways_s3_hr_neural_p1.comp
     ${SHADER_DIR}/compute/upways_s3_hr_neural_p2.comp
     ${SHADER_DIR}/compute/upways_s3_hr_neural_1pass.comp
+    ${SHADER_DIR}/compute/upways_s4_prep_stem.comp
+    ${SHADER_DIR}/compute/upways_s4_s2d_proj1.comp
+    ${SHADER_DIR}/compute/upways_s4_l0_heads_acc.comp
+    ${SHADER_DIR}/compute/upways_s4_ok_moments.comp
+    ${SHADER_DIR}/compute/upways_s4_hr_regmlp_v2b.comp
     ${SHADER_DIR}/compute/ffx_sdk_prep.comp
     ${SHADER_DIR}/compute/fsr3_blend.comp
     ${SHADER_DIR}/compute/ffx_rr_prep.comp
@@ -385,6 +390,22 @@ add_specialized_wf_shader(upways_s3_block_48.comp upways_s3_dw_pw_block.comp -DC
 add_specialized_wf_shader(upways_s3_block_64.comp upways_s3_dw_pw_block.comp -DCH=64)
 add_specialized_wf_shader(upways_s3_l2_scan_feat.comp upways_s3_l2_ssm_scan.comp -DMODE=0)
 add_specialized_wf_shader(upways_s3_l2_scan_rad.comp upways_s3_l2_ssm_scan.comp -DMODE=1)
+
+# Upways S4c_Lite_RegMLP_HR_v2b (UWSW v5) specializations
+add_specialized_wf_shader(upways_s4_part_blk_48.comp upways_s4_part_blk.comp -DCH=48 -DEXP=64 -DP_CH=12 -DP_PAD=16)
+add_specialized_wf_shader(upways_s4_part_blk_64.comp upways_s4_part_blk.comp -DCH=64 -DEXP=96 -DP_CH=16 -DP_PAD=16)
+add_specialized_wf_shader(upways_s4_part_blk_96.comp upways_s4_part_blk.comp -DCH=96 -DEXP=128 -DP_CH=24 -DP_PAD=32)
+add_specialized_wf_shader(upways_s4_down2_48_64.comp upways_s4_down2.comp -DIN_C=48 -DOUT_C=64)
+add_specialized_wf_shader(upways_s4_down2_64_96.comp upways_s4_down2.comp -DIN_C=64 -DOUT_C=96)
+add_specialized_wf_shader(upways_s4_up_cat_96_64.comp upways_s4_up_cat.comp -DCOARSE_C=96 -DFINE_C=64)
+add_specialized_wf_shader(upways_s4_up_cat_64_48.comp upways_s4_up_cat.comp -DCOARSE_C=64 -DFINE_C=48)
+add_specialized_wf_shader(upways_s4_pyr_pool_0.comp upways_s4_pyr_pool.comp -DPYR_LVL=0)
+add_specialized_wf_shader(upways_s4_pyr_pool_1.comp upways_s4_pyr_pool.comp -DPYR_LVL=1)
+add_specialized_wf_shader(upways_s4_pyr_pool_2.comp upways_s4_pyr_pool.comp -DPYR_LVL=2)
+add_specialized_wf_shader(upways_s4_pyr_vcycle_3.comp upways_s4_pyr_vcycle.comp -DCH=96 -DMODE=3)
+add_specialized_wf_shader(upways_s4_pyr_vcycle_2.comp upways_s4_pyr_vcycle.comp -DCH=64 -DMODE=2)
+add_specialized_wf_shader(upways_s4_pyr_vcycle_1.comp upways_s4_pyr_vcycle.comp -DCH=48 -DMODE=1)
+add_specialized_wf_shader(upways_s4_pyr_vcycle_0.comp upways_s4_pyr_vcycle.comp -DCH=32 -DMODE=0)
 
 add_specialized_wf_shader(wavefront_shade_diffuse_restir.comp wavefront_shade_diffuse.comp -DENABLE_RESTIR_PT=1 -DIS_PRIMARY_BOUNCE_ONLY=1)
 add_specialized_wf_shader(wavefront_shade_diffuse_sec_restir.comp wavefront_shade_diffuse.comp -DIS_SECONDARY_BOUNCE=1 -DENABLE_RESTIR_PT=1)

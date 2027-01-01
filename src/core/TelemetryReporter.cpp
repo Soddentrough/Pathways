@@ -828,11 +828,13 @@ FrameStats TelemetryReporter::getStats() const {
                   m_engine->m_config.upways_model,
                   m_engine->m_context->getInstance());
         stats.upways_model_str = upwaysModelName(activeModel);
-        stats.upways_version_str = (activeModel == UpwaysModel::Stage3Ssm)
-            ? "stage3-ssm-v4"
-            : ((activeModel == UpwaysModel::V8)
-                   ? "v8-exp12a"
-                   : ((activeModel == UpwaysModel::Student) ? "student-v2" : "passthrough"));
+        stats.upways_version_str = (activeModel == UpwaysModel::S4cLiteV2b)
+            ? "s4c-lite-v2b-v5"
+            : ((activeModel == UpwaysModel::Stage3Ssm)
+                   ? "stage3-ssm-v4"
+                   : ((activeModel == UpwaysModel::V8)
+                          ? "v8-exp12a"
+                          : ((activeModel == UpwaysModel::Student) ? "student-v2" : "passthrough")));
         if (upw && upw->isInitialized()) {
             stats.upways_precision_str = upwaysPrecisionName(upw->getPrecision());
         } else {
